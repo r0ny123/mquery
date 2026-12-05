@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 import zmq  # type: ignore
 import logging
@@ -25,6 +26,27 @@ def escape(string: str) -> str:
         else:
             out.append(f"\\x{byte:02x}")
     return '"' + "".join(out) + '"'
+
+
+_context: Optional[zmq.Context] = None
+_context_pid = -1
+_context_lock = threading.Lock()
+
+
+def get_context() -> zmq.Context:
+    """One zmq context per process, shared by all UrsaDb objects.
+
+    Contexts are thread safe (sockets are not, so every call still opens
+    its own socket), and creating one per command meant a new set of IO
+    threads for each request. A context must not cross fork(): the indexer
+    forks its workers, so a context made before the fork is not reused.
+    """
+    global _context, _context_pid
+    with _context_lock:
+        if _context is None or _context_pid != os.getpid():
+            _context = zmq.Context()
+            _context_pid = os.getpid()
+        return _context
 
 
 class PopResult:
@@ -60,8 +82,7 @@ class UrsaDb:
 
     def __execute(self, command: str, recv_timeout: int = 2000) -> Json:
         logging.debug("Ursadb command: %s", command)
-        context = zmq.Context()
-        socket = context.socket(zmq.REQ)
+        socket = get_context().socket(zmq.REQ)
         try:
             socket.setsockopt(zmq.LINGER, 0)
             socket.setsockopt(zmq.RCVTIMEO, recv_timeout)
