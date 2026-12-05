@@ -29,7 +29,7 @@ from .db import Database, UserRole
 from .lib.yaraparse import parse_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
-from . import shadow
+from . import shadow, translator
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -515,6 +515,7 @@ def query(
         list(active_agents.keys()),
         yarax_ruleset=admission.ruleset_id,
         yarax_unavailable=admission.unavailable,
+        yarax_translator=translator.plan(admission, rules),
     )
     return QueryResponseSchema(query_hash=job)
 
@@ -563,6 +564,17 @@ def job_yarax(job_id: str) -> Dict[str, Any]:
     and every file where it disagreed with libyara or could not finish.
     """
     return shadow.report(db, job_id)
+
+
+@app.get(
+    "/api/job/{job_id}/translation",
+    dependencies=[Depends(can_view_queries)],
+)
+def job_translation(job_id: str) -> Dict[str, Any]:
+    """The ursadb query the YARA-X based translator made for this job,
+    rule by rule, next to the old parser's, and which one was used.
+    """
+    return translator.report(db, job_id)
 
 
 @app.delete(

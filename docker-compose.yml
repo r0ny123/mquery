@@ -21,6 +21,9 @@ services:
       - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
+      # YARA-X is off unless you turn it on, see the [yarax] settings.
+      - "YARAX_MODE=${YARAX_MODE:-off}"
+      - "YARAX_TRANSLATOR=${YARAX_TRANSLATOR:-off}"
     healthcheck:
       test: ["CMD-SHELL", "curl --fail http://localhost:5000/api/server || exit 1"]
       interval: 5s

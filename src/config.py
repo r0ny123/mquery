@@ -13,6 +13,16 @@ def strict_bool(value: str) -> bool:
     raise ValueError(f"Not a boolean: {value!r} (use true or false)")
 
 
+def translator_mode(value: str) -> str:
+    """Parse yarax.translator. A typo must not quietly mean "off"."""
+    text = str(value).strip().lower()
+    if text not in ("off", "shadow", "on"):
+        raise ValueError(
+            f"Not a translator mode: {value!r} (use off, shadow or on)"
+        )
+    return text
+
+
 @section("redis")
 class RedisConfig(Config):
     # Hostname of a configured redis instance.
@@ -100,6 +110,21 @@ class YaraxConfig(Config):
     # Batches allowed to wait for the YARA-X workers. Past that, new
     # batches are not handed over (and are reported as such).
     max_queued_batches = key(cast=int, required=False, default=10000)
+
+    # What the yx2ursa translator (YARA-X's parser) does with a rule that
+    # YARA-X compiled. "off": nothing. "shadow": its ursadb query is stored
+    # with the job, next to the one the old parser made, and the old one
+    # is still the one sent to ursadb. "on": its query is the one sent,
+    # and the old parser's only when there is none to trust. Needs mode =
+    # shadow and the yx2ursa package; without them it stays off.
+    translator = key(cast=translator_mode, required=False, default="off")
+    # Let the translator use ursadb's filesize filter. Leave off until
+    # every ursadb this server talks to understands `filesize < N`.
+    translator_filesize = key(cast=strict_bool, required=False, default=False)
+    # Longest query, in bytes, the translator may hand to ursadb. A longer
+    # one is not used and not stored (a file with thousands of rules can
+    # translate to megabytes).
+    translator_max_query = key(cast=int, required=False, default=1 << 20)
 
 
 class AppConfig(Config):

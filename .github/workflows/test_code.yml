@@ -123,6 +123,12 @@ jobs:
     name: e2e tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The web server compiles every rule with YARA-X and sends ursadb the
+      # query of the YARA-X based translator, so the whole run goes through
+      # the wheel built into the image.
+      YARAX_MODE: shadow
+      YARAX_TRANSLATOR: "on"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,7 +150,10 @@ jobs:
       - name: run the rest of the code
         run: docker compose up -d
       - name: run e2e tests
-        run: docker run --rm --net mquery_default -v "$(readlink -f ./samples):/mnt/samples" mquery_tests
+        run: >-
+          docker run --rm --net mquery_default
+          -v "$(readlink -f ./samples):/mnt/samples"
+          -e MQUERY_E2E_TRANSLATOR="$YARAX_TRANSLATOR" mquery_tests
       - name: get run logs
         if: always()
         run: docker compose logs
