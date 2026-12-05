@@ -63,6 +63,8 @@ class ParseResponseSchema(BaseModel):
 class MatchesSchema(BaseModel):
     job: JobView
     matches: List[Dict]
+    next_cursor: Optional[int] = None
+    """Pass as `after` to get the next page (only set on a full page)."""
 
 
 class StatusSchema(BaseModel):
