@@ -54,6 +54,10 @@ fn translate<'py>(
 
 #[pymodule]
 fn yx2ursa(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("PARSER_VERSION", yx2ursa_core::PARSER_VERSION)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Changes with every change to the translator's source, see build.rs.
+    m.add("BUILD_ID", env!("YX2URSA_BUILD_ID"))?;
     m.add_function(wrap_pyfunction!(translate, m)?)
 }
 

@@ -41,6 +41,10 @@ parser_pin = re.search(
     r'^yara-x-parser = "(=[^"]+)"$', manifest.read_text(), re.MULTILINE
 ).group(1)
 assert parser_pin == "=" + version("yara-x")
+# mquery compares these two at runtime before it trusts a query.
+assert yx2ursa.PARSER_VERSION == version("yara-x")
+# And keys what it remembers on the build, not on the package version.
+assert re.fullmatch(r"[0-9.]+-[0-9a-f]{16}", yx2ursa.BUILD_ID), yx2ursa.BUILD_ID
 print(f"Scanner and parser pins agree at {parser_pin[1:]}")
 
 os.environ["YX2URSA_MUTATE"] = "not,eq0,rewide,b64"

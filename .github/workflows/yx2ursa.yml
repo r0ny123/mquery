@@ -63,6 +63,7 @@ jobs:
           args: --release --locked --out dist
       - name: no test switches in the wheel
         run: |
+          ls yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl
           if unzip -p yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl '*.so' | grep -a -q YX2URSA_MUTATE; then
             echo "::error::the wheel contains the mutation test hook"
             exit 1

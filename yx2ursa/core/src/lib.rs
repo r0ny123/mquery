@@ -16,6 +16,11 @@ mod rules;
 pub use lower::Limits;
 pub use rules::translate;
 
+/// The yara-x-parser release this crate is built on. The scanner has to be
+/// the same YARA-X release, or the queries can't be trusted: callers compare
+/// this with the engine they run.
+pub const PARSER_VERSION: &str = "1.25.0";
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub relaxed_re: bool,
@@ -46,4 +51,17 @@ fn mutate(_name: &str) -> bool {
     }
     #[cfg(not(all(feature = "mutate", debug_assertions)))]
     false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parser_version_is_the_pinned_one() {
+        let manifest = include_str!("../../Cargo.toml");
+        let pin = format!("yara-x-parser = \"={}\"", super::PARSER_VERSION);
+        assert!(
+            manifest.contains(&pin),
+            "PARSER_VERSION and Cargo.toml disagree"
+        );
+    }
 }
