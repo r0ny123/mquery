@@ -1,0 +1,1159 @@
+"""Crafted (rule, sample) cases, grown from the yaraparse equivalence probe.
+
+Ground truth is not decided here: YARA-X judges every pair later. This only
+tries to produce samples that probably match, so the false-negative check has
+something to chew on, plus near misses. ``nfuzz`` adds that many random hex,
+regex and condition cases per fuzzer.
+"""
+
+import base64
+import itertools
+import random
+import re._constants as sre_c
+import re._parser as sre_parse
+
+import yara_x
+
+
+def _compile(src):
+    c = yara_x.Compiler()
+    c.enable_includes(False)
+    c.add_source(src)
+    return c.build()
+
+
+def generate(seed=20261205, nfuzz=0):
+    """Returns a list of dicts {id, group, rule, sample} (sample is bytes), without duplicates."""
+    SEED = seed
+    rnd = random.Random(SEED)
+    cases = []  # (id, group, rule, bytes)
+
+    def add(cid, grp, rule, data):
+        cases.append((cid, grp, rule, bytes(data)))
+
+    PAD = [b"", b"\x00\x01\x02", b"hello world ", b"MZ\x90\x00"]
+
+    def padded(x):
+        return [rnd.choice(PAD) + x + rnd.choice(PAD)]
+
+    def wide(b):
+        return bytes(y for x in b for y in (x, 0))
+
+    def swapcase_ascii(b):
+        return bytes(
+            (c ^ 0x20) if (65 <= c <= 90 or 97 <= c <= 122) else c for c in b
+        )
+
+    def lower_ascii(b):
+        return bytes(c | 0x20 if 65 <= c <= 90 else c for c in b)
+
+    def upper_ascii(b):
+        return bytes(c & ~0x20 if 97 <= c <= 122 else c for c in b)
+
+    def mixed(b):
+        return bytes(
+            (c ^ 0x20) if (i % 2 and (65 <= c <= 90 or 97 <= c <= 122)) else c
+            for i, c in enumerate(b)
+        )
+
+    def b64(raw, alpha=None):
+        out = []
+        for k in range(3):
+            e = base64.b64encode(b"\x07" * k + raw + b"\x09\x0a\x0b")
+            if alpha:
+                std = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                e = e.decode().translate(str.maketrans(std, alpha)).encode()
+            out.append(e)
+        return out
+
+    # ---------------------------------------------------------------- string specs
+    # spec = (name, decl_without_identifier, [sample variants that probably match])
+    SPECS = []
+
+    def spec(name, decl, variants):
+        SPECS.append((name, decl, [bytes(v) for v in variants]))
+
+    TEXTS = {
+        "ascii": b"abcdef",
+        "mixed": b"AbCdEf",
+        "short2": b"ab",
+        "short3": b"abc",
+        "high": "zażółć".encode(),
+        "latin": b"caf\xe9",
+        "esc": b"ab\xc0cd",
+        "path": b"C:\\Windows\\x",
+        "quote": b'say "hi" now',
+        "nl": b"line1\nline2",
+        "hexish": b"\\x41BCD",
+        "zero": b"ab\x00cdef",
+    }
+
+    def lit(b):
+        out = ""
+        for c in b:
+            ch = chr(c)
+            if ch == '"':
+                out += '\\"'
+            elif ch == "\\":
+                out += "\\\\"
+            elif ch == "\n":
+                out += "\\n"
+            elif 32 <= c < 127:
+                out += ch
+            else:
+                out += f"\\x{c:02x}"
+        return f'"{out}"'
+
+    for tn, t in TEXTS.items():
+        L = lit(t)
+        spec(f"plain_{tn}", L, [t])
+        spec(f"ascii_{tn}", f"{L} ascii", [t])
+        spec(f"wide_{tn}", f"{L} wide", [wide(t)])
+        spec(f"aw_{tn}", f"{L} ascii wide", [t, wide(t)])
+        spec(
+            f"nocase_{tn}",
+            f"{L} nocase",
+            [t, swapcase_ascii(t), upper_ascii(t), lower_ascii(t), mixed(t)],
+        )
+        spec(
+            f"widenocase_{tn}",
+            f"{L} wide nocase",
+            [wide(swapcase_ascii(t)), wide(t), wide(mixed(t))],
+        )
+        spec(
+            f"awnocase_{tn}",
+            f"{L} ascii wide nocase",
+            [swapcase_ascii(t), wide(upper_ascii(t))],
+        )
+        spec(f"fullword_{tn}", f"{L} fullword", [b" " + t + b" ", t])
+        spec(f"private_{tn}", f"{L} private", [t])
+        # xor
+        spec(
+            f"xor_{tn}",
+            f"{L} xor",
+            [bytes(c ^ k for c in t) for k in (0, 1, 0x42, 0xFF)],
+        )
+        spec(f"xor0_{tn}", f"{L} xor(0)", [t])
+        spec(f"xor1_{tn}", f"{L} xor(1)", [bytes(c ^ 1 for c in t)])
+        spec(
+            f"xorr_{tn}",
+            f"{L} xor(1-3)",
+            [bytes(c ^ k for c in t) for k in (1, 2, 3)],
+        )
+        spec(
+            f"xorhex_{tn}",
+            f"{L} xor(0x10-0x20)",
+            [bytes(c ^ k for c in t) for k in (0x10, 0x18, 0x20)],
+        )
+        spec(
+            f"xorhi_{tn}",
+            f"{L} xor(3-255)",
+            [bytes(c ^ k for c in t) for k in (3, 0xFE, 0xFF)],
+        )
+        spec(
+            f"xorw_{tn}",
+            f"{L} xor wide",
+            [bytes(c ^ k for c in wide(t)) for k in (0, 5, 0xFF)],
+        )
+        spec(
+            f"xoraw_{tn}",
+            f"{L} xor ascii wide",
+            [bytes(c ^ k for c in t) for k in (0, 7)]
+            + [bytes(c ^ 7 for c in wide(t))],
+        )
+        spec(
+            f"xornc_{tn}", f"{L} xor nocase", [t]
+        )  # rejected by yara, checks acceptance gap
+        # base64
+        spec(f"b64_{tn}", f"{L} base64", b64(t))
+        spec(f"b64w_{tn}", f"{L} base64wide", [wide(x) for x in b64(t)])
+        spec(
+            f"b64aw_{tn}",
+            f"{L} base64 base64wide",
+            b64(t) + [wide(x) for x in b64(t)],
+        )
+        spec(f"b64wide_{tn}", f"{L} base64 wide", [wide(x) for x in b64(t)])
+    ALPHA = "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210-_"
+    for tn in ("ascii", "high", "mixed"):
+        t = TEXTS[tn]
+        spec(f"b64c_{tn}", f'{lit(t)} base64("{ALPHA}")', b64(t, ALPHA))
+        spec(
+            f"b64wc_{tn}",
+            f'{lit(t)} base64wide("{ALPHA}")',
+            [wide(x) for x in b64(t, ALPHA)],
+        )
+        spec(
+            f"b64cnc_{tn}", f'{lit(t)} base64("{ALPHA}") nocase', b64(t, ALPHA)
+        )
+    spec(
+        "xor_numeric_underscore",
+        '"abc" xor(0x03)',
+        [bytes(c ^ 3 for c in b"abc")],
+    )
+
+    # ---- hex
+    def hex_sample(h, r):
+        """random concrete bytes for a YARA hex string body (supports ?? nibbles ~ [n-m] alternatives)"""
+        h = h.strip()
+        pos = 0
+
+        def seq(stop):
+            nonlocal pos
+            out = bytearray()
+            while pos < len(h):
+                c = h[pos]
+                if c.isspace():
+                    pos += 1
+                    continue
+                if c in stop:
+                    break
+                if c == "(":
+                    pos += 1
+                    alts = []
+                    while True:
+                        alts.append(seq("|)"))
+                        if h[pos] == "|":
+                            pos += 1
+                            continue
+                        pos += 1
+                        break
+                    out += r.choice(alts)
+                    continue
+                if c == "[":
+                    end = h.index("]", pos)
+                    body = h[pos + 1 : end].replace(" ", "")
+                    pos = end + 1
+                    if "-" in body:
+                        a, b = body.split("-")
+                        lo = int(a, 0) if a else 0
+                        hi = int(b, 0) if b else lo + 3
+                    else:
+                        lo = hi = int(body, 0)
+                    out += bytes(
+                        r.randrange(256) for _ in range(r.randint(lo, hi))
+                    )
+                    continue
+                neg = False
+                if c == "~":
+                    neg = True
+                    pos += 1
+                tok = h[pos : pos + 2]
+                pos += 2
+                if tok == "??":
+                    out.append(r.randrange(256))
+                elif tok[1] == "?":
+                    hi = int(tok[0], 16)
+                    cand = [hi * 16 + k for k in range(16)]
+                    out.append(
+                        r.choice([x for x in range(256) if (x not in cand)])
+                        if neg
+                        else r.choice(cand)
+                    )
+                elif tok[0] == "?":
+                    lo = int(tok[1], 16)
+                    cand = [k * 16 + lo for k in range(16)]
+                    out.append(
+                        r.choice([x for x in range(256) if (x not in cand)])
+                        if neg
+                        else r.choice(cand)
+                    )
+                else:
+                    v = int(tok, 16)
+                    out.append(
+                        r.choice([x for x in range(256) if x != v])
+                        if neg
+                        else v
+                    )
+            return bytes(out)
+
+        return seq("")
+
+    HEXES = [
+        "41 42 43 44",
+        "41 42 43",
+        "41 42",
+        "41 ?? 43 44 45",
+        "41 42 ?? ?? 45 46",
+        "?? 41 42 43 44 ??",
+        "41 4? 43 44 45 46",
+        "41 ?2 43 44 45 46",
+        "41 42 43 [2] 44 45 46",
+        "41 42 43 [1-3] 44 45 46",
+        "41 42 43 [0-2] 44 45 46",
+        "41 42 43 [-] 44 45 46",
+        "41 42 43 [2-] 44 45 46",
+        "41 42 [0x1-0x3] 43 44",
+        "41 42 [-3] 43 44",
+        "41 42 [0o2] 43 44",
+        "41 42 [\t1\n-\n3\t] 43 44",
+        "41 42 43 ( 44 | 45 ) 46 47 48",
+        "( 41 42 43 44 | 45 46 47 48 )",
+        "( 41 42 | 43 44 ) ( 45 46 | 47 48 )",
+        "( 41 42 43 | 44 ?? 46 ) 47 48 49",
+        "41 42 43 ( 44 [1-2] 45 | 46 ) 47 48 49",
+        "41 42 43 ( 44 | ( 45 | 46 ) ) 47 48 49",
+        "( 41 | 42 ) ( 43 | 44 ) ( 45 | 46 ) ( 47 | 48 )",
+        "41 42 43 ~44 45 46 47",
+        "41 42 43 ~?4 45 46 47",
+        "41 42 43 ~4? 45 46 47",
+        "~?A 12 34 5? ~?B",
+        "~?A 12 34 ?? ~?B",
+        "~?A 12 34 5? ~B?",
+        "~00 41 42 43 44",
+        "41 42 43 44 ~00",
+        "~?? 41 42 43 44",
+        "41 ~?? 42 43 44",
+        "~41 ~42 ~43 ~44",
+        "41 42 43 ~?4 [2] 44 45 46",
+        "41 ~?4 42 43 44 45 46",
+        "41 42 43 [2] ?? 44 45",
+        "?? ?? ?? 41 42 43 44",
+        "4? 4? 4? 4? 4?",
+        "41 42 43 44 (45|46)",
+        "( 41 | 42 43 ) 44 45 46 47",
+        "41 42 43 [4] ( 44 45 | 46 47 ) [1-2] 48 49 4A",
+        "FF 25 ?? ?? ?? ?? 90 90 90",
+        "e8 ?? ?? ?? ?? 83 c4 ?? 85 c0",
+        "55 8b ec 83 ec ??",
+        "00 00 00",
+        "00 01",
+        "0A 0D 0A 0D",
+        "41  42\t43 44",
+    ]
+    for i, h in enumerate(HEXES):
+        r = random.Random(f"{SEED}-{i}")
+        spec(f"hex{i}", "{ " + h + " }", [hex_sample(h, r) for _ in range(4)])
+        # lowercase variant of the same hex text
+    spec("hex_lower", "{ ab cd ef 01 23 }", [bytes.fromhex("abcdef0123")])
+
+    # ---- regex via sre_parse generator
+    def gen(parsed, r, mode):
+        out = bytearray()
+
+        def one(op, av):
+            if op is sre_c.LITERAL:
+                out.append(av)
+            elif op is sre_c.NOT_LITERAL:
+                out.append(r.choice([x for x in range(32, 127) if x != av]))
+            elif op is sre_c.ANY:
+                out.append(r.choice(b"xyz019 "))
+            elif op is sre_c.IN:
+                allowed = []
+                neg = False
+                for o, a in av:
+                    if o is sre_c.NEGATE:
+                        neg = True
+                    elif o is sre_c.LITERAL:
+                        allowed.append(a)
+                    elif o is sre_c.RANGE:
+                        allowed += list(range(a[0], a[1] + 1))
+                    elif o is sre_c.CATEGORY:
+                        cat = {
+                            sre_c.CATEGORY_DIGIT: b"0123456789",
+                            sre_c.CATEGORY_WORD: b"abcXYZ_09",
+                            sre_c.CATEGORY_SPACE: b" \t\n",
+                            sre_c.CATEGORY_NOT_DIGIT: b"abc!",
+                            sre_c.CATEGORY_NOT_WORD: b"!- .",
+                            sre_c.CATEGORY_NOT_SPACE: b"abc0",
+                        }[a]
+                        allowed += list(cat)
+                if neg:
+                    allowed = [x for x in range(33, 127) if x not in allowed]
+                out.append(r.choice(allowed))
+            elif op is sre_c.BRANCH:
+                for x in r.choice(av[1]):
+                    one(*x)
+            elif op is sre_c.SUBPATTERN:
+                for x in av[3]:
+                    one(*x)
+            elif op in (sre_c.MAX_REPEAT, sre_c.MIN_REPEAT):
+                lo, hi, sub = av
+                hi = min(hi, lo + 3)
+                n = {"min": lo, "max": hi, "rand": r.randint(lo, hi)}[
+                    mode if mode != "rand" else "rand"
+                ]
+                for _ in range(n):
+                    for x in sub:
+                        one(*x)
+            elif op is sre_c.AT:
+                pass
+            elif op is sre_c.CATEGORY:
+                one(sre_c.IN, [(sre_c.CATEGORY, av)])
+            else:
+                raise ValueError(f"cannot generate {op}")
+
+        for op, av in parsed:
+            one(op, av)
+        return bytes(out)
+
+    REGEXES = [
+        r"hello world",
+        r"abc?def",
+        r"abcd*ef",
+        r"abc{0,2}def",
+        r"xyz(abc)?qwe",
+        r"xyz(abc|def)qwe",
+        r"abcde|fghij",
+        r"abc\d+def",
+        r"abc\.def",
+        r"^MZabc",
+        r"ab[cx]def",
+        r"ab\x00\x41def",
+        r"hello\sworld",
+        r"x(ab(cd|ef)gh|ijkl)y",
+        r"q(abc+|xyz)w",
+        r"abcd.*efgh",
+        r"abc\wdef",
+        r"abc\Sdef",
+        r"abc\{def",
+        r"abc{2}def",
+        r"abc[^x]def",
+        r"x(abc|def)+y",
+        r"abc|def|ghi",
+        r"a.c.e.g",
+        r"ab\tcd",
+        r"ab\ncd",
+        r"abcd$",
+        r"a[bc]{2}def",
+        r"[a-c]{3}xyz",
+        r"abc\/def",
+        r"ab\-cd",
+        r"ab\]cd",
+        r"ab\[cd",
+        r"(abc|d)efg",
+        r"(abcd|efgh)?ijk",
+        r"(abcd|efgh)ijk*",
+        r"abcd{1,}",
+        r"abcdef\b",
+        r"\babcd\b",
+        r"abc\Wdef",
+        r"abc\Ddef",
+        r"abc\\w+def",
+        r"a\\\\b",
+        r"foo(bar|baz)(qux|quux)end",
+        r"(ab|cd)(ef|gh)",
+        r"http://[a-z]+\.com/x",
+        r"\x41\x42\x43\x44",
+        r"a{3}b{3}c{3}",
+        r"aaa+bbb",
+        r"abc\x41?def",
+        r"abc\.?def",
+        r"abc\\?def",
+        r"zażółć",
+        r"caf\xe9bar",
+        r"x(abc|)y",
+        r"(ab\x00c|defg)hij",
+        r"[a-z]+@[a-z]+",
+        r"\w+\.dll",
+        r"(?:abc)+d",
+        r"abc(def)?",
+        r"ab+c+d+e",
+        r"ab*cd*ef*g",
+        r"^abcd",
+        r"abcd.efgh",
+        r"abc.{3,5}def",
+        r"[\x41-\x44]{3}xyz",
+        r"abc[\x00-\x20]def",
+        r"abcdef\x00\x00",
+        r"\x00\x00abcdef",
+        r"(a|b)cdefg",
+        r"abcdefg(h|i)",
+        r"a(b|c)(d|e)(f|g)hij",
+        r"\\\\server\\share",
+        r"abc\\",
+        r"c:\\windows\\system32",
+        r"\.exe\b",
+        r"%[0-9a-f]{2}abc",
+        r"[0-9]{4}",
+        r"[0-9]+",
+        r"abc[0-9]{2,}",
+    ]
+    REGEX_UNGEN = {  # YARA-only syntax the python generator can't parse: (pattern, samples)
+        r"[[:alpha:]]abcd": [b"zabcd"],
+        r"abc[[:digit:]]def": [b"abc5def"],
+        r"abc[[:^digit:]]def": [b"abcXdef"],
+        r"abc[[:space:]]def": [b"abc def"],
+        r"abc{ 2 }def": [b"abccdef"],
+        r"abc{2, 3}def": [b"abcccdef"],
+        r"abc{ 1,2}def": [b"abcdef"],
+        r"abc{2 ,}def": [b"abcccdef"],
+        r"abc{,3}def": [b"abcdef"],
+        r"abc\qdef": [b"abcqdef"],
+        r"abc\ydef": [b"abcydef"],
+        r"abc\ldef": [b"abcldef"],
+        r"ab\cdef": [b"abcdef"],
+        r"ab\edef": [b"abedef"],
+        r"abc\Ndef": [b"abcNdef"],
+        r"abc[\w]def": [b"abcwdef"],
+        r"abc[\d-z]def": [b"abc5def"],
+        r"ab[a&&b]cd": [b"abacd"],
+        r"ab[a--b]cd": [b"abacd"],
+        r"ab[[a]]cd": [b"abacd"],
+        r"abc[\s\S]def": [b"abcXdef"],
+        r"abc\pLdef": [b"abcpLdef"],
+        r"abc\p{L}def": [b"abcp{L}def"],
+        r"abc\u0041def": [b"abcAdef"],
+        r"abc\x{41}def": [b"abcAdef"],
+        r"abc\07def": [b"abc\x07def"],
+        r"abc\0def": [b"abc\x00def"],
+        r"abc\100def": [b"abc@def"],
+        r"abc\rdef": [b"abc\rdef"],
+        r"abc\fdef": [b"abc\x0cdef"],
+        r"abc\adef": [b"abc\x07def"],
+        r"abc\vdef": [b"abc\x0bdef"],
+        r"abc\Bdef": [b"abcdef"],
+        r"abc\bdef": [b"abcdef", b"abc def"],
+        r"abc.\xdef": [b"abcXdef"],
+        r"(abc|def|g)hij": [b"ghij"],
+        r"abc\x4": [b"abc\x04"],
+        r"a[b]c": [b"abc"],
+        r"a\bcdef": [b"acdef"],
+        r"abc\ndef": [b"abc\ndef"],
+        r"[abc]def": [b"adef"],
+        r"abc[def]": [b"abcd"],
+        r"(?s)abcdef": [b"abcdef"],
+        r"abc(?#c)def": [b"abcdef"],
+        r"\w{5}abc": [b"hello abc", b"helloabc"],
+    }
+
+    def rx_variants(pat, r):
+        if pat in REGEX_UNGEN:
+            return REGEX_UNGEN[pat]
+        try:
+            parsed = sre_parse.parse(pat.replace("\\/", "/"))
+        except Exception:
+            return []
+        outs = []
+        for mode in ("min", "max", "rand", "rand"):
+            try:
+                outs.append(gen(parsed, r, mode))
+            except Exception:
+                pass
+        return outs
+
+    for i, pat in enumerate(list(REGEXES) + list(REGEX_UNGEN)):
+        r = random.Random(f"{SEED}-rx-{i}")
+        base = rx_variants(pat, r)
+        if not base:
+            continue
+        body = pat
+        spec(f"rx{i}", f"/{body}/", base)
+        spec(
+            f"rx{i}_i", f"/{body}/i", base + [swapcase_ascii(b) for b in base]
+        )
+        spec(
+            f"rx{i}_nc",
+            f"/{body}/ nocase",
+            base + [swapcase_ascii(b) for b in base],
+        )
+        spec(f"rx{i}_w", f"/{body}/ wide", [wide(b) for b in base])
+        spec(
+            f"rx{i}_aw", f"/{body}/ ascii wide", base + [wide(b) for b in base]
+        )
+        spec(
+            f"rx{i}_wnc",
+            f"/{body}/ wide nocase",
+            [wide(swapcase_ascii(b)) for b in base],
+        )
+        spec(f"rx{i}_is", f"/{body}/is", base)
+        spec(
+            f"rx{i}_fw", f"/{body}/ fullword", [b" " + b + b" " for b in base]
+        )
+
+    # ---------------------------------------------------------------- rule assembly
+    def mk_rule(name, strs, cond, mods=""):
+        body = ""
+        if strs:
+            body = "  strings:\n" + "".join(
+                f"    {i} = {d}\n" for i, d in strs
+            )
+        return f"{mods}rule {name} {{\n{body}  condition:\n    {cond}\n}}\n"
+
+    def samples_for(vs_lists, k=4, extra=()):
+        """vs_lists: per-string list of variants. produce subsets-concatenations"""
+        outs = [b"", b"nothing here at all"]
+        outs.append(b"\x00\x01".join(rnd.choice(v) for v in vs_lists if v))
+        for _ in range(k):
+            picks = [
+                rnd.choice(v) for v in vs_lists if v and rnd.random() < 0.6
+            ]
+            rnd.shuffle(picks)
+            outs.append(b" ... ".join(picks))
+        outs += list(extra)
+        return outs
+
+    # single-string rules, every spec, every variant + near-miss
+    for name, decl, vs in SPECS:
+        rule = mk_rule("r", [("$a", decl)], "$a")
+        for j, v in enumerate(vs[:6]):
+            for p in padded(v)[:1]:
+                add(f"single/{name}#{j}", "single", rule, p)
+        add(f"single/{name}#none", "single", rule, b"no match here")
+        # same string anonymous, via 'any of them', and in 'all of them'
+        rule_anon = mk_rule("r", [("$", decl)], "any of them")
+        if vs:
+            add(f"anon/{name}", "anon", rule_anon, padded(vs[0])[0])
+
+    # conditions over a mix of specs (pool = specs YARA-X accepts, otherwise most multi-string rules are just compile errors)
+    POOL = []
+    for sp in SPECS:
+        try:
+            _compile(mk_rule("r", [("$a", sp[1])], "$a"))
+            POOL.append(sp)
+        except Exception:
+            pass
+    CONDS = [
+        ("and", "$a and $b"),
+        ("or", "$a or $b"),
+        ("not", "$a and not $b"),
+        ("any_them", "any of them"),
+        ("all_them", "all of them"),
+        ("2of", "2 of them"),
+        ("1of_set", "1 of ($a, $b)"),
+        ("2of_set", "2 of ($a, $b, $c)"),
+        ("any_wild", "any of ($s*)"),
+        ("all_wild", "all of ($s*)"),
+        ("2_wild", "2 of ($s*)"),
+        ("cnt_gt0", "#a > 0 and $b"),
+        ("cnt_gt_neg1", "#a > -1 and $b"),
+        ("cnt_lt1", "#a < 1 and $b"),
+        ("neg_lt", "-1 < #a and $b"),
+        ("zero_lt", "0 < #a and $b"),
+        ("cnt_ge0", "#a >= 0 and $b"),
+        ("cnt_ge1", "#a >= 1 and $b"),
+        ("cnt_eq0", "#a == 0 and $b"),
+        ("cnt_eq1", "#a == 1 and $b"),
+        ("cnt_eq2", "#a == 2"),
+        ("cnt_ne", "#a != 1 and $b"),
+        ("cnt_le0", "#a <= 0 and $b"),
+        ("0_le", "0 <= #a and $b"),
+        ("1_le", "1 <= #a and $b"),
+        ("cnt_gt_arith", "#a > 0 - 1 and $b"),
+        ("cnt_gt_minus", "#a > -1 or $b"),
+        ("cnt_lt_or", "#a < 1 or $b"),
+        ("cnt_gt_cnt", "#a > #b"),
+        ("cnt_ge_cnt", "#a >= #b"),
+        ("cnt_in", "#a in (0..10) > 0"),
+        ("at", "$a at 0 or $b"),
+        ("in_range", "$a in (0..100) and $b"),
+        ("not_a", "not $a"),
+        ("not_a_or_b", "not $a or $b"),
+        ("not_not", "not (not $a)"),
+        ("not_paren", "not ($a and $b)"),
+        ("ne_false", "($a == false) and $b"),
+        ("paren_gt", "($a) > -1 and $b"),
+        ("filesize", "filesize < 100 and $a"),
+        ("filesize_or", "filesize < 5 or $a"),
+        ("filesize_big", "filesize > 1000000 or $a"),
+        ("true_or", "true or $a"),
+        ("false_and", "false and $a"),
+        ("true_and", "true and $a"),
+        ("for_any", "for any of them : ($)"),
+        ("for_all", "for all of them : ($)"),
+        ("for_2", "for 2 of ($s*) : ($)"),
+        ("percent", "50% of them"),
+        ("none_of", "none of them"),
+        ("none_set", "none of ($a, $b)"),
+        ("mixed", "($a or $b) and not $c"),
+        ("mixed2", "$a and ($b or $c)"),
+        ("mixed3", "any of ($a, $b) and $c"),
+        ("not_of", "not any of them"),
+        ("not_all", "not all of them"),
+        ("offset", "@a[1] < 100 or $b"),
+        ("len", "!a[1] > 0 or $b"),
+        ("1of_them_cnt", "1 of them and #a > 0"),
+        ("2of_cnt", "2 of ($a, $b) or #c > 0"),
+        ("1_of_wild_not", "1 of ($s*) and not $c"),
+    ]
+    chosen_specs = SPECS[:]
+    rnd.shuffle(chosen_specs)
+
+    for cname, cond in CONDS:
+        for rep in range(14):
+            trio = [rnd.choice(POOL) for _ in range(3)]
+            uses_s = "$s*" in cond or "($s" in cond
+            ids = ["$s1", "$s2", "$s3"] if uses_s else ["$a", "$b", "$c"]
+            keep = [
+                j
+                for j, i in enumerate(ids)
+                if uses_s
+                or i in cond
+                or (i[1:] + ",") in cond
+                or ("#" + i[1]) in cond
+                or ("@" + i[1]) in cond
+                or ("!" + i[1]) in cond
+                or "of them" in cond
+                or "$)" in cond
+            ]
+            if "of them" in cond or uses_s:
+                keep = [0, 1, 2]
+            strs = [(ids[j], trio[j][1]) for j in keep]
+            c2 = cond
+            # also an anonymous variant for wildcard conditions
+            rule = mk_rule("r", strs, c2)
+            for sm in samples_for([trio[j][2] for j in keep], 5):
+                add(f"cond/{cname}/{rep}", f"cond/{cname}", rule, sm)
+            if uses_s:
+                rule2 = mk_rule(
+                    "r",
+                    [
+                        ("$", trio[0][1]),
+                        (ids[1], trio[1][1]),
+                        ("$", trio[2][1]),
+                    ],
+                    cond,
+                )
+                for sm in samples_for([s[2] for s in trio], 5):
+                    add(f"cond/{cname}/{rep}anon", f"cond/{cname}", rule2, sm)
+
+    # rule-level modifiers, references, multiple rules
+    combos = []
+    for _ in range(60):
+        a, b, c = rnd.choice(POOL), rnd.choice(POOL), rnd.choice(POOL)
+        combos.append((a, b, c))
+    for k, (a, b, c) in enumerate(combos):
+        for m1, m2 in itertools.product(
+            ["", "private ", "global ", "global private "], repeat=2
+        ):
+            if rnd.random() > 0.25:
+                continue
+            mc = rnd.choice(
+                [
+                    "$c",
+                    "$c and p1",
+                    "$c or g1",
+                    "g1 and p1",
+                    "p1 or $c",
+                    "g1",
+                    "p1",
+                    "all of them and g1",
+                ]
+            )
+            src = (
+                mk_rule("g1", [("$a", a[1])], "$a", m1)
+                + mk_rule("p1", [("$b", b[1])], "$b", m2)
+                + mk_rule(
+                    "main",
+                    [("$c", c[1])] if ("$c" in mc or "them" in mc) else [],
+                    mc,
+                )
+            )
+            for sm in samples_for([a[2], b[2], c[2]], 5):
+                add(f"rules/{k}/{m1.strip()}-{m2.strip()}", "rules", src, sm)
+    # every rule set: only-global, only-private, empty
+    for src, nm in [
+        (mk_rule("g", [("$a", '"abcdef"')], "$a", "global "), "only_global"),
+        (
+            mk_rule("g", [("$a", '"abcdef"')], "$a", "global private "),
+            "only_global_private",
+        ),
+        (mk_rule("p", [("$a", '"abcdef"')], "$a", "private "), "only_private"),
+        (mk_rule("e", [], "true"), "no_strings_true"),
+        (mk_rule("e", [], "filesize < 10"), "filesize_only"),
+        (mk_rule("e", [], "uint16(0) == 0x5a4d"), "uint16"),
+        (mk_rule("e", [], "false"), "false"),
+        (
+            'rule a { condition: true } rule b { strings: $a = "abcdef" condition: $a }',
+            "true_rule_plus",
+        ),
+    ]:
+        for sm in (b"abcdef", b"zzz", b"MZ\x90\x00abcdef", b""):
+            add(f"ruleset/{nm}", "ruleset", src, sm)
+    # import/modules
+    for cond in [
+        "pe.is_dll() or $a",
+        "math.entropy(0, filesize) > 1 and $a",
+        "uint16(0) == 0x5a4d and $a",
+        "uint32(0) == 0x464c457f or $a",
+        'hash.md5(0, filesize) == "d41d8cd98f00b204e9800998ecf8427e" or $a',
+    ]:
+        imp = (
+            "pe"
+            if "pe." in cond
+            else (
+                "math"
+                if "math" in cond
+                else ("hash" if "hash" in cond else None)
+            )
+        )
+        pre = f'import "{imp}"\n' if imp else ""
+        for sm in (b"MZ\x90\x00abcdef", b"abcdef", b"\x7fELFabcdef", b""):
+            add(
+                f"module/{cond[:20]}",
+                "module",
+                pre + mk_rule("r", [("$a", '"abcdef"')], cond),
+                sm,
+            )
+    # tags, meta, multiline conditions, comments, escaped
+    add(
+        "syntax/tags",
+        "syntax",
+        'rule r : tag1 tag2 { meta: a = "x" strings: $a = "abcdef" condition: $a }',
+        b"abcdef",
+    )
+    add(
+        "syntax/comments",
+        "syntax",
+        'rule r { /* c */ strings: $a = "abcdef" // x\n condition: $a /* y */ }',
+        b"abcdef",
+    )
+    add(
+        "syntax/hex_comment",
+        "syntax",
+        "rule r { strings: $a = { 41 42 // c\n 43 /* d */ 44 } condition: $a }",
+        b"ABCD",
+    )
+    add(
+        "syntax/weird_ident",
+        "syntax",
+        'rule r_1 { strings: $a_b = "abcdef" $_x = "ghijkl" condition: $a_b or $_x }',
+        b"ghijkl",
+    )
+    add(
+        "syntax/case_sens_ident",
+        "syntax",
+        'rule r { strings: $A = "abcdef" $a = "ghijkl" condition: $a }',
+        b"ghijkl",
+    )
+    add(
+        "syntax/wildcard_prefix",
+        "syntax",
+        'rule r { strings: $abc1 = "abcdef" $abd = "ghijkl" condition: any of ($abc*) }',
+        b"ghijkl abcdef",
+    )
+    add(
+        "syntax/wildcard_prefix2",
+        "syntax",
+        'rule r { strings: $abc1 = "abcdef" $abd = "ghijkl" condition: all of ($ab*) }',
+        b"ghijkl abcdef",
+    )
+    add(
+        "syntax/wildcard_prefix3",
+        "syntax",
+        'rule r { strings: $abc1 = "abcdef" $abd = "ghijkl" condition: 1 of ($abc*, $abd) }',
+        b"ghijkl",
+    )
+    add(
+        "syntax/wildcard_sets",
+        "syntax",
+        'rule r { strings: $a1 = "abcdef" $a2 = /[0-9]{4}/ $b1 = "ghijkl" condition: any of ($a*) and any of ($b*) }',
+        b"ghijkl 1234",
+    )
+    add(
+        "syntax/of_zero",
+        "syntax",
+        'rule r { strings: $a = "abcdef" condition: 0 of them }',
+        b"zz",
+    )
+    add(
+        "syntax/of_too_many",
+        "syntax",
+        'rule r { strings: $a = "abcdef" condition: 5 of them }',
+        b"abcdef",
+    )
+    add(
+        "syntax/of_same_str_twice",
+        "syntax",
+        'rule r { strings: $a = "abcdef" $b = "ghijkl" condition: 2 of ($a, $a) }',
+        b"abcdef",
+    )
+    add(
+        "syntax/of_wild_overlap",
+        "syntax",
+        'rule r { strings: $a = "abcdef" $b = "ghijkl" condition: 2 of ($a, $a*, $b) }',
+        b"abcdef",
+    )
+    add(
+        "syntax/rule_ref_chain",
+        "syntax",
+        'rule a { strings: $x = "abcdef" condition: $x } rule b { condition: a } rule c { strings: $y = "ghijkl" condition: b and $y }',
+        b"abcdef ghijkl",
+    )
+    add(
+        "syntax/rule_ref_or",
+        "syntax",
+        'rule a { strings: $x = "abcdef" condition: $x } rule b { strings: $y = "ghijkl" condition: a or $y }',
+        b"abcdef",
+    )
+    add(
+        "syntax/rule_ref_not",
+        "syntax",
+        'rule a { strings: $x = "abcdef" condition: $x } rule b { strings: $y = "ghijkl" condition: not a and $y }',
+        b"ghijkl",
+    )
+    add(
+        "syntax/rule_ref_not_only",
+        "syntax",
+        'rule a { strings: $x = "abcdef" condition: $x } rule b { condition: not a }',
+        b"zzz",
+    )
+    add(
+        "syntax/big_xor_and_regex",
+        "syntax",
+        'rule r { strings: $a = "abcdef" xor $b = /ab[cx]d.{3,5}z/ condition: $a or $b }',
+        bytes(c ^ 9 for c in b"abcdef"),
+    )
+
+    # ---------------------------------------------------------------- fuzzers (CRAFTED_FUZZ=N per fuzzer)
+    NF = nfuzz
+
+    def rhex(r, depth=0):
+        toks = []
+        for _ in range(r.randint(2, 8)):
+            k = r.random()
+            if k < 0.45:
+                toks.append(f"{r.randrange(256):02X}")
+            elif k < 0.55:
+                toks.append("??")
+            elif k < 0.62:
+                toks.append(f"{r.randrange(16):X}?")
+            elif k < 0.69:
+                toks.append(f"?{r.randrange(16):X}")
+            elif k < 0.75:
+                toks.append(
+                    "~"
+                    + r.choice(
+                        [
+                            f"{r.randrange(256):02X}",
+                            f"?{r.randrange(16):X}",
+                            f"{r.randrange(16):X}?",
+                        ]
+                    )
+                )
+            elif k < 0.85:
+                a = r.randint(0, 3)
+                toks.append(
+                    r.choice(
+                        [
+                            f"[{a}]",
+                            f"[{a}-{a + r.randint(0, 3)}]",
+                            f"[{a}-]",
+                            "[-]",
+                        ]
+                    )
+                )
+            elif depth < 2:
+                alts = [rhex(r, depth + 1) for _ in range(r.randint(2, 3))]
+                toks.append("( " + " | ".join(alts) + " )")
+            else:
+                toks.append(f"{r.randrange(256):02X}")
+        h = " ".join(toks)
+        # yara requires a hex string not to begin/end with a jump, and alternatives not to be empty
+        return h
+
+    def rrx(r, depth=0):
+        def atom():
+            k = r.random()
+            if k < 0.4:
+                return "".join(
+                    r.choice("abcdefxyz019_") for _ in range(r.randint(1, 5))
+                )
+            if k < 0.46:
+                return r.choice(
+                    [
+                        r"\.",
+                        r"\\",
+                        r"\x41",
+                        r"\x00",
+                        r"\n",
+                        r"\t",
+                        r"\/",
+                        r"\-",
+                        r"\]",
+                        r"\{",
+                        r"\(",
+                        r"\*",
+                        r"\xe9",
+                        r"\x7f",
+                    ]
+                )
+            if k < 0.58:
+                return r.choice(
+                    [r"\d", r"\w", r"\s", r"\D", r"\W", r"\S", "."]
+                )
+            if k < 0.68:
+                return r.choice(
+                    [
+                        "[a-c]",
+                        "[^x]",
+                        "[0-9a-f]",
+                        "[abc]",
+                        "[\\x41-\\x44]",
+                        "[\\w]",
+                        "[\\d.]",
+                        "[-a]",
+                        "[a-]",
+                        "[]a]",
+                        "[^\\n]",
+                    ]
+                )
+            if k < 0.72:
+                return r.choice(["^", "$", r"\b", r"\B"])
+            if depth < 3:
+                alts = [rrx(r, depth + 1) for _ in range(r.randint(1, 3))]
+                return "(" + "|".join(alts) + ")"
+            return "ab"
+
+        parts = []
+        for _ in range(r.randint(1, 5)):
+            a = atom()
+            if (
+                r.random() < 0.3
+                and a not in ("^", "$")
+                and not a.startswith("\\b")
+            ):
+                a = (
+                    "(" + a + ")"
+                    if len(a) > 1
+                    and not a.startswith("(")
+                    and not a.startswith("[")
+                    and not a.startswith("\\")
+                    else a
+                ) + r.choice(
+                    [
+                        "?",
+                        "*",
+                        "+",
+                        "{2}",
+                        "{1,3}",
+                        "{0,2}",
+                        "{2,}",
+                        "+?",
+                        "*?",
+                        "{ 2 }",
+                        "{1, 2}",
+                    ]
+                )
+            parts.append(a)
+        return "".join(parts)
+
+    def rcond(r, ids, depth=0):
+        k = r.random()
+        if depth > 2 or k < 0.35:
+            i = r.choice(ids)
+            return r.choice(
+                [
+                    i,
+                    i,
+                    i,
+                    f"#{i[1:]} > 0",
+                    f"#{i[1:]} >= 1",
+                    f"#{i[1:]} > -1",
+                    f"#{i[1:]} < 1",
+                    f"#{i[1:]} == 1",
+                    f"{i} at 0",
+                    f"{i} in (0..100)",
+                    f"#{i[1:]} >= 0",
+                    f"#{i[1:]} == 0",
+                    f"-1 < #{i[1:]}",
+                    f"#{i[1:]} <= 0",
+                ]
+            )
+        if k < 0.55:
+            return (
+                f"({rcond(r, ids, depth + 1)} and {rcond(r, ids, depth + 1)})"
+            )
+        if k < 0.75:
+            return (
+                f"({rcond(r, ids, depth + 1)} or {rcond(r, ids, depth + 1)})"
+            )
+        if k < 0.82:
+            return f"not {rcond(r, ids, depth + 1)}"
+        if k < 0.92:
+            n = r.choice(["any", "all", "1", "2", "3", "none"])
+            sel = r.choice(
+                [
+                    "them",
+                    "("
+                    + ", ".join(r.sample(ids, r.randint(1, len(ids))))
+                    + ")",
+                    "($*)",
+                    "($s*)",
+                ]
+            )
+            return f"{n} of {sel}"
+        return f"({rcond(r, ids, depth + 1)})"
+
+    if NF:
+        fr = random.Random(f"fuzz-{SEED}")
+        for i in range(NF):
+            h = rhex(fr)
+            r2 = random.Random(f"{SEED}-h{i}")
+            vs = [hex_sample(h, r2) for _ in range(4)]
+            rule = mk_rule("r", [("$a", "{ " + h + " }")], "$a")
+            for j, v in enumerate(vs):
+                add(
+                    f"fuzz/hex{i}#{j}",
+                    "fuzz-hex",
+                    rule,
+                    rnd.choice(PAD) + v + rnd.choice(PAD),
+                )
+        for i in range(NF * 2):
+            pat = rrx(fr)
+            r2 = random.Random(f"{SEED}-x{i}")
+            try:
+                parsed = sre_parse.parse(
+                    pat.replace("\\/", "/")
+                    .replace("{ 2 }", "{2}")
+                    .replace("{1, 2}", "{1,2}")
+                )
+            except Exception:
+                continue
+            vs = []
+            for mode in ("min", "max", "rand"):
+                try:
+                    vs.append(gen(parsed, r2, mode))
+                except Exception:
+                    pass
+            if not vs:
+                continue
+            for mod, tf in (
+                ("", lambda b: [b]),
+                ("i", lambda b: [b, swapcase_ascii(b)]),
+                (" nocase", lambda b: [b, swapcase_ascii(b)]),
+                (" wide", lambda b: [wide(b)]),
+                (" ascii wide", lambda b: [b, wide(b)]),
+                (" wide nocase", lambda b: [wide(swapcase_ascii(b))]),
+                (" fullword", lambda b: [b" " + b + b" "]),
+            ):
+                sfx = ("/" + mod) if mod == "i" else ("/" + mod)
+                decl = (
+                    f"/{pat}{sfx if mod == 'i' else '/' + mod}"
+                    if False
+                    else (f"/{pat}/i" if mod == "i" else f"/{pat}/{mod}")
+                )
+                rule = mk_rule("r", [("$a", decl)], "$a")
+                for j, v in enumerate(vs):
+                    for w_ in tf(v)[:2]:
+                        add(
+                            f"fuzz/rx{i}{mod.strip()}#{j}",
+                            "fuzz-regex",
+                            rule,
+                            rnd.choice(PAD) + w_ + rnd.choice(PAD),
+                        )
+        for i in range(NF * 2):
+            ks = [rnd.choice(POOL) for _ in range(rnd.randint(2, 4))]
+            ids = (
+                ["$s1", "$s2", "$s3", "$s4"][: len(ks)]
+                if fr.random() < 0.4
+                else ["$a", "$b", "$c", "$d"][: len(ks)]
+            )
+            strs = [
+                (
+                    ("$" if fr.random() < 0.15 and ids[0] == "$s1" else idn),
+                    k[1],
+                )
+                for idn, k in zip(ids, ks, strict=True)
+            ]
+            cond = rcond(fr, ids)
+            rule = mk_rule("r", strs, cond)
+            for sm in samples_for([k[2] for k in ks], 6):
+                add(f"fuzz/cond{i}", "fuzz-cond", rule, sm)
+
+    seen = set()
+    res = []
+    for cid, grp, rule, data in cases:
+        if (rule, data) not in seen:
+            seen.add((rule, data))
+            res.append({"id": cid, "group": grp, "rule": rule, "sample": data})
+    return res
