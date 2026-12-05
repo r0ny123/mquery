@@ -18,7 +18,6 @@ from yaramod import (  # type: ignore
     OfExpression,
     OrExpression,
     ParenthesesExpression,
-    ParserError,
     Regexp,
     RegexpConcat,
     RegexpGroup,
@@ -667,12 +666,17 @@ def combine_rules(rules: List[YaraRuleData]) -> UrsaExpression:
 
 
 def prefilter_yara(yara_rule: str) -> UrsaExpression:
-    """Build a candidate query even when Yaramod cannot parse the rule."""
+    """Build the candidate query for a search.
+
+    Anything that goes wrong while translating falls back to an empty literal,
+    which selects every file. The API still rejects rules that yaramod can't
+    parse at submit time; this only protects searches that got past it.
+    """
     try:
-        rules = parse_yara(yara_rule)
-    except ParserError:
+        return combine_rules(parse_yara(yara_rule))
+    except Exception:
+        logging.warning("prefilter failed, scanning every file", exc_info=True)
         return UrsaExpression.literal(b"")
-    return combine_rules(rules)
 
 
 def main() -> None:
