@@ -35,8 +35,7 @@ def walk_directory(dir: Path, ignores: List[str]) -> Iterator[Path]:
         elif elem.is_file():
             yield elem
         elif elem.is_dir():
-            for elem in walk_directory(elem, ignores):
-                yield elem
+            yield from walk_directory(elem, ignores)
 
 
 def find_new_files(

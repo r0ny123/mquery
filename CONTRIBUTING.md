@@ -33,32 +33,20 @@ $ docker run mquery_tests
 code quality. Your code will be checked automatically when you submit your
 pull request, but you can also run the checks locally to speed-up review:
 
-- **Important:** we use [black](https://pypi.org/project/black/) for Python:
+- **Important:** we use [ruff](https://docs.astral.sh/ruff/) to lint and
+format Python, and [ty](https://docs.astral.sh/ty/) to type-check it. The
+versions CI uses are pinned in `.github/workflows/test_code.yml`:
 
 ```bash
-$ pip3 install black==25.1.0
-$ black src/
+$ uvx ruff@0.17.6 format src/
+$ uvx ruff@0.17.6 check src/
+$ uvx ty@1.2.0 check --exclude src/tests --exclude src/utils src/
 ```
 
-- Important: we use [prettier](httpss://prettier.io/) for Javascript/React:
+- Important: we use [prettier](https://prettier.io/) for Javascript/React:
 
 ```bash
-$ npm install -g prettier@2.0.4
-$ prettier --write src/mqueryfront/
-```
-
-- Verify that there are no type errors with [mypy](http://mypy-lang.org/):
-
-```bash
-$ pip install mypy==1.2.0
-$ mypy src
-```
-
-- Find other style issues with [flake8](https://flake8.pycqa.org):
-
-```bash
-$ pip install flake8==6.0.0
-$ flake8 src
+$ npx prettier@2.0.4 --tab-width=4 --write "src/mqueryfront/src/**/*.js"
 ```
 
 (Lifehack: you can also plug them into your editor as on-save action).

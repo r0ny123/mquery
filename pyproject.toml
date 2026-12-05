@@ -1,4 +1,29 @@
-[tool.black]
-exclude = 'venv/,mqueryfront/'
+[tool.ruff]
 line-length = 79
-target_version = ['py36']
+target-version = "py310"
+extend-exclude = ["src/mqueryfront"]
+
+[tool.ruff.lint]
+# Bug-finding rules first. pyupgrade/isort/simplify would rewrite most of the
+# tree, so they wait until the open feature branches have landed.
+select = ["E4", "E7", "E9", "F", "W", "B"]
+ignore = [
+    "B008",  # FastAPI's Depends() in defaults is the intended pattern
+    "B006",  # existing list defaults are never mutated
+    "B024", "B027",  # MetadataPlugin uses ABC as a marker only
+    "B007", "B904",
+]
+
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.analysis]
+# yaramod and yara-python are on their way out (YARA-X migration), so CI
+# does not install them just to type-check.
+allowed-unresolved-imports = ["yaramod", "yaramod.**", "yara"]
+
+[[tool.ty.overrides]]
+include = ["src/models/**"]
+# SQLModel's inner `class Config` trips this; it is a pydantic idiom, not a bug.
+[tool.ty.overrides.rules]
+incompatible-attribute-override = "ignore"

@@ -50,9 +50,7 @@ def test_query_zero_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -80,9 +78,7 @@ def test_query_one_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -111,9 +107,7 @@ def test_query_two_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -156,9 +150,7 @@ def test_query_with_taints(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
