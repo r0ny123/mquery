@@ -1,7 +1,8 @@
 import argparse
 import itertools
+import logging
 import re
-from typing import Any, Dict, List, Match, Optional, cast, Callable
+from typing import Any, Dict, Iterator, List, Optional, cast, Callable
 
 from yaramod import (  # type: ignore
     AllExpression,
@@ -17,6 +18,7 @@ from yaramod import (  # type: ignore
     OfExpression,
     OrExpression,
     ParenthesesExpression,
+    ParserError,
     Regexp,
     RegexpConcat,
     RegexpGroup,
@@ -68,16 +70,22 @@ class UrsaExpression:
 
     @classmethod
     def and_(cls, *args: "UrsaExpression") -> "UrsaExpression":
+        if not args:
+            return cls.literal(b"")
         is_degenerate = all(x.is_degenerate for x in args)
         return cls(f"({' & '.join(x.query for x in args)})", is_degenerate)
 
     @classmethod
     def or_(cls, *args: "UrsaExpression") -> "UrsaExpression":
+        if not args:
+            return cls.literal(b"")
         is_degenerate = any(x.is_degenerate for x in args)
         return cls(f"({' | '.join(x.query for x in args)})", is_degenerate)
 
     @classmethod
     def min_of(cls, howmany: int, *of: "UrsaExpression") -> "UrsaExpression":
+        if not of:
+            return cls.literal(b"")
         is_degenerate = sum(x.is_degenerate for x in of) >= howmany
         return cls(
             f"(min {howmany} of ({', '.join(x.query for x in of)}))",
@@ -97,7 +105,8 @@ class YaraRuleData:
 
         for string in self.rule.strings:
             if string.identifier == "$":
-                strings[f"anonymous_{anonymous_no}"] = string
+                # Each anonymous string has the same identifier in Yaramod.
+                strings[f"{string.identifier}#{anonymous_no}"] = string
                 anonymous_no += 1
             else:
                 strings[string.identifier] = string
@@ -127,42 +136,49 @@ class YaraRuleData:
 
 
 def ursify_hex(hex_str: str) -> UrsaExpression:
-    # easier to manage
-    hex_str = hex_str.replace(" ", "")
-
-    # alternatives, are nested alternatives a thing?
-    hex_parts = re.split(r"\(.*\)", hex_str)
-    hex_parts = [x for y in hex_parts for x in re.split(r"\[[\d-]+\]", y)]
-
-    output: List[bytes] = []
-
-    for part in hex_parts:
-        last_end = None
-
-        # iterate over nibbles
-        for i in range(0, len(part), 2):
-            if part[i] == "?" or part[i + 1] == "?":
-                if last_end is not None:
-                    output.append(bytes.fromhex(part[last_end:i]))
-                last_end = None
-            elif last_end is None:
-                last_end = i
-
-        if last_end is not None:
-            output.append(bytes.fromhex(part[last_end:]))
-
-    return UrsaExpression.and_(*[UrsaExpression.literal(f) for f in output])
+    # Keep skipping the whole span from the first alternative to the last.
+    tokens = re.finditer(
+        r"\s+|(?P<byte>[0-9a-f]{2})|~?[0-9a-f?]{2}"
+        r"|(?P<boundary>\[[^]]*\]|\(.*\))"
+        r"|(?P<unknown>\S)",
+        hex_str,
+        re.IGNORECASE | re.DOTALL,
+    )
+    parts: List[UrsaExpression] = []
+    literal = bytearray()
+    shifted = False
+    for token in tokens:
+        if token.group("unknown"):
+            return UrsaExpression.literal(b"")
+        byte = token.group("byte")
+        if byte:
+            if not shifted:
+                literal.extend(bytes.fromhex(byte))
+        elif not token[0].isspace():
+            if literal:
+                parts.append(UrsaExpression.literal(bytes(literal)))
+                literal.clear()
+            # A leading wildcard after ~ could make the old translator emit
+            # a shifted, unindexable literal. Keep the rest of that span broad.
+            if token[0].startswith("~?"):
+                shifted = True
+            elif token.group("boundary"):
+                shifted = False
+    if literal:
+        parts.append(UrsaExpression.literal(bytes(literal)))
+    return UrsaExpression.and_(*parts)
 
 
 def ursify_nocase_bytes(raw: bytes) -> UrsaExpression:
     out = []
-    for c in raw:
-        lower = chr(c).lower()
-        upper = chr(c).upper()
+    for byte in raw:
+        c = bytes([byte])
+        lower = c.lower()
+        upper = c.upper()
         if lower == upper:
-            out.append(bytes([c]).hex())
+            out.append(c.hex())
         else:
-            out.append(f"({lower.encode().hex()}|{upper.encode().hex()})")
+            out.append(f"({lower.hex()}|{upper.hex()})")
     return UrsaExpression(f"{{{' '.join(out)}}}", True)
 
 
@@ -170,28 +186,42 @@ def encode_wide_bytes(raw: bytes) -> bytes:
     return bytes(x for y in raw for x in [y, 0])
 
 
-def replace_escape(matchobj: Match) -> bytes:
-    escapes = {
-        b"n": b"\n",
-        b"t": b"\t",
-        b"r": b"\r",
-        b"f": b"\f",
-        b"a": b"\a",
-        b"b": b"",
-        b"B": b"",
-    }
-
-    if matchobj.group(2) is not None:
-        # hex byte escape
-        return bytes.fromhex(matchobj.group(2).decode())
-    elif matchobj.group(1) in escapes:
-        return escapes[matchobj.group(1)]
-    else:
-        return matchobj.group(1)
+_REGEX_ESCAPE = re.compile(
+    rb"\\(x([0-9a-fA-F]{2})|[xuUpP]\{[^}]*\}?|u[0-9a-fA-F]{0,4}"
+    rb"|U[0-9a-fA-F]{0,8}|[pP][a-zA-Z]?|[0-9]{1,3}|.)?",
+    re.DOTALL,
+)
+_REGEX_ESCAPES = {
+    b"n": b"\n",
+    b"t": b"\t",
+    b"r": b"\r",
+    b"f": b"\f",
+    b"a": b"\a",
+    b"b": b"",
+    b"B": b"",
+}
 
 
-def unescape_regex_text(raw_text: bytes) -> bytes:
-    return re.sub(rb"\\([^x]|x([0-9a-fA-F]{2}))", replace_escape, raw_text)
+def regex_literal_runs(text: bytes) -> Iterator[bytes]:
+    literal = bytearray()
+    pos = 0
+    for match in _REGEX_ESCAPE.finditer(text):
+        literal.extend(text[pos : match.start()])
+        pos = match.end()
+        escape, hex_byte = match.groups()
+        if hex_byte is not None:
+            literal.extend(bytes.fromhex(hex_byte.decode()))
+        elif escape is not None and escape in _REGEX_ESCAPES:
+            literal.extend(_REGEX_ESCAPES[escape])
+        elif escape and len(escape) == 1 and escape in rb'\/.^$|?*+()[]{}-"':
+            literal.extend(escape)
+        elif literal:
+            yield bytes(literal)
+            literal.clear()
+
+    literal.extend(text[pos:])
+    if literal:
+        yield bytes(literal)
 
 
 def ursify_regex_text(
@@ -200,18 +230,12 @@ def ursify_regex_text(
     is_wide: bool,
     is_nocase: bool,
 ) -> Optional[UrsaExpression]:
-    ursa_strings: List[UrsaExpression] = []
-    for s in re.split(rb"(?<!\\)\\[wWsSdD]", text):
-        unescaped = unescape_regex_text(s)
-        if unescaped:
-            ursa_strings.append(
-                ursify_plain_string(
-                    unescaped,
-                    is_ascii=is_ascii,
-                    is_wide=is_wide,
-                    is_nocase=is_nocase,
-                )
-            )
+    ursa_strings = [
+        ursify_plain_string(
+            literal, is_ascii=is_ascii, is_wide=is_wide, is_nocase=is_nocase
+        )
+        for literal in regex_literal_runs(text)
+    ]
 
     if ursa_strings:
         if len(ursa_strings) == 1:
@@ -313,13 +337,32 @@ def urisfy_regex(
         return None
 
 
+def has_unsupported_regex_syntax(text: bytes) -> bool:
+    # Inspect the original regex. Yaramod can present these as literal text.
+    for token in re.finditer(
+        rb"\\.|(\[(?:\\.|[^\\\]])*\])|(\{[0-9,\s]+\})", text, re.DOTALL
+    ):
+        char_class, quantifier = token.groups()
+        if char_class:
+            if any(
+                operator.group(1)
+                for operator in re.finditer(
+                    rb"\\.|(\[|&&|--|~~)", char_class[1:]
+                )
+            ):
+                return True
+        elif quantifier and re.search(rb"\s", quantifier):
+            return True
+    return False
+
+
 def ursify_regex_string(string: Regexp) -> Optional[UrsaExpression]:
-    regex_ascii = urisfy_regex(
-        string.unit, is_ascii=True, is_nocase=string.is_nocase
-    )
-    regex_wide = urisfy_regex(
-        string.unit, is_wide=True, is_nocase=string.is_nocase
-    )
+    if has_unsupported_regex_syntax(string.pure_text):
+        return None
+
+    is_nocase = string.is_nocase or "i" in string.suffix_modifiers
+    regex_ascii = urisfy_regex(string.unit, is_ascii=True, is_nocase=is_nocase)
+    regex_wide = urisfy_regex(string.unit, is_wide=True, is_nocase=is_nocase)
 
     if not regex_ascii or not regex_wide:
         return None
@@ -374,7 +417,9 @@ def ursify_xor_string(string: String) -> UrsaExpression:
 
 
 def ursify_string(string: String) -> Optional[UrsaExpression]:
-    if string.is_xor:
+    if string.is_base64 or string.is_base64_wide:
+        return None
+    elif string.is_xor:
         return ursify_xor_string(string)
     elif string.is_plain:
         return ursify_plain_string(
@@ -430,24 +475,28 @@ class RuleParseEngine:
         return ursify_string(self.strings[condition.id])
 
     def expand_string_wildcard(
-        self, condition: StringWildcardExpression
-    ) -> List[UrsaExpression]:
-        condition_regex = re.escape(condition.text)
-        condition_regex = condition_regex.replace("\\*", ".*")
-        filtered_strings = [
-            v for k, v in self.strings.items() if re.match(condition_regex, k)
+        self, condition: StringWildcardExpression, all_required: bool
+    ) -> List[Optional[UrsaExpression]]:
+        prefix = condition.text[:-1]
+        # Requiring newly recognized anonymous strings in 'all of ($*)'
+        # would narrow the existing prefilter for that condition.
+        return [
+            (
+                None
+                if all_required and string.identifier == "$"
+                else ursify_string(string)
+            )
+            for string in self.strings.values()
+            if string.identifier.startswith(prefix)
         ]
 
-        ursa_strings = [ursify_string(x) for x in filtered_strings]
-        return [s for s in ursa_strings if s is not None]
-
     def expand_set_expression(
-        self, children: SetExpression
+        self, children: SetExpression, all_required: bool
     ) -> List[Optional[UrsaExpression]]:
         parsed_elements: List[Optional[UrsaExpression]] = []
         for e in children.elements:
             if type(e) is StringWildcardExpression:
-                parsed_elements += self.expand_string_wildcard(e)
+                parsed_elements += self.expand_string_wildcard(e, all_required)
             elif type(e) is StringExpression:
                 parsed_elements.append(self.str_expr(e))
             else:
@@ -457,9 +506,10 @@ class RuleParseEngine:
 
     def of_expr(self, condition: OfExpression) -> Optional[UrsaExpression]:
         children = condition.iterable
+        all_required = type(condition.variable) is AllExpression
 
         if type(children) is SetExpression:
-            all_elements = self.expand_set_expression(children)
+            all_elements = self.expand_set_expression(children, all_required)
         elif type(children) is ThemExpression:
             all_elements = [ursify_string(k) for k in self.strings.values()]
         else:
@@ -468,7 +518,7 @@ class RuleParseEngine:
         parsed_elements = [e for e in all_elements if e is not None]
         unknown_count = len(all_elements) - len(parsed_elements)
 
-        if type(condition.variable) is AllExpression:
+        if all_required:
             raw_counter = len(all_elements)
         elif type(condition.variable) is AnyExpression:
             raw_counter = 1
@@ -488,11 +538,17 @@ class RuleParseEngine:
 
     def gt_expr(self, condition: GtExpression) -> Optional[UrsaExpression]:
         """From `#a > 3` we can deduce, that #a must occur at least once."""
-        return self.traverse(condition.left_operand)
+        bound = condition.right_operand
+        if isinstance(bound, IntLiteralExpression) and bound.value >= 0:
+            return self.traverse(condition.left_operand)
+        return None
 
     def lt_expr(self, condition: LtExpression) -> Optional[UrsaExpression]:
         """From `3 < #a` we can deduce, that #a must occur at least once."""
-        return self.traverse(condition.right_operand)
+        bound = condition.left_operand
+        if isinstance(bound, IntLiteralExpression) and bound.value >= 0:
+            return self.traverse(condition.right_operand)
+        return None
 
     def ge_expr(self, condition: GeExpression) -> Optional[UrsaExpression]:
         """From `#a >= y` we can deduce, that #a must occur at least once if y>0."""
@@ -563,7 +619,15 @@ class RuleParseEngine:
 
     def traverse(self, condition) -> Optional[UrsaExpression]:
         if type(condition) in self.CONDITION_HANDLERS:
-            return self.CONDITION_HANDLERS[type(condition)](self, condition)
+            try:
+                return self.CONDITION_HANDLERS[type(condition)](
+                    self, condition
+                )
+            except Exception:
+                logging.debug(
+                    "Could not translate %s", type(condition), exc_info=True
+                )
+                return None
         else:
             print(f"unsupported expression: {type(condition)}")
             return None
@@ -585,16 +649,30 @@ def parse_yara(yara_rule: str) -> List[YaraRuleData]:
 def combine_rules(rules: List[YaraRuleData]) -> UrsaExpression:
     global_expressions: List[UrsaExpression] = []
     public_expressions: List[UrsaExpression] = []
+    public_globals: List[UrsaExpression] = []
 
     for rule in rules:
         if rule.is_global:
-            global_expressions.append(rule.parse())
+            expression = rule.parse()
+            global_expressions.append(expression)
+            if not rule.is_private:
+                public_globals.append(expression)
         elif not rule.is_private:
             public_expressions.append(rule.parse())
 
     return UrsaExpression.and_(
-        UrsaExpression.or_(*public_expressions), *global_expressions
+        UrsaExpression.or_(*public_expressions, *public_globals),
+        *global_expressions,
     )
+
+
+def prefilter_yara(yara_rule: str) -> UrsaExpression:
+    """Build a candidate query even when Yaramod cannot parse the rule."""
+    try:
+        rules = parse_yara(yara_rule)
+    except ParserError:
+        return UrsaExpression.literal(b"")
+    return combine_rules(rules)
 
 
 def main() -> None:
@@ -611,11 +689,10 @@ def main() -> None:
     with open(args.filename, "r") as f:
         data = f.read()
 
-    rules = parse_yara(data)
     if args.combine:
-        print(combine_rules(rules).query)
+        print(prefilter_yara(data).query)
     else:
-        for rule in rules:
+        for rule in parse_yara(data):
             print(rule.name, rule.parse().query)
 
 

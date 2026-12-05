@@ -12,7 +12,7 @@ from .config import app_config
 from .plugins import PluginManager
 from .models.job import Job, JobStatus
 from .models.match import Match
-from .lib.yaraparse import parse_yara, combine_rules
+from .lib.yaraparse import prefilter_yara
 from .lib.ursadb import Json, UrsaDb
 from .metadata import Metadata
 
@@ -205,8 +205,7 @@ def start_search(job_id: JobId) -> None:
         # will let the db know that this agent has nothing more to do.
         agent.init_search(job, len(datasets))
 
-        rules = parse_yara(job.raw_yara)
-        parsed = combine_rules(rules)
+        parsed = prefilter_yara(job.raw_yara)
         logging.info("Will use the following query: %s", parsed.query)
 
         prev_job = None
