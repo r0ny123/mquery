@@ -76,6 +76,21 @@ class PopResult:
         return f"iterator {tag}with {len(self.files)} files ({pos})"
 
 
+class QuarantinedDatasetsError(RuntimeError):
+    """ursadb answered, but without searching some damaged datasets.
+
+    Their files may match, so the answer is incomplete and the job must not
+    be reported as done.
+    """
+
+    def __init__(self, datasets: List[str]) -> None:
+        self.datasets = datasets
+        super().__init__(
+            "ursadb skipped quarantined datasets, results would be "
+            "incomplete: " + ", ".join(datasets)
+        )
+
+
 class UrsaDb:
     def __init__(self, backend: str) -> None:
         self.backend = backend
@@ -114,6 +129,10 @@ class UrsaDb:
             error = res.get("error", {}).get("message", "(no message)")
             return {"error": f"ursadb failed: {error}"}
 
+        quarantined = res["result"].get("quarantined_datasets")
+        if quarantined:
+            raise QuarantinedDatasetsError(quarantined)
+
         return {
             "time": (end - start),
             "iterator": res["result"]["iterator"],
@@ -148,6 +167,18 @@ class UrsaDb:
 
     def datasets(self) -> Json:
         return self.topology()["datasets"]
+
+    def searchable_datasets(self) -> List[str]:
+        """Ids of the datasets to search, all of them or none.
+
+        topology lists only the healthy datasets, so a search over that
+        list alone would quietly skip the quarantined ones.
+        """
+        topology = self.topology()
+        quarantined = topology.get("quarantined_datasets")
+        if quarantined:
+            raise QuarantinedDatasetsError(quarantined)
+        return list(topology["datasets"].keys())
 
     def execute_command(self, command: str) -> Json:
         return self.__execute(command, -1)

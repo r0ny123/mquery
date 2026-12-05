@@ -8,7 +8,7 @@ import threading
 from typing import Dict, Any
 
 sys.path = [".."] + sys.path
-from lib.ursadb import UrsaDb  # noqa
+from lib.ursadb import QuarantinedDatasetsError, UrsaDb  # noqa
 
 
 class UrsadbTestContext:
@@ -91,3 +91,33 @@ def test_locked_iterator(db_context: UrsadbTestContext):
     assert not result.iterator_empty
     assert result.files == []
     assert result.was_locked
+
+
+def test_query(db_context: UrsadbTestContext):
+    db_context.expect(
+        'select into iterator "abc";',
+        {"result": {"mode": "iterator", "iterator": "it", "file_count": 2}},
+    )
+
+    result = db_context.ursadb.query('"abc"')
+    assert result["iterator"] == "it"
+    assert result["file_count"] == 2
+
+
+def test_query_with_quarantined_datasets_fails(db_context: UrsadbTestContext):
+    db_context.expect(
+        'select into iterator "abc";',
+        {
+            "result": {
+                "mode": "iterator",
+                "iterator": "it",
+                "file_count": 2,
+                "quarantined_datasets": ["set.1.db.ursa", "set.2.db.ursa"],
+            }
+        },
+    )
+
+    with pytest.raises(QuarantinedDatasetsError) as error:
+        db_context.ursadb.query('"abc"')
+    assert error.value.datasets == ["set.1.db.ursa", "set.2.db.ursa"]
+    assert "set.1.db.ursa, set.2.db.ursa" in str(error.value)
