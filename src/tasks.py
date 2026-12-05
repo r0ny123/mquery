@@ -62,7 +62,7 @@ class Agent:
 
     def get_datasets(self) -> List[str]:
         """Returns a list of dataset IDs, or throws an exception on error."""
-        return list(self.ursa.datasets().keys())
+        return self.ursa.searchable_datasets()
 
     def update_metadata(
         self,
