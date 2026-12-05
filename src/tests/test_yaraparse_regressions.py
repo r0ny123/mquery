@@ -1,11 +1,11 @@
-"""Regressions for the C6 and K8 YARA prefilter findings."""
+"""Regression tests: the YARA prefilter must never drop a real match."""
 
 import sys
 from importlib import import_module
 from pathlib import Path
 
-import pytest
-import yara
+import pytest  # type: ignore
+import yara  # type: ignore
 from fastapi import HTTPException
 
 from lib.yaraparse import UrsaExpression, combine_rules, main, parse_yara
