@@ -1,0 +1,12 @@
+[package]
+name = "yx2ursa-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+mutate = []
+
+[dependencies]
+yara-x-parser.workspace = true
+regex-syntax.workspace = true
+serde_json.workspace = true
