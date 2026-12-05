@@ -46,9 +46,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          activate-environment: true
-          cache-dependency-glob: requirements.txt
+          enable-cache: false
       - name: install requirements
         # yaramod and yara-python are being dropped for YARA-X, and building
         # them only to type-check is slow. psycopg2-binary gives the same
@@ -56,11 +54,20 @@ jobs:
         run: |
           grep -vE '^(yaramod|yara-python)==' requirements.txt \
             | sed 's/^psycopg2==/psycopg2-binary==/' > "$RUNNER_TEMP/req.txt"
-          uv pip install -r "$RUNNER_TEMP/req.txt" pytest
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" -r "$RUNNER_TEMP/req.txt" pytest
+      # Legacy warnings (stale type: ignore comments and the like) show up
+      # as annotations but don't fail the job; errors do.
       - name: ty on the app
-        run: uvx "ty@${TY_VERSION}" check --output-format=github --exclude src/tests --exclude src/utils src
+        run: >-
+          uvx "ty@${TY_VERSION}" check --python "$RUNNER_TEMP/venv"
+          --output-format=github --exit-zero-on-warning
+          --exclude src/tests --exclude src/utils src
       - name: ty on tests and utils
-        run: uvx "ty@${TY_VERSION}" check --output-format=github --extra-search-path src src/tests src/utils
+        run: >-
+          uvx "ty@${TY_VERSION}" check --python "$RUNNER_TEMP/venv"
+          --output-format=github --exit-zero-on-warning
+          --extra-search-path src src/tests src/utils
 
   js:
     name: js prettier and build

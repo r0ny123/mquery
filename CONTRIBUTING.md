@@ -40,7 +40,7 @@ versions CI uses are pinned in `.github/workflows/test_code.yml`:
 ```bash
 $ uvx ruff@0.17.6 format src/
 $ uvx ruff@0.17.6 check src/
-$ uvx ty@1.2.0 check --exclude src/tests --exclude src/utils src/
+$ uvx ty@1.2.0 check --exit-zero-on-warning --exclude src/tests --exclude src/utils src/
 ```
 
 - Important: we use [prettier](https://prettier.io/) for Javascript/React:
