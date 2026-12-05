@@ -97,7 +97,10 @@ class User:
             return []
 
 
-async def current_user(authorization: Optional[str] = Header(None)) -> User:
+# Plain `def` on purpose, here and in download_files: FastAPI runs those in a
+# thread pool. As `async def` the database calls below ran on the event loop
+# and froze every other request until they returned.
+def current_user(authorization: Optional[str] = Header(None)) -> User:
     auth_enabled = db.config.auth_enabled
     if not auth_enabled:
         return User(None)
@@ -398,7 +401,7 @@ def zip_files(
     "/api/download/files/{job_id}",
     dependencies=[Depends(is_user), Depends(can_download_files)],
 )
-async def download_files(
+def download_files(
     job_id: str, plugins: PluginManager = Depends(with_plugins)
 ) -> StreamingResponse:
     matches = db.get_job_matches(job_id).matches
