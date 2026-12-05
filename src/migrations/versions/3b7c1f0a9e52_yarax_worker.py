@@ -37,7 +37,8 @@ def upgrade() -> None:
     op.create_table(
         "yaraxjob",
         sa.Column("job_id", sa.Integer(), nullable=False),
-        sa.Column("ruleset_id", sa.Integer(), nullable=False),
+        sa.Column("ruleset_id", sa.Integer(), nullable=True),
+        sa.Column("unavailable", sa.String(), nullable=True),
         sa.ForeignKeyConstraint(
             ["job_id"], ["job.internal_id"], ondelete="CASCADE"
         ),

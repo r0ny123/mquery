@@ -64,7 +64,12 @@ class YaraxJob(SQLModel, table=True):
             primary_key=True,
         ),
     )
-    ruleset_id: int = Field(foreign_key="yaraxruleset.id")
+    ruleset_id: Optional[int] = Field(
+        default=None, foreign_key="yaraxruleset.id"
+    )
+    unavailable: Optional[str] = None
+    """Why the job has no ruleset: YARA-X gave no answer for the rule
+    (busy, timed out, crashed). Such a job has no shadow coverage."""
 
 
 class YaraxBatch(SQLModel, table=True):

@@ -2,7 +2,9 @@
 
 import importlib
 import io
+import os
 import sys
+import time
 import types
 from pathlib import Path
 from unittest import mock
@@ -79,7 +81,11 @@ class Body(io.BytesIO):
 
 
 def staged_files(tmp_path):
-    return [p for p in (tmp_path / "samples").rglob("*") if p.is_file()]
+    return [
+        p
+        for p in (tmp_path / "samples").rglob("*")
+        if p.is_file() and p.name != s3_plugin.LOCK_NAME
+    ]
 
 
 def test_normal_path_still_downloads(plugin, tmp_path):
@@ -158,3 +164,69 @@ def test_indexed_staging_path_resolves_after_cleanup(plugin, tmp_path):
         mock.call("mwdb", "nested/item"),
         mock.call("mwdb", "nested/item"),
     ]
+
+
+def old(path, seconds=None):
+    then = time.time() - (seconds or 2 * s3_plugin.STALE_STAGING_SECONDS)
+    os.utime(path, (then, then))
+
+
+def test_stale_staging_folders_are_swept_at_start(tmp_path):
+    target = tmp_path / "samples"
+    root = target / ".mquery-s3"
+    stale, fresh = root / "tmpstale", root / "tmpfresh"
+    for folder in (stale, fresh):
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "sample").write_bytes(b"x")
+    (root / "notes.txt").write_text("not a staging folder")
+    old(stale)
+    (target / "sample").write_bytes(b"kept")
+
+    s3_plugin.S3Plugin(mock.MagicMock(), plugin_config(tmp_path))
+
+    assert not stale.exists()
+    assert (fresh / "sub" / "sample").exists()
+    assert (root / "notes.txt").exists()
+    assert (target / "sample").read_bytes() == b"kept"
+
+
+def test_idle_live_instance_keeps_its_files(plugin, tmp_path):
+    # An indexer can sit on staged files for longer than the threshold
+    # (ursadb busy). A second instance starting must not take them.
+    plugin.minio.get_object.return_value = Body(b"MARKER_ABC")
+    staged = Path(plugin.filter("/s3/mwdb/sample", "/s3/mwdb/sample"))
+    old(plugin.staging_dir.name)
+    old(staged.parent)
+    s3_plugin.S3Plugin(mock.MagicMock(), plugin_config(tmp_path))
+    assert staged.read_bytes() == b"MARKER_ABC"
+    # Once it is done (or killed) its folder is fair game.
+    folder = Path(plugin.staging_dir.name)
+    os.close(plugin._lock_fd)
+    plugin._lock_fd = None
+    old(folder)
+    s3_plugin._swept_roots.clear()
+    s3_plugin.S3Plugin(mock.MagicMock(), plugin_config(tmp_path))
+    assert not folder.exists()
+
+
+def test_folder_is_kept_when_the_lock_cannot_be_tested(plugin, tmp_path):
+    plugin.minio.get_object.return_value = Body(b"MARKER_ABC")
+    plugin.filter("/s3/mwdb/sample", "/s3/mwdb/sample")
+    folder = Path(plugin.staging_dir.name)
+    os.close(plugin._lock_fd)
+    plugin._lock_fd = None
+    old(folder)
+    s3_plugin._swept_roots.clear()
+    with mock.patch.object(s3_plugin.fcntl, "flock", side_effect=OSError):
+        s3_plugin.S3Plugin(mock.MagicMock(), plugin_config(tmp_path))
+    assert folder.exists()
+
+
+def test_sweep_threshold_is_configurable(tmp_path):
+    root = tmp_path / "samples" / ".mquery-s3"
+    young = root / "tmpyoung"
+    young.mkdir(parents=True)
+    old(young, 2 * 3600)
+    config = dict(plugin_config(tmp_path), s3_stale_staging_hours="1")
+    s3_plugin.S3Plugin(mock.MagicMock(), config)
+    assert not young.exists()

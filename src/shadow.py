@@ -9,7 +9,8 @@ from the submission and libyara paths swallow and log their own errors.
 
 import hashlib
 import logging
-from time import time
+import threading
+from time import monotonic, time
 from typing import (
     Any,
     Dict,
@@ -64,6 +65,28 @@ class Admission(NamedTuple):
 
     ruleset_id: Optional[int] = None
     error: Optional[str] = None
+    # Set instead of the above when YARA-X gave no verdict at all (the
+    # compile timed out or crashed, or too many compiles were running).
+    # Nothing is stored for it, a later submission tries again.
+    unavailable: Optional[str] = None
+
+
+# Rules whose compile recently gave no answer: key -> (until, message).
+_unavailable_until: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
+_compile_slots: Optional[threading.BoundedSemaphore] = None
+_compile_slots_size = 0
+_compile_slots_lock = threading.Lock()
+
+
+def compile_slots() -> threading.BoundedSemaphore:
+    """The semaphore limiting compiles running at once in this process."""
+    global _compile_slots, _compile_slots_size
+    size = max(1, app_config.yarax.compile_concurrency)
+    with _compile_slots_lock:
+        if _compile_slots is None or _compile_slots_size != size:
+            _compile_slots = threading.BoundedSemaphore(size)
+            _compile_slots_size = size
+        return _compile_slots
 
 
 def admit(db: Database, raw_yara: str) -> Admission:
@@ -71,7 +94,9 @@ def admit(db: Database, raw_yara: str) -> Admission:
 
     Returns the ruleset row to tie the job to, and YARA-X's message if it
     rejects the rule. The caller decides whether a rejection stops the
-    submission. With shadow mode off this does nothing.
+    submission. With shadow mode off this does nothing. Only a verdict
+    of the compiler itself is remembered: when it cannot be reached or
+    is busy, `unavailable` says so and nothing is stored.
     """
     if not enabled():
         return Admission()
@@ -85,6 +110,15 @@ def admit(db: Database, raw_yara: str) -> Admission:
         known = session.exec(select(YaraxRuleset).filter_by(**key)).first()
         if known is not None:
             return Admission(known.id, known.error)
+    memo = (key["source_sha256"], key["engine_version"], key["options"])
+    now = monotonic()
+    for stale in [k for k, (t, _) in _unavailable_until.items() if t <= now]:
+        _unavailable_until.pop(stale, None)
+    if memo in _unavailable_until:
+        return Admission(unavailable=_unavailable_until[memo][1])
+    slots = compile_slots()
+    if not slots.acquire(blocking=False):
+        return Admission(unavailable="too many YARA-X compiles are running")
     try:
         compiled = yarax.compile_isolated(
             raw_yara,
@@ -108,6 +142,15 @@ def admit(db: Database, raw_yara: str) -> Admission:
             )
     except yarax.RuleRejected as exc:
         row = YaraxRuleset(status="rejected", error=str(exc), **key)
+    except yarax.CompileUnavailable as exc:
+        logging.warning("YARA-X compile gave no answer: %s", exc)
+        _unavailable_until[memo] = (
+            monotonic() + app_config.yarax.compile_retry_after,
+            str(exc),
+        )
+        return Admission(unavailable=str(exc))
+    finally:
+        slots.release()
     error = row.error
     with db.session() as session:
         session.add(row)
@@ -132,6 +175,7 @@ def admit_quietly(db: Database, raw_yara: str) -> Admission:
         return admit(db, raw_yara)
     except Exception:
         logging.exception("YARA-X admission failed")
+        return Admission(unavailable="YARA-X admission failed")
     except BaseException as exc:
         if not yarax._is_binding_panic(exc):
             raise
@@ -470,7 +514,15 @@ def report(db: Database, job_id: str, limit: int = 200) -> Dict[str, Any]:
             job.status in (JobStatus.new, JobStatus.processing),
             batches,
         )
-        if ruleset is None:
+        pin = session.exec(
+            select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
+        ).first()
+        out["unavailable"] = pin.unavailable if pin else None
+        if ruleset is None and out["unavailable"]:
+            # YARA-X gave no answer for the rule: no coverage, and not
+            # the same thing as shadow mode being off.
+            out["status"] = "unavailable"
+        elif ruleset is None:
             out["status"] = "off"
         elif ruleset.status == "rejected":
             out["status"] = "rejected"

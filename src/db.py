@@ -348,6 +348,7 @@ class Database:
         taints: List[str],
         agents: List[str],
         yarax_ruleset: Optional[int] = None,
+        yarax_unavailable: Optional[str] = None,
     ) -> JobId:
         """Creates a new job object in the db, and schedules daemon tasks."""
         # Job ids double as the only handle to a job's results, so they
@@ -377,12 +378,17 @@ class Database:
                 taints=taints,
             )
             session.add(obj)
-            if yarax_ruleset is not None:
+            if yarax_ruleset is not None or yarax_unavailable:
                 # Tie the job to the exact YARA-X compile it was admitted
-                # with, in the same commit that creates it.
+                # with (or note that there is none), in the same commit
+                # that creates it.
                 session.flush()
                 session.add(
-                    YaraxJob(job_id=obj.internal_id, ruleset_id=yarax_ruleset)
+                    YaraxJob(
+                        job_id=obj.internal_id,
+                        ruleset_id=yarax_ruleset,
+                        unavailable=yarax_unavailable,
+                    )
                 )
             session.commit()
 
