@@ -157,4 +157,12 @@ class UrsaDb:
                 nocheck,
             ]
         )
-        self.execute_command(command + ";")
+        res = self.execute_command(command + ";")
+        if "error" in res:
+            # Don't pretend the files were indexed: the caller would drop
+            # them from the queue and they would be lost for good.
+            raise RuntimeError(
+                "ursadb failed to index: "
+                + str(res["error"].get("message", res["error"]))
+            )
+        return res

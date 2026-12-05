@@ -18,6 +18,35 @@ COMPACT_THRESHOLD = 0
 """Global variable dependeng on number of workers"""
 
 
+def filter_paths(
+    plugins: PluginManager, paths: list[str], pid: int
+) -> list[str]:
+    """Run the filter plugins on every path, and return the paths to index.
+
+    A file that a plugin can't handle (missing from s3, broken archive...)
+    is skipped. It used to take the whole worker down, and since the file
+    stayed in the queue the next worker picked up the same batch and died
+    the same way, forever.
+    """
+    result = []
+    for file_path in paths:
+        try:
+            final_path = plugins.filter(file_path)
+        except Exception:
+            logging.warning(
+                "%s: Filter failed for %s, skipping it",
+                pid,
+                file_path,
+                exc_info=True,
+            )
+            continue
+        if final_path is None:
+            logging.debug("%s: Filtering out file %s", pid, file_path)
+            continue
+        result.append(final_path)
+    return result
+
+
 def index_batch(
     job: tuple[list[QueuedFile], list[str], list[str]],
 ) -> list[QueuedFile]:
@@ -46,32 +75,35 @@ def index_batch(
             logging.info("%s: (worker temporarily blocked)", pid)
             sleep(15)
 
-    ursadb_batch = []
-    for file_path in paths:
-        final_path = plugins.filter(file_path)
-        if final_path is None:
-            logging.debug("%s: Filtering out file %s", pid, file_path)
-            continue
-        ursadb_batch.append(final_path)
+    try:
+        ursadb_batch = filter_paths(plugins, paths, pid)
 
-    logging.debug("%s: Batch preprocessed, asking ursadb to index it.", pid)
+        if not ursadb_batch:
+            logging.debug("%s: Nothing left to index in this batch.", pid)
+            return batch
 
-    while True:
-        try:
-            ursa.index(
-                ursadb_batch,
-                index_types=index_types,
-                tags=tags,
-                verify_duplicates=False,
-            )
-            logging.debug("%s: Ursadb indexing completed", pid)
-            break
-        except Again:
-            logging.info("%s: (worker temporarily blocked)", pid)
-            sleep(15)
+        logging.debug(
+            "%s: Batch preprocessed, asking ursadb to index it.", pid
+        )
 
-    plugins.cleanup()
-    logging.debug("%s Cleanup completed", pid)
+        while True:
+            try:
+                ursa.index(
+                    ursadb_batch,
+                    index_types=index_types,
+                    tags=tags,
+                    verify_duplicates=False,
+                )
+                logging.debug("%s: Ursadb indexing completed", pid)
+                break
+            except Again:
+                logging.info("%s: (worker temporarily blocked)", pid)
+                sleep(15)
+    finally:
+        # Also when something went wrong: filters may have downloaded or
+        # unpacked files that would otherwise stay on disk.
+        plugins.cleanup()
+        logging.debug("%s Cleanup completed", pid)
 
     return batch
 
