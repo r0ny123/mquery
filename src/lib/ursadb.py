@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import zmq  # type: ignore
 import logging
@@ -9,8 +10,21 @@ Json = Dict[str, Any]
 
 
 def escape(string: str) -> str:
-    """Escape the string in a naive, minimal way (doesn't support everything yet)."""
-    return '"' + string.replace('"', '\\"') + '"'
+    """Quote a string for the ursadb protocol.
+
+    ursadb strings accept printable ASCII only, with \\" and \\\\ escaped. Every
+    other byte (control characters, UTF-8, undecodable file name bytes) goes
+    in as \\xHH, so any path or tag round-trips exactly.
+    """
+    out = []
+    for byte in os.fsencode(string):
+        if byte in (0x22, 0x5C):  # " and \
+            out.append("\\" + chr(byte))
+        elif 0x20 <= byte <= 0x7E:
+            out.append(chr(byte))
+        else:
+            out.append(f"\\x{byte:02x}")
+    return '"' + "".join(out) + '"'
 
 
 class PopResult:
@@ -65,11 +79,10 @@ class UrsaDb:
     ) -> Json:
         command = "select "
         if taints:
-            taints_str = '", "'.join(taints)
-            taints_whole_str = f'["{taints_str}"]'
-            command += f"with taints {taints_whole_str} "
+            taints_str = ", ".join(escape(t) for t in taints)
+            command += f"with taints [{taints_str}] "
         if dataset:
-            command += f'with datasets ["{dataset}"] '
+            command += f"with datasets [{escape(dataset)}] "
         command += f"into iterator {query};"
 
         start = time.perf_counter()

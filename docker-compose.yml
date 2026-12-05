@@ -6,7 +6,10 @@ services:
       context: .
       dockerfile: deploy/docker/web.Dockerfile
     ports:
-    - "80:5000"
+    # Only reachable from this machine by default. Authentication is off
+    # until you enable it, so put a reverse proxy with TLS and auth in front
+    # (or change this to "80:5000") before exposing it to a network.
+    - "127.0.0.1:80:5000"
     depends_on:
       redis:
         condition: service_started
