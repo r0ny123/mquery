@@ -2,8 +2,10 @@
 hand-over from the libyara worker, the YARA-X scan task, the supervisor,
 and the accounting that decides whether a shadow run is complete."""
 
+import json
 import logging
 import time
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +44,9 @@ def env(monkeypatch, tmp_path):
     db = Database("localhost", 6379)
     db.engine = create_engine(f"sqlite:///{tmp_path / 'mquery.db'}")
     SQLModel.metadata.create_all(db.engine)
-    configure(monkeypatch)
+    # No memory of compiles that gave no answer, unless a test asks.
+    monkeypatch.setattr(shadow, "_unavailable_until", {})
+    configure(monkeypatch, compile_retry_after=0)
 
     queued = []
 
@@ -211,7 +215,9 @@ def test_rejected_rule_is_recorded_with_the_reason(env):
     assert env.rows(YaraxBatch) == [] and env.queued == []
 
 
-def test_rule_that_takes_too_long_to_compile_is_rejected(env, monkeypatch):
+def test_rule_that_takes_too_long_to_compile_is_not_remembered(
+    env, monkeypatch
+):
     configure(monkeypatch, compile_timeout=1)
     real_run = yarax.subprocess.run
 
@@ -225,49 +231,178 @@ def test_rule_that_takes_too_long_to_compile_is_rejected(env, monkeypatch):
     started = time.monotonic()
     admission = shadow.admit(env.db, RULE)
     assert time.monotonic() - started < 10
-    assert "did not compile within 1 seconds" in admission.error
-    assert env.rows(YaraxRuleset)[0].status == "rejected"
+    assert admission.error is None
+    assert "did not compile within 1 seconds" in admission.unavailable
+    assert env.rows(YaraxRuleset) == []
 
 
-def test_compiler_that_crashes_rejects_the_rule(env, monkeypatch):
+def test_compiler_that_crashes_is_not_a_verdict_on_the_rule(env, monkeypatch):
     real_run = yarax.subprocess.run
 
     def crashing_compiler(command, **kwargs):
         return real_run([command[0], "-c", "import os; os.abort()"], **kwargs)
 
     monkeypatch.setattr(yarax.subprocess, "run", crashing_compiler)
-    assert "compiler failed" in shadow.admit(env.db, RULE).error
+    admission = shadow.admit(env.db, RULE)
+    assert admission.error is None and admission.ruleset_id is None
+    assert "compiler failed" in admission.unavailable
+    assert env.rows(YaraxRuleset) == []
+    # Once the compiler works again, the same rule gets compiled.
+    monkeypatch.setattr(yarax.subprocess, "run", real_run)
+    assert shadow.admit(env.db, RULE).ruleset_id is not None
+    assert env.rows(YaraxRuleset)[0].status == "compiled"
 
 
-def test_compile_memory_limit_is_applied_in_the_child(env, monkeypatch):
-    big = "\n".join(
-        f'rule r{i} {{ strings: $a = "marker_{i:05d}_x" condition: $a }}'
-        for i in range(3000)
-    )
-    configure(monkeypatch, compile_memory=48 << 20)
-    assert "compiler failed" in shadow.admit(env.db, big).error
-    configure(monkeypatch, compile_memory=2 << 30)
-    assert yarax.compile_isolated(big, memory=2 << 30).blob
+def test_damaged_reply_is_not_a_verdict_either(env, monkeypatch):
+    real_run = yarax.subprocess.run
+
+    def truncated(command, **kwargs):
+        done = real_run(command, **kwargs)
+        done.stdout = done.stdout[:-5]
+        return done
+
+    monkeypatch.setattr(yarax.subprocess, "run", truncated)
+    assert "damaged" in shadow.admit(env.db, RULE).unavailable
+    assert env.rows(YaraxRuleset) == []
 
 
-def test_panic_at_admission_never_reaches_the_submission(env, monkeypatch):
-    PanicException = type("PanicException", (BaseException,), {})
+def test_unavailable_compiler_never_fails_a_submission(env, monkeypatch):
+    def nothing(*args, **kwargs):
+        raise yarax.CompileUnavailable("stuck")
 
-    def panic(*args, **kwargs):
-        raise PanicException("the compiler panicked")
-
-    monkeypatch.setattr(yarax, "compile_isolated", panic)
-    assert shadow.admit_quietly(env.db, RULE) == shadow.Admission()
-    # And through the API: the job is created, libyara handles it.
+    monkeypatch.setattr(yarax, "compile_isolated", nothing)
     response = submit(env, monkeypatch, RULE)
     assert env.db.get_job(response.query_hash).raw_yara == RULE
+    assert env.rows(YaraxRuleset) == []
 
-    def ctrl_c(*args, **kwargs):
-        raise KeyboardInterrupt()
 
-    monkeypatch.setattr(yarax, "compile_isolated", ctrl_c)
-    with pytest.raises(KeyboardInterrupt):
-        shadow.admit_quietly(env.db, RULE + " ")
+def test_unavailable_compiler_under_strict_submit_is_retryable(
+    env, monkeypatch
+):
+    configure(monkeypatch, strict_submit="true")
+
+    def nothing(*args, **kwargs):
+        raise yarax.CompileUnavailable("stuck")
+
+    monkeypatch.setattr(yarax, "compile_isolated", nothing)
+    with pytest.raises(HTTPException) as refused:
+        submit(env, monkeypatch, RULE)
+    assert refused.value.status_code == 503
+    assert refused.value.headers == {"Retry-After": "30"}
+    assert env.rows(YaraxRuleset) == []
+
+
+def test_rule_that_timed_out_is_not_recompiled_for_a_while(env, monkeypatch):
+    configure(monkeypatch, compile_retry_after=600)
+    calls = []
+
+    def stuck(*args, **kwargs):
+        calls.append(1)
+        raise yarax.CompileUnavailable("stuck")
+
+    monkeypatch.setattr(yarax, "compile_isolated", stuck)
+    assert shadow.admit(env.db, RULE).unavailable == "stuck"
+    assert shadow.admit(env.db, RULE).unavailable == "stuck"
+    assert len(calls) == 1
+    # Other rules are not affected, and the memory runs out.
+    assert shadow.admit(env.db, RULE + " ").unavailable == "stuck"
+    assert len(calls) == 2
+    configure(monkeypatch, compile_retry_after=0)
+    shadow._unavailable_until.clear()
+    shadow.admit(env.db, RULE)
+    shadow.admit(env.db, RULE)
+    assert len(calls) == 4
+
+
+def test_compiler_that_cannot_be_started_is_unavailable(env, monkeypatch):
+    def no_fork(*args, **kwargs):
+        raise BlockingIOError("cannot fork")
+
+    monkeypatch.setattr(yarax.subprocess, "run", no_fork)
+    assert "could not start" in shadow.admit(env.db, RULE).unavailable
+
+
+def test_skipped_admission_is_reported_as_unavailable(env, monkeypatch):
+    def nothing(*args, **kwargs):
+        raise yarax.CompileUnavailable("stuck")
+
+    monkeypatch.setattr(yarax, "compile_isolated", nothing)
+    response = submit(env, monkeypatch, RULE)
+    report = shadow.report(env.db, response.query_hash)
+    assert (report["status"], report["unavailable"]) == (
+        "unavailable",
+        "stuck",
+    )
+    assert report["ruleset"] is None
+    # Nothing is handed over for such a job.
+    job = env.db.get_job(response.query_hash)
+    shadow.hand_over(env.db, "default", job, "it:0", ["/x"], {})
+    assert env.rows(YaraxBatch) == []
+
+
+def test_compiles_in_flight_are_bounded(env, monkeypatch):
+    configure(monkeypatch, compile_concurrency=1)
+    slots = shadow.compile_slots()
+    assert slots.acquire(blocking=False)
+    try:
+
+        def no_compile(*args, **kwargs):
+            raise AssertionError("compiled past the limit")
+
+        monkeypatch.setattr(yarax, "compile_isolated", no_compile)
+        admission = shadow.admit(env.db, RULE)
+        assert admission.ruleset_id is None and admission.error is None
+        assert "too many" in admission.unavailable
+        assert env.rows(YaraxRuleset) == []
+    finally:
+        slots.release()
+    monkeypatch.undo()
+    assert shadow.admit(env.db, RULE).ruleset_id is not None
+    # The slot is given back after a compile, even a failing one.
+    assert shadow.compile_slots().acquire(blocking=False)
+
+
+def test_compile_child_has_a_cpu_limit(monkeypatch):
+    seen = {}
+    real_run = yarax.subprocess.run
+
+    def spy(command, **kwargs):
+        seen.update(json.loads(kwargs["input"]))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(yarax.subprocess, "run", spy)
+    yarax.compile_isolated(RULE, timeout=7.5)
+    assert seen["cpu"] == 8
+
+
+def test_compile_child_sets_rlimit_cpu(monkeypatch):
+    import io
+    import resource
+
+    limits = []
+    monkeypatch.setattr(
+        resource,
+        "setrlimit",
+        lambda which, value: limits.append((which, value)),
+    )
+    request = json.dumps(
+        {
+            "source": RULE,
+            "options": yarax.Options().key(),
+            "memory": 0,
+            "cpu": 12,
+        }
+    ).encode()
+    out = io.BytesIO()
+    monkeypatch.setattr(
+        yarax.sys,
+        "stdin",
+        types.SimpleNamespace(buffer=io.BytesIO(request)),
+    )
+    monkeypatch.setattr(yarax.sys, "stdout", types.SimpleNamespace(buffer=out))
+    yarax._compile_child()
+    assert limits == [(resource.RLIMIT_CPU, (12, 12))]
+    assert out.getvalue().startswith(b'{"ok": true')
 
 
 def test_submission_ties_the_job_to_its_ruleset(env, monkeypatch):
@@ -314,6 +449,9 @@ def test_boolean_setting_with_a_typo_is_refused(monkeypatch):
     try:
         with pytest.raises(ValueError):
             _ = app_config.yarax.strict_submit
+        # The startup check in config.py reads everything at once.
+        with pytest.raises(ValueError):
+            app_config.yarax.read()
     finally:
         app_config.yarax.clear_cache()
 

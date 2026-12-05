@@ -471,6 +471,15 @@ def query(
     # While libyara is in charge a YARA-X rejection is only recorded,
     # unless the operator asked for it to stop the submission.
     admission = shadow.admit_quietly(db, data.raw_yara)
+    if admission.unavailable and app_config.yarax.strict_submit:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "YARA-X could not check the rule right now "
+                f"({admission.unavailable}). Try again."
+            ),
+            headers={"Retry-After": "30"},
+        )
     if admission.error and app_config.yarax.strict_submit:
         raise HTTPException(
             status_code=400,
@@ -502,6 +511,7 @@ def query(
         data.taints,
         list(active_agents.keys()),
         yarax_ruleset=admission.ruleset_id,
+        yarax_unavailable=admission.unavailable,
     )
     return QueryResponseSchema(query_hash=job)
 

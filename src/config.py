@@ -83,6 +83,13 @@ class YaraxConfig(Config):
     # that child may use; a rule that needs more is treated as rejected.
     compile_timeout = key(cast=int, required=False, default=30)
     compile_memory = key(cast=int, required=False, default=2 << 30)
+    # Compiles allowed to run at once in one web process. When they are
+    # all busy a new rule is not compiled by YARA-X at all (and with
+    # strict_submit on the submission gets a "try again" answer).
+    # Seconds to remember that a rule's compile gave no answer, so a rule
+    # that always times out doesn't keep taking the compile slots.
+    compile_retry_after = key(cast=int, required=False, default=600)
+    compile_concurrency = key(cast=int, required=False, default=2)
     # Secret used to sign compiled rules stored in the database. With it,
     # scan processes load the stored rules. Without it they don't trust
     # the database with something the engine will execute, and compile
@@ -115,3 +122,8 @@ def _config_sources():
 
 
 app_config = AppConfig(sources=_config_sources())
+
+# Read the YARA-X settings once now, so that a typo like
+# strict_submit=flase stops the web server and the daemon at startup
+# instead of failing a request later.
+app_config.yarax.read()

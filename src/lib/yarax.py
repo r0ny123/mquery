@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import stat
 import subprocess
@@ -103,6 +104,12 @@ class RuleRejected(Exception):
         self.errors = errors
 
 
+class CompileUnavailable(Exception):
+    """The compile child did not give an answer (timeout, crash, damaged
+    reply). Says nothing about the rule, so it must not be remembered as
+    a verdict on it."""
+
+
 class ArtifactError(Exception):
     """A serialised ruleset cannot be trusted or loaded."""
 
@@ -163,12 +170,20 @@ def compile_isolated(
     The binding holds the GIL while it compiles and nothing bounds how
     long or how much memory a hostile rule takes, so the compile runs in
     a child that can be killed. A rule that doesn't compile within the
-    budget, or that crashes the compiler, is rejected like any other bad
-    rule. With `load` the artifact (which we just made ourselves) is
+    budget, or that crashes the compiler, raises CompileUnavailable: that
+    is not a verdict on the rule. Only the compiler's own errors raise
+    RuleRejected. With `load` the artifact (which we just made ourselves) is
     loaded and returned as rules.
     """
     request = json.dumps(
-        {"source": source, "options": options.key(), "memory": memory}
+        {
+            "source": source,
+            "options": options.key(),
+            "memory": memory,
+            # CPU seconds never exceed the wall clock deadline, so this
+            # only matters when the parent is gone and nobody kills us.
+            "cpu": math.ceil(timeout),
+        }
     )
     try:
         child = subprocess.run(
@@ -177,21 +192,27 @@ def compile_isolated(
             capture_output=True,
             timeout=timeout,
         )
+    except OSError as exc:
+        raise CompileUnavailable(
+            f"could not start the YARA-X compiler: {exc}"
+        ) from None
     except subprocess.TimeoutExpired:
-        raise RuleRejected(
-            f"rule did not compile within {timeout:g} seconds", []
+        raise CompileUnavailable(
+            f"rule did not compile within {timeout:g} seconds"
         ) from None
     head, _, blob = child.stdout.partition(b"\n")
     try:
         reply = json.loads(head)
+        if not isinstance(reply, dict) or "ok" not in reply:
+            raise ValueError("not a reply")
     except ValueError:
-        raise RuleRejected(
-            f"the YARA-X compiler failed (exit {child.returncode})", []
+        raise CompileUnavailable(
+            f"the YARA-X compiler failed (exit {child.returncode})"
         ) from None
     if not reply["ok"]:
         raise RuleRejected(reply["error"], reply["errors"])
     if child.returncode != 0 or len(blob) != reply["size"]:
-        raise RuleRejected("the YARA-X compiler gave a damaged result", [])
+        raise CompileUnavailable("the YARA-X compiler gave a damaged result")
     sha256 = hashlib.sha256(blob).hexdigest()
     rules = load_rules(blob, sha256, engine_version()) if load else None
     return Compiled(rules, blob, sha256, reply["warnings"], reply["seconds"])
@@ -205,6 +226,11 @@ def _compile_child() -> None:
 
         limit = int(request["memory"])
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if request.get("cpu"):
+        import resource
+
+        cpu = int(request["cpu"])
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     out = sys.stdout.buffer
     try:
         done = compile_rules(

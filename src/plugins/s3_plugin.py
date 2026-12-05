@@ -4,11 +4,20 @@ from tempfile import TemporaryDirectory, mkstemp
 import os
 import shutil
 from stat import S_IMODE
+import fcntl
 import logging
+import time
 from minio import Minio, S3Error  # type: ignore
 
 from ..db import Database
 from ..metadata import MetadataPlugin, MetadataPluginConfig
+
+
+# Staging folders older than this (and not locked by a live instance) are
+# removed when a plugin starts. Settable with `s3_stale_staging_hours`.
+STALE_STAGING_SECONDS = 24 * 3600
+LOCK_NAME = ".mquery-lock"
+_swept_roots = set()
 
 
 class S3Plugin(MetadataPlugin):
@@ -32,14 +41,17 @@ class S3Plugin(MetadataPlugin):
         "s3_bucket": "Bucket where the samples are stored.",
         "s3_source_dir": "Path prefix for S3 files. Indexing files from this directory will instead pull them from S3. This directory doesn't have to exist.",
         "s3_target_dir": "Download s3 files here before indexing. Ursadb must see this directory. This directory must exist!",
+        "s3_stale_staging_hours": "Staging folders left by killed processes are removed at start when they are older than this many hours. Default is 24.",
     }
     config_defaults = {
         "s3_secure": "true",
+        "s3_stale_staging_hours": "24",
     }
 
     def __init__(self, db: Database, config: MetadataPluginConfig) -> None:
         super().__init__(db, config)
         self.staging_dir: Optional[TemporaryDirectory] = None
+        self._lock_fd: Optional[int] = None
 
         assert config["s3_secure"] in ["true", "false"]
         self.minio = Minio(
@@ -54,6 +66,60 @@ class S3Plugin(MetadataPlugin):
         self.staging_root = (
             Path(os.path.abspath(config["s3_target_dir"])) / ".mquery-s3"
         )
+        self.stale_seconds = (
+            int(config.get("s3_stale_staging_hours", "24")) * 3600
+        )
+        self.sweep_stale_staging()
+
+    def sweep_stale_staging(self) -> None:
+        """Remove staging folders left by instances that were killed.
+
+        Once per process and staging root. Every live instance holds a
+        flock on a lock file inside its folder, so a folder is removed
+        only when it is old and its lock can be taken right now. If the
+        lock can't be tested (no flock support, any error) the folder is
+        left alone.
+        """
+        if self.staging_root in _swept_roots:
+            return
+        _swept_roots.add(self.staging_root)
+        try:
+            candidates = list(self.staging_root.iterdir())
+        except OSError:
+            return
+        cutoff = time.time() - self.stale_seconds
+        for folder in candidates:
+            try:
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                if folder.stat().st_mtime >= cutoff:
+                    continue
+                self._remove_if_unlocked(folder)
+            except OSError:
+                logging.exception("Cannot check staging folder %s", folder)
+
+    @staticmethod
+    def _remove_if_unlocked(folder: Path) -> None:
+        try:
+            fd = os.open(folder / LOCK_NAME, os.O_RDWR | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            # Nobody ever locked it: an instance that died right at the
+            # start (this folder is old, so it is not one starting now).
+            fd = None
+        except OSError:
+            return
+        try:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    # Held by a live instance, or flock not supported.
+                    return
+            shutil.rmtree(folder, ignore_errors=True)
+            logging.info("Removed stale S3 staging folder %s", folder)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def object_size(self, response: Any, object_name: str) -> int:
         """How many bytes S3 says the object has."""
@@ -100,6 +166,21 @@ class S3Plugin(MetadataPlugin):
             # The indexer and ursadb may have different UIDs on a shared mount.
             mode = S_IMODE(self.staging_root.stat().st_mode)
             os.chmod(self.staging_dir.name, mode)
+            # Tell other processes' sweeps that this folder is in use for
+            # as long as we live (the lock goes away if we are killed).
+            self._lock_fd = os.open(
+                Path(self.staging_dir.name) / LOCK_NAME,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                # No flock here: sweeps can't test it either, so they
+                # leave this folder alone.
+                logging.warning("Cannot lock %s", self.staging_dir.name)
+        if key.name == LOCK_NAME and len(key.parts) == 1:
+            raise RuntimeError(f"Refusing to use {key}: reserved name")
         target_file = Path(self.staging_dir.name) / key
         if target_file.is_file():
             return str(target_file)
@@ -143,6 +224,9 @@ class S3Plugin(MetadataPlugin):
         return str(target_file)
 
     def cleanup(self) -> None:
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
         if self.staging_dir is not None:
             self.staging_dir.cleanup()
             self.staging_dir = None
