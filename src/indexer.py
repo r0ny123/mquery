@@ -23,9 +23,9 @@ def index_batch(
 ) -> list[QueuedFile]:
     batch, index_types, tags = job
     pid = getpid()
-    assert (
-        batch
-    ), "This function shouldn't be called without files, likely a bug."
+    assert batch, (
+        "This function shouldn't be called without files, likely a bug."
+    )
 
     paths = [f.path for f in batch]
 

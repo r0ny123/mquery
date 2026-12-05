@@ -17,7 +17,7 @@ def benchmark(socket, query):
     total_ms = 0
     TRY_COUNT = 1
     expected_resp = None
-    for i in range(TRY_COUNT):
+    for _ in range(TRY_COUNT):
         start = datetime.now()
         socket.send_string(query)
         raw_resp = socket.recv()
@@ -26,7 +26,6 @@ def benchmark(socket, query):
             expected_resp = raw_resp
         assert raw_resp == expected_resp
         total_ms += (end - start).total_seconds() * 1000
-        print
     if expected_resp is None or "error" in json.loads(expected_resp):
         fileno = "[ERRORED]"
     else:
