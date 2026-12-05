@@ -32,9 +32,9 @@ jobs:
         with:
           enable-cache: false
       - name: ruff check
-        run: uvx "ruff@${RUFF_VERSION}" check --output-format=github src
+        run: uvx "ruff@${RUFF_VERSION}" check --output-format=github src tools
       - name: ruff format
-        run: uvx "ruff@${RUFF_VERSION}" format --check --diff src
+        run: uvx "ruff@${RUFF_VERSION}" format --check --diff src tools
 
   python_types:
     name: python ty

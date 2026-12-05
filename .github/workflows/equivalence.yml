@@ -1,0 +1,101 @@
+name: Query equivalence
+
+# A file YARA-X matches must never be dropped by the ursadb query mquery
+# builds for the same rules. Pull requests get the crafted, regression and
+# fixed-seed fuzz cases; the nightly run uses a bigger budget plus two fresh
+# seeds. The real-corpus layer (tools/equiv/equiv.py real) needs a Malpedia
+# API key, so it is run by hand and not here.
+
+on:
+  push:
+    branches: [master, dev]
+  pull_request:
+    branches: [master, dev]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.11"
+  # Pull requests and pushes run the short budget, the nightly and manual
+  # runs the long one.
+  DEEP: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  yx2ursa:
+    name: yx2ursa vs YARA-X
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # yx2ursa/rust-toolchain.toml pins the compiler; rustup fetches it.
+      # The debug build with the mutate feature carries the planted bugs
+      # for the mutation check.
+      - name: build the translator
+        working-directory: yx2ursa
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked -p yx2ursa
+          cargo build --locked -p yx2ursa --features mutate
+      - name: install YARA-X
+        run: |
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" \
+            "$(grep '^yara-x==' requirements.txt)" pytest
+      - name: evaluator tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -q tools/equiv'
+      - name: "layer 1: crafted and regression cases"
+        run: |
+          extra=0
+          if [ "$DEEP" = true ]; then extra=1500; fi
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py cases \
+            --yx2ursa yx2ursa/target/release/yx2ursa --crafted-fuzz "$extra"
+      - name: "layer 2: fuzz with fixed seeds"
+        run: |
+          seeds=11,12 sources=3000
+          if [ "$DEEP" = true ]; then
+            # the 8 seeds of the translator's acceptance run, plus two new
+            # ones per night (printed, so a failure can be replayed)
+            seeds="11,12,13,14,21,22,23,24,$(date +%Y%m%d),$(date +%Y%m%d)1"
+            sources=5000
+          fi
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py fuzz \
+            --yx2ursa yx2ursa/target/release/yx2ursa \
+            --seeds "$seeds" --sources "$sources"
+      - name: mutation check (every planted bug must be caught)
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py mutation
+          --yx2ursa yx2ursa/target/debug/yx2ursa
+
+  legacy:
+    name: legacy yaraparse vs YARA-X
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: install YARA-X and yaramod
+        run: |
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" \
+            "$(grep '^yara-x==' requirements.txt)" \
+            "$(grep '^yaramod==' requirements.txt)"
+      - name: "layer 1: crafted and regression cases"
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py cases --legacy
