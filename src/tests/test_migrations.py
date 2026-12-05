@@ -87,3 +87,73 @@ def test_counters_widen_and_come_back(tmp_path):
     with engine.connect() as c:
         row = c.execute(text("select total_files, finished from job")).one()
     assert tuple(row) == (2**31 - 1, None)
+
+
+def yaraxjob_columns(engine):
+    with engine.connect() as c:
+        rows = c.execute(
+            text(
+                "select column_name from information_schema.columns "
+                "where table_name = 'yaraxjob'"
+            )
+        )
+        return {row[0] for row in rows.all()}
+
+
+def test_translator_columns_come_and_go(tmp_path):
+    engine = create_engine(str(DB_URL))
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    new = {
+        "translator_mode",
+        "translator_key",
+        "translation",
+        "translator_note",
+        "yaraparse_query",
+        "translator_query",
+    }
+
+    alembic(tmp_path, "upgrade", "3b7c1f0a9e52")
+    before = yaraxjob_columns(engine)
+    assert not new & before
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                "total_datasets, agents_left) values ('a', 'done', 'r', "
+                "'a', '', 1, 3, '', 4, 5, 6, 7, 8, '{}', 0, 0, 0)"
+            )
+        )
+        c.execute(
+            text(
+                "insert into yaraxjob (job_id, unavailable) "
+                "select internal_id, 'busy' from job"
+            )
+        )
+
+    alembic(tmp_path, "upgrade", "5e2a9c4d7b18")
+    assert yaraxjob_columns(engine) == before | new
+    with engine.begin() as c:
+        # Jobs from before the translator read as "translator off".
+        row = c.execute(
+            text("select unavailable, translator_mode from yaraxjob")
+        ).one()
+        assert tuple(row) == ("busy", None)
+        c.execute(
+            text(
+                "update yaraxjob set translator_mode = 'on', "
+                'translation = \'{"combined": "{414243}"}\', '
+                "translator_query = '{414243}'"
+            )
+        )
+
+    alembic(tmp_path, "downgrade", "3b7c1f0a9e52")
+    assert yaraxjob_columns(engine) == before
+    with engine.begin() as c:
+        assert c.execute(
+            text("select unavailable from yaraxjob")
+        ).scalar() == ("busy")

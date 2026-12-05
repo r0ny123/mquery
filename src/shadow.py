@@ -28,6 +28,7 @@ from rq.timeouts import JobTimeoutException
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, update, col
 
+from . import translator
 from .config import app_config
 from .db import Database
 from .lib import yarax
@@ -69,6 +70,11 @@ class Admission(NamedTuple):
     # compile timed out or crashed, or too many compiles were running).
     # Nothing is stored for it, a later submission tries again.
     unavailable: Optional[str] = None
+    # The translator's ursadb queries for the rule, or why it has none.
+    # Only for a rule YARA-X compiled, with the translator setting on.
+    translation: Optional[yarax.Translation] = None
+    # Translator version and options the above was asked with.
+    translator_key: Optional[str] = None
 
 
 # Rules whose compile recently gave no answer: key -> (until, message).
@@ -106,14 +112,19 @@ def admit(db: Database, raw_yara: str) -> Admission:
         engine_version=yarax.engine_version(),
         options=opts.key(),
     )
-    with db.session() as session:
-        known = session.exec(select(YaraxRuleset).filter_by(**key)).first()
-        if known is not None:
-            return Admission(known.id, known.error)
-    memo = (key["source_sha256"], key["engine_version"], key["options"])
     now = monotonic()
     for stale in [k for k, (t, _) in _unavailable_until.items() if t <= now]:
         _unavailable_until.pop(stale, None)
+    wanted = translator.request(opts)
+    tkey = translator.request_key(wanted) if wanted is not None else None
+    with db.session() as session:
+        known = session.exec(select(YaraxRuleset).filter_by(**key)).first()
+    if known is not None:
+        translation = None
+        if wanted is not None and known.status == "compiled":
+            translation = translate_known(db, raw_yara, opts, wanted, known)
+        return Admission(known.id, known.error, None, translation, tkey)
+    memo = (key["source_sha256"], key["engine_version"], key["options"])
     if memo in _unavailable_until:
         return Admission(unavailable=_unavailable_until[memo][1])
     slots = compile_slots()
@@ -125,7 +136,11 @@ def admit(db: Database, raw_yara: str) -> Admission:
             opts,
             timeout=app_config.yarax.compile_timeout,
             memory=app_config.yarax.compile_memory,
+            translate=wanted,
         )
+        translation = compiled.translation
+        if wanted is not None and translation is not None:
+            _remember_translation(key, wanted, translation)
         row = YaraxRuleset(
             status="compiled",
             warnings=compiled.warnings,
@@ -141,6 +156,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
                 secret, *key.values(), compiled.blob
             )
     except yarax.RuleRejected as exc:
+        translation = None
         row = YaraxRuleset(status="rejected", error=str(exc), **key)
     except yarax.CompileUnavailable as exc:
         logging.warning("YARA-X compile gave no answer: %s", exc)
@@ -156,12 +172,84 @@ def admit(db: Database, raw_yara: str) -> Admission:
         session.add(row)
         try:
             session.commit()
-            return Admission(row.id, error)
+            return Admission(row.id, error, None, translation, tkey)
         except IntegrityError:
             # Someone submitted the same rule at the same moment.
             session.rollback()
         known = session.exec(select(YaraxRuleset).filter_by(**key)).one()
-        return Admission(known.id, known.error)
+        return Admission(known.id, known.error, None, translation, tkey)
+
+
+def _translation_memo(
+    key: Dict[str, str], wanted: yarax.TranslateRequest
+) -> Tuple[str, str, str]:
+    return (
+        key["source_sha256"],
+        key["engine_version"],
+        f"translate:{key['options']}:{translator.request_key(wanted)}",
+    )
+
+
+def _remember_translation(
+    key: Dict[str, str],
+    wanted: yarax.TranslateRequest,
+    translation: yarax.Translation,
+) -> None:
+    """Don't ask the translator again for a while about a rule it just
+    gave no answer for (it timed out, crashed, or is the wrong build)."""
+    if translation.result is None:
+        _unavailable_until[_translation_memo(key, wanted)] = (
+            monotonic() + app_config.yarax.compile_retry_after,
+            translation.error or "the translator gave no answer",
+        )
+
+
+def translate_known(
+    db: Database,
+    raw_yara: str,
+    opts: yarax.Options,
+    wanted: yarax.TranslateRequest,
+    ruleset: YaraxRuleset,
+) -> yarax.Translation:
+    """Translation of a rule that YARA-X compiled on an earlier submit.
+
+    An earlier job of the same ruleset, translated the same way, already
+    has it. Otherwise the translator runs in the compile child, under
+    the same limits and the same cap on children running at once.
+    """
+    with db.session() as session:
+        earlier = session.exec(
+            select(YaraxJob)
+            .where(YaraxJob.ruleset_id == ruleset.id)
+            .where(YaraxJob.translator_key == translator.request_key(wanted))
+            .where(col(YaraxJob.translation).is_not(None))
+            .order_by(col(YaraxJob.job_id).desc())
+        ).first()
+    if earlier is not None:
+        return yarax.Translation(result=earlier.translation)
+    key = dict(
+        source_sha256=ruleset.source_sha256,
+        engine_version=ruleset.engine_version,
+        options=ruleset.options,
+    )
+    memo = _translation_memo(key, wanted)
+    if memo in _unavailable_until:
+        return yarax.Translation(error=_unavailable_until[memo][1])
+    slots = compile_slots()
+    if not slots.acquire(blocking=False):
+        return yarax.Translation(error="too many YARA-X compiles are running")
+    try:
+        translation = yarax.translate_isolated(
+            raw_yara,
+            wanted,
+            opts,
+            timeout=app_config.yarax.compile_timeout,
+            memory=app_config.yarax.compile_memory,
+        )
+    finally:
+        slots.release()
+    _remember_translation(key, wanted, translation)
+    return translation
 
 
 def admit_quietly(db: Database, raw_yara: str) -> Admission:

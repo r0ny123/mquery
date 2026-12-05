@@ -14,6 +14,7 @@ and is never folded into "nothing matched".
 import base64
 import hashlib
 import hmac
+import importlib
 import io
 import json
 import math
@@ -114,12 +115,37 @@ class ArtifactError(Exception):
     """A serialised ruleset cannot be trusted or loaded."""
 
 
+class TranslationUnavailable(Exception):
+    """The translator gave no query that can be trusted. Says why."""
+
+
+class TranslateRequest(NamedTuple):
+    """What the translator is asked for, next to the rule source."""
+
+    relaxed_re: bool = False
+    # ursadb's `filesize < N` leaf. Only for an ursadb that has it.
+    filesize: bool = False
+    # Longest combined query, in bytes, worth keeping.
+    max_query: int = 1 << 20
+    # The yx2ursa build the caller expects to answer (its BUILD_ID).
+    build: Optional[str] = None
+
+
+class Translation(NamedTuple):
+    """Outcome of one translation: the queries, or why there are none."""
+
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
 class Compiled(NamedTuple):
     rules: Any  # None when the caller only wanted the artifact
     blob: bytes
     sha256: str
     warnings: int
     seconds: float
+    # Set when a translation was asked for with the compile.
+    translation: Optional[Translation] = None
 
 
 def source_sha256(source: str) -> str:
@@ -158,12 +184,227 @@ def compile_rules(source: str, options: Options = Options()) -> Compiled:
     )
 
 
+# What the yx2ursa binding raises, as far as it is known. A panic comes
+# out as RuntimeError; the rest are argument conversions (a source with
+# lone surrogates, a wrong limit).
+TRANSLATE_ERRORS = (
+    RuntimeError,
+    TypeError,
+    UnicodeEncodeError,
+    ValueError,
+    OverflowError,
+    MemoryError,
+)
+
+
+_translator_build: Optional[Tuple[Optional[str]]] = None
+
+
+def translator_build() -> Optional[str]:
+    """Identity of the installed yx2ursa build, None without one.
+
+    This is not the package version: that stays the same from one fix
+    of the translator to the next. Translations are remembered, and the
+    build that made them is how a stale one is told from a current one.
+    Loading the module doesn't translate anything, and it is done once
+    per process.
+    """
+    global _translator_build
+    if _translator_build is None:
+        try:
+            build = getattr(_load_translator(), "BUILD_ID", None)
+        except TranslationUnavailable:
+            build = None
+        _translator_build = (build if isinstance(build, str) else None,)
+    return _translator_build[0]
+
+
+def _load_translator() -> Any:
+    # Optional at import time on purpose: mquery runs without the wheel,
+    # the translator setting is simply off then.
+    try:
+        return importlib.import_module("yx2ursa")
+    except ImportError as exc:
+        raise TranslationUnavailable(
+            f"yx2ursa is not installed ({exc})"
+        ) from None
+
+
+def _slim_rule(rule: Dict[str, Any], patterns: bool) -> Dict[str, Any]:
+    slim = {
+        key: rule.get(key)
+        for key in ("rule", "query", "all", "global", "private", "lits")
+    }
+    slim["fallbacks"] = list(rule.get("fallbacks") or [])
+    if patterns:
+        slim["patterns"] = [
+            {key: pattern.get(key) for key in ("id", "src", "query", "all")}
+            for pattern in rule.get("patterns") or []
+        ]
+    return slim
+
+
+def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
+    """Cut yx2ursa's answer down to what is kept with a job.
+
+    The combined query is all or nothing: over `max_query` bytes it is
+    dropped, never shortened, because a shortened query is a different
+    and possibly narrower one. The per-rule queries and the explain
+    lines are for people to read, so they are kept while they fit in a
+    few times that and left out (and marked as such) after.
+    """
+    combined = result["combined"]
+    rules = result["rules"]
+    if not isinstance(combined, str) or not isinstance(rules, list):
+        raise TranslationUnavailable("yx2ursa gave an answer of another shape")
+    kept: Dict[str, Any] = {
+        "combined": combined,
+        "includes": int(result.get("includes") or 0),
+        "rules": [],
+    }
+    size = len(combined.encode("utf-8"))
+    if size > max_query:
+        kept["combined"] = None
+        kept["combined_dropped"] = (
+            f"the combined query is {size} bytes, "
+            f"over the limit of {max_query}"
+        )
+    budget = max(4 * max_query, 1 << 16)
+    for rule in rules:
+        for entry in (_slim_rule(rule, True), _slim_rule(rule, False)):
+            size = len(json.dumps(entry))
+            if size <= budget:
+                budget -= size
+                break
+        else:
+            entry = {"rule": rule.get("rule"), "all": rule.get("all")}
+            entry["omitted"] = True
+        kept["rules"].append(entry)
+    return kept
+
+
+def translate_rules(
+    source: str,
+    request: TranslateRequest = TranslateRequest(),
+    module: Any = None,
+) -> Dict[str, Any]:
+    """Translate a rule source to ursadb queries with yx2ursa.
+
+    Raises TranslationUnavailable whenever the answer can't be trusted,
+    and never anything else for something the translator did. The check
+    that matters most is the version one: the translator's queries were
+    proven against one YARA-X release, the one its parser comes from.
+    With any other scanner they prove nothing, so there is no query.
+
+    Runs in the compile child. It parses the whole source while holding
+    on to the caller's thread, so don't call it from a request handler.
+    """
+    if module is None:
+        module = _load_translator()
+    parser = getattr(module, "PARSER_VERSION", None)
+    if parser != engine_version():
+        raise TranslationUnavailable(
+            f"yx2ursa is built on the YARA-X {parser} parser, "
+            f"the scanner is YARA-X {engine_version()}"
+        )
+    build = getattr(module, "BUILD_ID", None)
+    if request.build is not None and build != request.build:
+        # The package was replaced under a running server. What comes
+        # back would be remembered under the old build's name.
+        raise TranslationUnavailable(
+            f"yx2ursa build {build} is installed, {request.build} was "
+            "expected (restart the server after upgrading it)"
+        )
+    try:
+        result = module.translate(
+            source, relaxed_re=request.relaxed_re, filesize=request.filesize
+        )
+        return slim_translation(result, request.max_query)
+    except TranslationUnavailable:
+        raise
+    except (*TRANSLATE_ERRORS, KeyError, AttributeError) as exc:
+        raise TranslationUnavailable(
+            f"yx2ursa failed: {type(exc).__name__}: {exc}"[:500]
+        ) from None
+    except BaseException as exc:
+        if not _is_binding_panic(exc):
+            raise
+        raise TranslationUnavailable("yx2ursa panicked") from None
+
+
+def _run_child(
+    request: Dict[str, Any], timeout: float
+) -> Tuple[bytes, Optional[int]]:
+    """Run the child on one request: what it wrote, and its exit code
+    (None when it had to be killed at the deadline)."""
+    try:
+        child = subprocess.run(
+            [sys.executable, os.path.abspath(__file__)],
+            input=json.dumps(request).encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+        )
+    except OSError as exc:
+        raise CompileUnavailable(
+            f"could not start the YARA-X compiler: {exc}"
+        ) from None
+    except subprocess.TimeoutExpired as exc:
+        return exc.stdout or b"", None
+    return child.stdout, child.returncode
+
+
+def _child_request(
+    source: str,
+    options: Options,
+    timeout: float,
+    memory: int,
+    translate: Optional[TranslateRequest],
+    compile: bool = True,
+) -> Dict[str, Any]:
+    request: Dict[str, Any] = {
+        "source": source,
+        "options": options.key(),
+        "memory": memory,
+        # CPU seconds never exceed the wall clock deadline, so this
+        # only matters when the parent is gone and nobody kills us.
+        "cpu": math.ceil(timeout),
+    }
+    if not compile:
+        request["compile"] = False
+    if translate is not None:
+        request["translate"] = translate._asdict()
+    return request
+
+
+def _read_translation(
+    tail: bytes, code: Optional[int], timeout: float
+) -> Translation:
+    """The translator's part of the child's output, whatever state the
+    child ended in. Never raises: no translation is an answer too."""
+    if code is None:
+        return Translation(
+            error=f"the rule did not translate within {timeout:g} seconds"
+        )
+    if code != 0:
+        return Translation(error=f"the translator crashed (exit {code})")
+    try:
+        reply = json.loads(tail)
+        if reply["ok"]:
+            if not isinstance(reply["result"], dict):
+                raise ValueError("not a translation")
+            return Translation(result=reply["result"])
+        return Translation(error=str(reply["reason"]))
+    except (ValueError, KeyError, TypeError):
+        return Translation(error="the translator gave a damaged result")
+
+
 def compile_isolated(
     source: str,
     options: Options = Options(),
     timeout: float = 30,
     memory: int = 0,
     load: bool = False,
+    translate: Optional[TranslateRequest] = None,
 ) -> Compiled:
     """compile_rules, but in a child process with a deadline.
 
@@ -174,48 +415,84 @@ def compile_isolated(
     is not a verdict on the rule. Only the compiler's own errors raise
     RuleRejected. With `load` the artifact (which we just made ourselves) is
     loaded and returned as rules.
+
+    With `translate` the same child also translates the rule for ursadb,
+    after the artifact is written out. Whatever goes wrong from there on
+    (the translator is missing, slow, or takes the child down) leaves the
+    compile standing and comes back as a Translation without a result.
     """
-    request = json.dumps(
-        {
-            "source": source,
-            "options": options.key(),
-            "memory": memory,
-            # CPU seconds never exceed the wall clock deadline, so this
-            # only matters when the parent is gone and nobody kills us.
-            "cpu": math.ceil(timeout),
-        }
+    request = _child_request(source, options, timeout, memory, translate)
+    stdout, code = _run_child(request, timeout)
+    late = CompileUnavailable(
+        f"rule did not compile within {timeout:g} seconds"
     )
-    try:
-        child = subprocess.run(
-            [sys.executable, os.path.abspath(__file__)],
-            input=request.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
-    except OSError as exc:
-        raise CompileUnavailable(
-            f"could not start the YARA-X compiler: {exc}"
-        ) from None
-    except subprocess.TimeoutExpired:
-        raise CompileUnavailable(
-            f"rule did not compile within {timeout:g} seconds"
-        ) from None
-    head, _, blob = child.stdout.partition(b"\n")
+    head, _, rest = stdout.partition(b"\n")
     try:
         reply = json.loads(head)
         if not isinstance(reply, dict) or "ok" not in reply:
             raise ValueError("not a reply")
     except ValueError:
+        if code is None:
+            raise late from None
         raise CompileUnavailable(
-            f"the YARA-X compiler failed (exit {child.returncode})"
+            f"the YARA-X compiler failed (exit {code})"
         ) from None
     if not reply["ok"]:
         raise RuleRejected(reply["error"], reply["errors"])
-    if child.returncode != 0 or len(blob) != reply["size"]:
+    blob, tail = rest[: reply["size"]], rest[reply["size"] :]
+    if len(blob) != reply["size"]:
+        if code is None:
+            raise late
         raise CompileUnavailable("the YARA-X compiler gave a damaged result")
+    translation = None
+    if translate is None:
+        if code is None:
+            raise late
+        if code != 0 or tail:
+            raise CompileUnavailable(
+                "the YARA-X compiler gave a damaged result"
+            )
+    else:
+        # The whole artifact is here, and the child only writes it once
+        # the compile is done. What happened after is the translator's.
+        translation = _read_translation(tail, code, timeout)
     sha256 = hashlib.sha256(blob).hexdigest()
     rules = load_rules(blob, sha256, engine_version()) if load else None
-    return Compiled(rules, blob, sha256, reply["warnings"], reply["seconds"])
+    return Compiled(
+        rules, blob, sha256, reply["warnings"], reply["seconds"], translation
+    )
+
+
+def translate_isolated(
+    source: str,
+    translate: TranslateRequest,
+    options: Options = Options(),
+    timeout: float = 30,
+    memory: int = 0,
+) -> Translation:
+    """Translate a rule in the bounded child, without compiling it.
+
+    For a rule YARA-X has already compiled. Never raises for something
+    the translator did.
+    """
+    request = _child_request(
+        source, options, timeout, memory, translate, compile=False
+    )
+    try:
+        stdout, code = _run_child(request, timeout)
+    except CompileUnavailable as exc:
+        return Translation(error=str(exc))
+    return _read_translation(stdout, code, timeout)
+
+
+def _translate_child(source: str, raw: Dict[str, Any]) -> bytes:
+    """The translation part of the child's output: one line of JSON."""
+    try:
+        result = translate_rules(source, TranslateRequest(**raw))
+        reply = {"ok": True, "result": result}
+    except TranslationUnavailable as exc:
+        reply = {"ok": False, "reason": str(exc)}
+    return json.dumps(reply).encode("utf-8") + b"\n"
 
 
 def _compile_child() -> None:
@@ -232,21 +509,27 @@ def _compile_child() -> None:
         cpu = int(request["cpu"])
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     out = sys.stdout.buffer
-    try:
-        done = compile_rules(
-            request["source"], Options.from_key(request["options"])
-        )
-    except RuleRejected as exc:
-        reply = {"ok": False, "error": str(exc), "errors": exc.errors}
-        out.write(json.dumps(reply, default=str).encode("utf-8") + b"\n")
-        return
-    reply = {
-        "ok": True,
-        "warnings": done.warnings,
-        "seconds": done.seconds,
-        "size": len(done.blob),
-    }
-    out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
+    if request.get("compile", True):
+        try:
+            done = compile_rules(
+                request["source"], Options.from_key(request["options"])
+            )
+        except RuleRejected as exc:
+            reply = {"ok": False, "error": str(exc), "errors": exc.errors}
+            out.write(json.dumps(reply, default=str).encode("utf-8") + b"\n")
+            return
+        reply = {
+            "ok": True,
+            "warnings": done.warnings,
+            "seconds": done.seconds,
+            "size": len(done.blob),
+        }
+        out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
+    if request.get("translate"):
+        # The compile's answer leaves before the translator starts, so
+        # that it survives a translator that takes the process down.
+        out.flush()
+        out.write(_translate_child(request["source"], request["translate"]))
 
 
 def artifact_mac(

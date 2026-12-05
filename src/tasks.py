@@ -15,7 +15,7 @@ from .models.match import Match
 from .lib.yaraparse import prefilter_yara
 from .lib.ursadb import Json, UrsaDb
 from .metadata import Metadata
-from . import shadow
+from . import shadow, translator
 
 
 class Agent:
@@ -221,7 +221,9 @@ def start_search(job_id: JobId) -> None:
         agent.init_search(job, len(datasets))
 
         parsed = prefilter_yara(job.raw_yara)
-        logging.info("Will use the following query: %s", parsed.query)
+        # The translator's query, if the job was submitted with one.
+        query = translator.job_query(agent.db, job, parsed.query)
+        logging.info("Will use the following query: %s", query)
 
         prev_job = None
         for dataset in datasets:
@@ -232,7 +234,7 @@ def start_search(job_id: JobId) -> None:
                 query_ursadb,
                 job_id,
                 dataset,
-                parsed.query,
+                query,
                 depends_on=prev_job,
                 job_timeout=app_config.rq.job_timeout,
             )
@@ -262,6 +264,13 @@ def query_ursadb(job_id: JobId, dataset_id: str, ursadb_query: str) -> None:
             return
 
         result = agent.ursa.query(ursadb_query, job.taints, dataset_id)
+        if "error" in result:
+            # ursadb refused the translator's query (an ursadb without
+            # the filesize filter, say): the old parser's still works.
+            retry = translator.fallback_query(agent.db, job, ursadb_query)
+            if retry is not None:
+                logging.warning("Translator query failed, using yaraparse's")
+                result = agent.ursa.query(retry, job.taints, dataset_id)
         if "error" in result:
             raise RuntimeError(result["error"])
 

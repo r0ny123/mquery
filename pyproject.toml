@@ -35,6 +35,7 @@ incompatible-attribute-override = "ignore"
 include = [
     "src/tests/test_shadow.py",
     "src/tests/test_yarax.py",
+    "src/tests/test_translator.py",
 ]
 [tool.ty.overrides.rules]
 import-not-found = "ignore"

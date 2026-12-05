@@ -7,6 +7,7 @@ and, in shadow mode, what YARA-X said about the files libyara scanned.
 from time import time
 from typing import Any, List, Optional, Union
 
+import sqlalchemy
 from sqlalchemy import (
     BigInteger,
     ForeignKey,
@@ -65,11 +66,29 @@ class YaraxJob(SQLModel, table=True):
         ),
     )
     ruleset_id: Optional[int] = Field(
-        default=None, foreign_key="yaraxruleset.id"
+        default=None, foreign_key="yaraxruleset.id", index=True
     )
     unavailable: Optional[str] = None
     """Why the job has no ruleset: YARA-X gave no answer for the rule
     (busy, timed out, crashed). Such a job has no shadow coverage."""
+
+    translator_mode: Optional[str] = None
+    """yarax.translator when the job was submitted ("shadow" or "on").
+    Empty when the translator was off, and so are the columns below."""
+    translator_key: Optional[str] = None
+    """Translator version and options, as JSON."""
+    translation: Any = Field(
+        default=None,
+        sa_column=Column(sqlalchemy.JSON(none_as_null=True), nullable=True),
+    )
+    """What yx2ursa made of the rule: the combined query, and per rule
+    its query and where each part of it comes from."""
+    translator_note: Optional[str] = None
+    """Why the translator's query is missing or would not be used."""
+    yaraparse_query: Optional[str] = None
+    """The old parser's query for the same rule, to compare with."""
+    translator_query: Optional[str] = None
+    """Set when the translator's query is the one sent to ursadb."""
 
 
 class YaraxBatch(SQLModel, table=True):
