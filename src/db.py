@@ -5,7 +5,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import List, Optional, Dict, Any
 from time import time
-import random
+import secrets
 import string
 from redis import StrictRedis
 from enum import Enum, auto
@@ -314,8 +314,10 @@ class Database:
         agents: List[str],
     ) -> JobId:
         """Creates a new job object in the db, and schedules daemon tasks."""
+        # Job ids double as the only handle to a job's results, so they
+        # come from the OS CSPRNG, not the seeded `random` module.
         job = "".join(
-            random.choice(string.ascii_uppercase + string.digits)
+            secrets.choice(string.ascii_uppercase + string.digits)
             for _ in range(12)
         )
         with self.session() as session:
