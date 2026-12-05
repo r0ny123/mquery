@@ -437,12 +437,12 @@ def query(
                 is_degenerate=parsed.is_degenerate,
                 parsed=parsed.query,
             )
-            for rule, parsed in zip(rules, parsed_rules)
+            for rule, parsed in zip(rules, parsed_rules, strict=True)
         ]
 
     degenerate_rules = [
         rule.name
-        for rule, parsed in zip(rules, parsed_rules)
+        for rule, parsed in zip(rules, parsed_rules, strict=True)
         if parsed.is_degenerate
     ]
     allow_slow = db.config.query_allow_slow
