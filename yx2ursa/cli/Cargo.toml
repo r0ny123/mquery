@@ -1,0 +1,11 @@
+[package]
+name = "yx2ursa"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+mutate = ["yx2ursa-core/mutate"]
+
+[dependencies]
+yx2ursa-core.workspace = true
+serde_json.workspace = true

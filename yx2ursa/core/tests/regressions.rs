@@ -1,0 +1,284 @@
+mod common;
+use common::{pattern, run, selects};
+use serde_json::json;
+use yx2ursa_core::{translate, Limits, Options};
+
+#[test]
+fn inline_flags_never_lose_a_scanner_match() {
+    // YARA-X 1.25.0 matches all three against `abcdef`: its literal path
+    // ignores the inline -i.
+    for source in ["/(?-i:ABCDEF)/i", "/(?-i:ABCDEF)/ nocase", "/(?-i)ABCDEF/i"] {
+        let q = pattern(source);
+        assert!(selects(&q, b"ABCDEF"), "{source}");
+        assert!(selects(&q, b"abcdef"), "{source}");
+    }
+    // Any inline flag turns the whole regex into "no constraint", also the
+    // ones that are harmless today.
+    for source in [
+        "/(?-i:ABCDEF)/",
+        "/(?i)abcdef/",
+        "/abc(?i:def)ghi/",
+        "/(abc(?s:def))+/",
+        "/abc|(?x: d e f )/",
+        "/(?-i:ABC|DEF)/i",
+    ] {
+        assert_eq!(pattern(source), "all", "{source}");
+    }
+    // A plain group is not a flag.
+    assert_eq!(pattern("/(?:ABC)DEF/"), json!({"lit":"414243444546"}));
+}
+
+#[test]
+fn filesize_bound_only_from_a_top_level_conjunct() {
+    let q = |cond: &str| {
+        run(&format!(
+            r#"rule r {{ strings: $a="abc" $b="def" condition: {cond} }}"#
+        ))["combined"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(q("$a and filesize < 100"), "({616263} & filesize < 100)");
+    assert_eq!(q("filesize <= 2KB and $a"), "({616263} & filesize <= 2048)");
+    assert_eq!(
+        q("($a or $b) and (filesize < 1MB)"),
+        "(({616263} | {646566}) & filesize < 1048576)"
+    );
+    assert_eq!(
+        q("$a and ($b and filesize < 0x10) and filesize <= 9"),
+        "({616263} & {646566} & filesize < 16 & filesize <= 9)"
+    );
+    // Not a top-level conjunct, not `<`/`<=`, or not a constant: no bound.
+    for cond in [
+        "$a or filesize < 100",
+        "$a and (filesize < 100 or $b)",
+        "$a and not filesize < 100",
+        "$a and filesize > 100",
+        "$a and filesize >= 100",
+        "$a and filesize == 100",
+        "$a and filesize != 100",
+        "$a and 100 > filesize",
+        "$a and filesize < #b",
+        "$a and filesize < 100 + 1",
+        "$a and filesize < -1",
+        "$a and filesize < 1.5",
+        "$a and for any i in (1..2) : (filesize < 100)",
+        "$a and any of (filesize < 100, $b)",
+    ] {
+        assert!(!q(cond).contains("filesize"), "{cond}: {}", q(cond));
+    }
+    // No string requirement next to it: an empty file can match, so the
+    // bound alone must not be sent to the index.
+    for cond in [
+        "filesize < 100",
+        "filesize < 100 and not $a",
+        "filesize < 100 and #a == 0",
+        "filesize < 100 and ($a or true)",
+    ] {
+        assert_eq!(q(cond), "{}", "{cond}");
+    }
+    let off = Options {
+        filesize: false,
+        ..Options::default()
+    };
+    let src = br#"rule r { strings: $a="abc" condition: $a and filesize < 100 }"#;
+    assert_eq!(translate(src, &off)["combined"], "{616263}");
+    assert_eq!(
+        translate(src, &Options::default())["combined_ir"],
+        json!({"and":[{"lit":"616263"},{"filesize_lt":100}]})
+    );
+}
+
+#[test]
+fn filesize_bound_follows_rule_references_and_globals() {
+    let result = run(r#"
+        private rule small { strings: $a="abc" condition: $a and filesize < 10 }
+        global rule g { strings: $g="ggg" condition: $g and filesize <= 500 }
+        rule r { strings: $b="def" condition: $b and small }
+        rule s { strings: $c="xyz" condition: 2 of ($c, small, g) }"#);
+    assert_eq!(
+        result["rules"][2]["query"],
+        "({646566} & {616263} & filesize < 10 & {676767} & filesize <= 500)"
+    );
+    assert_eq!(
+        result["rules"][3]["query"],
+        "((min 2 of ({78797a}, ({616263} & filesize < 10), ({676767} & filesize <= 500))) & {676767} & filesize <= 500)"
+    );
+    assert!(!selects(&result["combined_ir"], b""));
+}
+
+#[test]
+fn three_byte_windows_when_four_are_too_wide() {
+    // 16 * 1 * 1 * 16 literals do not fit, 16 on either side do.
+    let q = pattern("/[0-9a-f]AB[0-9a-f]/");
+    assert_eq!(q["and"].as_array().unwrap().len(), 2, "{q}");
+    assert!(selects(&q, b"0ABf"));
+    assert!(selects(&q, b"aAB9"));
+    assert!(!selects(&q, b"0AB"));
+    assert!(!selects(&q, b"AB0"));
+    // No three positions fit: nothing is emitted.
+    assert_eq!(pattern("/[0-9a-f]{2}A[0-9a-f]{2}/"), "all");
+}
+
+#[test]
+fn modifier_combinations_yara_x_rejects_are_not_guessed() {
+    for decl in [
+        r#""abcdef" xor nocase"#,
+        r#""abcdef" base64 nocase"#,
+        r#""abcdef" base64 xor"#,
+        r#""abcdef" base64wide fullword"#,
+    ] {
+        let result = run(&format!("rule r {{ strings: $a={decl} condition: $a }}"));
+        assert_eq!(result["combined"], "{}", "{decl}");
+        assert_eq!(
+            result["rules"][0]["fallbacks"],
+            json!(["unsupported pattern modifier"])
+        );
+    }
+}
+
+#[test]
+fn rule_budget_discards_the_entire_query_even_inside_and() {
+    let src = br#"rule big { strings: $a="abc" $b="long text" xor condition: $a and $b }
+        rule small { strings: $a="xyz" condition: $a }"#;
+    let opts = Options {
+        limits: Limits {
+            max_rule_size: 100,
+            ..Limits::default()
+        },
+        ..Options::default()
+    };
+    let result = translate(src, &opts);
+    assert_eq!(result["rules"][0]["query"], "{}");
+    assert_eq!(
+        result["rules"][0]["fallbacks"],
+        json!(["rule size budget exceeded"])
+    );
+    assert_eq!(result["rules"][1]["query"], "{78797a}");
+    assert_eq!(result["combined_ir"], "all");
+    assert_ne!(translate(src, &Options::default())["rules"][0]["ir"], "all");
+}
+
+#[test]
+fn nested_expansions_and_references_share_the_rule_budget() {
+    let opts = Options {
+        limits: Limits {
+            max_rule_size: 400,
+            ..Limits::default()
+        },
+        ..Options::default()
+    };
+    let mut src = String::from(r#"rule r0 { strings: $a="abc" condition: $a }"#);
+    for n in 1..24 {
+        let prev = n - 1;
+        src.push_str(&format!(
+            r#" rule r{n} {{ strings: $a="tag{n}" condition: r{prev} or (r{prev} and $a) }}"#
+        ));
+    }
+    src.push_str(" rule repeats { strings: $a=/((((a{8}){8}){8}){8}){8}/ condition: $a }");
+    let result = translate(src.as_bytes(), &opts);
+    let rows = result["rules"].as_array().unwrap();
+    assert_eq!(rows.len(), 25);
+    assert!(rows[1..24]
+        .iter()
+        .any(|r| r["fallbacks"] == json!(["rule size budget exceeded"])));
+    assert_eq!(rows[24]["fallbacks"], json!(["rule size budget exceeded"]));
+}
+
+#[test]
+fn unknown_construct_and_parse_error_are_local_to_the_rule() {
+    for decl in [r#"$b="def" futureflag"#, r#"$b=/def/ xor"#, r#"$b=/bad\R/"#] {
+        let src = format!(
+            r#"rule a {{ strings: $s="abc" condition: $s }}
+            private rule bad {{ strings: $a="old" {decl} condition: $a and $b }}
+            rule c {{ strings: $s="xyz" condition: $s }}"#
+        );
+        let result = run(&src);
+        assert_eq!(result["rules"].as_array().unwrap().len(), 3);
+        assert_eq!(result["rules"][1]["rule"], "bad");
+        assert_eq!(result["rules"][1]["private"], true);
+        assert_eq!(result["rules"][1]["query"], "{}");
+        assert_eq!(result["combined"], "({616263} | {78797a})");
+        assert_eq!(
+            run(&src.replace("private rule bad", "rule bad"))["combined"],
+            "{}"
+        );
+    }
+}
+
+#[test]
+fn arithmetic_in_boolean_position_keeps_the_rest_of_the_rule() {
+    let q = |cond: &str| {
+        run(&format!(
+            r#"import "pe" rule r {{ strings: $a="abc" $b="def" condition: {cond} }}"#
+        ))["combined"]
+            .clone()
+    };
+    assert_eq!(q("$a and (filesize + 1) and (true or $b)"), "{616263}");
+    assert_eq!(
+        q("$a and pe.characteristics & pe.DLL and (true or $b)"),
+        "{616263}"
+    );
+    // An offset or length inside it must be defined for the value to be.
+    assert_eq!(q("$a and (@b + 1)"), "({616263} & {646566})");
+    assert_eq!(q("(!a << 2) or -@b"), "({616263} | {646566})");
+    // Counts are always defined, and may be zero.
+    assert_eq!(q("(#a + 1) and (true or any of them)"), "{}");
+}
+
+#[test]
+fn masked_hex_constrains_only_contiguous_known_bytes() {
+    for p in ["{ 1? 22 33 ?4 }", "{ 01 ?a 02 03 }", "{ ab ~cd ef 01 }"] {
+        assert_eq!(pattern(p), "all", "{p}");
+    }
+    assert_eq!(pattern("{ ?a 11 22 33 a? }"), json!({"lit":"112233"}));
+    assert_eq!(
+        pattern("{ de ad be [1-3] ?a 11 22 33 }"),
+        json!({"and":[{"lit":"deadbe"},{"lit":"112233"}]})
+    );
+}
+
+#[test]
+fn empty_files_and_absence_branches_need_no_string() {
+    for condition in [
+        "filesize == 0",
+        "filesize == 0 or $a",
+        "not $a",
+        "0 of them",
+        "#a == 0",
+    ] {
+        let src =
+            format!(r#"rule r {{ strings: $a="abc" condition: ({condition}) and (true or $a) }}"#);
+        let result = run(&src);
+        assert_eq!(result["combined_ir"], "all");
+        assert!(selects(&result["combined_ir"], b""));
+    }
+}
+
+#[test]
+fn base64_uses_every_alignment_and_both_widening_stages() {
+    let ascii = pattern(r#""ipsum" base64"#);
+    let base64wide = pattern(r#""ipsum" base64wide"#);
+    for s in [b"aXBzdW".as_slice(), b"lwc3Vt", b"pcHN1b"] {
+        assert!(selects(&ascii, s));
+        let wide: Vec<_> = s.iter().flat_map(|b| [*b, 0]).collect();
+        assert!(selects(&base64wide, &wide));
+    }
+    // Encode with a rotated alphabet after widening the plaintext.
+    let custom = pattern(
+        r#""abc" wide base64("BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/A")"#,
+    );
+    assert!(selects(&custom, b"ZRCjBHNB"));
+    assert_eq!(pattern(r#""ab" base64"#), "all");
+}
+
+#[test]
+fn includes_and_global_private_rules_widen_safely() {
+    let result = run(r#"global rule g { strings: $a="abc" condition: $a }
+        private rule h { strings: $b="def" condition: $b } rule r { condition: h }"#);
+    assert!(selects(&result["combined_ir"], b"abc"));
+    assert_eq!(result["rules"][2]["query"], "({646566} & {616263})");
+    let includes = run(r#"include "other.yar" rule r { strings: $a="abc" condition: $a }"#);
+    assert_eq!(includes["combined_ir"], "all");
+    assert_eq!(includes["rules"][0]["query"], "{616263}");
+}
