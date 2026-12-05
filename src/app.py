@@ -418,6 +418,7 @@ def query(
     """
     try:
         rules = parse_yara(data.raw_yara)
+        parsed_rules = [rule.parse() for rule in rules]
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Yara rule parsing failed: {e}"
@@ -433,13 +434,17 @@ def query(
                 rule_author=user.name,
                 is_global=rule.is_global,
                 is_private=rule.is_private,
-                is_degenerate=rule.parse().is_degenerate,
-                parsed=rule.parse().query,
+                is_degenerate=parsed.is_degenerate,
+                parsed=parsed.query,
             )
-            for rule in rules
+            for rule, parsed in zip(rules, parsed_rules, strict=True)
         ]
 
-    degenerate_rules = [r.name for r in rules if r.parse().is_degenerate]
+    degenerate_rules = [
+        rule.name
+        for rule, parsed in zip(rules, parsed_rules, strict=True)
+        if parsed.is_degenerate
+    ]
     allow_slow = db.config.query_allow_slow
     if degenerate_rules and not (allow_slow and data.force_slow_queries):
         if allow_slow:
