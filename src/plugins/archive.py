@@ -30,7 +30,7 @@ class GzipPlugin(MetadataPlugin):
 
         return file_path
 
-    def clean(self):
+    def cleanup(self) -> None:
         for tmp in self.tmpfiles:
             tmp.close()
         self.tmpfiles = []

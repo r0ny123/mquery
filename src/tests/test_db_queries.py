@@ -152,3 +152,22 @@ def test_job_matches_paging(database):
     # old offset paging still works, and is deterministic
     page = database.get_job_matches("j", offset=3, limit=3)
     assert [m["file"] for m in page.matches] == ["f3", "f4", "f5"]
+
+
+def test_job_counters_are_bigint():
+    # M10: files_processed and friends were int4 and overflow on big indexes.
+    from sqlalchemy import BigInteger
+
+    cols = Job.__table__.c  # type: ignore
+    for name in (
+        "submitted",
+        "finished",
+        "files_limit",
+        "files_processed",
+        "files_matched",
+        "files_in_progress",
+        "total_files",
+        "files_errored",
+    ):
+        assert isinstance(cols[name].type, BigInteger), name
+    assert cols["finished"].nullable and not cols["total_files"].nullable

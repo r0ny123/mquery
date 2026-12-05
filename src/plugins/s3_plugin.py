@@ -79,7 +79,21 @@ class S3Plugin(MetadataPlugin):
         # from `mwdb` bucket, to /mnt/samples/0/1/2/3/0123e9d for indexing.
 
         object_name = os.path.relpath(file_path, self.source_dir)
-        target_file = os.path.join(self.target_dir, object_name)
+        target_file = os.path.normpath(
+            os.path.join(self.target_dir, object_name)
+        )
+
+        # The path comes from the index, so it may contain "..". Don't let
+        # it reach outside of the target directory (or read it back from
+        # there if a file happens to exist).
+        root = os.path.normpath(self.target_dir)
+        if (
+            target_file == root
+            or os.path.commonpath([root, target_file]) != root
+        ):
+            raise RuntimeError(
+                f"Refusing to use {file_path}: it escapes {self.target_dir}"
+            )
 
         if os.path.isfile(target_file):
             # Target file already exists - hopefully it's the one we expect.
