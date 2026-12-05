@@ -6,6 +6,7 @@ requests
 typing-extensions
 uvicorn
 yara-python
+yara-x
 yaramod
 cachetools
 pyjwt[crypto]

@@ -31,4 +31,5 @@ urllib3==2.2.3
 uvicorn==0.30.6
 wrapt==1.16.0
 yara-python==4.5.1
+yara-x==1.25.0
 yaramod==3.23.0

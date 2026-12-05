@@ -1,0 +1,520 @@
+"""YARA-X verification: compile once, read once, one outcome per file.
+
+This module has no database or queue code in it. It knows how to turn a
+rule source into a compiled artifact, how to get a file's bytes exactly
+once, and how to turn one scan into exactly one outcome.
+
+The rule the whole module is built around: a file is `no_match` only if
+YARA-X finished a whole-file scan of the bytes we verified, with nothing
+truncated. Anything else (a read that came back short, a timeout, a match
+cap we cannot prove harmless, a crash in the binding) gets its own outcome
+and is never folded into "nothing matched".
+"""
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from collections import OrderedDict
+from importlib import metadata
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+
+import yara_x
+
+# Outcomes. `match` and `no_match` are verdicts, the other three mean the
+# file still has to be looked at by somebody.
+MATCH = "match"
+NO_MATCH = "no_match"
+ERROR = "error"
+TIMEOUT = "timeout"
+INCOMPLETE = "incomplete"
+
+VERDICTS = (MATCH, NO_MATCH)
+OUTCOMES = (MATCH, NO_MATCH, ERROR, TIMEOUT, INCOMPLETE)
+
+# Externals a deployment may switch on. Values come from the name the file
+# is indexed under, never from a temporary path a plugin handed us.
+SUPPORTED_EXTERNALS: Dict[str, Callable[[str], str]] = {
+    "filename": os.path.basename,
+    "filepath": lambda name: name,
+    "extension": lambda name: os.path.splitext(name)[1],
+}
+
+CONTEXT_BYTES = 32
+
+# The match-cap argument in FileScanner.scan ("a pattern stores at most one
+# match per start offset") was checked against this engine version. It has
+# to be checked again before this constant, and the pin, move.
+CAP_BOUND_CHECKED_FOR = "1.25.0"
+
+
+def engine_version() -> str:
+    """Version of the YARA-X binding in this process."""
+    return metadata.version("yara-x")
+
+
+class Options(NamedTuple):
+    """Everything besides the source that changes what a compile means."""
+
+    legacy_regex: bool = False
+    externals: Tuple[str, ...] = ()
+
+    def key(self) -> str:
+        """Stable text form, stored next to the artifact."""
+        return json.dumps(
+            {
+                "legacy_regex": self.legacy_regex,
+                "externals": sorted(self.externals),
+            },
+            sort_keys=True,
+        )
+
+    @classmethod
+    def from_key(cls, key: str) -> "Options":
+        raw = json.loads(key)
+        return cls(bool(raw["legacy_regex"]), tuple(raw["externals"]))
+
+
+def parse_externals(spec: str) -> Tuple[str, ...]:
+    """Parse the comma separated config value into known external names."""
+    names = tuple(sorted({n.strip() for n in spec.split(",") if n.strip()}))
+    unknown = [name for name in names if name not in SUPPORTED_EXTERNALS]
+    if unknown:
+        raise ValueError(f"Unsupported YARA-X externals: {unknown}")
+    return names
+
+
+def externals_for(name: str, options: Options) -> Dict[str, str]:
+    """Values of every declared external for one file."""
+    return {key: SUPPORTED_EXTERNALS[key](name) for key in options.externals}
+
+
+class RuleRejected(Exception):
+    """YARA-X refused the rule source."""
+
+    def __init__(self, message: str, errors: List[Any]) -> None:
+        super().__init__(message)
+        self.errors = errors
+
+
+class ArtifactError(Exception):
+    """A serialised ruleset cannot be trusted or loaded."""
+
+
+class Compiled(NamedTuple):
+    rules: Any  # None when the caller only wanted the artifact
+    blob: bytes
+    sha256: str
+    warnings: int
+    seconds: float
+
+
+def source_sha256(source: str) -> str:
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def compile_rules(source: str, options: Options = Options()) -> Compiled:
+    """Strict compile: no includes, slow patterns are errors.
+
+    The source is passed through untouched. Raises RuleRejected with
+    YARA-X's own message, which already points at the line and column.
+    """
+    started = time.perf_counter()
+    compiler = yara_x.Compiler(
+        relaxed_re_syntax=options.legacy_regex,
+        error_on_slow_pattern=True,
+        includes_enabled=False,
+    )
+    for name in options.externals:
+        compiler.define_global(name, "")
+    try:
+        compiler.add_source(source)
+        rules = compiler.build()
+    except yara_x.CompileError as exc:
+        raise RuleRejected(str(exc), list(compiler.errors())) from exc
+    warnings = len(compiler.warnings())
+    buffer = io.BytesIO()
+    rules.serialize_into(buffer)
+    blob = buffer.getvalue()
+    return Compiled(
+        rules,
+        blob,
+        hashlib.sha256(blob).hexdigest(),
+        warnings,
+        time.perf_counter() - started,
+    )
+
+
+def compile_isolated(
+    source: str,
+    options: Options = Options(),
+    timeout: float = 30,
+    memory: int = 0,
+    load: bool = False,
+) -> Compiled:
+    """compile_rules, but in a child process with a deadline.
+
+    The binding holds the GIL while it compiles and nothing bounds how
+    long or how much memory a hostile rule takes, so the compile runs in
+    a child that can be killed. A rule that doesn't compile within the
+    budget, or that crashes the compiler, is rejected like any other bad
+    rule. With `load` the artifact (which we just made ourselves) is
+    loaded and returned as rules.
+    """
+    request = json.dumps(
+        {"source": source, "options": options.key(), "memory": memory}
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, os.path.abspath(__file__)],
+            input=request.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuleRejected(
+            f"rule did not compile within {timeout:g} seconds", []
+        ) from None
+    head, _, blob = child.stdout.partition(b"\n")
+    try:
+        reply = json.loads(head)
+    except ValueError:
+        raise RuleRejected(
+            f"the YARA-X compiler failed (exit {child.returncode})", []
+        ) from None
+    if not reply["ok"]:
+        raise RuleRejected(reply["error"], reply["errors"])
+    if child.returncode != 0 or len(blob) != reply["size"]:
+        raise RuleRejected("the YARA-X compiler gave a damaged result", [])
+    sha256 = hashlib.sha256(blob).hexdigest()
+    rules = load_rules(blob, sha256, engine_version()) if load else None
+    return Compiled(rules, blob, sha256, reply["warnings"], reply["seconds"])
+
+
+def _compile_child() -> None:
+    """Body of the child process started by compile_isolated."""
+    request = json.loads(sys.stdin.buffer.read())
+    if request["memory"]:
+        import resource
+
+        limit = int(request["memory"])
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    out = sys.stdout.buffer
+    try:
+        done = compile_rules(
+            request["source"], Options.from_key(request["options"])
+        )
+    except RuleRejected as exc:
+        reply = {"ok": False, "error": str(exc), "errors": exc.errors}
+        out.write(json.dumps(reply, default=str).encode("utf-8") + b"\n")
+        return
+    reply = {
+        "ok": True,
+        "warnings": done.warnings,
+        "seconds": done.seconds,
+        "size": len(done.blob),
+    }
+    out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
+
+
+def artifact_mac(
+    key: str,
+    source_digest: str,
+    built_with: str,
+    options_key: str,
+    blob: bytes,
+) -> str:
+    """Signature that ties a stored artifact to what it was compiled from.
+
+    The key lives in the configuration, not in the database, so somebody
+    who can only write to the database can't swap the artifact.
+    """
+    mac = hmac.new(key.encode("utf-8"), digestmod=hashlib.sha256)
+    for part in (source_digest, built_with, options_key):
+        mac.update(part.encode("utf-8") + b"\0")
+    mac.update(blob)
+    return mac.hexdigest()
+
+
+def load_rules(blob: bytes, sha256: str, built_with: str) -> Any:
+    """Load an artifact written by compile_rules.
+
+    Serialised rules are native data that the engine trusts, so only load
+    what this exact build wrote. The digest catches damage, not tampering:
+    a caller that got the artifact from somewhere it doesn't control has
+    to check artifact_mac first.
+    """
+    if built_with != engine_version():
+        raise ArtifactError(
+            f"artifact built with yara-x {built_with}, "
+            f"this worker runs {engine_version()}"
+        )
+    if hashlib.sha256(blob).hexdigest() != sha256:
+        raise ArtifactError("artifact digest does not match")
+    try:
+        return yara_x.Rules.deserialize_from(io.BytesIO(blob))
+    except Exception as exc:
+        raise ArtifactError(f"artifact does not load: {exc}") from exc
+
+
+class Outcome(NamedTuple):
+    """The one final result of one file in one attempt."""
+
+    kind: str
+    reason: str = ""
+    rules: Tuple[str, ...] = ()
+    context: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None
+    size: int = -1
+
+    @property
+    def is_verdict(self) -> bool:
+        return self.kind in VERDICTS
+
+
+class ReadFailed(Exception):
+    """Reading did not produce the file's bytes. Carries the outcome."""
+
+    def __init__(self, outcome: Outcome) -> None:
+        super().__init__(outcome.reason)
+        self.outcome = outcome
+
+
+def _read_all(fd: int) -> bytes:
+    """Read from fd to end of file. Separate so tests can cut it short."""
+    with io.FileIO(fd, "rb", closefd=False) as raw:
+        return raw.readall()
+
+
+def read_file(
+    path: str, max_size: int = 0, expected_size: Optional[int] = None
+) -> bytes:
+    """Return the complete content of a file, or raise ReadFailed.
+
+    One open, one pass. The length is checked against what the file said
+    before and after the read (and against `expected_size` when the
+    caller has one pinned), because a short read handed to the engine
+    looks exactly like a small file that matches nothing. An empty file
+    is a perfectly good file and comes back as b"".
+    """
+    try:
+        # O_NONBLOCK so that a FIFO at this path can't hang the open. It
+        # makes no difference for a regular file.
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise ReadFailed(Outcome(ERROR, "missing_file")) from None
+    except OSError as exc:
+        raise ReadFailed(Outcome(ERROR, f"open_failed:{exc.errno}")) from None
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ReadFailed(Outcome(ERROR, "not_a_regular_file"))
+        size = before.st_size
+        if expected_size is not None and size != expected_size:
+            raise ReadFailed(Outcome(ERROR, "size_mismatch", size=size))
+        if max_size and size > max_size:
+            raise ReadFailed(Outcome(INCOMPLETE, "size_budget", size=size))
+        if hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+            except OSError:
+                pass
+        try:
+            data = _read_all(fd)
+        except MemoryError:
+            raise ReadFailed(
+                Outcome(ERROR, "memory_limit", size=size)
+            ) from None
+        except OSError as exc:
+            raise ReadFailed(
+                Outcome(ERROR, f"read_failed:{exc.errno}", size=size)
+            ) from None
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if len(data) < size:
+        raise ReadFailed(Outcome(ERROR, "short_read", size=size))
+    if len(data) != size or after.st_size != size:
+        raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
+    if (after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+        before.st_ino,
+    ):
+        raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
+    return data
+
+
+def _is_binding_panic(exc: BaseException) -> bool:
+    # A Rust panic crosses into Python as pyo3's PanicException, which
+    # derives from BaseException so that `except Exception` can't eat it.
+    return type(exc).__name__ == "PanicException"
+
+
+def match_context(
+    data: bytes, matching_rules: Any
+) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """Bytes around the first hit of each pattern, as the UI expects."""
+    context: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for rule in matching_rules:
+        patterns = {}
+        for pattern in rule.patterns:
+            if not pattern.matches:
+                continue
+            first = pattern.matches[0]
+            start, end = first.offset, first.offset + first.length
+            parts = {
+                "before": data[max(0, start - CONTEXT_BYTES) : start],
+                "matching": data[start:end],
+                "after": data[end : end + CONTEXT_BYTES],
+            }
+            patterns[pattern.identifier] = {
+                key: base64.b64encode(value).decode("utf-8")
+                for key, value in parts.items()
+            }
+        context[rule.identifier] = patterns
+    return context
+
+
+class FileScanner:
+    """One compiled ruleset and its reusable scanner.
+
+    A YARA-X scanner keeps its timeout, its match cap and its globals
+    from one scan to the next. So every scan sets all of them again, and
+    a scanner that ended a scan in any way other than a clean result is
+    thrown away instead of being trusted with the next file.
+    """
+
+    def __init__(
+        self,
+        rules: Any,
+        options: Options = Options(),
+        timeout: int = 60,
+        cap_limit: int = 0,
+        scanner_factory: Callable[[Any], Any] = yara_x.Scanner,
+        clock: Callable[[], float] = time.monotonic,
+        passthrough: Tuple[type, ...] = (),
+    ) -> None:
+        # `passthrough` lists exceptions that are aimed at the caller and
+        # not at the file, like a queue's job timeout. They are re-raised.
+        self._passthrough = passthrough
+        self.rules = rules
+        self.options = options
+        self.timeout = max(1, int(timeout))
+        self.cap_limit = cap_limit
+        self._factory = scanner_factory
+        self._clock = clock
+        self._scanner: Optional[Any] = None
+        self.scanners_built = 0
+
+    def _take_scanner(self) -> Any:
+        scanner, self._scanner = self._scanner, None
+        if scanner is None:
+            scanner = self._factory(self.rules)
+            self.scanners_built += 1
+        return scanner
+
+    def scan(
+        self,
+        data: bytes,
+        externals: Optional[Dict[str, str]] = None,
+        deadline: Optional[float] = None,
+    ) -> Outcome:
+        """Scan one verified buffer and say what happened."""
+        size = len(data)
+        externals = externals or {}
+
+        # Each pattern keeps at most one match per start offset, and a
+        # buffer of N bytes has N + 1 of those. A cap above that can't be
+        # reached, so nothing is dropped silently. If we aren't allowed a
+        # cap that large, no verdict from this scan could be trusted.
+        cap = size + 2
+        if self.cap_limit and cap > self.cap_limit:
+            return Outcome(INCOMPLETE, "match_cap_unverifiable", size=size)
+
+        if set(externals) != set(self.options.externals):
+            return Outcome(ERROR, "externals_incomplete", size=size)
+
+        # From here the scanner is ours. It goes back on the shelf only
+        # at the very end, after a clean scan.
+        try:
+            scanner = self._take_scanner()
+            scanner.set_timeout(self.timeout)
+            scanner.max_matches_per_pattern(cap)
+            for name in self.options.externals:
+                scanner.set_global(name, externals[name])
+        except (ValueError, TypeError, OverflowError) as exc:
+            return Outcome(
+                ERROR, f"scanner_setup:{type(exc).__name__}", size=size
+            )
+
+        try:
+            results = scanner.scan(data)
+            names = tuple(
+                sorted(rule.identifier for rule in results.matching_rules)
+            )
+        except yara_x.TimeoutError:
+            return Outcome(TIMEOUT, "engine", size=size)
+        except yara_x.ScanError as exc:
+            return Outcome(ERROR, f"scan_error:{exc}"[:200], size=size)
+        except MemoryError:
+            return Outcome(ERROR, "memory_limit", size=size)
+        except Exception as exc:
+            if isinstance(exc, self._passthrough):
+                raise
+            return Outcome(
+                ERROR, f"unexpected:{type(exc).__name__}", size=size
+            )
+        except BaseException as exc:
+            if _is_binding_panic(exc):
+                return Outcome(ERROR, "engine_panic", size=size)
+            raise
+
+        # A result that shows up after the attempt's deadline is late,
+        # however good it looks.
+        if deadline is not None and self._clock() > deadline:
+            return Outcome(TIMEOUT, "deadline:scan", size=size)
+
+        self._scanner = scanner
+        if not names:
+            return Outcome(NO_MATCH, size=size)
+        try:
+            context = match_context(data, results.matching_rules)
+        except Exception as exc:
+            if isinstance(exc, self._passthrough):
+                raise
+            # The verdict stands even if the nice-to-have part fails.
+            context = {}
+        return Outcome(MATCH, rules=names, context=context, size=size)
+
+
+class ScannerCache:
+    """Small per-process LRU of FileScanner objects, keyed by ruleset."""
+
+    def __init__(self, size: int = 8) -> None:
+        self.size = max(1, size)
+        self.loads = 0
+        self._items: "OrderedDict[Any, FileScanner]" = OrderedDict()
+
+    def get(self, key: Any, load: Callable[[], FileScanner]) -> FileScanner:
+        if key in self._items:
+            self._items.move_to_end(key)
+            return self._items[key]
+        scanner = load()
+        self.loads += 1
+        self._items[key] = scanner
+        while len(self._items) > self.size:
+            self._items.popitem(last=False)
+        return scanner
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+if __name__ == "__main__":
+    _compile_child()

@@ -27,3 +27,15 @@ include = ["src/models/**"]
 # SQLModel's inner `class Config` trips this; it is a pydantic idiom, not a bug.
 [tool.ty.overrides.rules]
 incompatible-attribute-override = "ignore"
+
+[[tool.ty.overrides]]
+# These tests import the app through the src package (`from .. import app`),
+# because the app itself uses relative imports. CI type-checks tests with
+# src/ as a search path, where `..` can't resolve, so skip just these rules.
+include = [
+    "src/tests/test_shadow.py",
+    "src/tests/test_yarax.py",
+]
+[tool.ty.overrides.rules]
+import-not-found = "ignore"
+missing-attribute = "ignore"
