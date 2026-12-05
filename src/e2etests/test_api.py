@@ -171,6 +171,38 @@ def test_query_with_taints(add_files_to_index):
 
 
 @pytest.mark.timeout(30)
+def test_translator_query_is_the_one_sent(add_files_to_index):
+    """With yarax.translator = on the search runs on the query the
+    YARA-X based translator made, and finds what it should."""
+    if os.environ.get("MQUERY_E2E_TRANSLATOR") != "on":
+        pytest.skip("the server under test does not run the translator")
+    log = logging.getLogger()
+    word = add_files_to_index["clue_words"][0]
+    test_yara = """
+    rule nymaim {{
+        strings:
+            $check = "{0}"
+        condition:
+            any of them
+    }}
+    """.format(word)
+
+    res = request_query(log, test_yara)
+    assert res.json()["job"]["status"] == "done"
+    assert len(res.json()["matches"]) == 2
+
+    job_id = res.json()["job"]["id"]
+    res = requests.get(f"http://web:5000/api/job/{job_id}/translation")
+    res.raise_for_status()
+    translation = res.json()
+    log.info("Translation: %s", translation)
+    assert translation["mode"] == "on"
+    assert translation["used"] == "yx2ursa", translation["note"]
+    assert translation["yx2ursa_query"] == "{" + word.encode().hex() + "}"
+    assert translation["rules"][0]["rule"] == "nymaim"
+
+
+@pytest.mark.timeout(30)
 def test_api_server_runs():
     log = logging.getLogger()
     res = requests.get("http://web:5000/api/server")
