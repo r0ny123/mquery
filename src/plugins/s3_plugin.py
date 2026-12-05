@@ -1,6 +1,9 @@
-from typing import Optional, List
+from typing import Any, Optional
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkstemp
 import os
 import shutil
+from stat import S_IMODE
 import logging
 from minio import Minio, S3Error  # type: ignore
 
@@ -9,26 +12,15 @@ from ..metadata import MetadataPlugin, MetadataPluginConfig
 
 
 class S3Plugin(MetadataPlugin):
-    """Can be used to download files from minio prior to running yara.
-    Names of the files in configured bucket must be equal to basenames
-    (filenames without paths) of matched files.
+    """Stage S3 objects under the shared target directory for indexing or scanning.
 
-    Files and directories are mapped depending on s3_bucket, s3_source_dir and
-    s3_target_dir, in a following way:
-
-    * If filtered path doesn't start with s3_source_dir, skip it (don't do anything)
-    * Otherwise strip the s3_source_dir prefix and use the rest as object name.
-    * Download that object to s3_target_dir directory.
-
-    On a practical example, let's say:
-
-    * s3_source_dir is /s3/mwdb/
-    * s3_target_dir it /mnt/samples
-    * s3_bucket is mwdb
-
-    Then indexing file /s3/mwdb/0/1/2/3/0123e9d3 will strip the `/s3/mwdb` prefix,
-    and consider `0/1/2/3/0123e9d3` as the object name. This object will be downloaded
-    from `mwdb` bucket, to /mnt/samples/0/1/2/3/0123e9d for indexing.
+    The path under the source directory is the object key. Each plugin
+    instance owns its staged files: it downloads into a private directory,
+    through a temporary file that is only renamed into place once its
+    length matches what S3 said the object has. So a file found there is
+    one this instance finished downloading, never somebody else's
+    half-written one. The key can also be recovered from a staging path
+    returned by ursadb after indexing.
     """
 
     is_filter = True
@@ -47,7 +39,7 @@ class S3Plugin(MetadataPlugin):
 
     def __init__(self, db: Database, config: MetadataPluginConfig) -> None:
         super().__init__(db, config)
-        self.tmpfiles: List[str] = []
+        self.staging_dir: Optional[TemporaryDirectory] = None
 
         assert config["s3_secure"] in ["true", "false"]
         self.minio = Minio(
@@ -57,88 +49,100 @@ class S3Plugin(MetadataPlugin):
             secure=config["s3_secure"] == "true",
         )
         self.bucket = config["s3_bucket"]
-        self.source_dir = config["s3_source_dir"]
-        self.target_dir = config["s3_target_dir"]
+        self.source_prefix = config["s3_source_dir"]
+        self.source_dir = Path(os.path.abspath(config["s3_source_dir"]))
+        self.staging_root = (
+            Path(os.path.abspath(config["s3_target_dir"])) / ".mquery-s3"
+        )
+
+    def object_size(self, response: Any, object_name: str) -> int:
+        """How many bytes S3 says the object has."""
+        header = None
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            header = headers.get("Content-Length")
+        if header is None:
+            return self.minio.stat_object(self.bucket, object_name).size
+        return int(header)
 
     def filter(self, matched_fname: str, file_path: str) -> Optional[str]:
-        if not matched_fname.startswith(self.source_dir):
-            # The file is outside of our configured directory with s3 files.
+        requested = Path(os.path.abspath(matched_fname))
+        if requested.is_relative_to(self.staging_root):
+            # Indexing stores the physical path. Skip the staging instance
+            # component to recover the original key on a later scan.
+            parts = requested.relative_to(self.staging_root).parts
+            if len(parts) < 2:
+                return file_path
+            key = Path(*parts[1:])
+        elif matched_fname.startswith(self.source_prefix) or (
+            requested.is_relative_to(self.source_dir)
+        ):
+            # The path comes from the index, so it may contain "..". Don't
+            # let it name anything outside of the source directory.
+            if (
+                not requested.is_relative_to(self.source_dir)
+                or requested == self.source_dir
+            ):
+                raise RuntimeError(
+                    f"Refusing to use {file_path}: it escapes "
+                    f"{self.source_dir}"
+                )
+            key = requested.relative_to(self.source_dir)
+        else:
             return file_path
 
         if matched_fname != file_path:
-            # We override the file. It doesn't make sense to use other
-            # content-modifying filters before the s3 plugin.
             raise RuntimeError("S3 plugin should be the first filter")
 
-        # This is how this code is supposed to work:
+        if self.staging_dir is None:
+            self.staging_root.mkdir(parents=True, exist_ok=True)
+            self.staging_dir = TemporaryDirectory(dir=self.staging_root)
+            # The indexer and ursadb may have different UIDs on a shared mount.
+            mode = S_IMODE(self.staging_root.stat().st_mode)
+            os.chmod(self.staging_dir.name, mode)
+        target_file = Path(self.staging_dir.name) / key
+        if target_file.is_file():
+            return str(target_file)
 
-        # Assume source_dir is /s3/mwdb/, target_dir it /mnt/samples, bucket is mwdb
-
-        # Then indexing file /s3/mwdb/0/1/2/3/0123e9d3 will strip the `/s3/mwdb` prefix,
-        # `0/1/2/3/0123e9d3` is the object name. This will be downloaded
-        # from `mwdb` bucket, to /mnt/samples/0/1/2/3/0123e9d for indexing.
-
-        object_name = os.path.relpath(file_path, self.source_dir)
-        target_file = os.path.normpath(
-            os.path.join(self.target_dir, object_name)
-        )
-
-        # The path comes from the index, so it may contain "..". Don't let
-        # it reach outside of the target directory (or read it back from
-        # there if a file happens to exist).
-        root = os.path.normpath(self.target_dir)
-        if (
-            target_file == root
-            or os.path.commonpath([root, target_file]) != root
-        ):
-            raise RuntimeError(
-                f"Refusing to use {file_path}: it escapes {self.target_dir}"
-            )
-
-        if os.path.isfile(target_file):
-            # Target file already exists - hopefully it's the one we expect.
-            # We are not going to overwrite this file - if anything, this could
-            # raise an exception, because reindexing the same file won't work.
-            # Since we don't own it, we will not remove it.
-            return target_file
-
+        object_name = key.as_posix()
         logging.debug(
             "Downloading %s/%s to %s", self.bucket, object_name, target_file
         )
         try:
             response = self.minio.get_object(self.bucket, object_name)
-        except S3Error as e:
-            # File is probably missing from s3. This is not recoverable.
-            # To avoid infinite crashes, skip this file.
-            logging.warning(
-                "Skipping %s/%s because %r", self.bucket, object_name, e
-            )
+        except S3Error as exc:
             raise RuntimeError(
                 f"Failed to download {self.bucket}/{object_name}"
-            )
+            ) from exc
 
         try:
-            self.tmpfiles.append(target_file)
-            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+            expected = self.object_size(response, object_name)
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary_path = mkstemp(dir=target_file.parent)
             try:
-                with open(target_file, "wb") as f_out:
-                    shutil.copyfileobj(response, f_out)
-            except Exception as e:
-                # Connection broken, happens sometimes.
-                # This is probably recoverable, but just skip this file.
-                logging.warning(
-                    "Skipping %s/%s because %r", self.bucket, object_name, e
-                )
-                raise RuntimeError(
-                    f"Connection or file write problem when downloading {self.bucket}/{object_name}"
-                ) from e
+                with os.fdopen(fd, "wb") as output:
+                    shutil.copyfileobj(response, output)
+                    written = output.tell()
+                    os.fchmod(
+                        fd, S_IMODE(target_file.parent.stat().st_mode) & 0o666
+                    )
+                if written != expected:
+                    raise OSError(f"got {written} of {expected} bytes from S3")
+                os.replace(temporary_path, target_file)
+            finally:
+                Path(temporary_path).unlink(missing_ok=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Connection or file write problem when downloading {self.bucket}/{object_name}"
+            ) from exc
         finally:
-            response.close()
-            response.release_conn()
-
-        return target_file
+            try:
+                response.close()
+            finally:
+                response.release_conn()
+        return str(target_file)
 
     def cleanup(self) -> None:
-        for tmp in self.tmpfiles:
-            os.remove(tmp)
-        self.tmpfiles = []
+        if self.staging_dir is not None:
+            self.staging_dir.cleanup()
+            self.staging_dir = None

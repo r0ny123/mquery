@@ -15,6 +15,7 @@ from .models.match import Match
 from .lib.yaraparse import prefilter_yara
 from .lib.ursadb import Json, UrsaDb
 from .metadata import Metadata
+from . import shadow
 
 
 class Agent:
@@ -99,7 +100,16 @@ class Agent:
         )
         self.db.add_match(job, match)
 
-    def execute_yara(self, job: Job, files: List[str]) -> None:
+    def execute_yara(
+        self,
+        job: Job,
+        files: List[str],
+        verdicts: Optional[shadow.LibyaraVerdicts] = None,
+    ) -> None:
+        # `verdicts` collects what libyara said about each file, for the
+        # YARA-X shadow comparison. It changes nothing in here.
+        if verdicts is None:
+            verdicts = {}
         rule = yara.compile(source=job.raw_yara)
         num_matches = 0
         num_errors = 0
@@ -110,10 +120,12 @@ class Agent:
             try:
                 path = self.plugins.filter(orig_name)
                 if not path:
+                    verdicts[orig_name] = shadow.LIBYARA_FILTERED
                     continue
 
                 matches = rule.match(path)
                 if matches:
+                    verdicts[orig_name] = [r.rule for r in matches]
                     with open(path, "rb") as file:
                         data = file.read()
 
@@ -128,12 +140,15 @@ class Agent:
             except yara.Error:
                 logging.error("Yara failed to check file %s", orig_name)
                 num_errors += 1
+                verdicts[orig_name] = shadow.LIBYARA_ERROR
             except FileNotFoundError:
                 logging.error("Failed to open file %s", orig_name)
                 num_errors += 1
+                verdicts[orig_name] = shadow.LIBYARA_ERROR
             except Exception:
                 logging.exception("Unknown error (plugin?): %s", orig_name)
                 num_errors += 1
+                verdicts[orig_name] = shadow.LIBYARA_ERROR
 
         self.plugins.cleanup()
         new_processed = self.db.job_update_work(
@@ -298,7 +313,16 @@ def run_yara_batch(job_id: JobId, iterator: str, batch_size: int) -> None:
             )
             return
 
-        agent.execute_yara(job, pop_result.files)
+        verdicts: shadow.LibyaraVerdicts = {}
+        agent.execute_yara(job, pop_result.files, verdicts)
+        shadow.hand_over(
+            agent.db,
+            agent.group_id,
+            job,
+            f"{iterator}:{pop_result.iterator_pos}",
+            pop_result.files,
+            verdicts,
+        )
         agent.add_tasks_in_progress(job, -1)
 
 
