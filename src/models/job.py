@@ -1,5 +1,6 @@
 from enum import Enum
 
+from sqlalchemy import BigInteger
 from sqlalchemy.dialects import postgresql
 
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, Relationship
@@ -8,6 +9,11 @@ from typing import Optional, List, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from ..models.match import Match
     from ..models.jobagent import JobAgent
+
+
+def _bigint(nullable: bool = False):
+    """Job counters (and timestamps) don't fit in int4 on a big index."""
+    return Field(sa_column=Column(BigInteger, nullable=nullable))
 
 
 class JobStatus(Enum):
@@ -41,21 +47,21 @@ class JobView(SQLModel):
     raw_yara: str
     """Raw yara rule that is related to this job."""
 
-    submitted: int
+    submitted: int = _bigint()
     """Unix timestamp with the date when the job was submitted."""
 
-    finished: Optional[int]
+    finished: Optional[int] = _bigint(nullable=True)
     """Unix timestamp with the date when the job has finished."""
 
-    files_limit: int
+    files_limit: int = _bigint()
     """Max number of files to scan."""
 
     reference: str
-    files_processed: int
-    files_matched: int
-    files_in_progress: int
-    total_files: int
-    files_errored: int
+    files_processed: int = _bigint()
+    files_matched: int = _bigint()
+    files_in_progress: int = _bigint()
+    total_files: int = _bigint()
+    files_errored: int = _bigint()
     taints: List[str] = Field(sa_column=Column(ARRAY(String)))
     datasets_left: int
     total_datasets: int
