@@ -3,6 +3,16 @@ from typedconfig.source import EnvironmentConfigSource, IniFileConfigSource  # t
 import os
 
 
+def strict_bool(value: str) -> bool:
+    """Parse a boolean setting. Plain bool() would turn "false" into True."""
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off", ""):
+        return False
+    raise ValueError(f"Not a boolean: {value!r} (use true or false)")
+
+
 @section("redis")
 class RedisConfig(Config):
     # Hostname of a configured redis instance.
@@ -38,11 +48,59 @@ class MqueryConfig(Config):
     about = key(cast=str, required=False, default="")
 
 
+@section("yarax")
+class YaraxConfig(Config):
+    # "off" keeps YARA-X out of the picture. "shadow" compiles every
+    # submitted rule with YARA-X and has YARA-X workers re-check the files
+    # libyara scanned. libyara's results stay the ones users see.
+    mode = key(cast=str, required=False, default="off")
+    # Refuse a submission when YARA-X rejects the rule. Off by default, so
+    # that turning shadow mode on can't change what users are able to run.
+    strict_submit = key(cast=strict_bool, required=False, default=False)
+    # Compile with YARA-X's relaxed regex syntax, for rules written for
+    # libyara. Recorded with the compiled ruleset.
+    legacy_regex = key(cast=strict_bool, required=False, default=False)
+    # Comma separated externals to declare and bind for every file
+    # (filename, filepath, extension). None by default, like libyara here.
+    externals = key(cast=str, required=False, default="")
+    # Long-lived YARA-X scan processes per daemon. One per core you want
+    # to give them, the binding holds the GIL while it scans.
+    workers = key(cast=int, required=False, default=1)
+    # Seconds YARA-X may spend on one file before it gives up by itself.
+    scan_timeout = key(cast=int, required=False, default=60)
+    # Seconds one file may take from fetch to verdict before the
+    # supervisor kills the scan process. Must be above scan_timeout.
+    hard_timeout = key(cast=int, required=False, default=180)
+    # Files above this many bytes are not read into memory (0: no limit).
+    max_file_size = key(cast=int, required=False, default=1 << 30)
+    # Upper bound for the per-pattern match cap (0: none). A file whose
+    # size + 2 is above it can't be certified and is left incomplete.
+    match_cap_limit = key(cast=int, required=False, default=0)
+    # Compiled rulesets each scan process keeps loaded.
+    rules_cache = key(cast=int, required=False, default=8)
+    # Rules are compiled in a child process, so a rule that takes forever
+    # or eats memory can't take the web server with it. Seconds and bytes
+    # that child may use; a rule that needs more is treated as rejected.
+    compile_timeout = key(cast=int, required=False, default=30)
+    compile_memory = key(cast=int, required=False, default=2 << 30)
+    # Secret used to sign compiled rules stored in the database. With it,
+    # scan processes load the stored rules. Without it they don't trust
+    # the database with something the engine will execute, and compile
+    # the job's source themselves, once per process.
+    artifact_key = key(cast=str, required=False, default="")
+    # Address space limit of one scan process in bytes (0: none).
+    worker_memory = key(cast=int, required=False, default=0)
+    # Batches allowed to wait for the YARA-X workers. Past that, new
+    # batches are not handed over (and are reported as such).
+    max_queued_batches = key(cast=int, required=False, default=10000)
+
+
 class AppConfig(Config):
     redis = group_key(RedisConfig)
     database = group_key(DatabaseConfig)
     rq = group_key(RqConfig)
     mquery = group_key(MqueryConfig)
+    yarax = group_key(YaraxConfig)
 
 
 def _config_sources():

@@ -17,6 +17,7 @@ DB_URL = os.environ.get("MQUERY_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DB_URL, reason="needs Postgres")
 
 PREVIOUS = "f623e1057b00"
+REVISION = "a3c1d5e7f902"
 
 
 def alembic(tmp_path, *args):
@@ -72,7 +73,7 @@ def test_counters_widen_and_come_back(tmp_path):
         )
 
     # upgrade keeps existing rows, and big values now fit
-    alembic(tmp_path, "upgrade", "head")
+    alembic(tmp_path, "upgrade", REVISION)
     types = column_types(engine)
     for name in ("submitted", "finished", "files_processed", "total_files"):
         assert types[name] == "bigint", name
@@ -81,7 +82,7 @@ def test_counters_widen_and_come_back(tmp_path):
         assert c.execute(text("select files_matched from job")).scalar() == 5
 
     # downgrade works even with such a value (clamped), NULLs stay NULL
-    alembic(tmp_path, "downgrade", "-1")
+    alembic(tmp_path, "downgrade", PREVIOUS)
     assert column_types(engine)["total_files"] == "integer"
     with engine.connect() as c:
         row = c.execute(text("select total_files, finished from job")).one()

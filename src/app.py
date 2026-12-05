@@ -29,6 +29,7 @@ from .db import Database, UserRole
 from .lib.yaraparse import parse_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
+from . import shadow
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -466,6 +467,16 @@ def query(
             ),
         )
 
+    # Compile the rule with YARA-X once, here, in a bounded child process.
+    # While libyara is in charge a YARA-X rejection is only recorded,
+    # unless the operator asked for it to stop the submission.
+    admission = shadow.admit_quietly(db, data.raw_yara)
+    if admission.error and app_config.yarax.strict_submit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"YARA-X rejected the rule: {admission.error}",
+        )
+
     active_agents = db.get_active_agents()
 
     for agent, agent_spec in active_agents.items():
@@ -490,6 +501,7 @@ def query(
         data.reference or "",
         data.taints,
         list(active_agents.keys()),
+        yarax_ruleset=admission.ruleset_id,
     )
     return QueryResponseSchema(query_hash=job)
 
@@ -527,6 +539,17 @@ def job_info(job_id: str) -> Job:
     a job progress.
     """
     return db.get_job(job_id)
+
+
+@app.get(
+    "/api/job/{job_id}/yarax",
+    dependencies=[Depends(can_view_queries)],
+)
+def job_yarax(job_id: str) -> Dict[str, Any]:
+    """What the YARA-X shadow run made of this job: coverage by outcome,
+    and every file where it disagreed with libyara or could not finish.
+    """
+    return shadow.report(db, job_id)
 
 
 @app.delete(

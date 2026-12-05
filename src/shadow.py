@@ -1,0 +1,500 @@
+"""Shadow mode: YARA-X re-checks what libyara scanned, on the side.
+
+libyara stays in charge of every result a user sees. This module only
+compiles the submitted rule with YARA-X, hands each scanned batch to the
+YARA-X workers together with libyara's verdicts, and keeps the books on
+what came back. Nothing in here may fail a search, so the hooks called
+from the submission and libyara paths swallow and log their own errors.
+"""
+
+import hashlib
+import logging
+from time import time
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
+
+from redis import Redis
+from rq import Queue
+from rq.timeouts import JobTimeoutException
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select, update, col
+
+from .config import app_config
+from .db import Database
+from .lib import yarax
+from .models.job import Job, JobStatus
+from .models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
+
+# libyara's side of the comparison, as it travels with a batch. Files it
+# scanned without a hit are simply left out.
+LIBYARA_ERROR = "error"
+LIBYARA_FILTERED = "filtered"
+LibyaraVerdicts = Dict[str, Union[List[str], str]]
+
+QUEUED = "queued"
+COMMITTED = "committed"
+ABORTED = "aborted"
+
+
+def enabled() -> bool:
+    return app_config.yarax.mode == "shadow"
+
+
+def options() -> yarax.Options:
+    return yarax.Options(
+        legacy_regex=app_config.yarax.legacy_regex,
+        externals=yarax.parse_externals(app_config.yarax.externals),
+    )
+
+
+def queue_name(group_id: str) -> str:
+    return f"{group_id}-yarax"
+
+
+class Admission(NamedTuple):
+    """What YARA-X made of a submitted rule."""
+
+    ruleset_id: Optional[int] = None
+    error: Optional[str] = None
+
+
+def admit(db: Database, raw_yara: str) -> Admission:
+    """Compile a submitted rule with YARA-X, once, and remember the result.
+
+    Returns the ruleset row to tie the job to, and YARA-X's message if it
+    rejects the rule. The caller decides whether a rejection stops the
+    submission. With shadow mode off this does nothing.
+    """
+    if not enabled():
+        return Admission()
+    opts = options()
+    key = dict(
+        source_sha256=yarax.source_sha256(raw_yara),
+        engine_version=yarax.engine_version(),
+        options=opts.key(),
+    )
+    with db.session() as session:
+        known = session.exec(select(YaraxRuleset).filter_by(**key)).first()
+        if known is not None:
+            return Admission(known.id, known.error)
+    try:
+        compiled = yarax.compile_isolated(
+            raw_yara,
+            opts,
+            timeout=app_config.yarax.compile_timeout,
+            memory=app_config.yarax.compile_memory,
+        )
+        row = YaraxRuleset(
+            status="compiled",
+            warnings=compiled.warnings,
+            compiled_sha256=compiled.sha256,
+            compile_seconds=compiled.seconds,
+            **key,
+        )
+        secret = app_config.yarax.artifact_key
+        if secret:
+            # Only keep the artifact when workers can check it is ours.
+            row.compiled = compiled.blob
+            row.compiled_mac = yarax.artifact_mac(
+                secret, *key.values(), compiled.blob
+            )
+    except yarax.RuleRejected as exc:
+        row = YaraxRuleset(status="rejected", error=str(exc), **key)
+    error = row.error
+    with db.session() as session:
+        session.add(row)
+        try:
+            session.commit()
+            return Admission(row.id, error)
+        except IntegrityError:
+            # Someone submitted the same rule at the same moment.
+            session.rollback()
+        known = session.exec(select(YaraxRuleset).filter_by(**key)).one()
+        return Admission(known.id, known.error)
+
+
+def admit_quietly(db: Database, raw_yara: str) -> Admission:
+    """admit(), for the submission path: never raises.
+
+    That includes a panic in the binding, which arrives as a
+    BaseException and would otherwise sail past `except Exception` and
+    fail a submission libyara is perfectly happy with.
+    """
+    try:
+        return admit(db, raw_yara)
+    except Exception:
+        logging.exception("YARA-X admission failed")
+    except BaseException as exc:
+        if not yarax._is_binding_panic(exc):
+            raise
+        logging.exception("YARA-X panicked during admission")
+    return Admission()
+
+
+def manifest_digest(files: List[str]) -> str:
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update(name.encode("utf-8", "surrogateescape") + b"\0")
+    return digest.hexdigest()
+
+
+def job_ruleset(db: Database, job: Job) -> Optional[YaraxRuleset]:
+    """The ruleset this job was admitted with, if any."""
+    with db.session() as session:
+        return session.exec(
+            select(YaraxRuleset)
+            .join(YaraxJob, YaraxJob.ruleset_id == YaraxRuleset.id)
+            .where(YaraxJob.job_id == job.internal_id)
+        ).first()
+
+
+_queues: Dict[str, Queue] = {}
+
+
+def scan_queue(group_id: str) -> Queue:
+    """The YARA-X queue of a group, on one connection per process."""
+    name = queue_name(group_id)
+    if name not in _queues:
+        _queues[name] = Queue(
+            name,
+            connection=Redis(app_config.redis.host, app_config.redis.port),
+        )
+    return _queues[name]
+
+
+def queue_batch(
+    db: Database,
+    group_id: str,
+    job_internal_id: int,
+    ruleset_id: int,
+    batch_key: str,
+    files: List[str],
+    verdicts: LibyaraVerdicts,
+    attempt: int = 1,
+) -> Optional[int]:
+    """Write a batch row and put the batch on the YARA-X queue.
+
+    The row goes in first. If the queue loses the batch, or no worker
+    ever picks it up, the row stays `queued` and the job's shadow
+    coverage says so. Returns None when this batch was queued before.
+    """
+    with db.session() as session:
+        batch = YaraxBatch(
+            job_id=job_internal_id,
+            ruleset_id=ruleset_id,
+            attempt=attempt,
+            batch_key=batch_key,
+            files=len(files),
+            manifest_sha256=manifest_digest(files),
+        )
+        session.add(batch)
+        try:
+            session.commit()
+        except IntegrityError:
+            return None
+        batch_id = batch.id
+
+    from . import scanworker
+
+    scan_queue(group_id).enqueue(
+        scanworker.scan_batch,
+        batch_id,
+        group_id,
+        files,
+        verdicts,
+        job_timeout=app_config.rq.job_timeout,
+    )
+    return batch_id
+
+
+def hand_over(
+    db: Database,
+    group_id: str,
+    job: Job,
+    batch_key: str,
+    files: List[str],
+    verdicts: LibyaraVerdicts,
+    attempt: int = 1,
+) -> None:
+    """Queue a batch libyara has just scanned for the YARA-X workers.
+
+    Called on the libyara path, so it never raises (apart from the
+    queue's own job timeout, which is aimed at the caller). When the
+    YARA-X workers are too far behind the batch is not handed over at
+    all, and counts as such in the job's shadow report: the queue lives
+    in the Redis that libyara depends on too.
+    """
+    if not enabled() or not files:
+        return
+    try:
+        ruleset = job_ruleset(db, job)
+        if ruleset is None or ruleset.status != "compiled":
+            return
+        waiting = len(scan_queue(group_id))
+        if waiting >= app_config.yarax.max_queued_batches:
+            logging.warning(
+                "YARA-X queue has %s batches, not adding %s",
+                waiting,
+                batch_key,
+            )
+            return
+        queue_batch(
+            db,
+            group_id,
+            job.internal_id,  # type: ignore
+            ruleset.id,  # type: ignore
+            batch_key,
+            files,
+            verdicts,
+            attempt,
+        )
+    except JobTimeoutException:
+        raise
+    except Exception:
+        logging.exception("Could not hand batch %s to YARA-X", batch_key)
+
+
+def libyara_side(
+    name: str, verdicts: LibyaraVerdicts
+) -> Tuple[str, List[str]]:
+    """Unpack what libyara said about one file."""
+    verdict = verdicts.get(name)
+    if verdict is None:
+        return yarax.NO_MATCH, []
+    if isinstance(verdict, str):
+        return verdict, []
+    return yarax.MATCH, sorted(verdict)
+
+
+def compare(
+    libyara: str, libyara_rules: List[str], outcome: yarax.Outcome
+) -> Optional[str]:
+    """Name the disagreement between the two engines, if there is one.
+
+    An unresolved YARA-X outcome is not a verdict, so it can't disagree
+    with anything. It is reported through the outcome counts instead.
+    """
+    if not outcome.is_verdict:
+        return None
+    if libyara == LIBYARA_ERROR:
+        return "libyara_error"
+    if libyara == LIBYARA_FILTERED:
+        return "libyara_filtered"
+    if libyara != outcome.kind:
+        return "verdict"
+    if list(outcome.rules) != libyara_rules:
+        return "rules"
+    return None
+
+
+class BatchResult:
+    """Outcomes of one batch, gathered in memory until the commit."""
+
+    def __init__(self, files: int) -> None:
+        self.files = files
+        self.counts = {kind: 0 for kind in yarax.OUTCOMES}
+        self.excluded = 0
+        self.disagreements = 0
+        self.bytes_scanned = 0
+        self.rows: List[Dict[str, Any]] = []
+
+    @property
+    def recorded(self) -> int:
+        return sum(self.counts.values())
+
+    def add(
+        self,
+        name: str,
+        outcome: yarax.Outcome,
+        libyara: str,
+        libyara_rules: List[str],
+        sha256: Optional[str] = None,
+    ) -> Optional[str]:
+        """Record the final outcome of one file."""
+        self.counts[outcome.kind] += 1
+        if outcome.reason == "excluded_by_filter":
+            self.excluded += 1
+        if outcome.is_verdict:
+            self.bytes_scanned += max(outcome.size, 0)
+        disagreement = compare(libyara, libyara_rules, outcome)
+        if disagreement:
+            self.disagreements += 1
+        if outcome.kind == yarax.NO_MATCH and libyara == yarax.NO_MATCH:
+            return None
+        self.rows.append(
+            dict(
+                file=name,
+                outcome=outcome.kind,
+                reason=outcome.reason,
+                rules=list(outcome.rules),
+                size=outcome.size,
+                sha256=sha256,
+                libyara=libyara,
+                libyara_rules=libyara_rules,
+                disagreement=disagreement,
+                context=outcome.context or {},
+            )
+        )
+        return disagreement
+
+
+def commit(
+    db: Database,
+    batch_id: int,
+    result: BatchResult,
+    state: str = COMMITTED,
+    reason: Optional[str] = None,
+    cpu_seconds: float = 0.0,
+) -> bool:
+    """Close a batch, once. Returns False if it was closed already.
+
+    Counts and per-file rows go in together or not at all. Files of an
+    aborted batch that never got an outcome are counted as incomplete, so
+    the batch always accounts for every file it was given.
+    """
+    left_over = result.files - result.recorded
+    if left_over < 0 or (left_over and state == COMMITTED):
+        raise ValueError("batch outcomes do not add up to its files")
+    with db.session() as session:
+        job_id = session.exec(
+            select(YaraxBatch.job_id).where(YaraxBatch.id == batch_id)
+        ).first()
+        claimed = session.execute(
+            update(YaraxBatch)
+            .where(col(YaraxBatch.id) == batch_id)
+            .where(col(YaraxBatch.state) == QUEUED)
+            .values(
+                state=state,
+                reason=reason,
+                files=result.files,
+                n_match=result.counts[yarax.MATCH],
+                n_no_match=result.counts[yarax.NO_MATCH],
+                n_error=result.counts[yarax.ERROR],
+                n_timeout=result.counts[yarax.TIMEOUT],
+                n_incomplete=result.counts[yarax.INCOMPLETE] + left_over,
+                n_excluded=result.excluded,
+                n_disagree=result.disagreements,
+                bytes_scanned=result.bytes_scanned,
+                cpu_seconds=cpu_seconds,
+                finished_at=int(time()),
+            )
+        )
+        if claimed.rowcount != 1:
+            session.rollback()
+            return False
+        if result.rows:
+            session.bulk_insert_mappings(
+                YaraxOutcome,
+                [
+                    dict(row, batch_id=batch_id, job_id=job_id)
+                    for row in result.rows
+                ],
+            )
+        session.commit()
+        return True
+
+
+def coverage(
+    total_files: int, job_running: bool, batches: Iterable[YaraxBatch]
+) -> Dict[str, Any]:
+    """Add up a job's batches into the contract's accounting.
+
+    total = pending + match + no_match + error + timeout + incomplete.
+    The shadow run is `complete` only when every candidate of the job got
+    a YARA-X verdict; anything else that has stopped moving is
+    `incomplete`, never quietly done.
+    """
+    out: Dict[str, Any] = {kind: 0 for kind in yarax.OUTCOMES}
+    out.update(
+        handed_over=0,
+        pending=0,
+        excluded=0,
+        disagreements=0,
+        aborted_batches=0,
+        bytes_scanned=0,
+        cpu_seconds=0.0,
+    )
+    for batch in batches:
+        out["handed_over"] += batch.files
+        if batch.state == QUEUED:
+            out["pending"] += batch.files
+            continue
+        if batch.state == ABORTED:
+            out["aborted_batches"] += 1
+        out[yarax.MATCH] += batch.n_match
+        out[yarax.NO_MATCH] += batch.n_no_match
+        out[yarax.ERROR] += batch.n_error
+        out[yarax.TIMEOUT] += batch.n_timeout
+        out[yarax.INCOMPLETE] += batch.n_incomplete
+        out["excluded"] += batch.n_excluded
+        out["disagreements"] += batch.n_disagree
+        out["bytes_scanned"] += batch.bytes_scanned
+        out["cpu_seconds"] += batch.cpu_seconds
+    out["total_files"] = total_files
+    out["never_handed_over"] = max(total_files - out["handed_over"], 0)
+    verdicts = out[yarax.MATCH] + out[yarax.NO_MATCH]
+    if job_running:
+        out["status"] = "running"
+    elif (
+        verdicts == out["handed_over"] == total_files
+        and not out["aborted_batches"]
+    ):
+        out["status"] = "complete"
+    else:
+        out["status"] = "incomplete"
+    return out
+
+
+def report(db: Database, job_id: str, limit: int = 200) -> Dict[str, Any]:
+    """Everything the shadow run knows about one job."""
+    with db.session() as session:
+        job = session.exec(select(Job).where(Job.id == job_id)).one()
+        ruleset = session.exec(
+            select(YaraxRuleset)
+            .join(YaraxJob, YaraxJob.ruleset_id == YaraxRuleset.id)
+            .where(YaraxJob.job_id == job.internal_id)
+        ).first()
+        batches = session.exec(
+            select(YaraxBatch).where(YaraxBatch.job_id == job.internal_id)
+        ).all()
+        out = coverage(
+            job.total_files,
+            job.status in (JobStatus.new, JobStatus.processing),
+            batches,
+        )
+        if ruleset is None:
+            out["status"] = "off"
+        elif ruleset.status == "rejected":
+            out["status"] = "rejected"
+        out["ruleset"] = ruleset and dict(
+            status=ruleset.status,
+            error=ruleset.error,
+            engine_version=ruleset.engine_version,
+            options=ruleset.options,
+            warnings=ruleset.warnings,
+            compile_seconds=ruleset.compile_seconds,
+            stored=ruleset.compiled is not None,
+        )
+        rows = session.exec(
+            select(YaraxOutcome)
+            .where(YaraxOutcome.job_id == job.internal_id)
+            .where(
+                col(YaraxOutcome.disagreement).is_not(None)
+                | col(YaraxOutcome.outcome).not_in(yarax.VERDICTS)
+            )
+            .order_by(col(YaraxOutcome.id))
+            .limit(limit)
+        ).all()
+        out["review"] = [
+            row.dict(exclude={"id", "batch_id", "job_id", "context"})
+            for row in rows
+        ]
+        return out
