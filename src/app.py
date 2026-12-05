@@ -501,13 +501,19 @@ def query(
     dependencies=[Depends(can_view_queries)],
 )
 def matches(
-    job_id: str, offset: int = Query(...), limit: int = Query(...)
+    job_id: str,
+    offset: int = Query(0),
+    limit: int = Query(...),
+    after: Optional[int] = Query(None),
 ) -> MatchesSchema:
     """Returns a list of matched files, along with metadata tags and other
     useful information. Results from this query can be used to download files
     using the `/download` endpoint.
+
+    Matches are ordered by id. Page with `after` (the `next_cursor` of the
+    previous page) or with the older `offset`.
     """
-    return db.get_job_matches(job_id, offset, limit)
+    return db.get_job_matches(job_id, offset, limit, after)
 
 
 @app.get(

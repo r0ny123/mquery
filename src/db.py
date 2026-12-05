@@ -72,6 +72,40 @@ class UserRole(Enum):
 JobId = str
 
 
+def job_matches_query(
+    job: Job,
+    offset: int = 0,
+    limit: Optional[int] = None,
+    after: Optional[int] = None,
+):
+    query = select(Match).where(Match.job == job)
+    if after is not None:
+        query = query.where(col(Match.id) > after)
+    query = query.order_by(col(Match.id))
+    if offset:
+        query = query.offset(offset)
+    if limit:
+        query = query.limit(limit)
+    return query
+
+
+def pending_group_query(ursadb_id: str):
+    """The biggest group of files (same index types and tags) that waits
+    for indexing on the given ursadb."""
+    return (
+        select(  # type: ignore
+            QueuedFile.index_types,
+            QueuedFile.tags,
+            func.count().label("count"),
+        )
+        .where(QueuedFile.ursadb_id == ursadb_id)
+        .group_by(QueuedFile.index_types, QueuedFile.tags)
+        .order_by(desc("count"))
+        .limit(1)
+        .subquery()
+    )
+
+
 class UserModelConfig:
     def __init__(self, db_instance):
         self.db = db_instance
@@ -350,16 +384,29 @@ class Database:
         return job
 
     def get_job_matches(
-        self, job_id: JobId, offset: int = 0, limit: Optional[int] = None
+        self,
+        job_id: JobId,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        after: Optional[int] = None,
     ) -> MatchesSchema:
+        """Returns matches of a job, ordered by match id.
+
+        Prefer `after` (id of the last match already seen) over `offset`:
+        it is a keyset cursor, so it stays cheap on deep pages and doesn't
+        skip or repeat rows when matches are still being added. `offset`
+        is still honoured (on top of the stable ordering) for old clients.
+        """
         with self.session() as session:
             job = self.__get_job(session, job_id)
-            query = select(Match).where(Match.job == job).offset(offset)
-            if limit:
-                query = query.limit(limit)
-
+            query = job_matches_query(job, offset, limit, after)
             matches = session.exec(query).all()
-            return MatchesSchema(job=job, matches=matches)
+            next_cursor = None
+            if limit and len(matches) == limit:
+                next_cursor = matches[-1].id
+            return MatchesSchema(
+                job=job, matches=matches, next_cursor=next_cursor
+            )
 
     def update_job_files(self, job: JobId, total_files: int) -> int:
         """Add total_files to the specified job, and return a new total."""
@@ -530,17 +577,7 @@ class Database:
     ) -> List[QueuedFile]:
         # We can only batch files with the same tags and index types, so first find
         # the biggest group of files waiting to be indexed:
-        group_subquery = (
-            select(  # type: ignore
-                QueuedFile.index_types,
-                QueuedFile.tags,
-                func.count().label("count"),
-            )
-            .group_by(QueuedFile.index_types, QueuedFile.tags)
-            .order_by(desc("count"))
-            .limit(1)
-            .subquery()
-        )
+        group_subquery = pending_group_query(ursadb_id)
 
         # Then return files from that group.
         with self.session() as session:
@@ -555,6 +592,7 @@ class Database:
                     QueuedFile.index_types == group.index_types,
                     QueuedFile.tags == group.tags,
                 )
+                .order_by(col(QueuedFile.id))
                 .limit(limit)
             ).all()
 
