@@ -1,124 +1,150 @@
-name: "Code testing"
+name: Code testing
+
 on:
   push:
-    branches:
-    - master
-    - dev
+    branches: [master, dev]
   pull_request:
-    branches:
-    - master
-    - dev
+    branches: [master, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUFF_VERSION: "0.17.6"
+  TY_VERSION: "1.2.0"
+  PYTHON_VERSION: "3.10"
+
 jobs:
-  expression_blacklist:
-    name: expression blacklist
+  python_lint:
+    name: python ruff
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v2
-      - run: git fetch origin master
-      - name: No "console.log" please
-        run: git diff origin/master -- "*.js" | grep "^[+][^+]" | grep -v "noqa" | grep "console.log" || exit 0 && exit 1
-  test_python_types:
-    name: python mypy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v2
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.10'
-      - name: install mypy==1.2.0
-        run: pip3 install mypy==1.2.0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: ruff check
+        run: uvx "ruff@${RUFF_VERSION}" check --output-format=github src
+      - name: ruff format
+        run: uvx "ruff@${RUFF_VERSION}" format --check --diff src
+
+  python_types:
+    name: python ty
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       - name: install requirements
-        run: pip3 install -r requirements.txt
-      - name: run mypy on main files
-        run: mypy src/app.py src/daemon.py
-      - name: run mypy on tests
-        run: MYPYPATH=src/ mypy src/tests/
-      - name: run mypy on utils
-        run: MYPYPATH=src/ mypy src/utils/
-  test_python_style:
-    name: python flake8
+        # yaramod and yara-python are being dropped for YARA-X, and building
+        # them only to type-check is slow. psycopg2-binary gives the same
+        # stubs without needing libpq headers.
+        run: |
+          grep -vE '^(yaramod|yara-python)==' requirements.txt \
+            | sed 's/^psycopg2==/psycopg2-binary==/' > "$RUNNER_TEMP/req.txt"
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" -r "$RUNNER_TEMP/req.txt" pytest
+      # Legacy warnings (stale type: ignore comments and the like) show up
+      # as annotations but don't fail the job; errors do.
+      - name: ty on the app
+        run: >-
+          uvx "ty@${TY_VERSION}" check --python "$RUNNER_TEMP/venv"
+          --output-format=github --exit-zero-on-warning
+          --exclude src/tests --exclude src/utils src
+      - name: ty on tests and utils
+        run: >-
+          uvx "ty@${TY_VERSION}" check --python "$RUNNER_TEMP/venv"
+          --output-format=github --exit-zero-on-warning
+          --extra-search-path src src/tests src/utils
+
+  js:
+    name: js prettier and build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src/mqueryfront
     steps:
-      - uses: actions/checkout@v2
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.10'
-      - name: install flake8==6.0.0
-        run: pip3 install flake8==6.0.0
-      - name: run flake8
-        run: flake8 src
-  test_python_lint:
-    name: python black
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v2
-      - name: Setup Python
-        uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          python-version: '3.10'
-      - name: install black
-        run: pip3 install black==25.1.0
-      - name: run black
-        run: black --check "src"
-  test_js_style:
-    name: js prettier
-    runs-on: ubuntu-latest
-    env:
-      working-directory: src/mqueryfront
-    steps:
-      - uses: actions/checkout@v2
-      - name: Setup nodejs
-        uses: actions/setup-node@v1
-        with:
-          node-version: '12.x'
-      - name: install prettier
-        run: npm install -g prettier@2.0.4
-      - name: run prettier
-        run: prettier --tab-width=4 --check "src/**/*.js"
-  test_js_build:
-    name: npm build
-    runs-on: ubuntu-latest
-    env:
-      working-directory: src/mqueryfront
-    steps:
-      - name: Setup nodejs
-        uses: actions/setup-node@v1
-        with:
-          node-version: '12.x'
+          node-version: "22"
+          cache: yarn
+          cache-dependency-path: src/mqueryfront/yarn.lock
+      - name: no console.log please
+        run: |
+          if git grep -n "console.log" -- '*.js' ':!*.min.js' | grep -v noqa; then
+            echo "::error::Remove console.log calls (or mark them with noqa)."
+            exit 1
+          fi
+      - name: prettier
+        run: npx --yes prettier@2.0.4 --tab-width=4 --check "src/**/*.js"
       - name: install dependencies
-        run: yarn install
+        run: yarn install --frozen-lockfile --ignore-scripts
       - name: build
-        run: npm build
+        run: yarn build
+
   test_unit:
     name: unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build test image
-        run: docker build -t mquery_tests:latest -f src/tests/Dockerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/tests/Dockerfile
+          tags: mquery_tests:latest
+          load: true
+          cache-from: type=gha,scope=unit
+          cache-to: type=gha,mode=max,scope=unit
       - name: run unit tests
-        run: docker run mquery_tests
+        run: docker run --rm mquery_tests
+
   test_e2e:
     name: e2e tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build test image
-        run: docker build -t mquery_tests:latest -f src/e2etests/Dockerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/e2etests/Dockerfile
+          tags: mquery_tests:latest
+          load: true
+          cache-from: type=gha,scope=e2e
+          cache-to: type=gha,mode=max,scope=e2e
       - name: run web with docker compose
         run: docker compose up --build -d web --wait
       - name: init the database
-        run: docker compose exec -it -w /usr/src/app/src/ web alembic upgrade head
+        run: docker compose exec -w /usr/src/app/src/ web alembic upgrade head
       - name: run the rest of the code
         run: docker compose up -d
       - name: run e2e tests
-        run: docker run --net mquery_default -v $(readlink -f ./samples):/mnt/samples mquery_tests
+        run: docker run --rm --net mquery_default -v "$(readlink -f ./samples):/mnt/samples" mquery_tests
       - name: get run logs
         if: always()
         run: docker compose logs
