@@ -27,7 +27,7 @@ a rule the translator has no query for; a query ursadb rejects; an
 iterator that hands out fewer files than it counted; a dataset without a
 canary, or a canary that does not come back.
 
-  python tools/equiv/coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
+  python tools/equiv/ursadb_coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
       --ursadb ~/ursadb/build --work /tmp/cov \\
       --rules signator=~/signator-rules/rules --corpus malpedia=~/malpedia
 

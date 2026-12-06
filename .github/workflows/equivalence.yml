@@ -8,8 +8,8 @@ name: Query equivalence
 #
 # The coverage job runs the same crafted cases through a real ursadb: index
 # the samples, send each rule's query, and require every YARA-X match among
-# the files that come back (tools/equiv/coverage.py). It then runs the fault
-# cases: whole searches with a worker killed, a file gone and so on.
+# the returned files (tools/equiv/ursadb_coverage.py). It then runs whole
+# searches with faults such as a killed worker or a missing file.
 
 on:
   push:
@@ -136,11 +136,11 @@ jobs:
             "$(grep '^pyzmq==' requirements.txt)"
       - name: write the crafted cases out as rules and samples
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py slice
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py slice
           --out "$RUNNER_TEMP/slice" --every 10
       - name: every YARA-X match is among the ursadb candidates
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
           --yx2ursa yx2ursa/target/release/yx2ursa
@@ -151,7 +151,7 @@ jobs:
       # the misses are then down to the planted bug and not to the build.
       - name: the debug build without a planted bug passes
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
           --yx2ursa yx2ursa/target/debug/yx2ursa
@@ -159,7 +159,7 @@ jobs:
           --datasets 3
       - name: a planted bug shows up as misses, on the rules it can touch
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
           --yx2ursa yx2ursa/target/debug/yx2ursa --mutate size
@@ -175,7 +175,7 @@ jobs:
       # YARA-X match.
       - name: faults end a search incomplete, never short
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py faults
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py faults
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
           --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
       - name: keep the logs of the whole searches
