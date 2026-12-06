@@ -1,7 +1,6 @@
 """Run the job counter migration against a real Postgres.
 
-Set MQUERY_TEST_DATABASE_URL to a throwaway database (it gets wiped).
-Skipped otherwise: the unit test image has no Postgres.
+They run on the throwaway Postgres of conftest.py, and wipe it.
 """
 
 import os
@@ -13,8 +12,16 @@ import pytest  # type: ignore
 from sqlalchemy import create_engine, text
 
 SRC = Path(__file__).resolve().parents[1]
-DB_URL = os.environ.get("MQUERY_TEST_DATABASE_URL")
-pytestmark = pytest.mark.skipif(not DB_URL, reason="needs Postgres")
+
+
+@pytest.fixture(autouse=True)
+def _postgres(database_url):
+    """Every test here needs it; the URL is in the environment then."""
+
+
+def db_url() -> str:
+    return os.environ["MQUERY_TEST_DATABASE_URL"]
+
 
 PREVIOUS = "f623e1057b00"
 REVISION = "a3c1d5e7f902"
@@ -25,7 +32,7 @@ def alembic(tmp_path, *args):
     link = tmp_path / "mquery"
     if not link.exists():
         link.symlink_to(SRC, target_is_directory=True)
-    env = dict(os.environ, PYTHONPATH=str(tmp_path), DATABASE_URL=str(DB_URL))
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), DATABASE_URL=db_url())
     subprocess.run(
         [
             sys.executable,
@@ -53,7 +60,7 @@ def column_types(engine):
 
 
 def test_counters_widen_and_come_back(tmp_path):
-    engine = create_engine(str(DB_URL))
+    engine = create_engine(db_url())
     with engine.begin() as c:
         c.execute(text("drop schema public cascade"))
         c.execute(text("create schema public"))
@@ -101,7 +108,7 @@ def yaraxjob_columns(engine):
 
 
 def test_translator_columns_come_and_go(tmp_path):
-    engine = create_engine(str(DB_URL))
+    engine = create_engine(db_url())
     with engine.begin() as c:
         c.execute(text("drop schema public cascade"))
         c.execute(text("create schema public"))
@@ -174,7 +181,7 @@ COMPLETION = "d4a40d3bdb81"
 
 
 def test_search_completion_both_ways_with_live_searches(tmp_path):
-    engine = create_engine(str(DB_URL))
+    engine = create_engine(db_url())
     with engine.begin() as c:
         c.execute(text("drop schema public cascade"))
         c.execute(text("create schema public"))
@@ -305,7 +312,7 @@ QUEUE = "b7e3f1a2c9d4"
 
 
 def test_postgres_queue_both_ways_with_live_searches(tmp_path):
-    engine = create_engine(str(DB_URL))
+    engine = create_engine(db_url())
     with engine.begin() as c:
         c.execute(text("drop schema public cascade"))
         c.execute(text("create schema public"))
@@ -442,4 +449,76 @@ def test_postgres_queue_both_ways_with_live_searches(tmp_path):
         assert indexes == []
 
     # And forward again, on the same database.
+    alembic(tmp_path, "upgrade", "head")
+
+
+def test_unused_queue_columns_both_ways(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "head")
+
+    def columns(c, table):
+        return {
+            row[0]
+            for row in c.execute(
+                text(
+                    "select column_name from information_schema.columns "
+                    "where table_name = :table"
+                ),
+                {"table": table},
+            )
+        }
+
+    with engine.begin() as c:
+        assert "issued_at" not in columns(c, "jobdelivery")
+        assert "iterator" not in columns(c, "jobdataset")
+        assert "task_in_progress" not in columns(c, "jobagent")
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                "total_datasets, agents_left, attempt_no) "
+                "values ('j', 'processing', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, '{}', 1, 1, 1, 1)"
+            )
+        )
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (job_id, agent_id, ursadb_url) "
+                "select internal_id, (select id from agentgroup), 'u' "
+                "from job"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, covered) "
+                "select id, 'ds', 0 from jobagent"
+            )
+        )
+        # A step nobody has leased yet has no token.
+        c.execute(
+            text(
+                "insert into jobdelivery (dataset_id, job_id, agent_id, "
+                "part, count, timeout, state, queued_at, filtered) "
+                "select s.id, a.job_id, a.agent_id, -1, 0, 300, 'queued', "
+                "7, 0 from jobdataset s join jobagent a "
+                "on a.id = s.job_agent_id"
+            )
+        )
+
+    alembic(tmp_path, "downgrade", QUEUE)
+    with engine.connect() as c:
+        step = c.execute(
+            text("select token is not null, issued_at from jobdelivery")
+        ).one()
+        assert tuple(step) == (True, 7)
+        assert "iterator" in columns(c, "jobdataset")
+        assert "task_in_progress" in columns(c, "jobagent")
     alembic(tmp_path, "upgrade", "head")

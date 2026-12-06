@@ -116,22 +116,9 @@ jobs:
           load: true
           cache-from: type=gha,scope=unit
           cache-to: type=gha,mode=max,scope=unit
-      # The queue tests run against a real Postgres too: row locks, SKIP
-      # LOCKED and concurrent workers don't show on SQLite.
-      - name: start postgres
-        run: |
-          docker network create mqtest
-          docker run -d --name pg --network mqtest \
-            -e POSTGRES_PASSWORD=password -e POSTGRES_DB=mqtest postgres:16
-          for _ in $(seq 60); do
-            docker exec pg pg_isready -h 127.0.0.1 -U postgres && break
-            sleep 1
-          done
+      # The tests start a throwaway Postgres inside the image.
       - name: run unit tests
-        run: >-
-          docker run --rm --network mqtest
-          -e MQUERY_TEST_DATABASE_URL=postgresql://postgres:password@pg:5432/mqtest
-          mquery_tests
+        run: docker run --rm mquery_tests
 
   test_e2e:
     name: e2e tests

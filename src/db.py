@@ -12,7 +12,7 @@ import secrets
 import string
 from enum import Enum, auto
 from sqlalchemy import case, func, insert, not_, or_, text, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Row
 from sqlmodel import (
     Session,
     create_engine,
@@ -157,6 +157,36 @@ def manifest_digest(files: List[str]) -> str:
     ).hexdigest()
 
 
+def take_next(
+    session: Session,
+    table: str,
+    where: str,
+    order: str,
+    assign: str,
+    params: Dict[str, Any],
+    returning: str = "t.id",
+) -> Optional[Row]:
+    """Lease the first row of `table` (as `t`) that matches `where` and
+    nobody else is taking right now, in one statement: rows locked by
+    another worker are skipped, so workers that ask at the same time get
+    different rows. Returns the `returning` columns of the row taken."""
+    return session.execute(
+        text(
+            f"""
+            WITH pick AS (
+                SELECT t.id FROM {table} t WHERE {where}
+                ORDER BY {order} LIMIT 1
+                FOR UPDATE OF t SKIP LOCKED
+            )
+            UPDATE {table} t SET {assign}
+            FROM pick WHERE t.id = pick.id
+            RETURNING {returning}
+            """
+        ),
+        params,
+    ).first()
+
+
 class Claim(NamedTuple):
     """A step this worker now holds, and what it needs to run it."""
 
@@ -168,10 +198,8 @@ class Claim(NamedTuple):
     dataset_id: str
     part: int
     count: int
-    expected: Optional[int]
     timeout: int
     files: Optional[List[str]] = None
-    start: Optional[int] = None
     manifest_sha256: Optional[str] = None
 
 
@@ -304,13 +332,11 @@ class Database:
     def _clock(self, session: Session) -> int:
         """The time claims are measured by: the database's own clock, so
         that workers and watchdogs on different hosts agree on it."""
-        if self.engine.dialect.name == "postgresql":
-            return session.execute(
-                text(
-                    "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)"
-                )
-            ).scalar_one()
-        return int(time())
+        return session.execute(
+            text(
+                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)"
+            )
+        ).scalar_one()
 
     def now(self) -> int:
         with self.session() as session:
@@ -326,21 +352,16 @@ class Database:
             select(Job).where(Job.id == job_id).with_for_update()
         ).one_or_none()
 
-    def _postgres(self) -> bool:
-        return self.engine.dialect.name == "postgresql"
-
     def _synchronous(self, session: Session, on: bool = True) -> None:
         """Results wait for the disk. A lease or a heartbeat need not: if
         the database loses one in a crash, the step is simply queued (or
         due) again, and the worker's result is refused by the fence."""
-        if self._postgres():
-            value = "on" if on else "off"
-            session.execute(text(f"SET LOCAL synchronous_commit = {value}"))
+        value = "on" if on else "off"
+        session.execute(text(f"SET LOCAL synchronous_commit = {value}"))
 
     def _notify(self, session: Session) -> None:
         """Wake idle workers once this transaction commits."""
-        if self._postgres():
-            session.execute(text(f"NOTIFY {jobqueue.CHANNEL}"))
+        session.execute(text(f"NOTIFY {jobqueue.CHANNEL}"))
 
     def _datasets(self, job: Job):
         return (
@@ -418,13 +439,6 @@ class Database:
             select(JobAgent.agent_id).where(JobAgent.id == job_agent_id)
         ).one()
 
-    @staticmethod
-    def _token(job: Job, dataset_pk: Optional[int], part: int) -> str:
-        return (
-            f"mquery-{job.id}-{job.attempt_no}-{dataset_pk}-{part}-"
-            f"{secrets.token_hex(4)}"
-        )
-
     def _reserve(
         self,
         session: Session,
@@ -441,10 +455,8 @@ class Database:
             agent_id=self._agent_of(session, dataset.job_agent_id),
             part=part,
             count=count,
-            token=self._token(job, dataset.id, part),
             timeout=app_config.queue.job_timeout,
             queued_at=now,
-            issued_at=now,
         )
         session.add(step)
         self._notify(session)
@@ -471,59 +483,10 @@ class Database:
             return None
         return self._reserve(session, job, dataset, SELECT_PART, 0, now)
 
-    def _pick(self, session: Session, group: str) -> Optional[JobDelivery]:
-        """The first queued step for the group that nobody has locked."""
-        agent_id = (
-            select(AgentGroup.id)
-            .where(AgentGroup.name == group)
-            .scalar_subquery()
-        )
-        pick = (
-            select(JobDelivery)
-            .join(Job, Job.internal_id == JobDelivery.job_id)
-            .where(JobDelivery.agent_id == agent_id)
-            .where(JobDelivery.state == QUEUED)
-            .where(Job.status == JobStatus.processing)
-            .order_by(col(JobDelivery.queued_at), col(JobDelivery.id))
-            .limit(1)
-            .execution_options(populate_existing=True)
-        )
-        if self._postgres():
-            pick = pick.with_for_update(
-                of=JobDelivery,
-                skip_locked=True,  # type: ignore
-            )
-        return session.exec(pick).first()
-
-    # Take the first queued step of the group in one statement. The token
-    # names the step and its lease, so no two leases ever share one.
-    LEASE = text(
-        """
-        WITH pick AS (
-            SELECT d.id FROM jobdelivery d
-            JOIN job j ON j.internal_id = d.job_id
-            WHERE d.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
-              AND d.state = 'queued' AND j.status = 'processing'
-            ORDER BY d.queued_at, d.id
-            LIMIT 1
-            FOR UPDATE OF d SKIP LOCKED
-        )
-        UPDATE jobdelivery d SET
-            state = 'claimed',
-            attempts = d.attempts + 1,
-            token = 'mquery-' || d.id || '-' || (d.attempts + 1) || '-' || :nonce,
-            deadline = :now + d.timeout + :margin,
-            lease_until = LEAST(:now + d.timeout + :margin, :now + :lease)
-        FROM pick WHERE d.id = pick.id
-        RETURNING d.id
-        """
-    )
-
     def lease(self, group: str) -> Optional[Claim]:
         """Take the first queued step of a running search for this worker
         group, or None when there is none. Workers that ask at the same
-        time get different steps (SKIP LOCKED); without Postgres a
-        conditional update does the same for one process at a time.
+        time get different steps.
 
         The step gets a fresh token, a lease that the worker's heartbeat
         has to keep extending, and a deadline. Nothing may be asked of
@@ -531,20 +494,35 @@ class Database:
         with self.session() as session:
             self._synchronous(session, on=False)
             now = self._clock(session)
-            if self._postgres():
-                step_id = session.execute(
-                    self.LEASE,
-                    dict(
-                        group=group,
-                        now=now,
-                        margin=CLAIM_MARGIN,
-                        lease=lease_seconds(),
-                        nonce=secrets.token_hex(4),
-                    ),
-                ).scalar()
-            else:
-                step_id = self._lease_compare_and_swap(session, group, now)
-            if step_id is None:
+            taken = take_next(
+                session,
+                "jobdelivery",
+                """
+                t.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
+                AND t.state = 'queued' AND EXISTS (
+                    SELECT 1 FROM job j WHERE j.internal_id = t.job_id
+                    AND j.status = 'processing')
+                """,
+                "t.queued_at, t.id",
+                # The token names the step and its lease, so no two
+                # leases ever share one.
+                """
+                state = 'claimed',
+                attempts = t.attempts + 1,
+                token = 'mquery-' || t.id || '-' || (t.attempts + 1)
+                    || '-' || :nonce,
+                deadline = :now + t.timeout + :margin,
+                lease_until = LEAST(:now + t.timeout + :margin, :now + :lease)
+                """,
+                dict(
+                    group=group,
+                    now=now,
+                    margin=CLAIM_MARGIN,
+                    lease=lease_seconds(),
+                    nonce=secrets.token_hex(4),
+                ),
+            )
+            if taken is None:
                 return None
             row = session.exec(
                 select(JobDelivery, Job, JobDataset, JobAgent.ursadb_url)
@@ -552,7 +530,7 @@ class Database:
                 .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
                 .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
                 .join(Job, Job.internal_id == JobAgent.job_id)
-                .where(JobDelivery.id == step_id)
+                .where(JobDelivery.id == taken.id)
                 .execution_options(populate_existing=True)
             ).one()
             step, job, dataset, endpoint = row
@@ -565,9 +543,7 @@ class Database:
                 dataset_id=dataset.dataset_id,
                 part=step.part,
                 count=step.count,
-                expected=dataset.expected,
                 files=step.files,
-                start=step.start_offset,
                 manifest_sha256=step.manifest_sha256,
                 timeout=step.timeout,
             )
@@ -575,36 +551,6 @@ class Database:
             session.expunge(job)
             session.commit()
             return claim
-
-    def _lease_compare_and_swap(
-        self, session: Session, group: str, now: int
-    ) -> Optional[int]:
-        """The lease without SKIP LOCKED: read the oldest queued step,
-        and take it only if it is still queued."""
-        for _ in range(10):
-            step = self._pick(session, group)
-            if step is None:
-                return None
-            deadline = now + step.timeout + CLAIM_MARGIN
-            attempts = step.attempts + 1
-            taken = session.execute(
-                update(JobDelivery)
-                .where(JobDelivery.id == step.id)
-                .where(JobDelivery.state == QUEUED)
-                .values(
-                    state=CLAIMED,
-                    token=f"mquery-{step.id}-{attempts}-"
-                    f"{secrets.token_hex(4)}",
-                    attempts=attempts,
-                    deadline=deadline,
-                    lease_until=min(deadline, now + lease_seconds()),
-                )
-                .execution_options(synchronize_session=False)
-            )
-            if taken.rowcount == 1:  # type: ignore
-                return step.id
-            session.rollback()
-        return None
 
     def heartbeat(self, token: str) -> bool:
         """Extend the lease of a step this worker holds, never past its
@@ -655,7 +601,6 @@ class Database:
             )
             return
         step.state = QUEUED
-        step.issued_at = now
         self._notify(session)
 
     def _claimed(
@@ -755,7 +700,6 @@ class Database:
                         timeout=step.timeout,
                         state=STAGED,
                         queued_at=now,
-                        issued_at=now,
                         attempts=0,
                         start_offset=start + offset,
                         end_offset=start + offset + len(names),
@@ -769,9 +713,7 @@ class Database:
             session.commit()
         return True
 
-    def record_select(
-        self, job_id: JobId, token: str, iterator: str, expected: int
-    ) -> bool:
+    def record_select(self, job_id: JobId, token: str, expected: int) -> bool:
         """The select has read its iterator to the end and staged every
         candidate: queue its first BATCH_WINDOW batches (the rest wait
         behind them), and the group's next select."""
@@ -819,13 +761,11 @@ class Database:
                         else_=WAITING,
                     ),
                     queued_at=now,
-                    issued_at=now,
                 )
                 .execution_options(synchronize_session=False)
             )
             job.total_files += expected
             job.last_progress = now
-            dataset.iterator = iterator
             dataset.expected = expected
             step.state = DONE
             step.lease_until = step.deadline = None
@@ -839,236 +779,106 @@ class Database:
             session.commit()
         return True
 
-    def _insert_matches(
-        self, session: Session, job: Job, matches: List[Match]
-    ) -> int:
-        """Add a batch's matches in one statement, each file once per
-        job. Returns how many are new."""
-        table = Match.__table__  # type: ignore
-        rows = []
-        seen = set()
-        for match in matches:
-            if match.file in seen:
-                continue
-            seen.add(match.file)
-            rows.append(
-                dict(
-                    job_id=job.internal_id,
-                    file=match.file,
-                    meta=match.meta,
-                    matches=match.matches,
-                    context=match.context,
-                )
-            )
-        if not rows:
-            return 0
-        if self._postgres():
-            statement = (
-                pg_insert(table)
-                .values(rows)
-                .on_conflict_do_nothing(
-                    index_elements=[table.c.job_id, func.md5(table.c.file)]
-                )
-                .returning(table.c.id)
-            )
-            return len(session.execute(statement).all())
-        known = set(
-            session.exec(
-                select(Match.file)
-                .where(Match.job_id == job.internal_id)
-                .where(col(Match.file).in_(list(seen)))
-            ).all()
-        )
-        rows = [row for row in rows if row["file"] not in known]
-        if rows:
-            session.execute(insert(table), rows)
-        return len(rows)
-
-    # A batch result in two statements for the case where everything
-    # checks out: take the job lock, then record. Anything else (a lease
-    # that ran out, a bad range, a limit) finds no row and goes the long
-    # way, which says what is wrong. The lock must be its own statement:
-    # a statement sees the database as it was when it started, so one
-    # that waited for the lock would not see what the holder changed
-    # (a lease it took back, say).
-    ACKNOWLEDGE_LOCK = text(
-        """
-        SELECT internal_id FROM job
-        WHERE id = :job AND status = 'processing'
-          AND files_processed + :scanned <= :yara_limit
-          AND files_matched + :found <= :match_limit
-        FOR UPDATE
-        """
-    )
+    # A batch result, once its job is locked and its lease checked: the
+    # matches (each file once per job), the step, the next batch behind
+    # the window, the dataset's coverage and the job's counters. The
+    # names leave the row: the batch is never run again.
     ACKNOWLEDGE = text(
         """
-        WITH step AS (
-            SELECT d.id, d.job_id, d.dataset_id, d.count FROM jobdelivery d
-            WHERE d.job_id = :internal_id AND d.token = :token
-              AND d.state = 'claimed' AND d.lease_until > :now
-              AND d.part >= 0 AND d.start_offset = :start
-              AND d.end_offset = :end AND d.count = :end - :start
-              AND d.manifest_sha256 = :manifest
-              AND :filtered BETWEEN 0 AND d.count
-            FOR UPDATE OF d
-        ), added AS (
+        WITH added AS (
             INSERT INTO match (job_id, file, meta, matches, context)
-            SELECT step.job_id, m.file, m.meta, m.matches, m.context
-            FROM step, json_to_recordset(CAST(:matches AS json))
+            SELECT :internal_id, m.file, m.meta, m.matches, m.context
+            FROM json_to_recordset(CAST(:matches AS json))
                 AS m(file text, meta json, matches text[], context json)
             ON CONFLICT (job_id, md5(file)) DO NOTHING
             RETURNING 1
         ), done AS (
-            UPDATE jobdelivery d
+            UPDATE jobdelivery
             SET state = 'done', lease_until = NULL, deadline = NULL,
-                filtered = :filtered, matched = (SELECT count(*) FROM added),
+                files = NULL, filtered = :filtered,
+                matched = (SELECT count(*) FROM added),
                 exceptions = CAST(:exceptions AS json)
-            FROM step WHERE d.id = step.id
-            RETURNING d.id
+            WHERE id = :step
         ), promoted AS (
-            UPDATE jobdelivery w SET state = 'queued', queued_at = :now,
-                issued_at = :now
-            FROM step WHERE w.id = (
-                SELECT x.id FROM jobdelivery x
-                WHERE x.dataset_id = step.dataset_id AND x.state = 'waiting'
-                ORDER BY x.part LIMIT 1
+            UPDATE jobdelivery SET state = 'queued', queued_at = :now
+            WHERE id = (
+                SELECT id FROM jobdelivery
+                WHERE dataset_id = :dataset AND state = 'waiting'
+                ORDER BY part LIMIT 1
             )
-            RETURNING w.id
         ), dataset AS (
-            UPDATE jobdataset s SET covered = s.covered + step.count
-            FROM step WHERE s.id = step.dataset_id
-            RETURNING s.covered, s.expected
+            UPDATE jobdataset SET covered = covered + :count
+            WHERE id = :dataset
+            RETURNING covered = expected AS drained
         ), counters AS (
             UPDATE job SET
                 files_processed = files_processed + :scanned,
                 files_filtered = files_filtered + :filtered,
                 files_matched = files_matched + (SELECT count(*) FROM added),
                 last_progress = :now
-            FROM step WHERE job.internal_id = step.job_id
+            WHERE internal_id = :internal_id
             RETURNING files_processed + files_filtered = total_files
+                AS complete
         )
-        SELECT (SELECT count(*) FROM done), dataset.covered = dataset.expected,
-               (SELECT * FROM counters)
-        FROM dataset
+        SELECT dataset.drained, counters.complete FROM dataset, counters
         """
     )
-
-    def _acknowledge_fast(
-        self,
-        session: Session,
-        job_id: JobId,
-        token: str,
-        start: int,
-        end: int,
-        manifest_sha256: str,
-        matches: List[Match],
-        filtered: int,
-        exceptions: Optional[List[Any]],
-    ) -> bool:
-        self._synchronous(session)
-        unlimited = 2**62
-        limits = dict(
-            job=job_id,
-            scanned=end - start - filtered,
-            found=len(matches),
-            yara_limit=app_config.mquery.yara_limit or unlimited,
-            match_limit=app_config.mquery.match_limit or unlimited,
-        )
-        internal_id = session.execute(self.ACKNOWLEDGE_LOCK, limits).scalar()
-        if internal_id is None:
-            return False
-        now = self._clock(session)
-        rows = [
-            dict(
-                file=match.file,
-                meta=match.meta,
-                matches=match.matches,
-                context=match.context,
-            )
-            for match in matches
-        ]
-        found = session.execute(
-            self.ACKNOWLEDGE,
-            dict(
-                internal_id=internal_id,
-                token=token,
-                now=now,
-                start=start,
-                end=end,
-                manifest=manifest_sha256,
-                filtered=filtered,
-                scanned=end - start - filtered,
-                matches=json.dumps(rows),
-                exceptions=json.dumps(exceptions) if exceptions else None,
-            ),
-        ).first()
-        if found is None or found[0] != 1:
-            return False
-        _, drained, complete = found
-        if drained or complete:
-            # The rare end of a dataset or of the search: the long way.
-            job = session.exec(select(Job).where(Job.id == job_id)).one()
-            if drained:
-                dataset = session.exec(
-                    select(JobDataset)
-                    .join(JobDelivery, JobDelivery.dataset_id == JobDataset.id)
-                    .where(JobDelivery.token == token)
-                ).one()
-                self._dataset_drained(session, job, dataset)
-            session.flush()
-            self._finalize(session, job)
-        session.commit()
-        return True
 
     def acknowledge_batch(
         self,
         job_id: JobId,
         token: str,
-        start: int,
-        end: int,
-        manifest_sha256: str,
         matches: List[Match],
         filtered: int,
         exceptions: Optional[List[Any]] = None,
     ) -> bool:
-        """Record the outcome of a batch: its matches, its counts and the
-        files that were not plainly scanned, all or nothing, for the
-        lease's holder only."""
-        if self._postgres():
-            with self.session() as session:
-                if self._acknowledge_fast(
-                    session,
-                    job_id,
-                    token,
-                    start,
-                    end,
-                    manifest_sha256,
-                    matches,
-                    filtered,
-                    exceptions,
-                ):
-                    return True
+        """Record the outcome of the batch this lease holds: its matches,
+        its counts and the files that were not plainly scanned, all or
+        nothing, for the lease's holder only. The token names the batch,
+        and with it the files it covers."""
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token, on_time=True)
-            if claimed is None:
+            self._synchronous(session)
+            # The lock is a statement of its own: a statement sees the
+            # database as it was when it started, so one that waited for
+            # the lock would not see what the holder changed (a lease it
+            # took back, say).
+            job = session.execute(
+                text(
+                    "SELECT internal_id, files_processed, files_matched "
+                    "FROM job WHERE id = :job AND status = 'processing' "
+                    "FOR UPDATE"
+                ),
+                dict(job=job_id),
+            ).first()
+            if job is None:
                 return False
-            job, step, dataset = claimed
             now = self._clock(session)
-            count = end - start
-            if (
-                step.part == SELECT_PART
-                or dataset.expected is None
-                or not 0 <= start < end <= dataset.expected
-                or (start, end) != (step.start_offset, step.end_offset)
-                or count != step.count
-            ):
-                raise RuntimeError("Invalid ursadb batch range")
-            if manifest_sha256 != step.manifest_sha256:
-                raise RuntimeError("Batch names differ from the queued ones")
-            if not 0 <= filtered <= count:
+            step = session.execute(
+                text(
+                    "SELECT id, part, count, dataset_id, lease_until "
+                    "FROM jobdelivery WHERE job_id = :job AND token = :token "
+                    "AND state = 'claimed' FOR UPDATE"
+                ),
+                dict(job=job.internal_id, token=token),
+            ).first()
+            if step is None:
+                return False
+            if step.lease_until is None or step.lease_until <= now:
+                # Late. Whether it counts must not depend on when the
+                # reaper last looked: the step goes back to the queue here.
+                self._expire(
+                    session,
+                    session.get(Job, job.internal_id),  # type: ignore
+                    session.get(JobDelivery, step.id),  # type: ignore
+                    now,
+                )
+                session.commit()
+                return False
+            if step.part == SELECT_PART:
+                raise RuntimeError("Not a batch step")
+            if not 0 <= filtered <= step.count:
                 raise RuntimeError("Invalid count of filtered files")
-
-            scanned = count - filtered
+            scanned = step.count - filtered
             yara_limit = app_config.mquery.yara_limit
             if yara_limit and job.files_processed + scanned > yara_limit:
                 raise PermanentSearchError(
@@ -1079,43 +889,41 @@ class Database:
                 raise PermanentSearchError(
                     f"Search stopped at its limit of {match_limit} matches"
                 )
-
-            added = self._insert_matches(session, job, matches)
-            step.state = DONE
-            step.lease_until = step.deadline = None
-            step.filtered = filtered
-            step.matched = added
-            step.exceptions = list(exceptions or []) or None
-            job.files_processed += scanned
-            job.files_filtered += filtered
-            job.files_matched += added
-            job.last_progress = now
-            dataset.covered += count
-            self._queue_next(session, dataset, now)
-            # Disjoint ranges contained in [0, expected) tile it exactly
-            # when their total length is expected, in any arrival order.
-            if dataset.covered == dataset.expected:
-                self._dataset_drained(session, job, dataset)
-            session.flush()
-            self._finalize(session, job)
+            rows = [
+                dict(
+                    file=match.file,
+                    meta=match.meta,
+                    matches=match.matches,
+                    context=match.context,
+                )
+                for match in matches
+            ]
+            drained, complete = session.execute(
+                self.ACKNOWLEDGE,
+                dict(
+                    internal_id=job.internal_id,
+                    step=step.id,
+                    dataset=step.dataset_id,
+                    count=step.count,
+                    now=now,
+                    filtered=filtered,
+                    scanned=scanned,
+                    matches=json.dumps(rows),
+                    exceptions=json.dumps(exceptions) if exceptions else None,
+                ),
+            ).one()
+            if drained or complete:
+                # The rare end of a dataset or of the search.
+                record = session.get(Job, job.internal_id)
+                assert record is not None
+                if drained:
+                    dataset = session.get(JobDataset, step.dataset_id)
+                    assert dataset is not None
+                    self._dataset_drained(session, record, dataset)
+                session.flush()
+                self._finalize(session, record)
             session.commit()
         return True
-
-    def _queue_next(
-        self, session: Session, dataset: JobDataset, now: int
-    ) -> None:
-        """A batch of the dataset is done: the next one waiting behind
-        the window joins the queue, at its end."""
-        following = session.exec(
-            select(JobDelivery)
-            .where(JobDelivery.dataset_id == dataset.id)
-            .where(JobDelivery.state == WAITING)
-            .order_by(col(JobDelivery.part))
-            .limit(1)
-        ).first()
-        if following is not None:
-            following.state = QUEUED
-            following.queued_at = following.issued_at = now
 
     def _mark_incomplete(
         self,

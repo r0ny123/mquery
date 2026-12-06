@@ -1,13 +1,10 @@
 """Tests for the group selection and match paging queries in db.py.
 
-The first two tests only compile the queries, so they run anywhere. The
-rest need a real Postgres (arrays and enums don't work on sqlite): set
-MQUERY_TEST_DATABASE_URL to a throwaway database to run them, they are
-skipped otherwise.
+The first two tests only compile the queries. The rest run on Postgres
+(see conftest.py).
 """
 
 import importlib
-import os
 import sys
 from pathlib import Path
 
@@ -45,17 +42,12 @@ def test_matches_query_is_ordered_and_keyset():
     assert "match.id >" in keyset and "OFFSET" not in keyset
 
 
-DB_URL = os.environ.get("MQUERY_TEST_DATABASE_URL")
-needs_pg = pytest.mark.skipif(not DB_URL, reason="needs Postgres")
-
-
 @pytest.fixture
-def database(monkeypatch):
+def database(database_url, monkeypatch):
     from sqlmodel import SQLModel, create_engine
 
-    assert DB_URL
     engine = create_engine(
-        DB_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+        database_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     )
     SQLModel.metadata.drop_all(engine)
     with engine.begin() as c:
@@ -91,7 +83,6 @@ def queue(d, ursadb_id, n, tags):
         s.commit()
 
 
-@needs_pg
 def test_pending_files_ignore_other_ursadbs(database):
     # "other" has the biggest group overall, but "mine" must still get
     # its own files (the old code returned [] here).
@@ -101,7 +92,6 @@ def test_pending_files_ignore_other_ursadbs(database):
     assert [f.path for f in files] == [f"/mine/small/{i}" for i in range(3)]
 
 
-@needs_pg
 def test_files_the_indexer_put_off_do_not_block_the_queue(
     database, monkeypatch
 ):
@@ -127,7 +117,6 @@ def test_files_the_indexer_put_off_do_not_block_the_queue(
     assert [f.path for f in again] == [f"/mine/empty/{i}" for i in range(3)]
 
 
-@needs_pg
 def test_job_matches_paging(database):
     from sqlmodel import Session
 

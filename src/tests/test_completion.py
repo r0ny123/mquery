@@ -11,9 +11,9 @@ from types import SimpleNamespace
 import pytest
 import yara
 from fastapi.routing import serialize_response
-from sqlalchemy import JSON, create_engine, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
-from sqlmodel import ARRAY, SQLModel, select
+from sqlmodel import SQLModel, select
 
 from .. import app, db as dbmodule, jobqueue, metadata, tasks, translator
 from ..db import Database
@@ -24,49 +24,17 @@ from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
 from ..models.yarax import YaraxJob
 from ..schema import QueryRequestSchema
+from .conftest import reset_database
 
-DB_URL = os.environ.get("MQUERY_TEST_DATABASE_URL")
 REAL_COMPILE = yara.compile
 WORKER = "worker"
 
 
-def reset_postgres(engine):
-    with engine.begin() as connection:
-        connection.execute(text("drop schema public cascade"))
-        connection.execute(text("create schema public"))
-        connection.execute(
-            text(
-                "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
-                "'cancelled', 'processing', 'incomplete')"
-            )
-        )
-
-
-# Everything runs on SQLite, and again on a real Postgres (row locks,
-# SKIP LOCKED, arrays, check constraints) when MQUERY_TEST_DATABASE_URL
-# names a throwaway database.
-@pytest.fixture(
-    params=[
-        "sqlite",
-        pytest.param(
-            "postgres",
-            marks=pytest.mark.skipif(not DB_URL, reason="needs Postgres"),
-        ),
-    ]
-)
-def hunt(request, monkeypatch, tmp_path):
+@pytest.fixture
+def hunt(database_url, monkeypatch, tmp_path):
     db = Database()
-    if request.param == "sqlite":
-        # The production models use PostgreSQL arrays. JSON preserves the
-        # list values in the SQLite test database.
-        for table in SQLModel.metadata.tables.values():
-            for column in table.columns:
-                if isinstance(column.type, ARRAY):
-                    monkeypatch.setattr(column, "type", JSON())
-        db.engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
-    else:
-        db.engine = create_engine(str(DB_URL), pool_size=20)
-        reset_postgres(db.engine)
+    db.engine = create_engine(database_url, pool_size=20)
+    reset_database(db.engine)
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     db.register_active_agent(WORKER, "fake://ursa", {}, [])
@@ -81,7 +49,6 @@ def hunt(request, monkeypatch, tmp_path):
     lock = threading.Lock()
     state = SimpleNamespace(
         db=db,
-        backend=request.param,
         datasets=datasets,
         taints=taints,
         scanned=scanned,
@@ -761,9 +728,11 @@ def test_stray_worker_cannot_fail_a_healthy_attempt(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    token = hunt.steps(job_id)[-1].token
-    # Not the holder of any lease, whatever it says went wrong.
-    hunt.db.fail_attempt(job_id, token, "made up")
+    # The select's own token, after it is done: a real one, but no
+    # longer a lease, whatever it says went wrong.
+    (select_step,) = hunt.steps(job_id, "done")
+    assert select_step.token
+    hunt.db.fail_attempt(job_id, select_step.token, "made up")
     hunt.db.fail_attempt(job_id, "mquery-nobody", "made up")
     assert hunt.db.get_job(job_id).status == JobStatus.processing
     hunt.drain()
@@ -934,15 +903,9 @@ def test_long_select_renews_its_timeout_with_every_chunk(hunt, monkeypatch):
 # them (SKIP LOCKED), however they race.
 
 
-def postgres_only(hunt):
-    if hunt.backend != "postgres":
-        pytest.skip("concurrency needs Postgres")
-
-
 def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
     """The LISTEN connection runs in autocommit. Back in the pool, it
     would make the next search step's row locks last one statement."""
-    postgres_only(hunt)
     waiter = jobqueue.Waiter(hunt.db.engine)
     waiter.wait(0.01)
     listening = waiter.connection.dbapi_connection
@@ -968,7 +931,6 @@ def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
 
 
 def test_concurrent_leases_never_share_a_step(hunt):
-    postgres_only(hunt)
     hunt.files("a", 2000)
     job_id = hunt.submit()
     hunt.run_one()
@@ -995,7 +957,6 @@ def test_concurrent_leases_never_share_a_step(hunt):
 
 
 def test_concurrent_workers_scan_every_file_once(hunt):
-    postgres_only(hunt)
     hunt.files("a", 1000)
     hunt.files("b", 990)
     job_id = hunt.submit()
@@ -1024,12 +985,10 @@ def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
     lease back must see that once it has the lock, and count for
     nothing. Otherwise the batch is counted twice: once for it, and once
     for the worker the batch goes to next."""
-    postgres_only(hunt)
     hunt.files("a", 60)
     job_id = hunt.submit()
     hunt.run_one()
     claim = hunt.lease()
-    digest = tasks.manifest_digest(claim.files)
     results = []
     with hunt.db.engine.connect() as reaper:
         transaction = reaper.begin()
@@ -1039,9 +998,7 @@ def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
 
         def acknowledge():
             results.append(
-                hunt.db.acknowledge_batch(
-                    job_id, claim.token, 0, 50, digest, [], 0
-                )
+                hunt.db.acknowledge_batch(job_id, claim.token, [], 0)
             )
 
         worker = threading.Thread(target=acknowledge)
@@ -1069,35 +1026,6 @@ def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
     assert (job.status, job.files_processed) == (JobStatus.done, 60)
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert [step.state for step in batches] == ["done", "done"]
-
-
-def test_lease_without_postgres_is_a_compare_and_swap(hunt, monkeypatch):
-    """Without SKIP LOCKED two workers can read the same queued step. The
-    one whose update comes second finds it taken, and moves on."""
-    hunt.files("a", 60)
-    job_id = hunt.submit()
-    hunt.run_one()
-    pick = Database._pick
-    first = []
-    other = Database()
-    other.engine = hunt.db.engine
-
-    def raced(db, session, group):
-        step = pick(db, session, group)
-        if db is other and not first:
-            # Another worker takes the very same step meanwhile.
-            first.append(hunt.lease())
-            assert first[0].part == step.part
-        return step
-
-    if hunt.backend == "postgres":
-        # There the row lock makes the other worker skip it instead.
-        monkeypatch.setattr(other, "_postgres", lambda: False)
-    monkeypatch.setattr(Database, "_pick", raced)
-    second = other.lease(WORKER)
-    monkeypatch.setattr(Database, "_pick", pick)
-    assert second is not None and second.part != first[0].part
-    assert len(hunt.steps(job_id, "claimed")) == 2
 
 
 # What a scan may be given credit for.
@@ -1285,19 +1213,25 @@ def test_filtered_count_is_checked_when_a_batch_is_recorded(hunt):
     job_id = hunt.submit()
     hunt.run_one()
     claim = hunt.lease()
-    digest = tasks.manifest_digest(claim.files)
     for filtered in (2, -1):
         with pytest.raises(RuntimeError, match="filtered"):
-            hunt.db.acknowledge_batch(
-                job_id, claim.token, 0, 1, digest, [], filtered
-            )
-    # Nor can it claim other names, or another range, than were queued.
-    with pytest.raises(RuntimeError, match="names differ"):
-        hunt.db.acknowledge_batch(job_id, claim.token, 0, 1, "x", [], 0)
-    with pytest.raises(RuntimeError, match="range"):
-        hunt.db.acknowledge_batch(job_id, claim.token, 0, 2, digest, [], 0)
+            hunt.db.acknowledge_batch(job_id, claim.token, [], filtered)
     job = hunt.db.get_job(job_id)
     assert (job.files_processed, job.files_filtered) == (0, 0)
+
+
+def test_batch_whose_names_changed_is_not_scanned(hunt):
+    """A worker scans the names its batch row holds, and only if they
+    are the ones the select staged."""
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    hunt.run(claim._replace(files=list(reversed(claim.files))))
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+    assert "names differ" in job.error
+    assert hunt.scanned == []
 
 
 # A commit whose answer is lost has still happened.

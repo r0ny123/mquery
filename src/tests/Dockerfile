@@ -5,7 +5,8 @@ COPY yx2ursa /yx2ursa
 RUN cd /yx2ursa/py && maturin build --release --locked --out /wheels
 
 FROM python:3.10
-RUN apt update; apt install -y cmake
+# The tests start a throwaway Postgres of their own (see conftest.py).
+RUN apt update; apt install -y cmake postgresql
 RUN pip install pytest pytest-timeout
 COPY requirements.txt /app/requirements.txt
 RUN pip3 install -r /app/requirements.txt
@@ -15,4 +16,7 @@ RUN pip --no-cache-dir install /tmp/wheels/yx2ursa-*.whl
 ENV MQUERY_REQUIRE_YX2URSA=1
 COPY src/ /app/
 WORKDIR /app
+# Postgres refuses to run as root.
+RUN useradd --create-home tester && chown -R tester /app
+USER tester
 CMD ["python", "-m", "pytest", "--log-cli-level=INFO", "tests/"]
