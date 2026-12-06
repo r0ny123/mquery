@@ -33,8 +33,17 @@ def compile_yx(src):
 def matching(rules, data):
     """Identifiers of the non-private rules YARA-X reports on data."""
     return {
-        r.identifier for r in yara_x.Scanner(rules).scan(data).matching_rules
+        r.identifier for r in scanner(rules, data).scan(data).matching_rules
     }
+
+
+def scanner(rules, data):
+    """A scanner that counts every match in data. YARA-X stops counting a
+    string at a million matches by default, and a rule that wants more
+    (`#a > 1050000`) then quietly does not match."""
+    s = yara_x.Scanner(rules)
+    s.max_matches_per_pattern(len(data) + 2)
+    return s
 
 
 class Yx2ursaCli:
@@ -44,8 +53,9 @@ class Yx2ursaCli:
     with the ``mutate`` feature and does nothing anywhere else.
     """
 
-    def __init__(self, binary, mutate=None):
+    def __init__(self, binary, mutate=None, args=()):
         self.binary = binary
+        self.args = list(args)
         self.env = dict(os.environ)
         self.env.pop("YX2URSA_MUTATE", None)
         if mutate:
@@ -68,7 +78,7 @@ class Yx2ursaCli:
             for i in range(0, len(paths), 400):
                 chunk = paths[i : i + 400]
                 r = subprocess.run(
-                    [self.binary, "--explain", *chunk],
+                    [self.binary, "--explain", *self.args, *chunk],
                     capture_output=True,
                     text=True,
                     env=self.env,
@@ -103,14 +113,14 @@ class Yx2ursaModule:
         return res
 
 
-def yx2ursa_backend(spec, mutate=None):
+def yx2ursa_backend(spec, mutate=None, args=()):
     if spec == "module":
-        if mutate:
+        if mutate or args:
             raise SystemExit(
-                "--mutate needs the debug CLI built with --features mutate"
+                "--mutate and translator options need the yx2ursa CLI"
             )
         return Yx2ursaModule()
-    return Yx2ursaCli(spec, mutate)
+    return Yx2ursaCli(spec, mutate, args)
 
 
 class Legacy:
