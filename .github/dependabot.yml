@@ -31,6 +31,6 @@ updates:
       python:
         patterns: ["*"]
     ignore:
-      # Both are removed by the YARA-X migration.
-      - dependency-name: yaramod
-      - dependency-name: yara-python
+      # Moves only with yx2ursa, whose queries are proven against one
+      # YARA-X release (a mismatch makes every search a full scan).
+      - dependency-name: yara-x

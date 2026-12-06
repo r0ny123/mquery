@@ -9,24 +9,32 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
-import yara
 from fastapi.routing import serialize_response
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel
 
-from .. import app, db as dbmodule, jobqueue, metadata, tasks, translator
+from .. import (
+    app,
+    db as dbmodule,
+    jobqueue,
+    metadata,
+    scanworker,
+    tasks,
+    translator,
+)
 from ..db import Database
 from ..jobqueue import StepTimeout
+from ..lib import yarax
 from ..lib.ursadb import PopResult, UrsaDb
 from ..metadata import CandidateChanged
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
-from ..models.yarax import YaraxJob
 from ..schema import QueryRequestSchema
 from .conftest import reset_database
 
-REAL_COMPILE = yara.compile
+REAL_SCAN = scanworker.scan
+REAL_RUN = scanworker.run
 WORKER = "worker"
 
 
@@ -134,14 +142,14 @@ def hunt(database_url, monkeypatch, tmp_path):
             return state.fault(pops[iterator], result)
         return {"result": result}
 
-    def scan(path, **kwargs):
-        if path.startswith("/proc/"):
-            path = os.readlink(path)  # The open file that is scanned.
+    def scan(process, scanner, handle, name, *rest):
+        path = os.readlink(handle)  # The open file that is scanned.
         with lock:
             scanned.append(path)
         if path == state.bad_scan:
             raise OSError("scan failed")
-        return [SimpleNamespace(rule="r", strings=[])]
+        size = os.stat(handle).st_size
+        return yarax.Outcome(yarax.MATCH, rules=("r",), context={}, size=size)
 
     # Samples are written right before the search is submitted, which the
     # slack for rounded timestamps would take for "changed".
@@ -155,9 +163,16 @@ def hunt(database_url, monkeypatch, tmp_path):
     monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", execute)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
     monkeypatch.setenv("MQUERY_BACKEND", "fake://ursa")
-    monkeypatch.setattr(
-        tasks.yara, "compile", lambda **kw: SimpleNamespace(match=scan)
-    )
+    monkeypatch.setattr(scanworker, "scan", scan)
+
+    def inline(job, files, records, next_file):
+        """The scan process's work, done in this process."""
+        state = scanworker.ProcessState(db)
+        return scanworker.settle(
+            scanworker.scan_batch(state, job, files, records)
+        )
+
+    monkeypatch.setattr(scanworker, "run", inline)
 
     def plugins(manager, *args):
         manager.active_plugins = state.active_plugins
@@ -298,16 +313,25 @@ def test_bad_pop_leaves_job_incomplete(hunt, defect):
     assert hunt.scanned == []
 
 
-def test_file_scan_error_rolls_back_batch(hunt):
-    hunt.files("a", 2)
+def test_file_scan_error_costs_that_file_only(hunt):
+    hunt.files("a", 3)
     hunt.bad_scan = hunt.datasets["a"][1]
     job_id = hunt.submit()
     hunt.drain()
 
     job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert job.files_processed == 0
-    assert hunt.db.get_job_matches(job_id).matches == []
+    assert job.status.value == "incomplete" and job.retry_at is None
+    assert "1 files have no verdict" in job.error
+    assert (job.files_processed, job.files_errored) == (3, 1)
+    matches = hunt.db.get_job_matches(job_id).matches
+    assert sorted(m["file"] for m in matches) == [
+        hunt.datasets["a"][0],
+        hunt.datasets["a"][2],
+    ]
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert batch.exceptions == [
+        [hunt.datasets["a"][1], "error:open_failed:None"]
+    ]
 
 
 def test_zero_candidates_complete(hunt):
@@ -353,13 +377,13 @@ def test_parallel_batches_can_acknowledge_out_of_order(hunt, monkeypatch):
     assert [step.part for step in hunt.steps(job_id, "queued")] == [0, 1, -1]
     execute_yara = tasks.Agent.execute_yara
 
-    def scan_batch(agent, job, files, verdicts):
+    def scan_batch(agent, job, files, *rest):
         if len(files) == 50:
             hunt.run_one()  # Acknowledge [50, 51) before [0, 50).
             pending = hunt.db.get_job(job_id)
             assert pending.status == JobStatus.processing
             assert pending.files_processed == 1
-        return execute_yara(agent, job, files, verdicts)
+        return execute_yara(agent, job, files, *rest)
 
     monkeypatch.setattr(tasks.Agent, "execute_yara", scan_batch)
     hunt.drain()
@@ -432,8 +456,8 @@ def test_cancel_during_scan_fences_results(hunt, monkeypatch):
     job_id = hunt.submit()
     execute_yara = tasks.Agent.execute_yara
 
-    def scan_batch(agent, job, files, verdicts):
-        outcomes = execute_yara(agent, job, files, verdicts)
+    def scan_batch(agent, *args):
+        outcomes = execute_yara(agent, *args)
         hunt.db.cancel_job(job_id)
         return outcomes
 
@@ -477,15 +501,13 @@ def test_step_is_stopped_at_its_timeout(hunt, monkeypatch):
     monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "1")
     tasks.app_config.queue.clear_cache()
 
-    def stuck(path, **kwargs):
+    def stuck(*args):
         time.sleep(30)
 
     try:
         job_id = hunt.submit()
         hunt.run_one()
-        monkeypatch.setattr(
-            tasks.yara, "compile", lambda **kw: SimpleNamespace(match=stuck)
-        )
+        monkeypatch.setattr(scanworker, "scan", stuck)
         started = time.monotonic()
         with pytest.raises(StepTimeout):
             tasks.run_claim(hunt.db, WORKER, hunt.lease())
@@ -537,11 +559,7 @@ def test_lost_worker_gives_its_batch_back(hunt, monkeypatch, phase):
         if phase == "before scan":
             overrides.setattr(tasks.Agent, "execute_yara", lose_worker)
         elif phase == "mid scan":
-            overrides.setattr(
-                tasks.yara,
-                "compile",
-                lambda **kw: SimpleNamespace(match=lose_worker),
-            )
+            overrides.setattr(scanworker, "scan", lose_worker)
         else:
             overrides.setattr(
                 hunt.db,
@@ -1037,33 +1055,168 @@ def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
 # What a scan may be given credit for.
 
 
-def test_match_limit_warning_is_not_a_verdict(hunt, monkeypatch, tmp_path):
-    """libyara stops counting at a million matches of one string, warns,
-    and says "no match" for a rule that needs the exact count."""
+SLOW_RULE = (
+    "rule slow { condition: filesize != 4 or for all i in (0..100000) "
+    ": (for all j in (0..100000) : (i + j >= 0)) }"
+)
+
+
+def submit_slow(hunt, tmp_path, slow_files):
+    """A search of SLOW_RULE over `slow_files` files it takes long on,
+    then a file it matches at once."""
+    for index in range(slow_files):
+        slow = tmp_path / f"slow{index}"
+        slow.write_bytes(b"slow")
+        hunt.datasets["a"].append(str(slow))
+    after = tmp_path / "after"
+    after.write_bytes(b"after!")
+    hunt.datasets["a"].append(str(after))
+    data = QueryRequestSchema(
+        method="query", raw_yara=SLOW_RULE, force_slow_queries=True
+    )
+    return app.query(data, app.User(None)).query_hash, str(after)
+
+
+def test_slow_files_together_do_not_time_the_batch_out(
+    hunt, scan_process, monkeypatch, tmp_path
+):
+    """Each file has its own time: three that each take about all of
+    it, in a batch whose step allows less than all three together, end
+    with a timeout each, and the file after them is scanned."""
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "6")
+    tasks.app_config.queue.clear_cache()
+    monkeypatch.setenv("YARAX_SCAN_TIMEOUT", "2")
+    monkeypatch.setenv("YARAX_HARD_TIMEOUT", "3")
+    tasks.app_config.yarax.clear_cache()
+    try:
+        job_id, after = submit_slow(hunt, tmp_path, 3)
+        hunt.drain()
+    finally:
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete" and job.retry_at is None
+    assert (job.attempt_no, job.files_processed, job.files_errored) == (
+        1,
+        4,
+        3,
+    )
+    (match,) = hunt.db.get_job_matches(job_id).matches
+    assert match["file"] == after
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert all(reason.startswith("timeout:") for _, reason in batch.exceptions)
+
+
+def test_watchdog_must_wait_for_the_engine_timeout(monkeypatch):
+    monkeypatch.setenv("YARAX_HARD_TIMEOUT", "60")
+    tasks.app_config.yarax.clear_cache()
+    try:
+        with pytest.raises(SystemExit):
+            scanworker.check_config()
+    finally:
+        monkeypatch.delenv("YARAX_HARD_TIMEOUT")
+        tasks.app_config.yarax.clear_cache()
+    scanworker.check_config()
+
+
+def test_file_the_scan_process_overruns_costs_that_file(
+    hunt, scan_process, monkeypatch, tmp_path
+):
+    """The process is killed on a file it takes too long on, which is a
+    timeout, and a new one scans the files after it."""
+    monkeypatch.setenv("YARAX_HARD_TIMEOUT", "2")
+    tasks.app_config.yarax.clear_cache()
+    job_id, after = submit_slow(hunt, tmp_path, 1)
+    slow = tmp_path / "slow0"
+    started = time.monotonic()
+    hunt.drain()
+    assert time.monotonic() - started < 15
+
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete" and job.retry_at is None
+    assert (job.files_processed, job.files_errored) == (2, 1)
+    (match,) = hunt.db.get_job_matches(job_id).matches
+    assert match["file"] == str(after)
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert batch.exceptions == [[str(slow), "timeout:watchdog:scan"]]
+
+
+@pytest.fixture
+def scan_process(monkeypatch):
+    """The real scan process, a fresh one."""
+    monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
+    monkeypatch.setattr(scanworker, "run", REAL_RUN)
+    scanworker._process.stop()
+    yield
+    scanworker._process.stop()
+    tasks.app_config.yarax.clear_cache()
+
+
+def test_yarax_scans_and_counts_every_match(hunt, scan_process, tmp_path):
+    """The real engine, in its own process. Classic YARA stops counting
+    at a million matches of one string, YARA-X counts them all."""
     dense = tmp_path / "dense"
     dense.write_bytes(b"needle" * 1_100_000)
-    hunt.datasets["a"].append(str(dense))
-    monkeypatch.setattr(tasks.yara, "compile", REAL_COMPILE)
+    sparse = tmp_path / "sparse"
+    sparse.write_bytes(b"one needle")
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    hunt.datasets["a"] += [str(dense), str(sparse), str(empty)]
     rule = 'rule dense { strings: $a = "needle" condition: #a == 1100000 }'
     data = QueryRequestSchema(method="query", raw_yara=rule)
     job_id = app.query(data, app.User(None)).query_hash
     hunt.drain()
 
     job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "match limit" in job.error
-    assert (job.files_processed, job.files_errored) == (0, 1)
-    assert job.retry_at is None  # The next attempt would end the same.
+    assert (job.status, job.files_processed) == (JobStatus.done, 3)
+    (match,) = hunt.db.get_job_matches(job_id).matches
+    assert (match["file"], match["matches"]) == (str(dense), ["dense"])
+    assert match["context"]["dense"]["$a"]["matching"] == "bmVlZGxl"
 
 
-def test_scan_without_a_match_limit_warning_is_a_verdict(tmp_path):
-    sample = tmp_path / "sample"
-    sample.write_bytes(b"needle" * 10)
-    rule = REAL_COMPILE(
-        source='rule few { strings: $a = "needle" condition: #a == 10 }'
-    )
-    hits = tasks.scan_file(rule, str(sample), "sample")
-    assert [hit.rule for hit in hits] == ["few"]
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        yarax.Outcome(yarax.INCOMPLETE, "size_budget"),
+        yarax.Outcome(yarax.TIMEOUT, "engine"),
+        yarax.Outcome(yarax.ERROR, "engine_panic"),
+    ],
+)
+def test_file_without_a_verdict_is_not_credited(hunt, monkeypatch, outcome):
+    """Every file is still scanned, and the search ends incomplete."""
+    hunt.files("a", 2)
+    first = hunt.datasets["a"][0]
+    real = scanworker.scan  # The fixture's
+
+    def scan(state, scanner, handle, name, *rest):
+        if name == first:
+            return outcome
+        return real(state, scanner, handle, name, *rest)
+
+    monkeypatch.setattr(scanworker, "scan", scan)
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete" and job.retry_at is None
+    assert (job.files_processed, job.files_errored) == (2, 1)
+    assert len(hunt.db.get_job_matches(job_id).matches) == 1
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert batch.exceptions == [[first, f"{outcome.kind}:{outcome.reason}"]]
+
+
+def test_rule_yarax_rejects_at_scan_time_ends_the_search(hunt, monkeypatch):
+    hunt.files("a", 2)
+
+    def rejected(*args):
+        raise yarax.RuleRejected("bad rule", [])
+
+    monkeypatch.setattr(scanworker, "load_scanner", rejected)
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete" and job.retry_at is None
+    assert "YARA-X rejected the rule: bad rule" in job.error
+    assert hunt.scanned == []
 
 
 def test_file_replaced_after_submission_is_not_credited(hunt):
@@ -1086,14 +1239,12 @@ def test_file_written_during_its_scan_is_not_credited(hunt, monkeypatch):
     hunt.files("a", 1)
     (path,) = hunt.datasets["a"]
 
-    def scan(scanned, **kwargs):
+    def scan(*args):
         with open(path, "ab") as file:
             file.write(b"more")
-        return []
+        return yarax.Outcome(yarax.NO_MATCH, size=9)
 
-    monkeypatch.setattr(
-        tasks.yara, "compile", lambda **kw: SimpleNamespace(match=scan)
-    )
+    monkeypatch.setattr(scanworker, "scan", scan)
     job_id = hunt.submit()
     hunt.drain()
     job = hunt.db.get_job(job_id)
@@ -1109,17 +1260,15 @@ def test_file_replaced_during_its_scan_is_not_credited(hunt, monkeypatch):
     (path,) = hunt.datasets["a"]
     seen = []
 
-    def scan(handle, **kwargs):
+    def scan(state, scanner, handle, *rest):
         with open(path + ".new", "wb") as file:
             file.write(b"other bytes")
         os.replace(path + ".new", path)
         with open(handle, "rb") as file:
             seen.append(file.read())
-        return [SimpleNamespace(rule="r", strings=[])]
+        return yarax.Outcome(yarax.MATCH, rules=("r",), size=9)
 
-    monkeypatch.setattr(
-        tasks.yara, "compile", lambda **kw: SimpleNamespace(match=scan)
-    )
+    monkeypatch.setattr(scanworker, "scan", scan)
     job_id = hunt.submit()
     hunt.drain()
     assert seen == [b"candidate"]
@@ -1380,46 +1529,18 @@ def test_quarantine_reported_by_a_select_is_never_done(hunt):
 TRANSLATED = "{aa} & filesize < 5"
 
 
-def with_translator_query(hunt, job_id, monkeypatch):
-    """Make the job one that was admitted with a translator query."""
-    with hunt.db.session() as session:
-        job = hunt.db.get_job(job_id)
-        old = job.ursadb_query
-        session.add(
-            YaraxJob(
-                job_id=job.internal_id,
-                translator_mode="on",
-                translator_query=TRANSLATED,
-                yaraparse_query=old,
-            )
-        )
-        session.execute(
-            text("UPDATE job SET ursadb_query = :query WHERE id = :id"),
-            {"query": TRANSLATED, "id": job_id},
-        )
-        session.commit()
-    return old
-
-
-def test_refused_translator_query_falls_back_once(hunt, monkeypatch):
-    hunt.files("a", 1)
-    job_id = hunt.submit()
-    old = with_translator_query(hunt, job_id, monkeypatch)
-    hunt.on_select = lambda command: (
-        {"error": {"message": "syntax error"}}
-        if "filesize" in command
-        else None
+def plan(monkeypatch):
+    """Submissions get TRANSLATED for their query."""
+    monkeypatch.setattr(
+        translator,
+        "plan",
+        lambda admission: translator.Plan(TRANSLATED, [], {}),
     )
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert hunt.queries == [TRANSLATED, old, TRANSLATED, old]
-    assert hunt.select_calls == ["a", "a", "b", "b"]  # Same pinned dataset.
 
 
-def test_quarantine_is_not_retried_with_the_other_query(hunt, monkeypatch):
+def test_quarantine_fails_the_search_without_another_query(hunt, monkeypatch):
+    plan(monkeypatch)
     job_id = hunt.submit()
-    with_translator_query(hunt, job_id, monkeypatch)
     hunt.on_select = lambda command: {
         "result": {
             "mode": "iterator",
@@ -1434,13 +1555,9 @@ def test_quarantine_is_not_retried_with_the_other_query(hunt, monkeypatch):
 
 
 def test_submission_stores_the_query_every_attempt_sends(hunt, monkeypatch):
-    plan = dict(translator_mode="on", translator_query=TRANSLATED)
-    monkeypatch.setattr(translator, "plan", lambda admission, rules: plan)
+    plan(monkeypatch)
     job_id = hunt.submit()
     assert hunt.db.get_job(job_id).ursadb_query == TRANSLATED
-    with hunt.db.session() as session:
-        (row,) = session.exec(select(YaraxJob)).all()
-    assert row.translator_query == TRANSLATED
     hunt.run_one()
     assert hunt.queries == [TRANSLATED]
 
@@ -1616,22 +1733,6 @@ def test_dataset_ids_are_scoped_to_worker_groups(hunt):
         0,
     )
     assert hunt.scanned == hunt.datasets["a"] * 2
-
-
-def test_compile_failure_is_terminal(hunt, monkeypatch):
-    hunt.files("a", 1)
-
-    def invalid_rule(**kwargs):
-        raise tasks.yara.SyntaxError("bad rule")
-
-    monkeypatch.setattr(tasks.yara, "compile", invalid_rule)
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "Could not compile YARA" in job.error
-    assert job.finished is not None
-    assert job.retry_at is None
 
 
 def test_locked_iterator_is_retried(hunt, monkeypatch):
@@ -1943,7 +2044,7 @@ def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
         fh.write(payload)
 
     hunt.datasets["a"] = [raw_path]
-    monkeypatch.setattr(tasks.yara, "compile", REAL_COMPILE)
+    monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     job_id = hunt.submit()
     hunt.drain()
 

@@ -5,8 +5,7 @@ import logging
 from time import sleep
 
 from .util import setup_logging
-from . import tasks, shadow, scanworker, lanes
-from .config import app_config
+from . import lanes, scanworker, tasks
 from .db import Database, lease_seconds
 
 
@@ -45,6 +44,7 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    scanworker.check_config()
 
     # Initial registration of the worker group.
     # The goal is to make the web UI aware of this worker and its configuration.
@@ -53,15 +53,6 @@ def main() -> None:
     children = [
         Process(target=start_worker, args=(args, i)) for i in range(args.scale)
     ]
-
-    if shadow.enabled() and app_config.yarax.workers > 0:
-        # The YARA-X scan processes live under their own supervisor.
-        children.append(
-            Process(
-                target=scanworker.supervise,
-                args=(args.group_id, app_config.yarax.workers),
-            )
-        )
 
     for child in children:
         child.start()

@@ -6,7 +6,7 @@ RUN cd /yx2ursa/py && maturin build --release --locked --out /wheels
 
 FROM python:3.10
 # The tests start a throwaway Postgres of their own (see conftest.py).
-RUN apt update; apt install -y cmake postgresql
+RUN apt update; apt install -y postgresql
 RUN pip install pytest pytest-timeout
 COPY requirements.txt /app/requirements.txt
 RUN pip3 install -r /app/requirements.txt

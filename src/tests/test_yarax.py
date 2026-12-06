@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import yara_x
 
-from .. import scanworker, shadow, sweep
+from .. import admission, scanworker, sweep
 from ..config import app_config
 from ..lib import yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
@@ -75,11 +75,8 @@ def fake_scanner(fail=None, **kwargs):
 # Submission: strict compile
 
 
-def test_good_rule_compiles_and_round_trips():
-    compiled = yarax.compile_rules(RULES)
-    rules = yarax.load_rules(
-        compiled.blob, compiled.sha256, yarax.engine_version()
-    )
+def test_good_rule_compiles():
+    rules = yarax.compile_rules(RULES).rules
     assert yarax.FileScanner(rules).scan(b"xx MARKER_ABC xx").rules == (
         "has_marker",
     )
@@ -124,41 +121,17 @@ def test_externals_have_to_be_declared():
     )
 
 
-def test_artifact_is_refused_when_it_cannot_be_trusted():
-    compiled = yarax.compile_rules(RULES)
-    version = yarax.engine_version()
-    with pytest.raises(yarax.ArtifactError):
-        yarax.load_rules(compiled.blob + b"x", compiled.sha256, version)
-    with pytest.raises(yarax.ArtifactError):
-        yarax.load_rules(compiled.blob, compiled.sha256, "0.0.1")
-    garbage = b"not rules"
-    with pytest.raises(yarax.ArtifactError):
-        yarax.load_rules(
-            garbage, yarax.hashlib.sha256(garbage).hexdigest(), version
-        )
-
-
 def test_isolated_compile_gives_the_same_artifact_or_the_same_error():
     here = yarax.compile_rules(RULES)
-    there = yarax.compile_isolated(RULES, load=True)
+    there = yarax.compile_isolated(RULES)
     assert there.sha256 == here.sha256 and there.blob == here.blob
-    assert yarax.FileScanner(there.rules).scan(b"MARKER_ABC").kind == MATCH
-    assert yarax.compile_isolated(RULES).rules is None
+    assert there.rules is None
     with pytest.raises(yarax.RuleRejected) as rejected:
         yarax.compile_isolated("rule a { condition: no_such_thing }")
     assert "E009" in str(rejected.value) and rejected.value.errors
     relaxed = yarax.Options(legacy_regex=True, externals=("extension",))
     source = 'rule a { condition: extension == ".exe" }'
     assert yarax.compile_isolated(source, relaxed).blob
-
-
-def test_artifact_signature_covers_everything_it_was_made_from():
-    args = ["key", "source digest", "1.25.0", "{}", b"blob"]
-    good = yarax.artifact_mac(*args)
-    for position, other in enumerate(["k", "s", "1.26.0", "{ }", b"blob2"]):
-        changed = list(args)
-        changed[position] = other
-        assert yarax.artifact_mac(*changed) != good
 
 
 # Reading: one pass, verified length
@@ -327,29 +300,12 @@ def test_binding_panic_is_an_error_but_ctrl_c_is_not():
         scanner.scan(b"abc")
 
 
-def test_exceptions_meant_for_the_caller_pass_through():
-    class JobTimeout(Exception):
-        pass
+def test_failure_during_match_context_costs_only_the_context(monkeypatch):
+    def broken(*args):
+        raise ValueError()
 
-    scanner, _ = fake_scanner(fail=JobTimeout(), passthrough=(JobTimeout,))
-    with pytest.raises(JobTimeout):
-        scanner.scan(b"abc")
-
-
-def test_caller_exception_during_match_context_passes_through(monkeypatch):
-    class JobTimeout(Exception):
-        pass
-
-    def interrupted(*args):
-        raise JobTimeout()
-
-    scanner = scanner_for(RULES, passthrough=(JobTimeout,))
-    monkeypatch.setattr(yarax, "match_context", interrupted)
-    with pytest.raises(JobTimeout):
-        scanner.scan(b"MARKER_ABC")
-    # Any other failure there costs the context, not the verdict.
-    scanner = scanner_for(RULES)
-    outcome = scanner.scan(b"MARKER_ABC")
+    monkeypatch.setattr(yarax, "match_context", broken)
+    outcome = scanner_for(RULES).scan(b"MARKER_ABC")
     assert (outcome.kind, outcome.rules, outcome.context) == (
         MATCH,
         ("has_marker",),
@@ -491,30 +447,6 @@ def test_cap_bound_was_checked_for_the_installed_engine():
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
 
 
-# Cache
-
-
-def test_scanner_cache_loads_once_and_evicts_the_oldest():
-    cache = yarax.ScannerCache(size=2)
-    loads = []
-
-    def loader(key):
-        def load():
-            loads.append(key)
-            return scanner_for(RULES)
-
-        return load
-
-    first = cache.get(1, loader(1))
-    assert cache.get(1, loader(1)) is first
-    cache.get(2, loader(2))
-    cache.get(1, loader(1))
-    cache.get(3, loader(3))
-    assert len(cache) == 2 and loads == [1, 2, 3]
-    cache.get(2, loader(2))
-    assert loads == [1, 2, 3, 2] and cache.loads == 4
-
-
 def test_no_scan_file_and_no_fast_scan_in_the_worker():
     # scan_file takes the size from stat and trusts a short read, and
     # fast_scan drops match context. Neither belongs in this module.
@@ -523,7 +455,9 @@ def test_no_scan_file_and_no_fast_scan_in_the_worker():
     assert ".scan_file" not in code and ".fast_scan" not in code
 
 
-def test_non_utf8_filename_external_in_shadow_and_sweep(tmp_path, monkeypatch):
+def test_non_utf8_filename_external_in_scan_process_and_sweep(
+    tmp_path, monkeypatch
+):
     raw_dir = str(tmp_path).encode("utf-8", "surrogateescape")
     raw_path = raw_dir + b"/bad\xff.bin"
     payload = b"marker_external_payload"
@@ -534,10 +468,10 @@ def test_non_utf8_filename_external_in_shadow_and_sweep(tmp_path, monkeypatch):
     monkeypatch.setenv("YARAX_EXTERNALS", "filename")
     app_config.yarax.clear_cache()
     try:
-        options = shadow.options()
+        options = admission.options()
         assert options.externals == ("filename",)
 
-        # Shadow scan path (scanworker.verify_file).
+        # Scan process path (scanworker.verify_file).
         source = (
             'rule by_name { condition: filename == "bad\\xff.bin" }\n'
             'rule by_content { strings: $a = "marker_external" condition: $a }'
@@ -545,24 +479,22 @@ def test_non_utf8_filename_external_in_shadow_and_sweep(tmp_path, monkeypatch):
         rules = yarax.compile_rules(source, options).rules
         scanner = yarax.FileScanner(rules, options, timeout=5)
         state = SimpleNamespace(
-            slot=SimpleNamespace(
-                begin=lambda *a: None,
-                stage=lambda *a: None,
-                end=lambda: None,
+            slot=scanworker.Slot(),
+            plugins=SimpleNamespace(
+                filter=lambda p: p, active_plugins=[], pin=lambda pin: None
             ),
-            plugins=SimpleNamespace(filter=lambda p: p),
         )
-        outcome, data, _ = scanworker.verify_file(
+        outcome, meta = scanworker.verify_file(
             state,
-            scanner,
+            scanworker.ScanJob("j0", source, time.time_ns() + 10**10),
+            (scanner, None),
             name,
-            hard_timeout=180,
-            max_file_size=1 << 30,
-            records={},
+            scanworker.Settings(options, 180, 1 << 30),
+            {},
         )
         assert outcome.kind == MATCH
         assert outcome.rules == ("by_content", "by_name")
-        assert data == payload
+        assert outcome.size == len(payload) and meta["sha256"]
 
         # Shared sweep path (sweep.scan_file + SharedScanner).
         members = [

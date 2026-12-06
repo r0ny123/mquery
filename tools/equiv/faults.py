@@ -31,14 +31,13 @@ from check import REPO
 from coverage import Ursadb, free_port
 
 PROBE = b"mquery-fault-probe"
-# A regex with a one byte atom: libyara takes a few seconds on a batch of
-# "abab..." files, well over the 1 s timeout of the timeout case, and long
-# enough for a kill to land while a batch is being scanned.
+# A regex with a one byte atom: YARA-X takes a few seconds on a batch of
+# "abab..." files, long enough for a kill to land while a batch is being
+# scanned.
 RULES = {
     "probe": 'rule probe { strings: $p = "mquery-fault-probe" condition: $p }',
     "slow": 'rule slow { strings: $p = "mquery-fault-probe" '
     "$s = /a[ab]{0,30}c/ condition: $p and $s }",
-    "cap": 'rule cap { strings: $c = "cap!" condition: $c }',
 }
 BATCH = 50  # db.BATCH_SIZE
 WORKERS = 2
@@ -49,9 +48,7 @@ YARAX_CAP = 65536
 
 def make_corpus(root, seed):
     """Big "abab" files and small ones with the probe, about half of each
-    with something the slow regex matches, decoys without it, and the one
-    file with "cap!", in more copies than libyara counts matches of a
-    string."""
+    with something the slow regex matches, and decoys without it."""
     rng = random.Random(seed)
     filler = bytes(range(ord("d"), ord("z") + 1))
     os.makedirs(root, exist_ok=True)
@@ -76,7 +73,6 @@ def make_corpus(root, seed):
         put(f"small{i:02}", plant(small, i % 2))
     for i in range(40):
         put(f"other{i:02}", rng.randbytes(4096))
-    put("dense", b"cap!" * 1_100_000)
     return paths
 
 
@@ -287,41 +283,10 @@ def not_rescanned(stack, job_id):
     return []
 
 
-def shadow_capped(wanted):
-    """YARA-X must leave the `wanted` files it can't certify incomplete,
-    give a verdict on every other one and agree with libyara on those."""
-
-    def check(stack, job_id):
-        deadline = time.time() + 60
-        while True:
-            rep = stack.call("GET", f"/api/job/{job_id}/yarax")
-            if not rep["pending"] or time.time() > deadline:
-                break
-            time.sleep(0.5)
-        problems = []
-        if rep["status"] != "incomplete":
-            problems.append(f"shadow status {rep['status']}, not incomplete")
-        if rep["incomplete"] != wanted:
-            problems.append(
-                f"{rep['incomplete']} files left incomplete by YARA-X, "
-                f"{wanted} are over its match cap"
-            )
-        if rep["match"] + rep["no_match"] + wanted != rep["total_files"]:
-            problems.append(
-                "YARA-X has no verdict on some files under the cap"
-            )
-        if rep["disagreements"]:
-            problems.append(
-                f"YARA-X disagrees with libyara on {rep['disagreements']}"
-            )
-        return problems
-
-    return check
-
-
 class Case(NamedTuple):
     """A search of `rule`, with `env` set for mquery. `remove` is a file
-    taken away before it is submitted, `inject` breaks something while it
+    taken away before it is submitted, `stuck` one that is made a FIFO
+    nobody writes to, so reading it never ends, `inject` breaks something while it
     runs (False: it could not), `check` looks at it once it has ended. It
     has to end `status`, with `error` in its error."""
 
@@ -331,6 +296,7 @@ class Case(NamedTuple):
     error: str = ""
     env: Dict[str, str] = {}
     remove: Optional[str] = None
+    stuck: Optional[str] = None
     inject: Optional[Callable] = None
     check: Optional[Callable] = None
 
@@ -364,17 +330,13 @@ def cases(paths):
             inject=kill_daemon(True),
             check=rescanned,
         ),
-        Case("libyara match cap", "cap", "incomplete", "match limit"),
+        # The big files are the probe's candidates over the cap.
         Case(
-            "YARA-X match cap",
+            "match cap",
             "probe",
-            "done",
-            env={
-                "YARAX_MODE": "shadow",
-                "YARAX_MATCH_CAP_LIMIT": str(YARAX_CAP),
-            },
-            # The big files are the probe's candidates over the cap.
-            check=shadow_capped(len(big)),
+            "incomplete",
+            "match_cap_unverifiable",
+            env={"YARAX_MATCH_CAP_LIMIT": str(YARAX_CAP)},
         ),
         Case(
             "stored match limit",
@@ -384,11 +346,12 @@ def cases(paths):
             env={"MQUERY_MATCH_LIMIT": "100"},
         ),
         Case(
-            "timeout",
-            slow,
+            "hung file",
+            "probe",
             "incomplete",
-            "past its timeout",
-            env={"QUEUE_JOB_TIMEOUT": "1"},
+            "watchdog:fetch",
+            env={"YARAX_HARD_TIMEOUT": "3", "YARAX_SCAN_TIMEOUT": "2"},
+            stuck=big[2],
         ),
     ]
 
@@ -416,11 +379,14 @@ def verdict(case, job, found, expected, injected):
 def run_case(case, work, database_url, backend, expected):
     t0 = time.time()
     sql(database_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
-    hidden = case.remove and case.remove + ".gone"
+    gone = case.remove or case.stuck
+    hidden = gone and gone + ".gone"
     stack = None
     try:
-        if case.remove:
-            os.rename(case.remove, hidden)
+        if gone:
+            os.rename(gone, hidden)
+        if case.stuck:
+            os.mkfifo(case.stuck)
         stack = Stack(work, case.name, database_url, backend, case.env)
         job_id = stack.submit(RULES[case.rule])
         injected = case.inject(stack, job_id) if case.inject else True
@@ -434,7 +400,7 @@ def run_case(case, work, database_url, backend, expected):
         problems = case.check(stack, job_id) if case.check else []
     finally:
         if hidden:
-            os.rename(hidden, case.remove)
+            os.replace(hidden, gone)
         if stack:
             stack.close()
     problems += verdict(case, job, found, expected, injected)
