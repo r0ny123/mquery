@@ -25,8 +25,8 @@ from cryptography.hazmat.primitives import serialization
 
 from .config import app_config
 from .util import mquery_version
-from .db import Database, UserRole
-from .lib.yaraparse import parse_yara
+from .db import Database, SearchTopologyError, UserRole
+from .lib.yaraparse import parse_yara, prefilter_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
 from . import shadow, translator
@@ -505,18 +505,31 @@ def query(
     if not data.taints:
         data.taints = []
 
-    job = db.create_search_task(
-        rules[-1].name,
-        user.name,
-        data.raw_yara,
-        data.files_limit or 0,
-        data.reference or "",
-        data.taints,
-        list(active_agents.keys()),
-        yarax_ruleset=admission.ruleset_id,
-        yarax_unavailable=admission.unavailable,
-        yarax_translator=translator.plan(admission, rules),
-    )
+    # The query is settled here and stored with the job, so every attempt
+    # sends the same one: the translator's when the job was admitted with
+    # one, the old parser's otherwise (and as the fallback if ursadb
+    # refuses the translator's).
+    yarax_translator = translator.plan(admission, rules)
+    ursadb_query = (yarax_translator or {}).get(
+        "translator_query"
+    ) or prefilter_yara(data.raw_yara).query
+    try:
+        job = db.create_search_task(
+            rules[-1].name,
+            user.name,
+            data.raw_yara,
+            data.files_limit or 0,
+            data.reference or "",
+            data.taints,
+            active_agents,
+            ursadb_query,
+            data.required_plugins,
+            yarax_ruleset=admission.ruleset_id,
+            yarax_unavailable=admission.unavailable,
+            yarax_translator=yarax_translator,
+        )
+    except SearchTopologyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return QueryResponseSchema(query_hash=job)
 
 

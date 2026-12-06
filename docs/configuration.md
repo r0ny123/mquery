@@ -40,8 +40,11 @@ Currently, supported configuration keys are:
 - `mquery.plugins`: List of supported plugins, separated by commas (for
   example `plugins.archive:GzipPlugin, plugins.custom:CustomPlugin`)
 - `mquery.yara_limit`: Maximum number of yara-scanned files per query (0 means no limit).
+- `mquery.index_min_file_age`: The indexer leaves a local file in the queue until it has not been written to for this many seconds (default 60). Set it to 0 only if every producer renames finished files into place.
+- `mquery.index_empty_files`: Set to `true` once the ursadb in use indexes empty files (older releases, v1.5.1 included, skip them silently). Until then the indexer leaves empty files in the queue (default `false`).
 - `mquery.about`: HTML code to be displayed on the about page.
 - `rq.job_timeout`: Timeout value for rq jobs. The default is OK for most users.
+- `rq.queue_wait`: Seconds a search may sit in the queue with no worker touching it before that attempt is given up as incomplete (default 86400, 0 means wait forever).
 
 ## Mquery plugin configuration
 

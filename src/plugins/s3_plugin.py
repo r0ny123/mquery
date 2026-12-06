@@ -1,4 +1,5 @@
-from typing import Any, Optional
+import re
+from typing import Any, Dict, Optional
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 import os
@@ -7,10 +8,16 @@ from stat import S_IMODE
 import fcntl
 import logging
 import time
+from email.utils import parsedate_to_datetime
 from minio import Minio, S3Error  # type: ignore
 
 from ..db import Database
-from ..metadata import MetadataPlugin, MetadataPluginConfig
+from ..metadata import (
+    CandidateChanged,
+    MetadataPlugin,
+    MetadataPluginConfig,
+    changed_since,
+)
 
 
 # Staging folders older than this (and not locked by a live instance) are
@@ -18,6 +25,9 @@ from ..metadata import MetadataPlugin, MetadataPluginConfig
 STALE_STAGING_SECONDS = 24 * 3600
 LOCK_NAME = ".mquery-lock"
 _swept_roots = set()
+# Staging folder that holds one version of an object, named by its ETag.
+ETAG_DIR = ".etag-"
+ETAG = re.compile(r"[0-9A-Za-z-]{1,128}")
 
 
 class S3Plugin(MetadataPlugin):
@@ -52,6 +62,7 @@ class S3Plugin(MetadataPlugin):
         super().__init__(db, config)
         self.staging_dir: Optional[TemporaryDirectory] = None
         self._lock_fd: Optional[int] = None
+        self._staged: Dict[str, str] = {}
 
         assert config["s3_secure"] in ["true", "false"]
         self.minio = Minio(
@@ -131,15 +142,64 @@ class S3Plugin(MetadataPlugin):
             return self.minio.stat_object(self.bucket, object_name).size
         return int(header)
 
+    @staticmethod
+    def etag_of(response: Any) -> Optional[str]:
+        """The object's ETag, if S3 sent one that can be part of a path."""
+        headers = getattr(response, "headers", None)
+        etag = headers.get("ETag") if headers is not None else None
+        if not isinstance(etag, str):
+            return None
+        etag = etag.removeprefix("W/").strip('"')
+        return etag if ETAG.fullmatch(etag) else None
+
+    def check_not_replaced(
+        self, response: Any, object_name: str, indexed_etag: Optional[str]
+    ) -> None:
+        """Refuse an object that is not the one that was indexed.
+
+        Entries indexed by this version carry the object's ETag in their
+        name, which settles it. For older entries all there is to go by is
+        the time: an object written after the search was pinned (or so
+        close before that the rounded timestamp can't tell) is refused.
+        """
+        if indexed_etag is not None:
+            if self.etag_of(response) != indexed_etag:
+                raise CandidateChanged(
+                    f"{self.bucket}/{object_name} was replaced after it "
+                    "was indexed"
+                )
+            return
+        if self.pinned_ns is None:
+            return
+        headers = getattr(response, "headers", None)
+        stamp = headers.get("Last-Modified") if headers is not None else None
+        if stamp is None:
+            return
+        try:
+            modified = parsedate_to_datetime(stamp).timestamp()
+        except (TypeError, ValueError):
+            return
+        if changed_since(int(modified * 10**9), self.pinned_ns):
+            raise CandidateChanged(
+                f"{self.bucket}/{object_name} was replaced after the "
+                "search was submitted"
+            )
+
     def filter(self, matched_fname: str, file_path: str) -> Optional[str]:
         requested = Path(os.path.abspath(matched_fname))
+        indexed_etag: Optional[str] = None
+        for_index = False
         if requested.is_relative_to(self.staging_root):
             # Indexing stores the physical path. Skip the staging instance
             # component to recover the original key on a later scan.
-            parts = requested.relative_to(self.staging_root).parts
-            if len(parts) < 2:
+            parts = requested.relative_to(self.staging_root).parts[1:]
+            if parts and parts[0].startswith(ETAG_DIR):
+                # The entry says which version of the object it is.
+                indexed_etag = parts[0][len(ETAG_DIR) :]
+                parts = parts[1:]
+            if not parts:
                 return file_path
-            key = Path(*parts[1:])
+            key = Path(*parts)
         elif matched_fname.startswith(self.source_prefix) or (
             requested.is_relative_to(self.source_dir)
         ):
@@ -154,6 +214,7 @@ class S3Plugin(MetadataPlugin):
                     f"{self.source_dir}"
                 )
             key = requested.relative_to(self.source_dir)
+            for_index = True
         else:
             return file_path
 
@@ -181,14 +242,11 @@ class S3Plugin(MetadataPlugin):
                 logging.warning("Cannot lock %s", self.staging_dir.name)
         if key.name == LOCK_NAME and len(key.parts) == 1:
             raise RuntimeError(f"Refusing to use {key}: reserved name")
-        target_file = Path(self.staging_dir.name) / key
-        if target_file.is_file():
-            return str(target_file)
+        if matched_fname in self._staged:
+            return self._staged[matched_fname]
 
         object_name = key.as_posix()
-        logging.debug(
-            "Downloading %s/%s to %s", self.bucket, object_name, target_file
-        )
+        logging.debug("Downloading %s/%s", self.bucket, object_name)
         try:
             response = self.minio.get_object(self.bucket, object_name)
         except S3Error as exc:
@@ -197,6 +255,15 @@ class S3Plugin(MetadataPlugin):
             ) from exc
 
         try:
+            self.check_not_replaced(response, object_name, indexed_etag)
+            folder = Path(self.staging_dir.name)
+            etag = self.etag_of(response)
+            if for_index and etag is not None:
+                # ursadb indexes the file under this path, so the version
+                # that was indexed can be recognised when it is fetched
+                # again for a scan.
+                folder = folder / (ETAG_DIR + etag)
+            target_file = folder / key
             expected = self.object_size(response, object_name)
             target_file.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary_path = mkstemp(dir=target_file.parent)
@@ -212,6 +279,8 @@ class S3Plugin(MetadataPlugin):
                 os.replace(temporary_path, target_file)
             finally:
                 Path(temporary_path).unlink(missing_ok=True)
+        except CandidateChanged:
+            raise
         except Exception as exc:
             raise RuntimeError(
                 f"Connection or file write problem when downloading {self.bucket}/{object_name}"
@@ -221,12 +290,14 @@ class S3Plugin(MetadataPlugin):
                 response.close()
             finally:
                 response.release_conn()
+        self._staged[matched_fname] = str(target_file)
         return str(target_file)
 
     def cleanup(self) -> None:
         if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
+        self._staged = {}
         if self.staging_dir is not None:
             self.staging_dir.cleanup()
             self.staging_dir = None

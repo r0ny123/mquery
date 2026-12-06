@@ -63,12 +63,21 @@ class PluginManager:
                 continue
 
             new_path = plugin.filter(orig_name, current_path)
-            if not new_path:
+            if new_path is None:
                 return None
+            if not isinstance(new_path, str) or not new_path.strip():
+                raise RuntimeError(
+                    f"Plugin {plugin.get_name()} returned an invalid file path"
+                )
 
             current_path = new_path
 
         return current_path
+
+    def pin(self, pinned_ns: Optional[int]) -> None:
+        """Tell the plugins when the search they work for was pinned."""
+        for plugin in self.active_plugins:
+            plugin.pinned_ns = pinned_ns
 
     def cleanup(self) -> None:
         """Clean up all plugin state. Worth stressing that plugins are *not* thread

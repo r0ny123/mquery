@@ -43,6 +43,9 @@ class DatabaseConfig(Config):
 class RqConfig(Config):
     # Timeout value for rq jobs.
     job_timeout = key(cast=int, required=False, default=300)
+    # Seconds a search may sit in the queue with no worker touching it
+    # before its attempt is given up as incomplete (0: wait forever).
+    queue_wait = key(cast=int, required=False, default=86400)
 
 
 @section("mquery")
@@ -56,6 +59,16 @@ class MqueryConfig(Config):
     yara_limit = key(cast=int, required=False, default=0)
     # Html code to be displayed on the about page.
     about = key(cast=str, required=False, default="")
+    # The indexer leaves a local file alone until it has not been written
+    # to for this many seconds. An index entry is never refreshed, so a
+    # file must not be indexed while its producer is still writing it
+    # (0: index at once, for producers that rename finished files in).
+    index_min_file_age = key(cast=int, required=False, default=60)
+    # Set this once every ursadb this server indexes into is new enough to
+    # index empty files (r0ny123/ursadb after "Index empty files", #15).
+    # Older ones skip them silently, so until then the indexer keeps
+    # empty files in the queue instead of losing them.
+    index_empty_files = key(cast=strict_bool, required=False, default=False)
 
 
 @section("yarax")

@@ -144,7 +144,7 @@ class QueryPageInner extends Component {
         const { job, matches } = await this.loadMatches();
 
         this.setState({ job, matches });
-        if (!isStatusFinished(job.status)) {
+        if (!isStatusFinished(job.status, job.retry_at)) {
             this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
         } else {
             this.trackJobTimeout = null;

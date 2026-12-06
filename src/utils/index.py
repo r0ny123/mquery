@@ -4,20 +4,12 @@ import argparse
 import json
 from typing import Set, Iterator, Tuple, List, Optional
 from pathlib import Path
-from lib.ursadb import UrsaDb
+from lib.ursadb import UrsaDb, escape
 from multiprocessing import Pool
 
 
 def all_indexed_files(ursa: UrsaDb) -> Set[str]:
-    iterator = ursa.query("{}")["iterator"]
-    result: Set[str] = set()
-    while True:
-        pop_result = ursa.pop(iterator, 10000)
-        for fpath in pop_result.files:
-            result.add(fpath)
-        if pop_result.iterator_empty:
-            break
-    return result
+    return set(ursa.iter_files("{}", 10000))
 
 
 def walk_directory(dir: Path, ignores: List[str]) -> Iterator[Path]:
@@ -76,12 +68,11 @@ def index_files(
     with wipbatch.open() as batchfile:
         for fname in batchfile:
             fname = fname[:-1]  # remove the trailing newline
-            fname = fname.replace('"', '\\"')
-            mounted_names.append(fname)
-    mounted_list = " ".join(f'"{fpath}"' for fpath in mounted_names)
+            mounted_names.append(escape(fname))
+    mounted_list = " ".join(mounted_names)
     tag_mod = ""
     if tags:
-        tag_list = ",".join(f'"{tag}"' for tag in tags)
+        tag_list = ",".join(map(escape, tags))
         tag_mod = f" with taints [{tag_list}]"
     result = ursa.execute_command(
         f"index {mounted_list} with [{type_list}]{tag_mod} nocheck;"

@@ -14,8 +14,12 @@ import pytest
 from .. import shadow, tasks, translator
 from ..config import app_config
 from ..lib import yarax
+from ..lib.ursadb import UrsaDb
 from ..lib.yaraparse import prefilter_yara
+from ..models.job import JobStatus
+from ..models.jobdataset import JobDelivery
 from ..models.yarax import YaraxJob, YaraxRuleset
+from ..plugins import PluginManager
 from . import test_shadow as base
 from .test_shadow import ONLY_LIBYARA, RULE, configure, submit
 
@@ -78,25 +82,8 @@ def count_children(monkeypatch):
 
 
 def sent_to_ursadb(env, monkeypatch, job_id):
-    """Run the search's first task and return the query it hands on."""
-    sent = []
-    agent = SimpleNamespace(
-        db=SimpleNamespace(
-            get_job=env.db.get_job,
-            session=env.db.session,
-            init_job_datasets=lambda *args: None,
-            fail_job=lambda *args: None,
-        ),
-        get_datasets=lambda: ["dataset"],
-        init_search=lambda *args: None,
-        queue=SimpleNamespace(
-            enqueue=lambda func, job, dataset, query, **kw: sent.append(query)
-        ),
-    )
-    monkeypatch.setattr(tasks, "make_agent", lambda: agent)
-    tasks.start_search(job_id)
-    (query,) = sent
-    return query
+    """The query stored with the search, which is what its selects send."""
+    return env.db.get_job(job_id).ursadb_query
 
 
 # The translator itself
@@ -583,12 +570,13 @@ def test_broken_plan_never_fails_a_submission(env, monkeypatch):
     assert sent_to_ursadb(env, monkeypatch, job) == OLD
 
 
-def test_unreadable_stored_query_falls_back(env, monkeypatch):
+def test_unreadable_fallback_query_means_no_retry(env, monkeypatch):
     configure(monkeypatch, translator="on")
     job = env.db.get_job(submit(env, monkeypatch, RULE).query_hash)
-    assert translator.job_query(env.db, job, "fallback") == MARKER
+    assert job.ursadb_query == MARKER
+    assert translator.fallback_query(env.db, job, MARKER) == OLD
     broken = SimpleNamespace(session=lambda: 1 / 0)
-    assert translator.job_query(broken, job, "fallback") == "fallback"
+    assert translator.fallback_query(broken, job, MARKER) is None
 
 
 # Rules YARA-X already knows
@@ -679,29 +667,38 @@ def test_combined_query_size_is_reported_in_bytes():
 # ursadb refuses the translator's query
 
 
-def run_select(env, monkeypatch, job_id, query, refuse):
+def run_select(env, monkeypatch, job_id, refuse):
+    """Run the search's select with an ursadb that refuses some queries."""
     asked = []
 
-    def ursa_query(text, taints, dataset):
+    def ursa_query(self, text, taints=None, dataset=None):
         asked.append(text)
         if refuse(text):
             return {"error": "ursadb failed: syntax error"}
         return {"file_count": 0, "iterator": "it"}
 
-    agent = SimpleNamespace(
-        db=SimpleNamespace(
-            get_job=env.db.get_job,
-            session=env.db.session,
-            update_job_files=lambda *args: 0,
-            dataset_query_done=lambda *args: None,
-            fail_job=lambda *args: None,
-        ),
-        ursa=SimpleNamespace(query=ursa_query),
-        add_tasks_in_progress=lambda *args: None,
+    monkeypatch.setattr(UrsaDb, "query", ursa_query)
+    monkeypatch.setattr(tasks, "Database", lambda *args: env.db)
+    monkeypatch.setattr(
+        tasks, "get_current_job", lambda: SimpleNamespace(origin="default")
     )
-    monkeypatch.setattr(tasks, "make_agent", lambda: agent)
-    tasks.query_ursadb(job_id, "dataset", query)
-    return asked
+    monkeypatch.setattr(tasks.Agent, "ursa_url", "fake://ursa", raising=False)
+    monkeypatch.setattr(
+        tasks.Agent,
+        "__init__",
+        lambda self, group, db: vars(self).update(
+            group_id=group,
+            db=db,
+            ursa=UrsaDb("fake://ursa"),
+            plugins=PluginManager("", db),
+        ),
+    )
+    token = env.rows_of(JobDelivery)[-1].token
+    try:
+        tasks.query_ursadb(job_id, token)
+    except RuntimeError:
+        pass
+    return asked, env.db.get_job(job_id)
 
 
 def test_query_ursadb_refuses_is_retried_with_the_old_parsers(
@@ -711,11 +708,14 @@ def test_query_ursadb_refuses_is_retried_with_the_old_parsers(
     job = submit(env, monkeypatch, SIZED).query_hash
     sized = sent_to_ursadb(env, monkeypatch, job)
     assert "filesize" in sized
-    asked = run_select(env, monkeypatch, job, sized, lambda q: "filesize" in q)
+    asked, after = run_select(env, monkeypatch, job, lambda q: "filesize" in q)
     assert asked == [sized, OLD]
+    assert after.status == JobStatus.done
     # ursadb refusing everything still fails the search, after one retry.
-    with pytest.raises(RuntimeError):
-        run_select(env, monkeypatch, job, sized, lambda q: True)
+    job = submit(env, monkeypatch, SIZED).query_hash
+    asked, after = run_select(env, monkeypatch, job, lambda q: True)
+    assert asked == [sized, OLD]
+    assert after.status == JobStatus.incomplete
 
 
 def test_refused_query_that_is_not_the_translators_is_not_retried(
@@ -723,9 +723,6 @@ def test_refused_query_that_is_not_the_translators_is_not_retried(
 ):
     configure(monkeypatch, translator="shadow")
     job = submit(env, monkeypatch, RULE).query_hash
-    asked = []
-    with pytest.raises(RuntimeError):
-        asked = run_select(
-            env, monkeypatch, job, OLD, lambda q: asked.append(q) or True
-        )
+    asked, after = run_select(env, monkeypatch, job, lambda q: True)
     assert asked == [OLD]
+    assert after.status == JobStatus.incomplete

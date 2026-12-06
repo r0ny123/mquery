@@ -157,32 +157,11 @@ def plan(admission: Any, rules: List[Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def job_query(db: Database, job: Job, fallback: str) -> str:
-    """The query to send to ursadb for a job: the translator's if the
-    job was admitted with one, `fallback` (yaraparse's) otherwise.
-
-    The choice was made when the job was submitted and is read back
-    here, so a job never changes its query halfway. Never raises, apart
-    from the queue's own job timeout.
-    """
-    try:
-        with db.session() as session:
-            row = session.exec(
-                select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
-            ).first()
-        if row is not None and row.translator_query:
-            return row.translator_query
-    except JobTimeoutException:
-        raise
-    except Exception:
-        logging.exception("Could not read the translator query of a job")
-    return fallback
-
-
 def fallback_query(db: Database, job: Job, rejected: str) -> Optional[str]:
     """The old parser's query for a job whose translator query ursadb
     just refused, or None when `rejected` was not the translator's (or
-    there is nothing else to send). Never raises, like job_query."""
+    there is nothing else to send). Never raises, apart from the queue's
+    own job timeout."""
     try:
         with db.session() as session:
             row = session.exec(

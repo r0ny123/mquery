@@ -1,5 +1,6 @@
+from sqlalchemy import BigInteger
 from sqlmodel import SQLModel, Field, ARRAY, String, Column
-from typing import Union, List
+from typing import Optional, Union, List
 from datetime import datetime
 
 
@@ -30,3 +31,9 @@ class QueuedFile(SQLModel, table=True):
     tags: List[str] = Field(sa_column=Column(ARRAY(String), nullable=False))
     """Desired tags for this file. Warning - overusing tags will have a big
     negative impact on performance, it's best to keep to a few tags at most."""
+
+    held_until: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """The indexer could not take this file yet (it was still being
+    written, say) and will not look at it again before this time."""
