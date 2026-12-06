@@ -238,10 +238,10 @@ def sweepable(
     """Can the shared sweep take this rule? It scans with YARA-X. The
     rule's admission says, when YARA-X saw it there; otherwise it is
     compiled here, in the bounded child."""
-    if ruleset_id is not None:
-        return True
     if rejected:
         return False
+    if ruleset_id is not None:
+        return True
     from .lib import yarax
 
     config = app_config.yarax
