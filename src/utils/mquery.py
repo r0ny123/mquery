@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 
 import argparse
+import hashlib
 import time
 import requests
 import os
@@ -28,6 +29,43 @@ def query(mquery_server: str, yara_rule: str) -> str:
         raise RuntimeError("Query error: " + res["error"])
 
     return res["query_hash"]
+
+
+def is_legacy_missing_parameter(r: requests.Response) -> bool:
+    """Whether a 422 is an old server saying `file_path` is required."""
+    try:
+        detail = r.json()["detail"]
+        return any(
+            "missing" in str(d["type"]) and d["loc"][-1] == "file_path"
+            for d in detail
+        )
+    except (ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
+def download_match(
+    mquery_server: str, job_id: str, offset: int, match: dict
+) -> bytes:
+    sha256 = match["meta"]["sha256"]["display_text"]
+    r = None
+    if "id" in match:
+        r = requests.get(
+            f"{mquery_server}/api/download",
+            {"job_id": job_id, "match_id": match["id"]},
+        )
+    if r is None or (r.status_code == 422 and is_legacy_missing_parameter(r)):
+        r = requests.get(
+            f"{mquery_server}/api/download",
+            {
+                "job_id": job_id,
+                "ordinal": offset,
+                "file_path": match["file"],
+            },
+        )
+    r.raise_for_status()
+    if hashlib.sha256(r.content).hexdigest() != sha256:
+        raise RuntimeError(f"Downloaded file does not match {sha256}")
+    return r.content
 
 
 def process_job(
@@ -61,18 +99,11 @@ def process_job(
             print(line)
 
             if output.save_to_directory is not None:
+                data = download_match(mquery_server, job_id, offset, match)
                 with open(
                     f"{output.save_to_directory}/{sha256}", "wb"
                 ) as outf:
-                    r = requests.get(
-                        f"{mquery_server}/api/download",
-                        {
-                            "job_id": job_id,
-                            "ordinal": offset,
-                            "file_path": file_path,
-                        },
-                    )
-                    outf.write(r.content)
+                    outf.write(data)
 
             offset += 1
 

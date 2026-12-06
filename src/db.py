@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Dict, Any, Tuple
 from time import time, time_ns
+import base64
 import hashlib
 import json
 import logging
@@ -51,7 +52,13 @@ from .schema import (
     QueueStatusDatabaseSchema,
 )
 from .config import app_config
-from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
+from .lib.ursadb import (
+    QuarantinedDatasetsError,
+    UrsaDb,
+    display_path,
+    encode_path,
+    encodable,
+)
 from . import jobqueue, lanes
 
 # "Magic" plugin name, used for configuration of mquery itself
@@ -169,7 +176,9 @@ def match_rows(matches: List[Match]) -> str:
     return json.dumps(
         [
             dict(
-                file=match.file,
+                file_b64=base64.b64encode(encode_path(match.file)).decode(
+                    "ascii"
+                ),
                 meta=match.meta,
                 matches=match.matches,
                 context=match.context,
@@ -182,9 +191,9 @@ def match_rows(matches: List[Match]) -> str:
 # Add matches, each file once per search. Returns a row for each new one.
 ADD_MATCHES_SQL = """
     INSERT INTO match (job_id, file, meta, matches, context)
-    SELECT :job, m.file, m.meta, m.matches, m.context
+    SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context
     FROM json_to_recordset(CAST(:matches AS json))
-        AS m(file text, meta json, matches text[], context json)
+        AS m(file_b64 text, meta json, matches text[], context json)
     ON CONFLICT (job_id, md5(file)) DO NOTHING
     RETURNING 1
 """
@@ -192,9 +201,7 @@ ADD_MATCHES = text(ADD_MATCHES_SQL)
 
 
 def manifest_digest(files: List[str]) -> str:
-    return hashlib.sha256(
-        "\n".join(files).encode("utf-8", "surrogateescape")
-    ).hexdigest()
+    return hashlib.sha256(encode_path("\n".join(files))).hexdigest()
 
 
 def take_next(
@@ -389,15 +396,25 @@ class Database:
             session.execute(delete_query)
             session.commit()
 
-    def job_contains(self, job: JobId, ordinal: int, file_path: str) -> bool:
-        """Make sure that the file path is in the job results."""
+    def get_match_file(
+        self,
+        job: JobId,
+        match_id: Optional[int] = None,
+        file_path: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return the stored path for a match belonging to `job`."""
         with self.session() as session:
             job_object = self.__get_job(session, job)
-            statement = select(Match).where(
-                and_(Match.job == job_object, Match.file == file_path)
+            statement = select(Match.file).where(
+                Match.job_id == job_object.internal_id
             )
-            entry = session.exec(statement).one_or_none()
-            return entry is not None
+            if match_id is not None:
+                statement = statement.where(Match.id == match_id)
+            elif file_path is not None:
+                statement = statement.where(Match.file == file_path).limit(1)
+            else:
+                return None
+            return session.exec(statement).first()
 
     def _clock(self, session: Session) -> int:
         """The time claims are measured by: the database's own clock, so
@@ -1732,11 +1749,36 @@ class Database:
             next_cursor = None
             if limit and len(matches) == limit:
                 next_cursor = matches[-1].id
+            serialized = []
+            for match in matches:
+                serialized.append(
+                    {
+                        "id": match.id,
+                        "file": display_path(match.file),
+                        "meta": match.meta,
+                        "matches": match.matches,
+                        "job_id": match.job_id,
+                        "context": match.context,
+                    }
+                )
             return MatchesSchema(
                 job=job,
-                matches=matches,
+                matches=serialized,
                 next_cursor=next_cursor,
             )
+
+    def get_job_download_targets(self, job_id: JobId) -> List[Tuple[str, str]]:
+        """Return (sha256, raw_path) pairs for every match in `job_id`."""
+        with self.session() as session:
+            job = self.__get_job(session, job_id)
+            rows = session.exec(
+                select(Match.meta, Match.file)
+                .where(Match.job_id == job.internal_id)
+                .order_by(col(Match.id))
+            ).all()
+            return [
+                (meta["sha256"]["display_text"], path) for meta, path in rows
+            ]
 
     def register_active_agent(
         self,
@@ -1983,7 +2025,9 @@ class Database:
             session.commit()
 
     def file_records(self, paths: List[str], build: str) -> Dict[str, Row]:
-        """File records from one YARA-X build, keyed by path."""
+        """File records from one YARA-X build, keyed by path. Paths that
+        are not valid UTF-8 cannot be stored, so they have no record."""
+        paths = [p for p in paths if p.isascii() or encodable(p)]
         with self.session() as session:
             rows = session.execute(
                 sa_select(

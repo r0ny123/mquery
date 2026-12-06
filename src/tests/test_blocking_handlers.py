@@ -29,9 +29,9 @@ class SlowConfig:
 class SlowMatches:
     config = SimpleNamespace(auth_enabled=False)
 
-    def get_job_matches(self, job_id):
+    def get_job_download_targets(self, job_id):
         time.sleep(DB_CALL)
-        return SimpleNamespace(matches=[])
+        return []
 
 
 async def call_app(path: str) -> None:

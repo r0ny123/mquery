@@ -33,7 +33,14 @@ from sqlmodel import delete
 
 from .config import app_config
 from .db import Database
-from .lib.ursadb import PILOT_TAINT, UrsaDb, escape
+from .lib.ursadb import (
+    PILOT_TAINT,
+    UrsaDb,
+    display_path,
+    encode_path,
+    escape,
+    fs_path,
+)
 from .models.pilotfile import PilotFile
 
 INDEX_CHUNK = 1000
@@ -44,9 +51,7 @@ def sample(names: Iterable[str], size: int, seed: int) -> List[str]:
     key = f"{seed}:".encode()
 
     def rank(name: str) -> bytes:
-        return hashlib.blake2b(
-            name.encode("utf-8", "surrogateescape"), key=key[:64]
-        ).digest()
+        return hashlib.blake2b(encode_path(name), key=key[:64]).digest()
 
     return heapq.nsmallest(size, names, key=rank)
 
@@ -114,9 +119,11 @@ def build(
             if name in sizes:
                 continue
             try:
-                sizes[name] = os.stat(name).st_size
+                sizes[name] = os.stat(fs_path(name)).st_size
             except OSError:
-                logging.warning("Pilot: cannot stat %s, left out", name)
+                logging.warning(
+                    "Pilot: cannot stat %s, left out", display_path(name)
+                )
                 continue
             taints[name] = carried
     chosen = choose(sizes, size, seed)

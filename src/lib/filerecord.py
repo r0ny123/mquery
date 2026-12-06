@@ -25,6 +25,7 @@ import zstandard
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.descriptor import FieldDescriptor
 
+from .ursadb import fs_path
 from .yarax import engine_version
 
 HEADER_BYTES = 4096
@@ -105,7 +106,10 @@ def current_stamp(path: str) -> Optional[str]:
     """The stamp of the regular file `path` opens now, None for anything
     else."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd = os.open(
+            fs_path(path),
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
     except OSError:
         return None
     try:

@@ -14,7 +14,7 @@ from .lib import filerecord, yarax
 from .plugins import PluginManager
 from .util import setup_logging
 from .models.queuedfile import QueuedFile
-from .lib.ursadb import UrsaDb, clean_name
+from .lib.ursadb import UrsaDb, clean_name, fs_path
 from .config import app_config
 
 
@@ -32,7 +32,7 @@ def file_snapshot(path: str) -> Optional[tuple[int, int, int]]:
     """Size, modification time and change time of a local file, None for
     anything else (a path that a plugin fetches, say)."""
     try:
-        info = os.stat(path)
+        info = os.stat(fs_path(path))
     except OSError:
         return None
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns

@@ -23,7 +23,7 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
+from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, shadow, sweep, translator
 
@@ -102,7 +102,7 @@ def opened_once(path: str):
     """Open a file and give a name for that very open file, so that the
     checks, the scan and the read for the match context all look at the
     same bytes even if the path is pointed at something else meanwhile."""
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(fs_path(path), os.O_RDONLY)
     try:
         handle = f"/proc/self/fd/{fd}"
         yield fd, handle if os.path.exists(handle) else path
@@ -120,9 +120,10 @@ def candidate(plugins: PluginManager, job: Job, name: str):
     if path is None:
         yield None
         return
-    if path != name and os.path.exists(name):
+    raw_name = fs_path(name)
+    if path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
-        check_not_changed(os.stat(name), job, name)
+        check_not_changed(os.stat(raw_name), job, name)
     with opened_once(path) as (fd, handle):
         before = os.fstat(fd)
         if path == name:
@@ -231,7 +232,7 @@ class Agent:
                         hits = scan_file(rule, handle, orig_name)
                         scanned_bytes += size
                         if hits:
-                            with open(handle, "rb") as file:
+                            with open(fs_path(handle), "rb") as file:
                                 data = file.read()
                             matches.append(
                                 self.make_match(

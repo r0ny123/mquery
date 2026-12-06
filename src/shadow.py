@@ -31,6 +31,7 @@ from .config import app_config
 from .db import CLAIM_MARGIN, Database, take_next
 from .jobqueue import StepTimeout
 from .lib import yarax
+from .lib.ursadb import display_path, encode_path
 from .models.job import Job, JobStatus
 from .models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
 
@@ -269,7 +270,7 @@ def admit_quietly(db: Database, raw_yara: str) -> Admission:
 def manifest_digest(files: List[str]) -> str:
     digest = hashlib.sha256()
     for name in files:
-        digest.update(name.encode("utf-8", "surrogateescape") + b"\0")
+        digest.update(encode_path(name) + b"\0")
     return digest.hexdigest()
 
 
@@ -539,7 +540,12 @@ def commit(
             session.bulk_insert_mappings(
                 YaraxOutcome,
                 [
-                    dict(row, batch_id=batch_id, job_id=job_id)
+                    dict(
+                        row,
+                        file=display_path(row["file"]),
+                        batch_id=batch_id,
+                        job_id=job_id,
+                    )
                     for row in result.rows
                 ],
             )

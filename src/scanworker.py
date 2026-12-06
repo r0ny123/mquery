@@ -31,7 +31,17 @@ import tempfile
 import time
 from multiprocessing import Process
 from multiprocessing.sharedctypes import RawArray, RawValue
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from sqlalchemy.engine import Row
 from sqlmodel import select
@@ -41,6 +51,7 @@ from .config import app_config
 from .db import Database
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
+from .lib.ursadb import decode_path, encode_path
 from .models.job import Job
 from .models.yarax import YaraxBatch, YaraxRuleset
 from .plugins import PluginManager
@@ -84,7 +95,7 @@ class Slot:
         self.batch_begin(0)
 
     def begin(self, name: str, deadline: float) -> None:
-        raw = name.encode("utf-8", "surrogateescape")[:NAME_BYTES]
+        raw = encode_path(name)[:NAME_BYTES]
         self._seq.value += 1
         self._stage.value = 0
         self._length.value = len(raw)
@@ -110,9 +121,7 @@ class Slot:
             seq = self._seq.value
         deadline = self._deadline.value
         batch_id = self._batch.value
-        name = bytes(self._name[: self._length.value]).decode(
-            "utf-8", "surrogateescape"
-        )
+        name = decode_path(bytes(self._name[: self._length.value]))
         stage = STAGES[self._stage.value % len(STAGES)]
         if seq % 2 == 0 and self._seq.value != seq:
             return None  # it moved on while we were reading
@@ -326,7 +335,7 @@ def replay(
     scanner: yarax.FileScanner,
     record: filerecord.Record,
     modules: Set[str],
-    externals: Dict[str, str],
+    externals: Mapping[str, Union[str, bytes]],
     deadline: float,
 ) -> Optional[yarax.Outcome]:
     """Answer a file from its record. None when that did not work out
