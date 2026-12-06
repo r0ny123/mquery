@@ -3,13 +3,29 @@ These tests hand each check a broken input and require the complaint."""
 
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-import coverage
+import ursadb_coverage as coverage
 import faults
 import plant
 from check import compile_yx, matching
+
+
+def test_faults_import_when_coverage_is_already_loaded():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, types; sys.modules['coverage'] = "
+            "types.ModuleType('coverage'); import faults",
+        ],
+        cwd=Path(__file__).resolve().parent,
+        check=True,
+    )
 
 
 def kinds(report):

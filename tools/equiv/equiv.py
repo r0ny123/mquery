@@ -28,7 +28,7 @@ Layers:
 --yx2ursa takes the path of the yx2ursa binary or `module` for the installed
 Python binding.
 
-coverage.py is the next layer: the same question asked of a real ursadb
+ursadb_coverage.py is the next layer: the same question asked of a real ursadb
 index, rule by rule and file by file.
 """
 

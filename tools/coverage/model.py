@@ -1,4 +1,15 @@
-"""Evaluate the translator IR over exact g4, w4 and short-literal g3 postings."""
+"""Evaluate the translator IR over exact gram postings and file sizes.
+
+Literals of four bytes or more require every 4-byte window (g4) and every
+8-byte window that encodes four printable ASCII characters (0x20 to 0x7E)
+in UTF-16LE (w4). Each w4 gram represents those four characters. The model
+keeps their zero high bytes in the lookup key. Both walks check every byte
+offset.
+
+Literals of exactly three bytes use their single 3-byte gram (g3). Shorter
+literals have no usable gram and select every file, as does an ``all`` leaf.
+Filesize leaves use the size column.
+"""
 
 from collections import defaultdict
 from functools import reduce
@@ -6,6 +17,8 @@ from operator import and_, or_
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
+
+WINDOW_BATCH_SIZE = 1 << 20
 
 
 def literal_grams(literal: bytes) -> set[tuple[int, int]]:
@@ -50,17 +63,19 @@ class Lookup:
         windows = sliding_window_view(
             np.frombuffer(raw, dtype="u1"), dtype.itemsize
         )
-        windows = windows.view(dtype).ravel()
-        keys = windows[self.prefixes[windows & 0xFFFF]]
-        if self.width == 3:
-            keys &= 0xFFFFFF
-        # A demanded w4 key includes the zero high bytes. Equality therefore
-        # checks the four complete units, even at odd byte offsets.
-        present = np.intersect1d(
-            np.unique(keys), self.keys, assume_unique=True
-        )
-        for key in present:
-            self.postings[int(key)] |= file_bit
+        # Keep the strided view so boundary windows stay intact and the
+        # temporary arrays only have to hold one batch of windows.
+        windows = windows.view(dtype)[:, 0]
+        for start in range(0, len(windows), WINDOW_BATCH_SIZE):
+            batch = windows[start : start + WINDOW_BATCH_SIZE]
+            keys = batch[self.prefixes[batch & 0xFFFF]]
+            if self.width == 3:
+                keys &= 0xFFFFFF
+            present = np.intersect1d(
+                np.unique(keys), self.keys, assume_unique=True
+            )
+            for key in present:
+                self.postings[int(key)] |= file_bit
 
 
 class Model:
