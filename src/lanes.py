@@ -89,13 +89,9 @@ def lane_for(share: float) -> str:
 
 def budget(lane: str, corpus_bytes: Optional[int]) -> int:
     """Bytes a search may scan in `lane` (0: no limit)."""
-    if not corpus_bytes:
+    if not corpus_bytes or lane not in NEXT_LANE:
         return 0
-    if lane == INTERACTIVE:
-        return max(1, int(corpus_bytes * app_config.lanes.interactive))
-    if lane == BATCH:
-        return max(1, int(corpus_bytes * app_config.lanes.batch))
-    return 0
+    return max(1, int(corpus_bytes * getattr(app_config.lanes, lane)))
 
 
 class Estimate(NamedTuple):

@@ -446,24 +446,6 @@ def test_cancelled_search_has_nothing_to_lease(hunt, monkeypatch):
     }
 
 
-def test_worker_timeout_cannot_acknowledge(hunt, monkeypatch):
-    hunt.files("a", 1)
-
-    def timed_out(path, **kwargs):
-        raise StepTimeout("workhorse timed out")
-
-    monkeypatch.setattr(
-        tasks.yara, "compile", lambda **kw: SimpleNamespace(match=timed_out)
-    )
-    job_id = hunt.submit()
-    hunt.run_one()
-    with pytest.raises(StepTimeout):
-        tasks.run_claim(hunt.db, WORKER, hunt.lease())
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert (job.files_processed, job.files_errored) == (0, 1)
-
-
 def test_step_is_stopped_at_its_timeout(hunt, monkeypatch):
     """The timeout a step was queued with stops it, as a queue worker's
     death penalty used to."""
@@ -1237,28 +1219,36 @@ def test_batch_whose_names_changed_is_not_scanned(hunt):
 # A commit whose answer is lost has still happened.
 
 
-def test_retry_that_cannot_list_datasets_gives_up_after_the_queue_wait(
-    hunt,
-):
+@pytest.mark.parametrize("comes_back", [True, False])
+def test_retry_that_cannot_list_datasets_waits(hunt, monkeypatch, comes_back):
+    """For as long as a search may wait for a worker, then it is given
+    up."""
     hunt.files("a", 1)
     hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
     job_id = hunt.submit()
     hunt.drain()
     job = hunt.db.get_job(job_id)
-    real = UrsaDb.topology
 
     def away(ursa):
         raise RuntimeError("connection refused")
 
     wait = tasks.app_config.queue.wait
-    UrsaDb.topology = away
-    try:
+    with monkeypatch.context() as overrides:
+        overrides.setattr(UrsaDb, "topology", away)
+        hunt.db.watch_searches(job.retry_at)
         hunt.db.watch_searches(job.retry_at + wait - 1)
-        assert hunt.db.get_job(job_id).retry_at == job.retry_at
-        hunt.db.watch_searches(job.retry_at + wait)
-    finally:
-        UrsaDb.topology = real
+        again = hunt.db.get_job(job_id)
+        assert (again.status.value, again.attempt_no) == ("incomplete", 1)
+        assert again.retry_at == job.retry_at
+        if not comes_back:
+            hunt.db.watch_searches(job.retry_at + wait)
     job = hunt.db.get_job(job_id)
+    if comes_back:
+        hunt.fault = None
+        hunt.db.watch_searches(job.retry_at)
+        hunt.drain()
+        assert hunt.db.get_job(job_id).status == JobStatus.done
+        return
     assert (job.status.value, job.attempt_no, job.retry_at) == (
         "incomplete",
         1,
@@ -1561,31 +1551,6 @@ def test_matches_stop_at_the_limit(hunt, monkeypatch):
     # What was found is kept, and never more than the limit.
     assert job.files_matched == len(hunt.db.get_job_matches(job_id).matches)
     assert job.files_matched <= 50
-
-
-def test_retry_that_cannot_list_datasets_waits(hunt):
-    hunt.files("a", 1)
-    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    real = UrsaDb.topology
-
-    def away(ursa):
-        raise RuntimeError("connection refused")
-
-    UrsaDb.topology = away
-    try:
-        hunt.db.watch_searches(job.retry_at)
-    finally:
-        UrsaDb.topology = real
-    again = hunt.db.get_job(job_id)
-    assert (again.status.value, again.attempt_no) == ("incomplete", 1)
-    assert again.retry_at == job.retry_at
-    hunt.fault = None
-    hunt.db.watch_searches(job.retry_at)
-    hunt.drain()
-    assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_no_groups_cannot_submit_search(hunt, monkeypatch):

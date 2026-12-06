@@ -400,7 +400,10 @@ def test_a_member_that_times_out_ends_incomplete_the_others_done(
     assert listed == [[tmp.datasets["a"][0], "timeout:engine", slow]]
 
 
-def test_cancelling_the_sweep_puts_its_searches_back_in_line(lane_hunt):
+@pytest.mark.parametrize("ending", ["cancelled", "failed"])
+def test_a_sweep_that_ends_early_puts_its_searches_back_in_line(
+    lane_hunt, ending
+):
     lane_hunt.files("a", 3)
     job_id = lane_hunt.submit()
     lane_hunt.db.watch_searches(lane_hunt.db.now())
@@ -408,10 +411,21 @@ def test_cancelling_the_sweep_puts_its_searches_back_in_line(lane_hunt):
     with lane_hunt.db.session() as session:
         sweep_job = session.get(Job, sweep_id)
         assert sweep_job is not None and sweep_job.shared_sweep
+        if ending == "failed":
+            lane_hunt.db._mark_incomplete(
+                session, sweep_job, "broken", lane_hunt.db.now(), False
+            )
+            session.commit()
         sweep_public_id = sweep_job.id
-    lane_hunt.db.cancel_job(sweep_public_id)
+    if ending == "cancelled":
+        lane_hunt.db.cancel_job(sweep_public_id)
     job = lane_hunt.db.get_job(job_id)
-    assert (job.status, job.sweep_id) == (JobStatus.processing, None)
+    # A failed sweep costs its searches an attempt, a cancelled one not.
+    assert (job.status, job.sweep_id, job.attempt_no) == (
+        JobStatus.processing,
+        None,
+        2 if ending == "failed" else 1,
+    )
     lane_hunt.db.watch_searches(lane_hunt.db.now())
     lane_hunt.drain()
     assert lane_hunt.db.get_job(job_id).status == JobStatus.done
@@ -952,28 +966,6 @@ def test_two_watchdogs_start_one_sweep(tmp):
         assert (
             len(session.exec(select(Job).where(Job.shared_sweep)).all()) == 1
         )
-
-
-def test_a_failed_sweep_puts_its_searches_back_in_line(tmp, monkeypatch):
-    big_files(tmp, "a", 3, 10)
-    job_id = tmp.submit(raw_yara="rule everything { condition: true }")
-    tmp.db.watch_searches(tmp.db.now())
-    shared = tmp.db.get_job(job_id).sweep_id
-    with tmp.db.session() as session:
-        sweep_job = session.get(Job, shared)
-        tmp.db._mark_incomplete(
-            session, sweep_job, "broken", tmp.db.now(), retryable=False
-        )
-        session.commit()
-    job = tmp.db.get_job(job_id)
-    assert (job.status, job.sweep_id, job.attempt_no) == (
-        JobStatus.processing,
-        None,
-        2,
-    )
-    tmp.db.watch_searches(tmp.db.now())
-    tmp.drain()
-    assert tmp.db.get_job(job_id).status == JobStatus.done
 
 
 def test_a_search_no_sweep_takes_ends(tmp, monkeypatch):

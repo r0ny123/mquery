@@ -1,6 +1,5 @@
 import base64
 import os
-import threading
 from typing import Callable, Dict, List, Optional
 from time import monotonic, sleep
 import logging
@@ -203,7 +202,7 @@ class Agent:
         self,
         job: Job,
         files: List[str],
-        verdicts: Optional[shadow.LibyaraVerdicts] = None,
+        verdicts: shadow.LibyaraVerdicts,
     ) -> tuple[List[Match], int, int]:
         """Scan a batch. Returns its matches, how many files a filter
         excluded and the bytes scanned, or raises: a batch has an outcome
@@ -212,8 +211,6 @@ class Agent:
         `verdicts` collects what libyara said about each file, for the
         YARA-X shadow comparison. It changes nothing in here.
         """
-        if verdicts is None:
-            verdicts = {}
         matches = []
         filtered = scanned_bytes = 0
         try:
@@ -326,11 +323,6 @@ def search_step(db: Database, group: str, claim: Claim):
         raise
 
 
-def make_agent(group_id: str) -> Agent:
-    """Creates a new agent using the default settings from config."""
-    return Agent(group_id)
-
-
 # How long a select keeps asking for its iterator when ursadb says it is
 # locked, sends and waits included.
 POP_BUDGET_SECONDS = 60
@@ -359,9 +351,7 @@ def pop_batch(agent: Agent, iterator: str, count: int):
 
 
 def select_dataset(
-    agent: Agent,
-    claim: Claim,
-    renew: Optional[Callable[[], None]] = None,
+    agent: Agent, claim: Claim, renew: Callable[[], None]
 ) -> None:
     """Select a pinned dataset, read its iterator to the end into batch
     rows, and queue them. The iterator is done with before the step is,
@@ -404,15 +394,12 @@ def select_dataset(
             job.id, claim.token, expected, position, pop.files
         ):
             return
-        if renew is not None:
-            renew()
+        renew()
         position += count
     agent.db.record_select(job.id, claim.token, expected)
 
 
-def scan_batch(
-    agent: Agent, claim: Claim, renew=lambda at_least=0: None
-) -> None:
+def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     """Scan and acknowledge one queued batch."""
     files = claim.files
     if claim.part == SELECT_PART or files is None:
@@ -450,7 +437,7 @@ def scan_batch(
         f"{claim.dataset_pk}:{claim.part}",
         files,
         verdicts,
-        claim.attempt_no,
+        claim.job.attempt_no,
     )
 
 
@@ -482,27 +469,12 @@ def work_once(
     return True
 
 
-def serve(
-    group: str,
-    stop: Optional[threading.Event] = None,
-    last_lane: int = lanes.LAST_LANE,
-) -> None:
+def serve(group: str, last_lane: int = lanes.LAST_LANE) -> None:
     """Body of a worker process: take steps of the group's searches from
-    the queue, one at a time, until told to stop. A worker with
-    `last_lane` takes only steps of that lane and the ones before."""
+    the queue, one at a time. A worker with `last_lane` takes only steps
+    of that lane and the ones before."""
     db = Database()
-    waiter = jobqueue.Waiter(db.engine)
-    try:
-        while stop is None or not stop.is_set():
-            try:
-                busy = work_once(db, group, last_lane)
-            except Exception:
-                logging.exception("Cannot take work from the queue")
-                busy = False
-            if not busy:
-                waiter.wait(jobqueue.POLL_SECONDS)
-    finally:
-        waiter.close()
+    jobqueue.serve(db.engine, lambda: work_once(db, group, last_lane))
 
 
 def get_match_contexts(

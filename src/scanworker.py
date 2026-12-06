@@ -202,18 +202,12 @@ class ProcessState:
 
 
 _state: Optional[ProcessState] = None
-_slot: Optional[Slot] = None
-_journal_path: Optional[str] = None
 
 
 def process_state() -> ProcessState:
     global _state
     if _state is None:
         _state = ProcessState()
-        if _slot is not None:
-            _state.slot = _slot
-        if _journal_path is not None:
-            _state.journal = Journal(_journal_path)
     return _state
 
 
@@ -512,9 +506,6 @@ def run_worker(
     group_id: str, index: int, slot: Slot, journal_path: str
 ) -> None:
     """Body of one scan process: serve the queue until told to stop."""
-    global _slot, _journal_path
-    _slot = slot
-    _journal_path = journal_path
     setup_logging()
     # If memory gets tight, this process is the one to go, not a libyara
     # worker or the database.
@@ -533,31 +524,28 @@ def run_worker(
     # Asked to leave (by the supervisor, or by itself after an engine
     # fault): finish the batch at hand first, then exit cleanly.
     signal.signal(signal.SIGTERM, lambda signum, frame: stopping.append(1))
-    serve_batches(group_id, lambda: bool(stopping))
-
-
-def serve_batches(group_id: str, stopping=lambda: False) -> None:
-    """Take the group's batches from the queue, one at a time."""
     state = process_state()
-    waiter = jobqueue.Waiter(state.db.engine)
+    state.slot, state.journal = slot, Journal(journal_path)
+    jobqueue.serve(
+        state.db.engine,
+        lambda: scan_next(group_id),
+        lambda: bool(stopping),
+    )
+
+
+def scan_next(group_id: str) -> bool:
+    """Take one of the group's batches from the queue and scan it. False
+    when there was none."""
+    leased = shadow.lease_batch(process_state().db, group_id)
+    if leased is None:
+        return False
+    batch_id, files, verdicts = leased
     try:
-        while not stopping():
-            try:
-                leased = shadow.lease_batch(state.db, group_id)
-            except Exception:
-                logging.exception("Cannot take a YARA-X batch")
-                leased = None
-            if leased is None:
-                waiter.wait(jobqueue.POLL_SECONDS)
-                continue
-            batch_id, files, verdicts = leased
-            try:
-                with jobqueue.time_limit(app_config.queue.job_timeout):
-                    scan_batch(batch_id, group_id, files, verdicts)
-            except Exception:
-                logging.exception("YARA-X batch %s failed", batch_id)
-    finally:
-        waiter.close()
+        with jobqueue.time_limit(app_config.queue.job_timeout):
+            scan_batch(batch_id, group_id, files, verdicts)
+    except Exception:
+        logging.exception("YARA-X batch %s failed", batch_id)
+    return True
 
 
 def record_lost(
