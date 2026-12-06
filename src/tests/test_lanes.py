@@ -661,6 +661,9 @@ def test_a_dead_engine_costs_one_file_not_the_sweep(tmp, monkeypatch):
 
             class Dying:
                 def send(self, request):
+                    # Hold the child before it can read the request, so
+                    # it can't answer before the kill lands.
+                    os.kill(process.pid, signal.SIGSTOP)
                     send(request)
                     process.kill()  # the out-of-memory killer, say
                     process.join()
