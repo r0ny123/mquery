@@ -40,7 +40,7 @@ users can view/stop/delete each other queries. This may change in the future)
 ## OIDC quickstart
 
 In the `/config` section set:
-* `auth_default_roles` to "nobody" or "user" (this is a role for anonymous users)
+* `auth_default_roles` to "nobody" to rely on token roles, or "user" to grant the user role to every signed-in user. Anonymous requests have no roles when auth is enabled.
 * `openid_client_id`, `openid_url`, `openid_secret` as required for your OIDC server
  (secret should be a RS256 key)
 * `auth_enabled` to "true" (to this last, to avoid locking yourself out).
@@ -113,11 +113,6 @@ correctly). If you do this, you have to disable auth manually, by running
 `psql` (`sudo docker compose exec postgres psql -U postgres --dbname mquery` for docker) and
 executing `delete from configentry where key='auth_enabled';`.
 
-**Step 0 (optional): enable auth in non-enforcing mode**
-
-- Go to the `config` page in mquery (http://localhost/config). Set `auth_default_roles` to `admin`
-- Set `auth_enabled` to `true`
-
 **Step 1: configure keycloak**
 
 - Go to the Keycloak's admin console (http://localhost:8080/auth/admin/master/console/) and login
@@ -157,10 +152,9 @@ Go back to the config page again (http://localhost/config).
 Get it from `http://localhost:8080/auth/admin/master/console/#/realms/myrealm/keys`
 (configure -> realm settings -> public key)
 
-**Step 3: enable auth in enforcing mode**
+**Step 3: enable auth**
 
-- Go to the `config` page in mquery. Change `auth_default_roles` to "user" or "nobody", depending on your needs.
-- **Don't leave `auth_default_roles` empty**, for compatibility reasons this gives admin permissions for every user.
+- Go to the `config` page in mquery. Set `auth_default_roles` to "user" to grant the user role to every signed-in user or "nobody" to rely on token roles. If unset, every signed-in user gets the admin role.
 - Set `auth_enabled` to `true`
 
 Final result:

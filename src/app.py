@@ -190,6 +190,9 @@ can_view_queues = RoleChecker([UserRole.can_view_queues])
 def get_user_roles(user: User) -> List[UserRole]:
     """Get all roles assigned to user, taking into account the
     system configuration (like default configured roles)"""
+    if user.is_anonymous and db.config.auth_enabled:
+        return []
+
     client_id = db.config.openid_client_id
     user_roles = user.roles(client_id)
     auth_default_roles = db.config.auth_default_roles

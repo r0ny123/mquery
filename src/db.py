@@ -1812,7 +1812,7 @@ class Database:
         return {
             # Autentication-related config
             "auth_enabled": "Enable and force authentication for all users ('true' or 'false')",
-            "auth_default_roles": "Roles assigned to everyone - including anonymous users (available roles: admin, user, nobody)",
+            "auth_default_roles": "Default roles for authenticated users, or for everyone when auth is disabled (available roles: admin, user, nobody)",
             # OpenID Authentication config
             "openid_url": "OpenID Connect base url",
             "openid_client_id": "OpenID client ID",
