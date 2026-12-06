@@ -10,10 +10,12 @@ mod cond;
 mod explain;
 mod ir;
 mod lower;
+mod meta;
 mod pattern;
 mod rules;
 
 pub use lower::Limits;
+pub use meta::metadata_only;
 pub use rules::translate;
 
 /// The yara-x-parser release this crate is built on. The scanner has to be

@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import argparse
+import hashlib
 import logging
 from multiprocessing import Pool
 from time import sleep, time
@@ -9,6 +10,7 @@ from os import getpid
 from typing import Optional
 
 from .db import Database
+from .lib import filerecord, yarax
 from .plugins import PluginManager
 from .util import setup_logging
 from .models.queuedfile import QueuedFile
@@ -59,6 +61,26 @@ def still_being_written(path: str, min_age: int) -> bool:
 def is_empty(path: str) -> bool:
     snapshot = file_snapshot(path)
     return snapshot is not None and snapshot[0] == 0
+
+
+def save_record(db: Database, path: str) -> None:
+    """Keep YARA-X's view of the file, so that rules which need nothing
+    else can later be answered without reading it again. The stamp comes
+    from the descriptor the bytes were read from."""
+    try:
+        data, info = yarax.read_file_stat(path, app_config.yarax.max_file_size)
+        db.save_file_record(
+            path,
+            filerecord.stamp(info),
+            hashlib.sha256(data).hexdigest(),
+            yarax.engine_version(),
+            len(data),
+            filerecord.extract(data),
+        )
+    except yarax.ReadFailed:
+        pass  # Too large, or gone: the scan worker reads it as usual.
+    except Exception:
+        logging.warning("No YARA-X record for %s", path, exc_info=True)
 
 
 def filter_paths(
@@ -202,6 +224,10 @@ def index_batch(
             except Again:
                 logging.info("%s: (worker temporarily blocked)", pid)
                 sleep(15)
+
+        if app_config.yarax.file_records and filerecord.usable():
+            for path in ursadb_batch:
+                save_record(db, path)
     finally:
         # Also when something went wrong: filters may have downloaded or
         # unpacked files that would otherwise stay on disk.

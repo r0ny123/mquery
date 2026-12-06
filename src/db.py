@@ -12,6 +12,7 @@ import secrets
 import string
 from enum import Enum, auto
 from sqlalchemy import case, func, insert, not_, or_, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Row
 from sqlmodel import (
     Session,
@@ -41,7 +42,7 @@ from .models.jobdataset import (
 )
 from .models.match import Match
 from .models.queuedfile import QueuedFile
-from .models.yarax import YaraxJob
+from .models.yarax import YaraxFilePath, YaraxFileRecord, YaraxJob
 from .schema import (
     MatchesSchema,
     ConfigSchema,
@@ -2001,3 +2002,47 @@ class Database:
                 )
             )
             session.commit()
+
+    def save_file_record(
+        self,
+        path: str,
+        stamp: str,
+        sha256: str,
+        build: str,
+        size: int,
+        record: bytes,
+    ) -> None:
+        with self.session() as session:
+            session.execute(
+                pg_insert(YaraxFileRecord.__table__)  # type: ignore
+                .values(sha256=sha256, build=build, size=size, record=record)
+                .on_conflict_do_nothing()
+            )
+            session.execute(
+                pg_insert(YaraxFilePath.__table__)  # type: ignore
+                .values(path=path, sha256=sha256, stamp=stamp)
+                .on_conflict_do_update(
+                    index_elements=["path"],
+                    set_={"sha256": sha256, "stamp": stamp},
+                )
+            )
+            session.commit()
+
+    def file_record(self, path: str, build: str) -> Optional[Row]:
+        """Stamp, sha256, size and record of the file at `path`, as `build`
+        recorded it."""
+        with self.session() as session:
+            return session.execute(
+                select(
+                    YaraxFilePath.stamp,
+                    YaraxFileRecord.sha256,
+                    YaraxFileRecord.size,
+                    YaraxFileRecord.record,
+                )
+                .join(
+                    YaraxFileRecord,
+                    YaraxFileRecord.sha256 == YaraxFilePath.sha256,  # type: ignore
+                )
+                .where(YaraxFilePath.path == path)
+                .where(YaraxFileRecord.build == build)
+            ).first()

@@ -52,13 +52,28 @@ fn translate<'py>(
         .cast_into()?)
 }
 
+/// Per rule, None when YARA-X can answer it from a file's stored module
+/// output, first `header` bytes and length, else why not.
+#[pyfunction]
+fn metadata_only<'py>(py: Python<'py>, source: &str, header: u64) -> PyResult<Bound<'py, PyDict>> {
+    let json = py.detach(|| {
+        catch_unwind(|| yx2ursa_core::metadata_only(source.as_bytes(), header).to_string())
+            .map_err(|_| PyRuntimeError::new_err("YARA rule metadata check panicked"))
+    })?;
+    Ok(py
+        .import("json")?
+        .call_method1("loads", (json,))?
+        .cast_into()?)
+}
+
 #[pymodule]
 fn yx2ursa(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PARSER_VERSION", yx2ursa_core::PARSER_VERSION)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Changes with every change to the translator's source, see build.rs.
     m.add("BUILD_ID", env!("YX2URSA_BUILD_ID"))?;
-    m.add_function(wrap_pyfunction!(translate, m)?)
+    m.add_function(wrap_pyfunction!(translate, m)?)?;
+    m.add_function(wrap_pyfunction!(metadata_only, m)?)
 }
 
 #[cfg(test)]

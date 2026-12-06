@@ -159,6 +159,15 @@ class YaraxConfig(Config):
     # one is not used and not stored (a file with thousands of rules can
     # translate to megabytes).
     translator_max_query = key(cast=int, required=False, default=1 << 20)
+    # Keep a record of every file indexed from now on (YARA-X's pe, elf,
+    # dotnet and macho output, the first 4 KiB and the size), and answer
+    # a job from those records instead of reading the files when every
+    # one of its rules needs nothing else. Files without a current record
+    # are read as usual. Needs mode = shadow and the yx2ursa package.
+    # Records assume samples are written once: a file changed in place
+    # through a shared memory mapping keeps its size and times, and its
+    # old record would still be used.
+    file_records = key(cast=strict_bool, required=False, default=False)
 
 
 @section("lanes")

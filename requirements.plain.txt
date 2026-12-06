@@ -1,4 +1,5 @@
 fastapi
+protobuf
 pydantic
 pyzmq
 requests
@@ -10,3 +11,4 @@ yaramod
 cachetools
 pyjwt[crypto]
 typed-config
+zstandard
