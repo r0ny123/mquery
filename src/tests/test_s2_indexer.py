@@ -356,7 +356,7 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
     assert events == ["select", "enter"]
 
     # OSError from chmod (e.g. EROFS) is wrapped as BackendError.
-    real_chmod(seg, 0o644)
+    real_chmod(seg, 0o600)
 
     def erofs_chmod(path, mode, **kwargs):
         raise OSError(errno.EROFS, "Read-only file system")
