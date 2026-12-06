@@ -124,6 +124,17 @@ def pending_group_query(ursadb_id: str, now: int):
     )
 
 
+def unfinished():
+    """A search that is running, or waiting for its next attempt."""
+    return or_(
+        Job.status == JobStatus.processing,
+        and_(
+            Job.status == JobStatus.incomplete,
+            col(Job.retry_at).is_not(None),
+        ),
+    )
+
+
 MAX_SEARCH_ATTEMPTS = 3
 SEARCH_RETRY_DELAY = 5
 BATCH_SIZE = 50
@@ -219,7 +230,6 @@ class Claim(NamedTuple):
     """A step this worker now holds, and what it needs to run it."""
 
     job: Job
-    attempt_no: int
     token: str
     endpoint: Optional[str]
     dataset_pk: int
@@ -472,17 +482,23 @@ class Database:
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
 
-    def _end_steps(self, session: Session, job: Job, state: str) -> None:
-        """Take every unfinished step of the search out of the queue and
-        out of its workers' hands."""
+    def _update_open_steps(self, session: Session, job: Job, **values) -> None:
+        """Change every unfinished step of the search."""
         session.execute(
             update(JobDelivery)
             .where(JobDelivery.job_id == job.internal_id)
             .where(
                 col(JobDelivery.state).in_([STAGED, WAITING, QUEUED, CLAIMED])
             )
-            .values(state=state, lease_until=None, deadline=None)
+            .values(**values)
             .execution_options(synchronize_session=False)
+        )
+
+    def _end_steps(self, session: Session, job: Job, state: str) -> None:
+        """Take every unfinished step of the search out of the queue and
+        out of its workers' hands."""
+        self._update_open_steps(
+            session, job, state=state, lease_until=None, deadline=None
         )
 
     def _dataset_drained(
@@ -613,7 +629,6 @@ class Database:
             step, job, dataset, endpoint = row
             claim = Claim(
                 job=job,
-                attempt_no=job.attempt_no,
                 token=step.token,
                 endpoint=endpoint,
                 dataset_pk=dataset.id,  # type: ignore
@@ -701,7 +716,9 @@ class Database:
         token: str,
         on_time: bool = False,
     ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
-        """The job, step and dataset of a lease that still stands.
+        """The job, step and dataset of a lease that still stands. The
+        job is locked first, in a statement of its own, so the step is
+        read as the lock's last holder left it (a lease it took back).
 
         With `on_time`, a lease that ran out does not stand, and the step
         goes back to the queue right here. Whether a late result counts
@@ -716,6 +733,9 @@ class Database:
             .where(JobDelivery.job_id == job.internal_id)
             .where(JobDelivery.token == token)
             .where(JobDelivery.state == CLAIMED)
+            # A heartbeat extends lease_until without the job lock, so
+            # wait for it here rather than judge the lease by a stale row.
+            .with_for_update(of=JobDelivery)
         ).one_or_none()
         if row is None:
             return None
@@ -728,13 +748,35 @@ class Database:
                 return None
         return job, step, dataset
 
-    def _check_files_limit(self, job: Job, expected: int) -> None:
-        total = job.total_files + expected
-        if job.files_limit and total > job.files_limit:
+    def _claimed_select(
+        self, session: Session, job_id: JobId, token: str, expected: int
+    ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
+        """_claimed for a select of `expected` candidates. Batch rows
+        that a lost earlier lease of it staged are not its own: they are
+        dropped."""
+        claimed = self._claimed(session, job_id, token, on_time=True)
+        if claimed is None:
+            return None
+        job, step, dataset = claimed
+        if step.part != SELECT_PART or dataset.expected is not None:
+            raise RuntimeError("Not a pending dataset select")
+        if job.files_limit and job.total_files + expected > job.files_limit:
             raise PermanentSearchError(
                 f"Too many candidates after prefiltering (limit: {job.files_limit}). "
                 "Try a more precise query."
             )
+        return claimed
+
+    def _drop_stale_batches(
+        self, session: Session, dataset: JobDataset, token: str
+    ) -> None:
+        session.execute(
+            delete(JobDelivery)
+            .where(JobDelivery.dataset_id == dataset.id)
+            .where(JobDelivery.state == STAGED)
+            .where(not_(col(JobDelivery.token).like(token + ":%")))
+            .execution_options(synchronize_session=False)
+        )
 
     def stage_batches(
         self,
@@ -756,23 +798,14 @@ class Database:
         if start % BATCH_SIZE:
             raise RuntimeError("Batches must start on a batch boundary")
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token, on_time=True)
+            claimed = self._claimed_select(session, job_id, token, expected)
             if claimed is None:
                 return False
             job, step, dataset = claimed
-            if step.part != SELECT_PART or dataset.expected is not None:
-                raise RuntimeError("Not a pending dataset select")
-            self._check_files_limit(job, expected)
             if not files or start + len(files) > expected:
                 raise RuntimeError("Invalid ursadb batch range")
             if start == 0:
-                session.execute(
-                    delete(JobDelivery)
-                    .where(JobDelivery.dataset_id == dataset.id)
-                    .where(JobDelivery.state == STAGED)
-                    .where(not_(col(JobDelivery.token).like(token + ":%")))
-                    .execution_options(synchronize_session=False)
-                )
+                self._drop_stale_batches(session, dataset, token)
             now = self._clock(session)
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
@@ -811,25 +844,16 @@ class Database:
         candidate: queue its first BATCH_WINDOW batches (the rest wait
         behind them), and the group's next select."""
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token, on_time=True)
+            claimed = self._claimed_select(session, job_id, token, expected)
             if claimed is None:
                 return False
             job, step, dataset = claimed
             now = self._clock(session)
-            if step.part != SELECT_PART or dataset.expected is not None:
-                raise RuntimeError("Not a pending dataset select")
-            self._check_files_limit(job, expected)
+            self._drop_stale_batches(session, dataset, token)
             mine = and_(
                 JobDelivery.dataset_id == dataset.id,
                 JobDelivery.state == STAGED,
                 col(JobDelivery.token).like(token + ":%"),
-            )
-            session.execute(
-                delete(JobDelivery)
-                .where(JobDelivery.dataset_id == dataset.id)
-                .where(JobDelivery.state == STAGED)
-                .where(not_(col(JobDelivery.token).like(token + ":%")))
-                .execution_options(synchronize_session=False)
             )
             staged, staged_files, last_end = session.execute(
                 select(  # type: ignore
@@ -903,7 +927,7 @@ class Database:
                 files_matched = files_matched + (SELECT count(*) FROM added),
                 bytes_scanned = bytes_scanned + :bytes,
                 last_progress = :now
-            WHERE internal_id = :internal_id
+            WHERE internal_id = :job
             RETURNING files_processed + files_filtered = total_files
                 AS complete,
                 byte_budget > 0 AND bytes_scanned > byte_budget AS over
@@ -933,53 +957,18 @@ class Database:
         id): its matches, how many files got no verdict for it, and how
         many of those its own scan timed out on."""
         with self.session() as session:
-            self._synchronous(session)
-            # The lock is a statement of its own: a statement sees the
-            # database as it was when it started, so one that waited for
-            # the lock would not see what the holder changed (a lease it
-            # took back, say).
-            job = session.execute(
-                text(
-                    "SELECT internal_id, files_processed, files_matched, "
-                    "shared_sweep FROM job WHERE id = :job "
-                    "AND status = 'processing' "
-                    "FOR UPDATE"
-                ),
-                dict(job=job_id),
-            ).first()
-            if job is None:
+            claimed = self._claimed(session, job_id, token, on_time=True)
+            if claimed is None:
                 return False
+            job, step, dataset = claimed
             now = self._clock(session)
-            step = session.execute(
-                text(
-                    "SELECT id, part, count, dataset_id, lease_until "
-                    "FROM jobdelivery WHERE job_id = :job AND token = :token "
-                    "AND state = 'claimed' FOR UPDATE"
-                ),
-                dict(job=job.internal_id, token=token),
-            ).first()
-            if step is None:
-                return False
-            if step.lease_until is None or step.lease_until <= now:
-                # Late. Whether it counts must not depend on when the
-                # reaper last looked: the step goes back to the queue here.
-                self._expire(
-                    session,
-                    session.get(Job, job.internal_id),  # type: ignore
-                    session.get(JobDelivery, step.id),  # type: ignore
-                    now,
-                )
-                session.commit()
-                return False
             if step.part == SELECT_PART:
                 raise RuntimeError("Not a batch step")
             if not 0 <= filtered <= step.count:
                 raise RuntimeError("Invalid count of filtered files")
             scanned = step.count - filtered
             if fan_out is not None:
-                sweep = session.get(Job, job.internal_id)
-                assert sweep is not None
-                self._fan_out(session, sweep, fan_out, now)
+                self._fan_out(session, job, fan_out, now)
                 session.flush()
             elif job.shared_sweep:
                 raise RuntimeError("A sweep batch needs outcomes per member")
@@ -1000,10 +989,9 @@ class Database:
             drained, complete, over = session.execute(
                 self.ACKNOWLEDGE,
                 dict(
-                    internal_id=job.internal_id,
                     job=job.internal_id,
                     step=step.id,
-                    dataset=step.dataset_id,
+                    dataset=dataset.id,
                     count=step.count,
                     now=now,
                     filtered=filtered,
@@ -1016,20 +1004,15 @@ class Database:
             if drained or complete or over:
                 # The rare end of a dataset or of the search, or a search
                 # that ran past its lane's budget.
-                record = session.get(
-                    Job, job.internal_id, populate_existing=True
-                )
-                assert record is not None
+                session.refresh(job)
                 if drained:
-                    dataset = session.get(JobDataset, step.dataset_id)
-                    assert dataset is not None
-                    self._dataset_drained(session, record, dataset)
+                    self._dataset_drained(session, job, dataset)
                 if over and not complete:
                     # A search that just scanned its last file is done,
                     # whatever that file cost.
-                    self._demote(session, record, now)
+                    self._demote(session, job, now)
                 session.flush()
-                self._finalize(session, record)
+                self._finalize(session, job)
             session.commit()
         return True
 
@@ -1087,15 +1070,7 @@ class Database:
             self._end_steps(session, job, CANCELLED)
             return
         job.byte_budget = lanes.budget(lane, estimate.get("corpus_bytes"))
-        session.execute(
-            update(JobDelivery)
-            .where(JobDelivery.job_id == job.internal_id)
-            .where(
-                col(JobDelivery.state).in_([STAGED, WAITING, QUEUED, CLAIMED])
-            )
-            .values(lane=lanes.PRIORITY[lane])
-            .execution_options(synchronize_session=False)
-        )
+        self._update_open_steps(session, job, lane=lanes.PRIORITY[lane])
 
     def _members(self, session: Session, sweep: Job) -> List[Job]:
         """The running member searches of a shared sweep, locked."""
@@ -1159,7 +1134,7 @@ class Database:
             else:
                 reason = None
             if reason is not None:
-                self._end_member(member, reason, now)
+                self._end_incomplete(member, reason, now)
                 continue
             if matches:
                 member.files_matched += len(
@@ -1175,11 +1150,12 @@ class Database:
             if matches or errored:
                 member.last_progress = now
 
-    def _end_member(self, member: Job, reason: str, now: int) -> None:
-        member.status = JobStatus.incomplete
-        member.error = reason
-        member.retry_at = None
-        member.finished = now
+    def _end_incomplete(self, job: Job, reason: str, now: int) -> None:
+        """End the search for good, incomplete."""
+        job.status = JobStatus.incomplete
+        job.error = reason
+        job.retry_at = None
+        job.finished = now
 
     def _close_sweep(self, session: Session, sweep: Job, now: int) -> None:
         """The sweep is over: its members are too. A member is done only
@@ -1196,7 +1172,7 @@ class Database:
             if sweep.status != JobStatus.done:
                 failed = sweep.status != JobStatus.cancelled
                 if failed and member.attempt_no >= MAX_SEARCH_ATTEMPTS:
-                    self._end_member(
+                    self._end_incomplete(
                         member,
                         f"The shared sweep did not finish: {sweep.error}",
                         now,
@@ -1205,7 +1181,7 @@ class Database:
                 member.attempt_no += failed
                 member.sweep_id = None
             elif member.files_errored:
-                self._end_member(
+                self._end_incomplete(
                     member,
                     f"{member.files_errored} files have no verdict from the "
                     "shared sweep (a timeout, or a file that could not be "
@@ -1246,15 +1222,7 @@ class Database:
             session.exec(
                 select(Job.internal_id)
                 .where(Job.shared_sweep)
-                .where(
-                    or_(
-                        Job.status == JobStatus.processing,
-                        and_(
-                            Job.status == JobStatus.incomplete,
-                            col(Job.retry_at).is_not(None),
-                        ),
-                    )
-                )
+                .where(unfinished())
                 .limit(1)
             ).first()
             is not None
@@ -1424,12 +1392,7 @@ class Database:
         job.agents_left = sum(bool(ids) for ids in pins.values())
         session.flush()
         if job.shared_sweep:
-            for member in session.exec(
-                select(Job)
-                .where(Job.sweep_id == job.internal_id)
-                .where(Job.status == JobStatus.processing)
-                .with_for_update()
-            ).all():
+            for member in self._members(session, job):
                 self._reset_member(session, job, member, now)
         for binding_id in sorted(pins):
             self._reserve_next_select(session, job, binding_id, now)
@@ -1441,9 +1404,7 @@ class Database:
         with self.session() as session:
             job = self._job_for_update(session, job_id)
             if job is not None and job.status == JobStatus.incomplete:
-                job.error = reason
-                job.retry_at = None
-                job.finished = now
+                self._end_incomplete(job, reason, now)
                 if job.shared_sweep:
                     self._close_sweep(session, job, now)
                 session.commit()
@@ -1586,7 +1547,7 @@ class Database:
                 ):
                     continue
                 if waits:
-                    self._end_member(
+                    self._end_incomplete(
                         job,
                         "No shared sweep took the search for "
                         f"{now - job.last_progress} s",
@@ -1979,15 +1940,7 @@ class Database:
                     .join(JobAgent, JobAgent.job_id == Job.internal_id)
                     .join(AgentGroup, AgentGroup.id == JobAgent.agent_id)
                     .where(AgentGroup.name == ursadb_id)
-                    .where(
-                        or_(
-                            Job.status == JobStatus.processing,
-                            and_(
-                                Job.status == JobStatus.incomplete,
-                                col(Job.retry_at).is_not(None),
-                            ),
-                        )
-                    )
+                    .where(unfinished())
                     .limit(1)
                 ).first()
                 is not None

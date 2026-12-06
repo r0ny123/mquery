@@ -83,6 +83,27 @@ class Heartbeat:
         self._thread.join()
 
 
+def serve(
+    engine: Engine,
+    work_once: Callable[[], bool],
+    stopping: Callable[[], bool] = lambda: False,
+) -> None:
+    """Body of a worker process: run `work_once` until told to stop, and
+    sleep until there is work whenever it found none."""
+    waiter = Waiter(engine)
+    try:
+        while not stopping():
+            try:
+                busy = work_once()
+            except Exception:
+                logging.exception("Cannot take work from the queue")
+                busy = False
+            if not busy:
+                waiter.wait(POLL_SECONDS)
+    finally:
+        waiter.close()
+
+
 class Waiter:
     """Sleep until new work is queued (Postgres NOTIFY) or `timeout`
     passes.

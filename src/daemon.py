@@ -48,7 +48,7 @@ def main() -> None:
 
     # Initial registration of the worker group.
     # The goal is to make the web UI aware of this worker and its configuration.
-    tasks.make_agent(args.group_id).register()
+    tasks.Agent(args.group_id).register()
 
     children = [
         Process(target=start_worker, args=(args, i)) for i in range(args.scale)

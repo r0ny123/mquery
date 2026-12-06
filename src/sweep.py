@@ -343,7 +343,7 @@ def scan_file(
     return outcomes, len(data), path
 
 
-def scan_batch(agent, claim: Claim, renew=lambda at_least=0: None) -> None:
+def scan_batch(agent, claim: Claim, renew) -> None:
     """Scan one batch of a shared sweep for all its members, and record
     each member's matches and files without a verdict. Each file gets
     the time it can take (Engine.limit), on the step's timer and its
