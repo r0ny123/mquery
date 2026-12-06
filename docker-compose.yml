@@ -11,14 +11,11 @@ services:
     # (or change this to "80:5000") before exposing it to a network.
     - "127.0.0.1:80:5000"
     depends_on:
-      redis:
-        condition: service_started
       postgres:
         condition: service_healthy
     volumes:
     - "${SAMPLES_DIR}:/mnt/samples"
     environment:
-      - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
       # YARA-X is off unless you turn it on, see the [yarax] settings.
@@ -35,7 +32,6 @@ services:
       context: .
       dockerfile: deploy/docker/daemon.Dockerfile
     links:
-    - redis
     - ursadb
     - postgres
     volumes:
@@ -43,14 +39,11 @@ services:
     depends_on:
       web:
         condition: service_healthy
-      redis:
-        condition: service_started
       ursadb:
         condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
   ursadb:
@@ -62,9 +55,6 @@ services:
     - "${SAMPLES_DIR}:/mnt/samples"
     - "${INDEX_DIR}:/var/lib/ursadb"
     user: "0:0"
-  redis:
-    restart: always
-    image: redis
   postgres:
     image: postgres:17
     restart: always

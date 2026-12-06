@@ -22,15 +22,14 @@ from typing import (
     Union,
 )
 
-from redis import Redis
-from rq import Queue
-from rq.timeouts import JobTimeoutException
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, update, col
 
 from . import translator
 from .config import app_config
-from .db import Database
+from .db import CLAIM_MARGIN, Database
+from .jobqueue import StepTimeout
 from .lib import yarax
 from .models.job import Job, JobStatus
 from .models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
@@ -55,10 +54,6 @@ def options() -> yarax.Options:
         legacy_regex=app_config.yarax.legacy_regex,
         externals=yarax.parse_externals(app_config.yarax.externals),
     )
-
-
-def queue_name(group_id: str) -> str:
-    return f"{group_id}-yarax"
 
 
 class Admission(NamedTuple):
@@ -288,20 +283,6 @@ def job_ruleset(db: Database, job: Job) -> Optional[YaraxRuleset]:
         ).first()
 
 
-_queues: Dict[str, Queue] = {}
-
-
-def scan_queue(group_id: str) -> Queue:
-    """The YARA-X queue of a group, on one connection per process."""
-    name = queue_name(group_id)
-    if name not in _queues:
-        _queues[name] = Queue(
-            name,
-            connection=Redis(app_config.redis.host, app_config.redis.port),
-        )
-    return _queues[name]
-
-
 def queue_batch(
     db: Database,
     group_id: str,
@@ -312,12 +293,10 @@ def queue_batch(
     verdicts: LibyaraVerdicts,
     attempt: int = 1,
 ) -> Optional[int]:
-    """Write a batch row and put the batch on the YARA-X queue.
-
-    The row goes in first. If the queue loses the batch, or no worker
-    ever picks it up, the row stays `queued` and the job's shadow
-    coverage says so. Returns None when this batch was queued before.
-    """
+    """Queue a batch for the YARA-X workers of a group: the row is the
+    queue entry, with the names and libyara's verdicts it needs. If no
+    worker ever takes it, the row stays `queued` and the job's shadow
+    coverage says so. Returns None when this batch was queued before."""
     with db.session() as session:
         batch = YaraxBatch(
             job_id=job_internal_id,
@@ -326,25 +305,72 @@ def queue_batch(
             batch_key=batch_key,
             files=len(files),
             manifest_sha256=manifest_digest(files),
+            group_id=group_id,
+            payload={"files": files, "verdicts": verdicts},
         )
         session.add(batch)
+        db._notify(session)
         try:
             session.commit()
         except IntegrityError:
             return None
-        batch_id = batch.id
+        return batch.id
 
-    from . import scanworker
 
-    scan_queue(group_id).enqueue(
-        scanworker.scan_batch,
-        batch_id,
-        group_id,
-        files,
-        verdicts,
-        job_timeout=app_config.rq.job_timeout,
-    )
-    return batch_id
+def waiting(db: Database, group_id: str) -> int:
+    """Batches of a group no YARA-X worker has closed yet."""
+    with db.session() as session:
+        return session.execute(
+            select(func.count()).where(  # type: ignore
+                YaraxBatch.group_id == group_id,
+                YaraxBatch.state == QUEUED,
+            )
+        ).scalar_one()
+
+
+def lease_batch(
+    db: Database, group_id: str
+) -> Optional[Tuple[int, List[str], LibyaraVerdicts]]:
+    """Take the oldest batch of the group that no worker holds. A worker
+    holds a batch until it closes it, or for queue.job_timeout and a
+    margin: a batch whose worker went away with its daemon is taken
+    again after that. Closing happens once (see `commit`), so a batch
+    run twice still counts once."""
+    with db.session() as session:
+        now = db._clock(session)
+        free = or_(
+            col(YaraxBatch.lease_until).is_(None),
+            col(YaraxBatch.lease_until) <= now,
+        )
+        pick = (
+            select(YaraxBatch)
+            .where(YaraxBatch.group_id == group_id)
+            .where(YaraxBatch.state == QUEUED)
+            .where(free)
+            .order_by(col(YaraxBatch.id))
+            .limit(1)
+        )
+        if db.engine.dialect.name == "postgresql":
+            pick = pick.with_for_update(skip_locked=True)
+        batch = session.exec(pick).first()
+        if batch is None or not batch.payload:
+            return None
+        taken = session.execute(
+            update(YaraxBatch)
+            .where(col(YaraxBatch.id) == batch.id)
+            .where(col(YaraxBatch.state) == QUEUED)
+            .where(free)
+            .values(
+                lease_until=now + app_config.queue.job_timeout + CLAIM_MARGIN
+            )
+        )
+        if taken.rowcount != 1:
+            session.rollback()
+            return None
+        payload = batch.payload
+        session.commit()
+        assert batch.id is not None
+        return batch.id, payload["files"], payload["verdicts"]
 
 
 def hand_over(
@@ -359,10 +385,9 @@ def hand_over(
     """Queue a batch libyara has just scanned for the YARA-X workers.
 
     Called on the libyara path, so it never raises (apart from the
-    queue's own job timeout, which is aimed at the caller). When the
-    YARA-X workers are too far behind the batch is not handed over at
-    all, and counts as such in the job's shadow report: the queue lives
-    in the Redis that libyara depends on too.
+    step's own timeout, which is aimed at the caller). When the YARA-X
+    workers are too far behind the batch is not handed over at all, and
+    counts as such in the job's shadow report.
     """
     if not enabled() or not files:
         return
@@ -370,11 +395,11 @@ def hand_over(
         ruleset = job_ruleset(db, job)
         if ruleset is None or ruleset.status != "compiled":
             return
-        waiting = len(scan_queue(group_id))
-        if waiting >= app_config.yarax.max_queued_batches:
+        backlog = waiting(db, group_id)
+        if backlog >= app_config.yarax.max_queued_batches:
             logging.warning(
                 "YARA-X queue has %s batches, not adding %s",
-                waiting,
+                backlog,
                 batch_key,
             )
             return
@@ -388,7 +413,7 @@ def hand_over(
             verdicts,
             attempt,
         )
-    except JobTimeoutException:
+    except StepTimeout:
         raise
     except Exception:
         logging.exception("Could not hand batch %s to YARA-X", batch_key)
@@ -506,6 +531,8 @@ def commit(
             .values(
                 state=state,
                 reason=reason,
+                payload=None,
+                lease_until=None,
                 files=result.files,
                 n_match=result.counts[yarax.MATCH],
                 n_no_match=result.counts[yarax.NO_MATCH],

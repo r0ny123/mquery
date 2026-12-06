@@ -19,10 +19,10 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Set
 
-from rq.timeouts import JobTimeoutException
 from sqlmodel import select
 
 from .config import app_config
+from .jobqueue import StepTimeout
 from .db import Database
 from .lib import yarax
 from .lib.yaraparse import combine_rules
@@ -174,7 +174,7 @@ def fallback_query(db: Database, job: Job, rejected: str) -> Optional[str]:
             and row.yaraparse_query != rejected
         ):
             return row.yaraparse_query
-    except JobTimeoutException:
+    except StepTimeout:
         raise
     except Exception:
         logging.exception("Could not read the fallback query of a job")

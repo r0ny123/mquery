@@ -26,7 +26,7 @@ This depends on your package manager. For Ubuntu:
 
 ```shell
 sudo apt install libzmq3-dev cmake gcc g++ make python3 git npm \
-    redis-server python3-dev python3.10-venv postgresql
+    python3-dev python3.10-venv postgresql
 ```
 
 ### 2. Get the sources

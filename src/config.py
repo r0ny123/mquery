@@ -23,12 +23,12 @@ def translator_mode(value: str) -> str:
     return text
 
 
-@section("redis")
-class RedisConfig(Config):
-    # Hostname of a configured redis instance.
-    host = key(cast=str, required=False, default="localhost")
-    # Port of a configured redis instance.
-    port = key(cast=int, required=False, default=6379)
+def positive_int(value: str) -> int:
+    """Parse a number of seconds that must be more than 0."""
+    number = int(value)
+    if number <= 0:
+        raise ValueError(f"Must be more than 0: {value!r}")
+    return number
 
 
 @section("database")
@@ -39,13 +39,16 @@ class DatabaseConfig(Config):
     )
 
 
-@section("rq")
-class RqConfig(Config):
-    # Timeout value for rq jobs.
-    job_timeout = key(cast=int, required=False, default=300)
+@section("queue")
+class QueueConfig(Config):
+    # Seconds one search step (a dataset select or a batch scan) may run.
+    job_timeout = key(cast=positive_int, required=False, default=300)
     # Seconds a search may sit in the queue with no worker touching it
     # before its attempt is given up as incomplete (0: wait forever).
-    queue_wait = key(cast=int, required=False, default=86400)
+    wait = key(cast=int, required=False, default=86400)
+    # Seconds a worker holds a step without a heartbeat. A worker that
+    # died loses its step after this, and the step is run again.
+    lease = key(cast=positive_int, required=False, default=30)
 
 
 @section("mquery")
@@ -57,6 +60,9 @@ class MqueryConfig(Config):
     plugins = key(cast=str, required=False, default="")
     # Maximum number of yara-scanned files per query (0 means no limit).
     yara_limit = key(cast=int, required=False, default=0)
+    # Most matches one search may store (0 means no limit). A search that
+    # finds more keeps the ones it has and ends incomplete.
+    match_limit = key(cast=int, required=False, default=1_000_000)
     # Html code to be displayed on the about page.
     about = key(cast=str, required=False, default="")
     # The indexer leaves a local file alone until it has not been written
@@ -141,9 +147,8 @@ class YaraxConfig(Config):
 
 
 class AppConfig(Config):
-    redis = group_key(RedisConfig)
     database = group_key(DatabaseConfig)
-    rq = group_key(RqConfig)
+    queue = group_key(QueueConfig)
     mquery = group_key(MqueryConfig)
     yarax = group_key(YaraxConfig)
 

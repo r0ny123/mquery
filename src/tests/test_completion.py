@@ -1,9 +1,11 @@
-"""Exercise the submission, RQ task and completion paths without Docker."""
+"""Exercise the submission, the Postgres work queue and the completion
+paths without Docker."""
 
 import os
+import threading
 import time
 from asyncio import run
-from collections import defaultdict, deque
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +15,9 @@ from sqlalchemy import JSON, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlmodel import ARRAY, SQLModel, select
 
-from .. import app, db as dbmodule, metadata, tasks, translator
+from .. import app, db as dbmodule, jobqueue, metadata, tasks, translator
 from ..db import Database
+from ..jobqueue import StepTimeout
 from ..lib.ursadb import PopResult, UrsaDb
 from ..metadata import CandidateChanged
 from ..models.job import JobStatus
@@ -23,15 +26,25 @@ from ..models.yarax import YaraxJob
 from ..schema import QueryRequestSchema
 
 DB_URL = os.environ.get("MQUERY_TEST_DATABASE_URL")
-REDIS_URL = os.environ.get("MQUERY_TEST_REDIS_URL")
 REAL_COMPILE = yara.compile
-REAL_ENQUEUE = dbmodule.Queue.enqueue
-REAL_QUEUED_IN_REDIS = Database._queued_in_redis
+WORKER = "worker"
+
+
+def reset_postgres(engine):
+    with engine.begin() as connection:
+        connection.execute(text("drop schema public cascade"))
+        connection.execute(text("create schema public"))
+        connection.execute(
+            text(
+                "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
+                "'cancelled', 'processing', 'incomplete')"
+            )
+        )
 
 
 # Everything runs on SQLite, and again on a real Postgres (row locks,
-# arrays, check constraints) when MQUERY_TEST_DATABASE_URL names a
-# throwaway database.
+# SKIP LOCKED, arrays, check constraints) when MQUERY_TEST_DATABASE_URL
+# names a throwaway database.
 @pytest.fixture(
     params=[
         "sqlite",
@@ -42,7 +55,7 @@ REAL_QUEUED_IN_REDIS = Database._queued_in_redis
     ]
 )
 def hunt(request, monkeypatch, tmp_path):
-    db = Database("localhost", 6379)
+    db = Database()
     if request.param == "sqlite":
         # The production models use PostgreSQL arrays. JSON preserves the
         # list values in the SQLite test database.
@@ -52,19 +65,11 @@ def hunt(request, monkeypatch, tmp_path):
                     monkeypatch.setattr(column, "type", JSON())
         db.engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
     else:
-        db.engine = create_engine(str(DB_URL))
-        with db.engine.begin() as connection:
-            connection.execute(text("drop schema public cascade"))
-            connection.execute(text("create schema public"))
-            connection.execute(
-                text(
-                    "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
-                    "'cancelled', 'processing', 'incomplete')"
-                )
-            )
+        db.engine = create_engine(str(DB_URL), pool_size=20)
+        reset_postgres(db.engine)
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
-    db.register_active_agent("worker", "fake://ursa", {}, [])
+    db.register_active_agent(WORKER, "fake://ursa", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
     datasets = {"a": [], "b": []}
@@ -73,9 +78,10 @@ def hunt(request, monkeypatch, tmp_path):
     positions = defaultdict(int)
     select_calls = []
     scanned = []
-    deliveries = deque()
+    lock = threading.Lock()
     state = SimpleNamespace(
         db=db,
+        backend=request.param,
         datasets=datasets,
         taints=taints,
         scanned=scanned,
@@ -88,9 +94,7 @@ def hunt(request, monkeypatch, tmp_path):
         clock_ahead=0,
         queries=[],
         on_select=None,
-        deliveries=deliveries,
         active_plugins=[],
-        origin="worker",
     )
 
     def execute(ursa, command, *args, **kwargs):
@@ -139,23 +143,11 @@ def hunt(request, monkeypatch, tmp_path):
             return state.fault(pops[iterator], result)
         return {"result": result}
 
-    def enqueue(queue, task, *args, **kwargs):
-        def deliver(*task_args):
-            previous = state.origin
-            state.origin = queue.name
-            try:
-                return task(*task_args)
-            finally:
-                state.origin = previous
-
-        deliver.rq_id = kwargs["job_id"]
-        deliveries.append((deliver, args))
-        return SimpleNamespace(id=kwargs["job_id"])
-
     def scan(path, **kwargs):
         if path.startswith("/proc/"):
             path = os.readlink(path)  # The open file that is scanned.
-        scanned.append(path)
+        with lock:
+            scanned.append(path)
         if path == state.bad_scan:
             raise OSError("scan failed")
         return [SimpleNamespace(rule="r", strings=[])]
@@ -170,17 +162,8 @@ def hunt(request, monkeypatch, tmp_path):
         lambda self, session: real_clock(self, session) + state.clock_ahead,
     )
     monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", execute)
-    monkeypatch.setattr(dbmodule.Queue, "enqueue", enqueue)
-    monkeypatch.setattr(
-        Database,
-        "_queued_in_redis",
-        lambda db, group: {task.rq_id for task, _ in deliveries},
-    )
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
     monkeypatch.setenv("MQUERY_BACKEND", "fake://ursa")
-    monkeypatch.setattr(
-        tasks, "get_current_job", lambda: SimpleNamespace(origin=state.origin)
-    )
     monkeypatch.setattr(
         tasks.yara, "compile", lambda **kw: SimpleNamespace(match=scan)
     )
@@ -200,16 +183,26 @@ def hunt(request, monkeypatch, tmp_path):
         )
         return app.query(data, app.User(None)).query_hash
 
-    def run_one():
-        task, args = deliveries.popleft()
-        try:
-            task(*args)
-        except (RuntimeError, OSError):
-            pass  # RQ records task exceptions while other deliveries run.
+    def lease(group=WORKER):
+        return db.lease(group)
 
-    def drain():
-        while deliveries:
-            run_one()
+    def run(claim, group=WORKER):
+        """What a worker does with a step it leased."""
+        try:
+            tasks.run_claim(db, group, claim)
+        except (RuntimeError, OSError):
+            pass  # The worker logs it and takes the next step.
+
+    def run_one(group=WORKER):
+        claim = lease(group)
+        if claim is None:
+            return False
+        run(claim, group)
+        return True
+
+    def drain(group=WORKER):
+        while run_one(group):
+            pass
 
     def files(dataset, count):
         for index in range(count):
@@ -217,26 +210,33 @@ def hunt(request, monkeypatch, tmp_path):
             path.write_bytes(b"candidate")
             datasets.setdefault(dataset, []).append(str(path))
 
-    def steps(job_id):
-        """The job's delivery rows, in the order they were reserved."""
+    def steps(job_id, state_name=None):
+        """The job's steps, in the order they were queued."""
         with db.session() as session:
             job = db.get_job(job_id)
-            return session.exec(
-                db._deliveries(job).order_by(JobDelivery.id)
-            ).all()
+            query = db._deliveries(job).order_by(JobDelivery.id)
+            if state_name is not None:
+                query = query.where(JobDelivery.state == state_name)
+            return session.exec(query).all()
 
-    state.submit, state.run_one, state.drain, state.files, state.steps = (
+    def lease_expiry():
+        """A database time by which a lease taken just now has run out."""
+        return db.now() + dbmodule.lease_seconds() + 1
+
+    state.submit, state.run_one, state.drain, state.files = (
         submit,
         run_one,
         drain,
         files,
-        steps,
     )
+    state.steps, state.lease, state.run = steps, lease, run
+    state.lease_expiry = lease_expiry
     yield state
     db.engine.dispose()
 
 
-def test_second_pop_error_leaves_job_incomplete(hunt):
+def test_second_pop_error_leaves_job_incomplete(hunt, monkeypatch):
+    monkeypatch.setattr(tasks, "POP_SIZE", 50)
     hunt.files("a", 51)
     hunt.fault = lambda n, result: (
         {"error": {"message": "iterator disappeared"}}
@@ -246,9 +246,14 @@ def test_second_pop_error_leaves_job_incomplete(hunt):
     job_id = hunt.submit()
     hunt.drain()
 
+    # The select reads its whole iterator before any batch is queued, so
+    # the first 50 were never work.
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
-    assert job.files_processed == 50
+    assert job.files_processed == 0
+    assert not hunt.steps(job_id, "queued") and not hunt.steps(
+        job_id, "staged"
+    )
     route = next(
         route
         for route in app.app.routes
@@ -263,7 +268,7 @@ def test_second_pop_error_leaves_job_incomplete(hunt):
     assert response["job"]["status"] == "incomplete"
     assert response["job"]["retry_at"] == job.retry_at
     assert "attempt_no" not in response["job"]
-    assert len(response["matches"]) == 50
+    assert len(response["matches"]) == 0
 
     hunt.fault = None
     hunt.db.watch_searches(job.retry_at)
@@ -276,7 +281,7 @@ def test_second_pop_error_leaves_job_incomplete(hunt):
         51,
     )
     assert len(hunt.db.get_job_matches(job_id).matches) == 51
-    assert hunt.scanned == hunt.datasets["a"][:50] + hunt.datasets["a"]
+    assert hunt.scanned == hunt.datasets["a"]
 
 
 @pytest.mark.parametrize("defect", ["short", "blank", "position", "total"])
@@ -353,9 +358,8 @@ def test_parallel_batches_can_acknowledge_out_of_order(hunt, monkeypatch):
     hunt.files("a", 51)
     job_id = hunt.submit()
     hunt.run_one()
-    assert (
-        len(hunt.deliveries) == 2
-    )  # Both pops can run before either acknowledges.
+    # Both batches are queued at once, next to the select of b.
+    assert [step.part for step in hunt.steps(job_id, "queued")] == [0, 1, -1]
     execute_yara = tasks.Agent.execute_yara
 
     def scan_batch(agent, job, files, verdicts):
@@ -372,7 +376,8 @@ def test_parallel_batches_can_acknowledge_out_of_order(hunt, monkeypatch):
     assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
 
 
-def test_overlapping_pop_ranges_leave_job_incomplete(hunt):
+def test_overlapping_pop_ranges_leave_job_incomplete(hunt, monkeypatch):
+    monkeypatch.setattr(tasks, "POP_SIZE", 50)
     hunt.files("a", 51)
 
     def fault(n, result):
@@ -386,7 +391,7 @@ def test_overlapping_pop_ranges_leave_job_incomplete(hunt):
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
     assert "Overlapping" in job.error
-    assert (job.files_processed, job.files_in_progress) == (50, 0)
+    assert (job.files_processed, job.files_in_progress) == (0, 0)
 
 
 def test_policy_exclusion_gets_separate_credit(hunt):
@@ -414,6 +419,10 @@ def test_policy_exclusion_gets_separate_credit(hunt):
         2,
     )
     assert hunt.scanned == [scanned]
+    # Outcomes are kept per batch, with the files that were not scanned.
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert (batch.count, batch.filtered, batch.matched) == (2, 1, 1)
+    assert batch.exceptions == [[excluded, "filtered"]]
 
 
 def test_live_plugin_is_required_before_pop(hunt):
@@ -443,53 +452,104 @@ def test_cancel_during_scan_fences_results(hunt, monkeypatch):
     assert job.status == JobStatus.cancelled
     assert (job.files_processed, job.files_in_progress) == (0, 0)
     assert hunt.db.get_job_matches(job_id).matches == []
+    # Cancelling is a state of the steps: no worker takes one any more.
+    assert {step.state for step in hunt.steps(job_id)} == {
+        "done",
+        "cancelled",
+    }
+    assert hunt.lease() is None
+
+
+def test_cancelled_search_has_nothing_to_lease(hunt, monkeypatch):
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    hunt.files("a", 120)
+    job_id = hunt.submit()
+    hunt.run_one()
+    assert len(hunt.steps(job_id, "waiting")) == 2
+    claim = hunt.lease()
+    hunt.db.cancel_job(job_id)
+    assert hunt.lease() is None
+    assert not hunt.db.heartbeat(claim.token)
+    hunt.run(claim)
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.cancelled, 0)
+    assert {step.state for step in hunt.steps(job_id)} == {
+        "done",
+        "cancelled",
+    }
 
 
 def test_worker_timeout_cannot_acknowledge(hunt, monkeypatch):
-    from rq.timeouts import JobTimeoutException
-
     hunt.files("a", 1)
 
     def timed_out(path, **kwargs):
-        raise JobTimeoutException("workhorse timed out")
+        raise StepTimeout("workhorse timed out")
 
     monkeypatch.setattr(
         tasks.yara, "compile", lambda **kw: SimpleNamespace(match=timed_out)
     )
     job_id = hunt.submit()
     hunt.run_one()
-    task, args = hunt.deliveries.popleft()
-    with pytest.raises(JobTimeoutException):
-        task(*args)
+    with pytest.raises(StepTimeout):
+        tasks.run_claim(hunt.db, WORKER, hunt.lease())
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
     assert (job.files_processed, job.files_errored) == (0, 1)
 
 
+def test_step_is_stopped_at_its_timeout(hunt, monkeypatch):
+    """The timeout a step was queued with stops it, as a queue worker's
+    death penalty used to."""
+    hunt.files("a", 1)
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "1")
+    tasks.app_config.queue.clear_cache()
+
+    def stuck(path, **kwargs):
+        time.sleep(30)
+
+    try:
+        job_id = hunt.submit()
+        hunt.run_one()
+        monkeypatch.setattr(
+            tasks.yara, "compile", lambda **kw: SimpleNamespace(match=stuck)
+        )
+        started = time.monotonic()
+        with pytest.raises(StepTimeout):
+            tasks.run_claim(hunt.db, WORKER, hunt.lease())
+    finally:
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
+    assert time.monotonic() - started < 10
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+    assert "timeout" in job.error
+    assert (job.files_processed, job.files_errored) == (0, 1)
+
+
 class LostWorker(BaseException):
-    """Simulate a workhorse exit which bypasses normal exception handling."""
+    """Simulate a worker that dies (kill -9) and so never gets to run its
+    exception handlers."""
 
 
-def claim_expiry():
-    """A time by which a step claimed just now has run out."""
+def claim_expiry(hunt):
+    """A database time by which a step leased just now is past its
+    deadline, heartbeat or not."""
     return (
-        int(time.time())
-        + tasks.app_config.rq.job_timeout
+        hunt.db.now()
+        + tasks.app_config.queue.job_timeout
         + dbmodule.CLAIM_MARGIN
         + 1
     )
 
 
 @pytest.mark.parametrize(
-    "phase", ["before pop", "mid scan", "before ack", "after ack"]
+    "phase", ["before scan", "mid scan", "before ack", "after ack"]
 )
-def test_watchdog_handles_lost_worker_at_batch_boundaries(
-    hunt, monkeypatch, phase
-):
+def test_lost_worker_gives_its_batch_back(hunt, monkeypatch, phase):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    task, args = hunt.deliveries.popleft()
+    lost = hunt.lease()
 
     def lose_worker(*args, **kwargs):
         raise LostWorker
@@ -501,8 +561,8 @@ def test_watchdog_handles_lost_worker_at_batch_boundaries(
         raise LostWorker
 
     with monkeypatch.context() as overrides:
-        if phase == "before pop":
-            overrides.setattr(UrsaDb, "pop", lose_worker)
+        if phase == "before scan":
+            overrides.setattr(tasks.Agent, "execute_yara", lose_worker)
         elif phase == "mid scan":
             overrides.setattr(
                 tasks.yara,
@@ -516,134 +576,177 @@ def test_watchdog_handles_lost_worker_at_batch_boundaries(
                 after_ack if phase == "after ack" else lose_worker,
             )
         with pytest.raises(LostWorker):
-            task(*args)
+            tasks.run_claim(hunt.db, WORKER, lost)
 
-    # The claim is still good: the worker could just be slow.
-    hunt.db.watch_searches(int(time.time()) + dbmodule.HANDOFF_GRACE + 1)
-    if phase != "after ack":
-        assert hunt.db.get_job(job_id).status == JobStatus.processing
-    hunt.db.watch_searches(claim_expiry())
+    # The lease still stands: the worker could just be slow.
+    hunt.db.watch_searches(hunt.db.now() + 1)
+    (batch,) = [step for step in hunt.steps(job_id) if step.part == 0]
+    assert batch.state == ("done" if phase == "after ack" else "claimed")
+    # Its heartbeat stopped, so the lease runs out and the reaper gives
+    # the batch back to the queue. The search goes on in this attempt.
+    hunt.db.watch_searches(hunt.lease_expiry())
     job = hunt.db.get_job(job_id)
+    assert job.status == JobStatus.processing
+    (batch,) = [step for step in hunt.steps(job_id) if step.part == 0]
     if phase == "after ack":
-        assert (job.status, job.files_processed) == (JobStatus.processing, 1)
-        hunt.drain()  # The empty dataset b.
+        assert (batch.state, job.files_processed) == ("done", 1)
     else:
-        assert job.status.value == "incomplete"
+        assert (batch.state, batch.attempts) == ("queued", 1)
         assert job.files_processed == 0
         assert hunt.db.get_job_matches(job_id).matches == []
-        hunt.db.watch_searches(job.retry_at)
-        hunt.db.watch_searches(
-            job.retry_at
-        )  # A second watchdog sees the new attempt.
-        # Even if the old payload arrives after the retry begins, it can't pop.
-        before = dict(hunt.pops)
-        task(*args)
-        assert dict(hunt.pops) == before
-        hunt.drain()
-    assert hunt.db.get_job(job_id).status == JobStatus.done
+        # The lost worker comes back: its lease is gone, it records nothing.
+        hunt.run(lost)
+        assert hunt.db.get_job(job_id).files_processed == 0
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
     assert len(hunt.db.get_job_matches(job_id).matches) == 1
 
 
-def test_watchdog_waits_for_queued_deliveries(hunt):
+def test_batch_that_keeps_losing_its_worker_ends_the_attempt(hunt):
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.run_one()
+    for _ in range(dbmodule.MAX_STEP_LEASES):
+        assert hunt.lease() is not None  # ... and the worker dies.
+        hunt.db.watch_searches(hunt.lease_expiry())
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+    assert "lost its worker 3 times" in job.error
+    assert job.retry_at is not None
+    assert [step.state for step in hunt.steps(job_id)] == [
+        "done",
+        "failed",
+        "cancelled",
+    ]
+    hunt.db.watch_searches(job.retry_at)
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no) == (JobStatus.done, 2)
+
+
+def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
+    """A select that dies half way through its iterator has staged some
+    batches. They are not work, and the next lease of the select drops
+    them and starts over on a new iterator."""
+    monkeypatch.setattr(tasks, "POP_SIZE", 50)
+    hunt.files("a", 101)
+    job_id = hunt.submit()
+    stage = hunt.db.stage_batches
+    calls = []
+
+    def dies_after_one(*args, **kwargs):
+        calls.append(1)
+        stage(*args, **kwargs)
+        if len(calls) == 1:
+            raise LostWorker
+
+    lost = hunt.lease()
+    with monkeypatch.context() as overrides:
+        overrides.setattr(hunt.db, "stage_batches", dies_after_one)
+        with pytest.raises(LostWorker):
+            tasks.run_claim(hunt.db, WORKER, lost)
+    assert [step.state for step in hunt.steps(job_id)] == ["claimed", "staged"]
+    assert hunt.lease() is None  # Staged batches are no work yet.
+
+    hunt.db.watch_searches(hunt.lease_expiry())
+    # The lost worker carries on with its iterator: too late, it stages
+    # nothing more.
+    rest = hunt.datasets["a"][50:100]
+    assert not hunt.db.stage_batches(job_id, lost.token, 101, 50, rest)
+    assert [step.state for step in hunt.steps(job_id)] == ["queued", "staged"]
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.total_files) == (
+        JobStatus.done,
+        1,
+        101,
+    )
+    assert hunt.select_calls == ["a", "a", "b"]
+    assert hunt.scanned == hunt.datasets["a"]
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert [(step.start_offset, step.end_offset) for step in batches] == [
+        (0, 50),
+        (50, 100),
+        (100, 101),
+    ]
+
+
+def test_queued_steps_wait_for_a_worker(hunt):
     hunt.files("a", 2)
     job_id = hunt.submit()
     hunt.run_one()  # Select "a". Its batch waits behind other searches.
 
-    before = [step.token for step in hunt.steps(job_id)]
-    hunt.db.watch_searches(claim_expiry() * 2 - int(time.time()))
+    before = [(step.token, step.state) for step in hunt.steps(job_id)]
+    hunt.db.watch_searches(claim_expiry(hunt) * 2 - int(time.time()))
     assert hunt.db.get_job(job_id).status == JobStatus.processing
-    assert [step.token for step in hunt.steps(job_id)] == before
+    assert [(step.token, step.state) for step in hunt.steps(job_id)] == before
     hunt.drain()
     assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_search_nobody_takes_is_given_up(hunt, monkeypatch):
     hunt.files("a", 2)
-    monkeypatch.setenv("RQ_QUEUE_WAIT", "1000")
-    tasks.app_config.rq.clear_cache()
+    monkeypatch.setenv("QUEUE_WAIT", "1000")
+    tasks.app_config.queue.clear_cache()
     try:
         job_id = hunt.submit()
-        hunt.db.watch_searches(int(time.time()) + 999)
+        submitted = hunt.db.get_job(job_id).last_progress
+        hunt.db.watch_searches(submitted + 999)
         assert hunt.db.get_job(job_id).status == JobStatus.processing
-        hunt.db.watch_searches(int(time.time()) + 1001)
+        hunt.db.watch_searches(submitted + 1001)
         job = hunt.db.get_job(job_id)
         assert job.status.value == "incomplete"
         assert "No worker" in job.error
     finally:
-        monkeypatch.delenv("RQ_QUEUE_WAIT")
-        tasks.app_config.rq.clear_cache()
+        monkeypatch.delenv("QUEUE_WAIT")
+        tasks.app_config.queue.clear_cache()
 
 
-def test_redis_loss_requeues_the_reserved_steps(hunt):
-    hunt.files("a", 2)
-    job_id = hunt.submit()
-    lost = list(hunt.deliveries)
-    hunt.deliveries.clear()  # Redis restarts with an empty queue.
-    hunt.files("added", 2)
-
-    now = hunt.db.get_job(job_id).submitted
-    hunt.db.watch_searches(now + dbmodule.HANDOFF_GRACE - 1)
-    assert not hunt.deliveries  # Could still be on its way to the queue.
-    hunt.db.watch_searches(now + dbmodule.HANDOFF_GRACE + 1)
-    assert len(hunt.deliveries) == 1
-
-    # The deliveries that were lost turn up after all: they are stale.
-    for task, args in lost:
-        task(*args)
-    assert hunt.select_calls == []
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert hunt.select_calls == ["a", "b"]
-    assert hunt.scanned == hunt.datasets["a"]
+# A lease is the licence to run a step. A worker that lost it (it was
+# too slow, or it was taken for dead) cannot record anything.
 
 
-# A delivery is not a licence to run a step. RQ can hand the same one out
-# twice, and the watchdog can replace one that only looked lost.
-
-
-def test_replayed_batch_delivery_does_not_pop_again(hunt, monkeypatch):
+def test_stale_lease_cannot_record_a_batch(hunt):
     hunt.files("a", 51)
     job_id = hunt.submit()
     hunt.run_one()  # select a
-    first, last = list(hunt.deliveries)
-    execute_yara = tasks.Agent.execute_yara
-
-    def scan_batch(agent, job, files, verdicts):
-        if len(files) == 50:
-            # RQ delivers the 50-file batch again while it is running.
-            first[0](*first[1])
-        return execute_yara(agent, job, files, verdicts)
-
-    monkeypatch.setattr(tasks.Agent, "execute_yara", scan_batch)
-    hunt.run_one()
-    first[0](*first[1])  # And once more after it was acknowledged.
-    assert sum(hunt.pops.values()) == 1
+    stale = hunt.lease()
+    hunt.db.watch_searches(hunt.lease_expiry())
+    hunt.clock_ahead = dbmodule.lease_seconds() + 1
+    fresh = hunt.lease()
+    assert (fresh.part, fresh.files) == (stale.part, stale.files)
+    assert fresh.token != stale.token
+    # The stale holder runs and tries to record, before and after the
+    # new holder does: neither counts.
+    hunt.run(stale)
+    assert hunt.db.get_job(job_id).files_processed == 0
+    hunt.run(fresh)
+    hunt.run(stale)
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.processing, 50)
-
-    hunt.drain()  # The real one-file batch still finds its file.
+    hunt.drain()
     job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert hunt.scanned == hunt.datasets["a"]
+    assert (job.status, job.attempt_no, job.files_processed) == (
+        JobStatus.done,
+        1,
+        51,
+    )
     assert len(hunt.db.get_job_matches(job_id).matches) == 51
 
 
-def test_replayed_select_delivery_does_not_query_again(hunt):
+def test_select_is_leased_once(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
-    task, args = hunt.deliveries[0]
     in_flight = []
 
-    def replay(command):
+    def another_worker(command):
         if not in_flight:
-            in_flight.append(command)
-            task(*args)  # The same select, delivered while this one runs.
+            in_flight.append(hunt.lease())  # Nothing for it.
 
-    hunt.on_select = replay
+    hunt.on_select = another_worker
     hunt.run_one()
-    task(*args)  # And after it was recorded.
+    assert in_flight == [None]
     assert hunt.select_calls == ["a"]
     hunt.drain()
     job = hunt.db.get_job(job_id)
@@ -654,12 +757,12 @@ def test_replayed_select_delivery_does_not_query_again(hunt):
     )
 
 
-def test_stray_delivery_cannot_fail_a_healthy_attempt(hunt):
+def test_stray_worker_cannot_fail_a_healthy_attempt(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
     token = hunt.steps(job_id)[-1].token
-    # Not the holder of any claim, whatever it says went wrong.
+    # Not the holder of any lease, whatever it says went wrong.
     hunt.db.fail_attempt(job_id, token, "made up")
     hunt.db.fail_attempt(job_id, "mquery-nobody", "made up")
     assert hunt.db.get_job(job_id).status == JobStatus.processing
@@ -667,48 +770,33 @@ def test_stray_delivery_cannot_fail_a_healthy_attempt(hunt):
     assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
-def test_lost_batch_is_requeued_next_to_a_queued_sibling(hunt):
-    hunt.files("a", 101)
-    job_id = hunt.submit()
-    hunt.run_one()
-    assert len(hunt.deliveries) == 3
-    lost = hunt.deliveries[1]
-    del hunt.deliveries[1]  # Its siblings are still queued.
-
-    hunt.db.watch_searches(int(time.time()) + dbmodule.HANDOFF_GRACE + 1)
-    assert len(hunt.deliveries) == 3
-    assert lost[0].rq_id not in {step.token for step in hunt.steps(job_id)}
-    lost[0](*lost[1])  # Fenced by its old id.
-    assert not hunt.pops
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
-
-
-def test_step_between_queue_and_worker_is_left_alone(hunt, monkeypatch):
-    """RQ moves a job out of the queue before the worker starts it. The
-    watchdog must not take a step in that gap for a lost one, and if it
-    does so anyway (the worker is slow to claim) nothing breaks."""
+def test_heartbeat_keeps_a_lease_up_to_its_deadline(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    handed_off = hunt.deliveries.popleft()
-    monkeypatch.setattr(
-        Database, "_queued_in_redis", lambda db, group: {handed_off[0].rq_id}
-    )
-    hunt.db.watch_searches(claim_expiry())
-    assert hunt.db.get_job(job_id).status == JobStatus.processing
-    assert not hunt.deliveries
-    handed_off[0](*handed_off[1])
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
+    claim = hunt.lease()
+    lease = dbmodule.lease_seconds()
+    (batch,) = hunt.steps(job_id, "claimed")
+    deadline = batch.deadline
+    # A live worker beats well within its lease, and is left alone.
+    while hunt.clock_ahead + lease < deadline - hunt.db.now():
+        hunt.clock_ahead += lease // 2
+        assert hunt.db.heartbeat(claim.token)
+        hunt.db.watch_searches(hunt.db.now())
+        assert hunt.steps(job_id, "claimed")
+    # Never past the deadline, though.
+    (batch,) = hunt.steps(job_id, "claimed")
+    assert batch.lease_until <= batch.deadline
+    hunt.clock_ahead += lease
+    assert not hunt.db.heartbeat(claim.token)
+    hunt.db.watch_searches(hunt.db.now())
+    assert [step.state for step in hunt.steps(job_id) if step.part == 0] == [
+        "queued"
+    ]
 
 
-@pytest.mark.parametrize("winner", ["worker", "watchdog"])
-def test_acknowledgement_races_claim_expiry(hunt, monkeypatch, winner):
+@pytest.mark.parametrize("winner", ["worker", "reaper"])
+def test_acknowledgement_races_lease_expiry(hunt, monkeypatch, winner):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
@@ -716,24 +804,47 @@ def test_acknowledgement_races_claim_expiry(hunt, monkeypatch, winner):
     results = []
 
     def racing(*args, **kwargs):
-        if winner == "watchdog":
-            hunt.db.watch_searches(claim_expiry())
+        if winner == "reaper":
+            hunt.db.watch_searches(hunt.lease_expiry())
         results.append(acknowledge(*args, **kwargs))
         if winner == "worker":
-            hunt.db.watch_searches(claim_expiry())
+            hunt.db.watch_searches(hunt.lease_expiry())
 
-    monkeypatch.setattr(hunt.db, "acknowledge_batch", racing)
-    hunt.run_one()
-    hunt.drain()
+    with monkeypatch.context() as overrides:
+        overrides.setattr(hunt.db, "acknowledge_batch", racing)
+        hunt.run_one()
     job = hunt.db.get_job(job_id)
     if winner == "worker":
         assert results == [True]
-        assert (job.status, job.files_processed) == (JobStatus.done, 1)
+        assert job.files_processed == 1
     else:
         assert results == [False]
-        assert job.status.value == "incomplete"
         assert job.files_processed == 0
         assert hunt.db.get_job_matches(job_id).matches == []
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.files_processed) == (
+        JobStatus.done,
+        1,
+        1,
+    )
+
+
+def test_select_queues_every_batch_and_reads_its_iterator_to_the_end(hunt):
+    hunt.files("a", 201)
+    hunt.files("b", 1)
+    job_id = hunt.submit()
+    hunt.run_one()
+    # One pop: the iterator is done with when the select is.
+    assert dict(hunt.pops) == {"a-1": 1}
+    assert hunt.positions["a-1"] == 201
+    queued = hunt.steps(job_id, "queued")
+    assert [step.part for step in queued] == [0, 1, 2, 3, 4, -1]
+    assert sum(step.count for step in queued) == 201
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, 202)
+    assert hunt.scanned == hunt.datasets["a"] + hunt.datasets["b"]
 
 
 def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch):
@@ -741,13 +852,252 @@ def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch):
     hunt.files("a", 201)
     job_id = hunt.submit()
     hunt.run_one()
-    assert len(hunt.deliveries) == 2
+    queued = hunt.steps(job_id, "queued")
+    assert sorted(step.part for step in queued) == [-1, 0, 1]
+    assert len(hunt.steps(job_id, "waiting")) == 3
     hunt.run_one()
-    assert len(hunt.deliveries) == 2  # One done, the next one queued.
+    # One done, the next one queued in its place.
+    queued = hunt.steps(job_id, "queued")
+    assert sorted(step.part for step in queued) == [-1, 1, 2]
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.done, 201)
     assert hunt.scanned == hunt.datasets["a"]
+
+
+def test_later_search_gets_workers_before_an_earlier_one_drains(
+    hunt, monkeypatch
+):
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
+    hunt.files("a", 500)
+    first = hunt.submit()
+    hunt.run_one()  # The first search's select of a: 10 batches.
+    second = hunt.submit()
+    hunt.clock_ahead = 2  # Batches queued from now on come after it.
+    order = []
+    while True:
+        claim = hunt.lease()
+        if claim is None:
+            break
+        order.append(claim.job.id)
+        hunt.run(claim)
+    assert hunt.db.get_job(first).status == JobStatus.done
+    assert hunt.db.get_job(second).status == JobStatus.done
+    last_of_first = len(order) - 1 - order[::-1].index(first)
+    assert order.index(second) < 4 < last_of_first
+
+
+def test_long_select_renews_its_timeout_with_every_chunk(hunt, monkeypatch):
+    """A select whose candidate list takes longer to read than the step
+    timeout goes on as long as every chunk comes in time."""
+    monkeypatch.setattr(tasks, "POP_SIZE", 50)
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "1")
+    tasks.app_config.queue.clear_cache()
+    hunt.files("a", 500)
+    real_pop = UrsaDb.pop
+
+    def slow_pop(ursa, *args, **kwargs):
+        time.sleep(0.25)
+        return real_pop(ursa, *args, **kwargs)
+
+    deadlines = []
+    real_stage = hunt.db.stage_batches
+
+    def stage(job_id, token, *args):
+        ok = real_stage(job_id, token, *args)
+        (step,) = hunt.steps(job_id, "claimed")
+        deadlines.append(step.deadline)
+        return ok
+
+    try:
+        job_id = hunt.submit()
+        monkeypatch.setattr(UrsaDb, "pop", slow_pop)
+        monkeypatch.setattr(hunt.db, "stage_batches", stage)
+        started = time.monotonic()
+        tasks.run_claim(hunt.db, WORKER, hunt.lease())
+        assert time.monotonic() - started > 2  # Twice the timeout.
+    finally:
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
+    assert len(deadlines) == 10
+    assert deadlines[-1] > deadlines[0]  # Moved on with the chunks.
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.files_processed) == (
+        JobStatus.done,
+        1,
+        500,
+    )
+
+
+# Several workers at once, for real: Postgres hands each step to one of
+# them (SKIP LOCKED), however they race.
+
+
+def postgres_only(hunt):
+    if hunt.backend != "postgres":
+        pytest.skip("concurrency needs Postgres")
+
+
+def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
+    """The LISTEN connection runs in autocommit. Back in the pool, it
+    would make the next search step's row locks last one statement."""
+    postgres_only(hunt)
+    waiter = jobqueue.Waiter(hunt.db.engine)
+    waiter.wait(0.01)
+    listening = waiter.connection.dbapi_connection
+
+    def broken(*args, **kwargs):
+        raise ValueError("filedescriptor out of range in select()")
+
+    with monkeypatch.context() as overrides:
+        overrides.setattr(jobqueue.selectors, "DefaultSelector", broken)
+        overrides.setattr(jobqueue, "sleep", lambda seconds: None)
+        waiter.wait(0.01)
+    assert waiter.connection is None
+    assert listening.closed
+
+    waiter.wait(0.01)
+    listening = waiter.connection.dbapi_connection
+    waiter.close()
+    assert listening.closed
+    for _ in range(25):
+        with hunt.db.engine.connect() as connection:
+            dbapi = connection.connection.dbapi_connection
+            assert dbapi is not listening and not dbapi.autocommit
+
+
+def test_concurrent_leases_never_share_a_step(hunt):
+    postgres_only(hunt)
+    hunt.files("a", 2000)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claims = []
+    barrier = threading.Barrier(16)
+
+    def take():
+        barrier.wait()
+        while True:
+            claim = hunt.lease()
+            if claim is None:
+                return
+            claims.append(claim)
+
+    threads = [threading.Thread(target=take) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(claims) == 41  # 40 batches and the select of b
+    assert len({claim.token for claim in claims}) == 41
+    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 41
+    assert len(hunt.steps(job_id, "claimed")) == 41
+
+
+def test_concurrent_workers_scan_every_file_once(hunt):
+    postgres_only(hunt)
+    hunt.files("a", 1000)
+    hunt.files("b", 990)
+    job_id = hunt.submit()
+    threads = [threading.Thread(target=hunt.drain) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    hunt.drain()  # A select may have queued work after a thread left.
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.files_processed) == (
+        JobStatus.done,
+        1,
+        1990,
+    )
+    assert sorted(hunt.scanned) == sorted(
+        hunt.datasets["a"] + hunt.datasets["b"]
+    )
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert all((step.state, step.attempts) == ("done", 1) for step in batches)
+    assert len(hunt.db.get_job_matches(job_id).matches) == 1990
+
+
+def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
+    """A result that waits for the job's lock while the reaper takes its
+    lease back must see that once it has the lock, and count for
+    nothing. Otherwise the batch is counted twice: once for it, and once
+    for the worker the batch goes to next."""
+    postgres_only(hunt)
+    hunt.files("a", 60)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    digest = tasks.manifest_digest(claim.files)
+    results = []
+    with hunt.db.engine.connect() as reaper:
+        transaction = reaper.begin()
+        reaper.execute(
+            text("SELECT 1 FROM job WHERE id = :id FOR UPDATE"), {"id": job_id}
+        )
+
+        def acknowledge():
+            results.append(
+                hunt.db.acknowledge_batch(
+                    job_id, claim.token, 0, 50, digest, [], 0
+                )
+            )
+
+        worker = threading.Thread(target=acknowledge)
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = reaper.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock'"
+                )
+            ).scalar()
+            if waiting:
+                break
+            time.sleep(0.05)
+        reaper.execute(
+            text("UPDATE jobdelivery SET state = 'queued' WHERE token = :t"),
+            {"t": claim.token},
+        )
+        transaction.commit()
+        worker.join()
+    assert results == [False]
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, 60)
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert [step.state for step in batches] == ["done", "done"]
+
+
+def test_lease_without_postgres_is_a_compare_and_swap(hunt, monkeypatch):
+    """Without SKIP LOCKED two workers can read the same queued step. The
+    one whose update comes second finds it taken, and moves on."""
+    hunt.files("a", 60)
+    job_id = hunt.submit()
+    hunt.run_one()
+    pick = Database._pick
+    first = []
+    other = Database()
+    other.engine = hunt.db.engine
+
+    def raced(db, session, group):
+        step = pick(db, session, group)
+        if db is other and not first:
+            # Another worker takes the very same step meanwhile.
+            first.append(hunt.lease())
+            assert first[0].part == step.part
+        return step
+
+    if hunt.backend == "postgres":
+        # There the row lock makes the other worker skip it instead.
+        monkeypatch.setattr(other, "_postgres", lambda: False)
+    monkeypatch.setattr(Database, "_pick", raced)
+    second = other.lease(WORKER)
+    monkeypatch.setattr(Database, "_pick", pick)
+    assert second is not None and second.part != first[0].part
+    assert len(hunt.steps(job_id, "claimed")) == 2
 
 
 # What a scan may be given credit for.
@@ -934,16 +1284,54 @@ def test_filtered_count_is_checked_when_a_batch_is_recorded(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    token = hunt.steps(job_id)[-1].token
-    assert hunt.db.claim_delivery(job_id, token, "worker") is not None
+    claim = hunt.lease()
+    digest = tasks.manifest_digest(claim.files)
     for filtered in (2, -1):
         with pytest.raises(RuntimeError, match="filtered"):
-            hunt.db.acknowledge_batch(job_id, token, 0, 1, "x", [], filtered)
+            hunt.db.acknowledge_batch(
+                job_id, claim.token, 0, 1, digest, [], filtered
+            )
+    # Nor can it claim other names, or another range, than were queued.
+    with pytest.raises(RuntimeError, match="names differ"):
+        hunt.db.acknowledge_batch(job_id, claim.token, 0, 1, "x", [], 0)
+    with pytest.raises(RuntimeError, match="range"):
+        hunt.db.acknowledge_batch(job_id, claim.token, 0, 2, digest, [], 0)
     job = hunt.db.get_job(job_id)
     assert (job.files_processed, job.files_filtered) == (0, 0)
 
 
 # A commit whose answer is lost has still happened.
+
+
+def test_retry_that_cannot_list_datasets_gives_up_after_the_queue_wait(
+    hunt,
+):
+    hunt.files("a", 1)
+    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    real = UrsaDb.topology
+
+    def away(ursa):
+        raise RuntimeError("connection refused")
+
+    wait = tasks.app_config.queue.wait
+    UrsaDb.topology = away
+    try:
+        hunt.db.watch_searches(job.retry_at + wait - 1)
+        assert hunt.db.get_job(job_id).retry_at == job.retry_at
+        hunt.db.watch_searches(job.retry_at + wait)
+    finally:
+        UrsaDb.topology = real
+    job = hunt.db.get_job(job_id)
+    assert (job.status.value, job.attempt_no, job.retry_at) == (
+        "incomplete",
+        1,
+        None,
+    )
+    assert "could not be listed for a retry" in job.error
+    assert job.finished is not None
 
 
 def lose_answer(real):
@@ -958,12 +1346,13 @@ def lose_answer(real):
 def test_lost_commit_answer_does_not_spend_a_retry(hunt, monkeypatch, step):
     hunt.files("a", 51)
     job_id = hunt.submit()
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
     with monkeypatch.context() as overrides:
         overrides.setattr(hunt.db, step, lose_answer(getattr(hunt.db, step)))
-        hunt.run_one()  # select a
         if step == "acknowledge_batch":
-            hunt.run_one()  # first batch
+            hunt.run_one()  # select a
+        # The worker logs the error and takes its next step.
+        with pytest.raises(OperationalError):
+            hunt.run_one()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no) == (JobStatus.processing, 1)
     hunt.drain()
@@ -974,7 +1363,12 @@ def test_lost_commit_answer_does_not_spend_a_retry(hunt, monkeypatch, step):
     assert len(hunt.db.get_job_matches(job_id).matches) == 51
 
 
-def test_database_error_without_a_record_ends_the_attempt(hunt, monkeypatch):
+def test_database_error_without_a_record_runs_the_batch_again(
+    hunt, monkeypatch
+):
+    """A result the database never took leaves the batch with its worker
+    until the lease runs out. Then another worker runs it: one batch
+    again, not the whole search."""
     hunt.files("a", 1)
     job_id = hunt.submit()
     monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
@@ -983,14 +1377,20 @@ def test_database_error_without_a_record_ends_the_attempt(hunt, monkeypatch):
         raise OperationalError("COMMIT", {}, Exception("connection lost"))
 
     hunt.run_one()
-    task, args = hunt.deliveries.popleft()
     with monkeypatch.context() as overrides:
         overrides.setattr(hunt.db, "acknowledge_batch", no_commit)
         with pytest.raises(OperationalError):
-            task(*args)
+            tasks.run_claim(hunt.db, WORKER, hunt.lease())
     job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert job.files_processed == 0
+    assert (job.status, job.files_processed) == (JobStatus.processing, 0)
+    # Still leased, until it runs out.
+    assert len(hunt.steps(job_id, dbmodule.CLAIMED)) == 1
+
+    hunt.db.watch_searches(hunt.lease_expiry())
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
+    assert hunt.scanned == hunt.datasets["a"] * 2
 
 
 # Datasets ursadb has set aside were not searched.
@@ -1004,7 +1404,6 @@ def test_quarantined_topology_cannot_be_pinned(hunt):
     assert exc.value.status_code == 503
     assert "set.0badbad0.db.ursa" in exc.value.detail
     assert not hunt.db.get_valid_jobs(None)
-    assert not hunt.deliveries
 
 
 def test_quarantine_reported_by_a_select_is_never_done(hunt):
@@ -1115,9 +1514,13 @@ def test_persistent_pop_failure_exhausts_retries(hunt):
 
 
 def test_missing_pinned_dataset_does_not_disappear_on_retry(hunt):
+    """A dataset dropped after submission, with nothing in its place, is
+    not quietly left out of the retry: the search ends incomplete and
+    says which one is gone."""
     hunt.files("a", 1)
+    hunt.files("b", 1)
     job_id = hunt.submit()
-    del hunt.datasets["a"]
+    hunt.datasets.pop("a")
     hunt.drain()
 
     job = hunt.db.get_job(job_id)
@@ -1128,9 +1531,127 @@ def test_missing_pinned_dataset_does_not_disappear_on_retry(hunt):
 
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
-    assert job.attempt_no == 2
-    assert job.total_datasets == 2
-    assert hunt.select_calls.count("a") == 2
+    assert "are gone (dropped or compacted), submit it again: a" in job.error
+    assert (job.attempt_no, job.total_datasets) == (1, 2)
+    assert (job.retry_at, job.finished is not None) == (None, True)
+    assert hunt.select_calls.count("a") == 1
+
+
+def test_retry_keeps_the_datasets_of_the_submission(hunt):
+    """Tags that change and datasets indexed after submission do not
+    change what a retry searches."""
+    hunt.files("a", 1)
+    hunt.files("b", 1)
+    hunt.taints["a"] = hunt.taints["b"] = ["required"]
+    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
+    job_id = hunt.submit(taints=["required"])
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+
+    hunt.fault = None
+    hunt.taints["a"] = []
+    hunt.files("c", 1)
+    hunt.taints["c"] = ["required"]
+    hunt.db.watch_searches(job.retry_at)
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.total_datasets) == (
+        JobStatus.done,
+        2,
+        2,
+    )
+    assert "c" not in hunt.select_calls
+    assert sorted(hunt.scanned) == sorted(
+        hunt.datasets["a"] + hunt.datasets["b"]
+    )
+
+
+def test_compaction_between_attempts_ends_the_search(hunt):
+    """Compaction merged the pinned datasets before the retry. The retry
+    does not guess which new dataset holds their files: the search ends
+    incomplete, and submitting it again searches the merged one."""
+    hunt.files("a", 30)
+    hunt.files("b", 30)
+    job_id = hunt.submit()
+    hunt.datasets["ab"] = hunt.datasets.pop("a") + hunt.datasets.pop("b")
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert "missing or compacted" in job.error
+
+    hunt.db.watch_searches(job.retry_at)
+    job = hunt.db.get_job(job_id)
+    assert (job.status.value, job.attempt_no, job.retry_at) == (
+        "incomplete",
+        1,
+        None,
+    )
+    assert "submit it again: a, b" in job.error
+    assert "ab" not in hunt.select_calls
+
+    again = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(again)
+    assert (job.status, job.files_processed) == (JobStatus.done, 60)
+
+
+def test_file_in_two_datasets_is_one_result(hunt):
+    hunt.files("a", 2)
+    hunt.datasets["b"] = list(hunt.datasets["a"])
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        4,
+        2,
+    )
+    matches = hunt.db.get_job_matches(job_id).matches
+    assert sorted(match["file"] for match in matches) == hunt.datasets["a"]
+
+
+def test_matches_stop_at_the_limit(hunt, monkeypatch):
+    hunt.files("a", 51)
+    monkeypatch.setenv("MQUERY_MATCH_LIMIT", "50")
+    tasks.app_config.mquery.clear_cache()
+    try:
+        job_id = hunt.submit()
+        hunt.drain()
+    finally:
+        monkeypatch.delenv("MQUERY_MATCH_LIMIT")
+        tasks.app_config.mquery.clear_cache()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+    assert "limit of 50 matches" in job.error
+    assert job.retry_at is None
+    # What was found is kept, and never more than the limit.
+    assert job.files_matched == len(hunt.db.get_job_matches(job_id).matches)
+    assert job.files_matched <= 50
+
+
+def test_retry_that_cannot_list_datasets_waits(hunt):
+    hunt.files("a", 1)
+    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    real = UrsaDb.topology
+
+    def away(ursa):
+        raise RuntimeError("connection refused")
+
+    UrsaDb.topology = away
+    try:
+        hunt.db.watch_searches(job.retry_at)
+    finally:
+        UrsaDb.topology = real
+    again = hunt.db.get_job(job_id)
+    assert (again.status.value, again.attempt_no) == ("incomplete", 1)
+    assert again.retry_at == job.retry_at
+    hunt.fault = None
+    hunt.db.watch_searches(job.retry_at)
+    hunt.drain()
+    assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_no_groups_cannot_submit_search(hunt, monkeypatch):
@@ -1139,7 +1660,6 @@ def test_no_groups_cannot_submit_search(hunt, monkeypatch):
         hunt.submit()
     assert exc.value.status_code == 503
     assert not hunt.db.get_valid_jobs(None)
-    assert not hunt.deliveries
 
 
 def test_taints_are_pinned_at_submission(hunt):
@@ -1161,6 +1681,9 @@ def test_dataset_ids_are_scoped_to_worker_groups(hunt):
     hunt.db.register_active_agent("second-worker-group", "fake://ursa", {}, [])
     job_id = hunt.submit()
     hunt.drain()
+    # The first group's workers leave the second group's steps alone.
+    assert hunt.db.get_job(job_id).status == JobStatus.processing
+    hunt.drain("second-worker-group")
 
     job = hunt.db.get_job(job_id)
     assert job.status == JobStatus.done
@@ -1186,16 +1709,6 @@ def test_compile_failure_is_terminal(hunt, monkeypatch):
     assert "Could not compile YARA" in job.error
     assert job.finished is not None
     assert job.retry_at is None
-
-
-def test_legacy_deliveries_are_rejected(hunt):
-    job_id = hunt.submit()
-    with pytest.raises(RuntimeError, match="lacks an attempt"):
-        tasks.query_ursadb(job_id, "a", "{}")
-    with pytest.raises(RuntimeError, match="lacks an attempt"):
-        tasks.run_yara_batch(job_id, "iterator", 50)
-    assert hunt.db.get_job(job_id).status == JobStatus.processing
-    assert not hunt.select_calls and not hunt.pops
 
 
 def test_locked_iterator_is_retried(hunt, monkeypatch):
@@ -1240,224 +1753,110 @@ def test_lock_refusals_stop_at_the_budget(hunt, monkeypatch):
     assert waits == [60_000, 35_000, 10_000]
 
 
-# The same against a real Redis and RQ's own worker, when
-# MQUERY_TEST_REDIS_URL names a throwaway Redis (it gets flushed).
-
-
-@pytest.fixture
-def rq_hunt(hunt, monkeypatch):
-    if not REDIS_URL:
-        pytest.skip("needs Redis")
-    from redis import Redis
-    from rq import Queue, SimpleWorker
-
-    redis = Redis.from_url(REDIS_URL)
-    redis.flushdb()
-    monkeypatch.setattr(dbmodule.Queue, "enqueue", REAL_ENQUEUE)
-    monkeypatch.setattr(Database, "_queued_in_redis", REAL_QUEUED_IN_REDIS)
-    hunt.db.redis = redis
-    hunt.redis = redis
-    hunt.queue = Queue("worker", connection=redis)
-    hunt.work = lambda: SimpleWorker([hunt.queue], connection=redis).work(
-        burst=True
-    )
-    yield hunt
-    redis.flushdb()
-
-
-def test_rq_worker_finishes_a_search(rq_hunt):
-    rq_hunt.files("a", 51)
-    rq_hunt.files("b", 2)
-    job_id = rq_hunt.submit()
-    rq_hunt.work()
-    job = rq_hunt.db.get_job(job_id)
-    assert (job.status, job.files_processed) == (JobStatus.done, 53)
-    assert sorted(rq_hunt.scanned) == sorted(
-        rq_hunt.datasets["a"] + rq_hunt.datasets["b"]
-    )
-
-
-def test_rq_delivery_repeated_in_the_queue_runs_once(rq_hunt):
-    rq_hunt.files("a", 51)
-    job_id = rq_hunt.submit()
-    # Redis comes back with every delivery in the queue twice.
-    for token in rq_hunt.queue.get_job_ids():
-        rq_hunt.redis.rpush(rq_hunt.queue.key, token)
-    seen = []
-    enqueue = dbmodule.Queue.enqueue
-
-    def twice(queue, task, *args, **kwargs):
-        job = enqueue(queue, task, *args, **kwargs)
-        rq_hunt.redis.rpush(queue.key, job.id)
-        seen.append(job.id)
-        return job
-
-    dbmodule.Queue.enqueue = twice
-    try:
-        rq_hunt.work()
-    finally:
-        dbmodule.Queue.enqueue = enqueue
-    job = rq_hunt.db.get_job(job_id)
-    assert seen
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert sum(rq_hunt.pops.values()) == 2
-    assert rq_hunt.select_calls == ["a", "b"]
-    assert rq_hunt.scanned == rq_hunt.datasets["a"]
-
-
-@pytest.mark.parametrize("place", ["intermediate queue", "started registry"])
-def test_rq_delivery_on_its_way_to_a_worker_is_not_lost(rq_hunt, place):
-    from rq.registry import StartedJobRegistry
-
-    rq_hunt.files("a", 1)
-    job_id = rq_hunt.submit()
-    (token,) = rq_hunt.queue.get_job_ids()
-    # What RQ does when a worker takes a job: out of the queue first.
-    rq_hunt.redis.lmove(
-        rq_hunt.queue.key, rq_hunt.queue.intermediate_queue_key
-    )
-    if place == "started registry":
-        rq_hunt.redis.lrem(rq_hunt.queue.intermediate_queue_key, 1, token)
-        StartedJobRegistry(queue=rq_hunt.queue).add(
-            rq_hunt.queue.fetch_job(token), 600
-        )
-    assert rq_hunt.queue.get_job_ids() == []
-
-    rq_hunt.db.watch_searches(claim_expiry())
-    assert [step.token for step in rq_hunt.steps(job_id)] == [token]
-    assert rq_hunt.db.get_job(job_id).status == JobStatus.processing
-    assert rq_hunt.queue.get_job_ids() == []
-
-
-def test_rq_queue_lost_with_redis_is_rebuilt_from_postgres(rq_hunt):
-    rq_hunt.files("a", 51)
-    job_id = rq_hunt.submit()
-    rq_hunt.redis.flushdb()
-    rq_hunt.work()
-    assert rq_hunt.db.get_job(job_id).status == JobStatus.processing
-
-    rq_hunt.db.watch_searches(int(time.time()) + dbmodule.HANDOFF_GRACE + 1)
-    rq_hunt.work()
-    job = rq_hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert rq_hunt.scanned == rq_hunt.datasets["a"]
-
-
-def test_rq_redis_away_leaves_the_search_for_later(rq_hunt, monkeypatch):
-    from redis import Redis
-
-    rq_hunt.files("a", 1)
-    working = rq_hunt.db.redis
-    rq_hunt.db.redis = Redis(port=1, socket_connect_timeout=1)
-    job_id = rq_hunt.submit()  # Admitted: Postgres has it. Nothing queued.
-    rq_hunt.db.watch_searches(int(time.time()) + dbmodule.HANDOFF_GRACE + 1)
-    assert rq_hunt.db.get_job(job_id).status == JobStatus.processing
-
-    rq_hunt.db.redis = working
-    rq_hunt.db.watch_searches(int(time.time()) + dbmodule.HANDOFF_GRACE + 1)
-    rq_hunt.work()
-    assert rq_hunt.db.get_job(job_id).status == JobStatus.done
-
-
-# A claim has a deadline, and it is the database's clock that says when.
+# A lease has a deadline, and it is the database's clock that says when.
 
 
 @pytest.mark.parametrize("step", ["select", "batch"])
-def test_result_after_the_claim_ran_out_does_not_count(
+def test_result_after_the_lease_ran_out_does_not_count(
     hunt, monkeypatch, step
 ):
-    """Whether or not a watchdog happened to look in the meantime."""
+    """Whether or not the reaper happened to look in the meantime. The
+    step goes back to the queue, and a worker that keeps its lease up
+    runs it again."""
     hunt.files("a", 1)
     job_id = hunt.submit()
     if step == "batch":
         hunt.run_one()
-    late = tasks.app_config.rq.job_timeout + dbmodule.CLAIM_MARGIN + 2
+    late = tasks.app_config.queue.job_timeout + dbmodule.CLAIM_MARGIN + 2
     real = UrsaDb._UrsaDb__execute
+    execute_yara = tasks.Agent.execute_yara
 
     def slow(ursa, command, *args, **kwargs):
         reply = real(ursa, command, *args, **kwargs)
         hunt.clock_ahead = late  # The answer took that long.
         return reply
 
-    monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", slow)
-    hunt.run_one()
+    def slow_scan(agent, *args):
+        outcome = execute_yara(agent, *args)
+        hunt.clock_ahead = late
+        return outcome
+
+    with monkeypatch.context() as overrides:
+        overrides.setattr(UrsaDb, "_UrsaDb__execute", slow)
+        overrides.setattr(tasks.Agent, "execute_yara", slow_scan)
+        hunt.run_one()
     job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "claim ran out" in job.error
+    assert job.status == JobStatus.processing
     assert (job.files_processed, job.total_files) == (
         0,
         1 if step == "batch" else 0,
     )
     assert hunt.db.get_job_matches(job_id).matches == []
+    (late_step,) = [
+        s
+        for s in hunt.steps(job_id)
+        if s.part == (0 if step == "batch" else -1)
+    ]
+    assert (late_step.state, late_step.attempts) == ("queued", 1)
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.attempt_no, job.files_processed) == (
+        JobStatus.done,
+        1,
+        1,
+    )
 
 
-def test_result_just_inside_the_claim_counts(hunt, monkeypatch):
+@pytest.mark.parametrize("beating", [True, False])
+def test_result_inside_the_deadline_counts_while_the_heartbeat_runs(
+    hunt, monkeypatch, beating
+):
     hunt.files("a", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    hunt.clock_ahead = tasks.app_config.rq.job_timeout
-    hunt.drain()
-    assert hunt.db.get_job(job_id).status == JobStatus.done
+    execute_yara = tasks.Agent.execute_yara
+    timeout = tasks.app_config.queue.job_timeout
 
+    def long_scan(agent, *args):
+        (held,) = hunt.steps(job_id, "claimed")
+        # The scan takes almost all of its timeout. A live worker's
+        # heartbeat goes off every third of a lease meanwhile.
+        while hunt.clock_ahead < timeout:
+            hunt.clock_ahead += dbmodule.lease_seconds() // 3
+            if beating:
+                assert hunt.db.heartbeat(held.token)
+        return execute_yara(agent, *args)
 
-def test_search_step_always_has_a_finite_timeout(hunt, monkeypatch):
-    """RQ takes -1 for "no limit". A claim cannot be open-ended, so the
-    step gets the same finite timeout in RQ and in its claim."""
-    monkeypatch.setenv("RQ_JOB_TIMEOUT", "-1")
-    tasks.app_config.rq.clear_cache()
-    sent = []
-    enqueue = dbmodule.Queue.enqueue
-
-    def spy(queue, task, *args, **kwargs):
-        sent.append(kwargs["job_timeout"])
-        return enqueue(queue, task, *args, **kwargs)
-
-    monkeypatch.setattr(dbmodule.Queue, "enqueue", spy)
-    try:
-        hunt.files("a", 1)
-        job_id = hunt.submit()
+    with monkeypatch.context() as overrides:
+        overrides.setattr(tasks.Agent, "execute_yara", long_scan)
         hunt.run_one()
-        (select, batch) = hunt.steps(job_id)
-        token = batch.token
-        before = hunt.db.now()
-        assert hunt.db.claim_delivery(job_id, token, "worker") is not None
-        deadline = hunt.steps(job_id)[-1].deadline
+    job = hunt.db.get_job(job_id)
+    assert job.files_processed == (1 if beating else 0)
+
+
+@pytest.mark.parametrize("setting", ["0", "-1"])
+def test_step_timeout_must_be_finite(monkeypatch, setting):
+    """0 and -1 meant "no limit" to the old queue. A lease cannot be
+    open-ended, so they are refused."""
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", setting)
+    tasks.app_config.queue.clear_cache()
+    try:
+        with pytest.raises(ValueError):
+            assert tasks.app_config.queue.job_timeout
     finally:
-        monkeypatch.delenv("RQ_JOB_TIMEOUT")
-        tasks.app_config.rq.clear_cache()
-    assert set(sent) == {dbmodule.DEFAULT_STEP_TIMEOUT}
-    expected = dbmodule.DEFAULT_STEP_TIMEOUT + dbmodule.CLAIM_MARGIN
-    assert before + expected <= deadline <= before + expected + 2
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
 
 
 # An iterator nobody reads is dropped by ursadb after a while.
-
-
-def test_next_dataset_is_selected_only_when_this_one_is_covered(hunt):
-    hunt.files("a", 101)
-    hunt.files("b", 1)
-    job_id = hunt.submit()
-    hunt.run_one()
-    assert hunt.select_calls == ["a"]
-    while hunt.db.get_job(job_id).files_processed < 101:
-        # Nothing of b is queued, let alone selected, while a has work.
-        assert hunt.select_calls == ["a"]
-        assert all(step.dataset_id == 1 for step in hunt.steps(job_id))
-        hunt.run_one()
-    assert hunt.select_calls == ["a"]
-    hunt.run_one()
-    assert hunt.select_calls == ["a", "b"]
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.files_processed) == (JobStatus.done, 102)
 
 
 def test_iterator_is_not_left_to_expire_behind_another_dataset(
     hunt, monkeypatch
 ):
     """A backend that drops an iterator nobody has read from while three
-    other commands went by. With every select made up front, the second
-    dataset's iterator is gone before its turn."""
+    other commands went by. A select reads its iterator to the end before
+    anything else happens, so no iterator is left waiting."""
     hunt.files("a", 201)
     hunt.files("b", 60)
     real = UrsaDb._UrsaDb__execute
@@ -1478,15 +1877,9 @@ def test_iterator_is_not_left_to_expire_behind_another_dataset(
         return reply
 
     monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", forgetful)
+    monkeypatch.setattr(tasks, "POP_SIZE", 50)
     job_id = hunt.submit()
-    # A select is quick and the batches before it in the queue are not,
-    # so let a select that is queued always run first.
-    while hunt.deliveries:
-        for index, (deliver, _) in enumerate(hunt.deliveries):
-            if "--1-" in deliver.rq_id:
-                hunt.deliveries.rotate(-index)
-                break
-        hunt.run_one()
+    hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no) == (JobStatus.done, 1)
     assert job.files_processed == 261
@@ -1543,63 +1936,47 @@ def test_retry_is_timed_by_the_database_clock(hunt):
     assert job.retry_at >= int(time.time()) + 5000
 
 
-def test_claim_lasts_as_long_as_the_timeout_the_step_was_queued_with(
+def test_lease_lasts_as_long_as_the_timeout_the_step_was_queued_with(
     hunt, monkeypatch
 ):
     """The web host and a worker can be set up with different
-    rq.job_timeout. RQ stops the step after the one it was queued with,
-    so that is the one its claim has to go by."""
-    sent = []
-    enqueue = dbmodule.Queue.enqueue
-
-    def spy(queue, task, *args, **kwargs):
-        sent.append(kwargs["job_timeout"])
-        return enqueue(queue, task, *args, **kwargs)
-
-    monkeypatch.setattr(dbmodule.Queue, "enqueue", spy)
+    queue.job_timeout. The step goes by the one it was queued with: the
+    worker stops it after that, and its deadline is set by it."""
     hunt.files("a", 1)
-    monkeypatch.setenv("RQ_JOB_TIMEOUT", "2000")
-    tasks.app_config.rq.clear_cache()
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "2000")
+    tasks.app_config.queue.clear_cache()
     try:
         job_id = hunt.submit()
-        monkeypatch.setenv("RQ_JOB_TIMEOUT", "100")  # the worker's
-        tasks.app_config.rq.clear_cache()
-        (select_step,) = hunt.steps(job_id)
+        monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "100")  # the worker's
+        tasks.app_config.queue.clear_cache()
         before = hunt.db.now()
-        claim = hunt.db.claim_delivery(job_id, select_step.token, "worker")
-        assert claim is not None
+        claim = hunt.lease()
+        assert claim is not None and claim.timeout == 2000
         (select_step,) = hunt.steps(job_id)
     finally:
-        monkeypatch.delenv("RQ_JOB_TIMEOUT")
-        tasks.app_config.rq.clear_cache()
-    assert sent == [2000]
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
     assert select_step.timeout == 2000
     expected = 2000 + dbmodule.CLAIM_MARGIN
     assert before + expected <= select_step.deadline <= before + expected + 2
 
 
 def test_requeued_step_keeps_its_timeout(hunt, monkeypatch):
-    sent = []
-    enqueue = dbmodule.Queue.enqueue
-
-    def spy(queue, task, *args, **kwargs):
-        sent.append(kwargs["job_timeout"])
-        return enqueue(queue, task, *args, **kwargs)
-
-    monkeypatch.setattr(dbmodule.Queue, "enqueue", spy)
     hunt.files("a", 1)
-    monkeypatch.setenv("RQ_JOB_TIMEOUT", "2000")
-    tasks.app_config.rq.clear_cache()
+    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "2000")
+    tasks.app_config.queue.clear_cache()
     try:
-        hunt.submit()
-        hunt.deliveries.clear()
-        monkeypatch.setenv("RQ_JOB_TIMEOUT", "100")  # the daemon's
-        tasks.app_config.rq.clear_cache()
-        hunt.db.watch_searches(hunt.db.now() + dbmodule.HANDOFF_GRACE)
+        job_id = hunt.submit()
+        hunt.lease()
+        monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "100")  # the daemon's
+        tasks.app_config.queue.clear_cache()
+        hunt.db.watch_searches(hunt.lease_expiry())
+        assert hunt.lease().timeout == 2000
     finally:
-        monkeypatch.delenv("RQ_JOB_TIMEOUT")
-        tasks.app_config.rq.clear_cache()
-    assert sent == [2000, 2000]
+        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
+        tasks.app_config.queue.clear_cache()
+    (select_step,) = hunt.steps(job_id)
+    assert (select_step.timeout, select_step.attempts) == (2000, 2)
 
 
 def test_indexer_is_told_about_a_search_until_it_is_over(hunt):

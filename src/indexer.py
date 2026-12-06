@@ -128,7 +128,7 @@ def index_batch(
     if not ready:
         return []
 
-    db = Database(app_config.redis.host, app_config.redis.port)
+    db = Database()
     ursa = UrsaDb(app_config.mquery.backend)
     plugins = PluginManager(app_config.mquery.plugins, db)
     db.engine.dispose()
@@ -231,7 +231,7 @@ def indexer_main(group_id: str, scale: int) -> None:
     COMPACT_THRESHOLD = scale * 20 + 40
     logging.info("Compact threshold: %s", COMPACT_THRESHOLD)
 
-    db = Database(app_config.redis.host, app_config.redis.port)
+    db = Database()
 
     # How many files should one worker index at once
     BATCH_SIZE = 1000

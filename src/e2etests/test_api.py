@@ -215,30 +215,25 @@ def test_api_server_runs():
 def test_second_pop_error_leaves_job_incomplete(monkeypatch):
     """An ursadb error on the second pop must not let the search finish.
 
-    The search runs against the real Postgres, Redis and ursadb, in a worker
-    group of its own that an in-process rq worker serves. That worker's
-    second pop asks ursadb for an iterator that does not exist, so ursadb
-    replies with a real error.
+    The search runs against the real Postgres and ursadb, in a worker
+    group of its own that an in-process worker serves from the Postgres
+    queue. The select's second pop asks ursadb for an iterator that does
+    not exist, so ursadb replies with a real error.
     """
     # Point mquery's config at the compose services before it is read.
-    monkeypatch.setenv("REDIS_HOST", "redis")
     monkeypatch.setenv("MQUERY_BACKEND", "tcp://ursadb:9281")
     monkeypatch.setenv(
         "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
     )
-    from redis import Redis
-    from rq import Queue, SimpleWorker  # type: ignore
     from sqlmodel import delete
 
-    from .. import db as dbmodule
+    from .. import db as dbmodule, tasks
     from ..config import app_config
     from ..db import Database
     from ..models.agentgroup import AgentGroup
 
     group = "e2e-pop-fault"
-    db = Database(app_config.redis.host, app_config.redis.port)
-    redis = Redis(app_config.redis.host, app_config.redis.port)
-    queue = Queue(group, connection=redis)
+    db = Database()
 
     pops = []
     real_pop = UrsaDb.pop
@@ -251,6 +246,7 @@ def test_second_pop_error_leaves_job_incomplete(monkeypatch):
 
     monkeypatch.setattr(UrsaDb, "pop", second_pop_fails)
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 4)
+    monkeypatch.setattr(tasks, "POP_SIZE", 4)
 
     db.register_active_agent(group, app_config.mquery.backend, {}, [])
     job_id = None
@@ -267,15 +263,16 @@ def test_second_pop_error_leaves_job_incomplete(monkeypatch):
             "{}",
             [],
         )
-        SimpleWorker([queue], connection=redis).work(burst=True)
+        while tasks.work_once(db, group):
+            pass
 
         job = db.get_job(job_id)
-        assert len(pops) >= 2
-        assert job.total_files > 4
+        assert len(pops) >= 2  # So there were more than 4 candidates.
         assert job.status.value == "incomplete"
         assert job.error is not None
         assert "ursadb pop failed" in job.error
-        assert job.files_processed == 4
+        # The select reads the whole iterator before it queues a batch.
+        assert job.files_processed == 0
 
         res = requests.get(
             f"http://web:5000/api/matches/{job_id}?offset=0&limit=50"
@@ -290,7 +287,6 @@ def test_second_pop_error_leaves_job_incomplete(monkeypatch):
         with db.session() as session:
             session.execute(delete(AgentGroup).where(AgentGroup.name == group))
             session.commit()
-        queue.empty()
 
 
 @pytest.fixture(scope="session", autouse=True)

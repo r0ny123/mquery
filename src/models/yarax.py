@@ -5,14 +5,16 @@ and, in shadow mode, what YARA-X said about the files libyara scanned.
 """
 
 from time import time
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import sqlalchemy
 from sqlalchemy import (
     BigInteger,
     ForeignKey,
+    Index,
     LargeBinary,
     UniqueConstraint,
+    text,
 )
 from sqlmodel import SQLModel, Field, Column, JSON
 
@@ -99,7 +101,15 @@ class YaraxBatch(SQLModel, table=True):
     once: `committed` with a count per outcome, or `aborted`.
     """
 
-    __table_args__ = (UniqueConstraint("job_id", "attempt", "batch_key"),)
+    __table_args__ = (
+        UniqueConstraint("job_id", "attempt", "batch_key"),
+        Index(
+            "ix_yaraxbatch_queued",
+            "group_id",
+            "id",
+            postgresql_where=text("state = 'queued'"),
+        ),
+    )
 
     id: Union[int, None] = Field(default=None, primary_key=True)
     job_id: int = Field(
@@ -132,6 +142,18 @@ class YaraxBatch(SQLModel, table=True):
     cpu_seconds: float = 0.0
     queued_at: int = Field(default_factory=_now)
     finished_at: Optional[int] = None
+
+    group_id: Optional[str] = None
+    """The worker group whose YARA-X workers take the batch."""
+    payload: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    """What a worker needs to run the batch: the file names and
+    libyara's verdicts. Dropped once the batch is closed."""
+    lease_until: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """A worker has the batch until then. Past it, another one may."""
 
 
 class YaraxOutcome(SQLModel, table=True):

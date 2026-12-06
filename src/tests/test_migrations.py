@@ -170,6 +170,9 @@ def jobs(engine):
         return {row[0]: tuple(row[1:]) for row in rows.all()}
 
 
+COMPLETION = "d4a40d3bdb81"
+
+
 def test_search_completion_both_ways_with_live_searches(tmp_path):
     engine = create_engine(str(DB_URL))
     with engine.begin() as c:
@@ -199,7 +202,7 @@ def test_search_completion_both_ways_with_live_searches(tmp_path):
                 )
             )
 
-    alembic(tmp_path, "upgrade", "head")
+    alembic(tmp_path, "upgrade", COMPLETION)
     after = jobs(engine)
     # A finished search is history: untouched, and marked as attempt 0.
     assert after["done"] == ("done", None, None, 5_000_000_000)
@@ -294,5 +297,149 @@ def test_search_completion_both_ways_with_live_searches(tmp_path):
         ).all()
 
     # And forward again, on the same database.
-    alembic(tmp_path, "upgrade", "head")
+    alembic(tmp_path, "upgrade", COMPLETION)
     assert jobs(engine)["done"][0] == "done"
+
+
+QUEUE = "b7e3f1a2c9d4"
+
+
+def test_postgres_queue_both_ways_with_live_searches(tmp_path):
+    engine = create_engine(str(DB_URL))
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", COMPLETION)
+    with engine.begin() as c:
+        for name, status, finished in (
+            ("running", "processing", "NULL"),
+            ("finished", "done", "5"),
+        ):
+            c.execute(
+                text(
+                    "insert into job (id, status, rule_name, rule_author, "
+                    "raw_yara, submitted, files_limit, reference, "
+                    "files_processed, files_matched, files_in_progress, "
+                    "total_files, files_errored, taints, datasets_left, "
+                    "total_datasets, agents_left, attempt_no, finished) "
+                    f"values ('{name}', '{status}', 'r', 'a', '', 1, 0, '', "
+                    f"0, 0, 50, 100, 0, '{{}}', 1, 1, 1, 1, {finished})"
+                )
+            )
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (task_in_progress, job_id, agent_id, "
+                "ursadb_url) select 0, internal_id, "
+                "(select id from agentgroup), 'tcp://u' from job"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, "
+                "iterator, expected, covered) select id, 'ds', 'it', "
+                "100, 50 from jobagent"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdelivery (dataset_id, part, count, token, "
+                "timeout, state, queued_at, issued_at, deadline, filtered) "
+                "select id, 1, 50, 't' || id, 300, 'claimed', 1, 1, 2, 0 "
+                "from jobdataset"
+            )
+        )
+        c.execute(
+            text(
+                "insert into match (job_id, file, meta, matches, context) "
+                "select internal_id, f, '{}', '{r}', '{}' from job, "
+                "(values ('/a'), ('/a'), ('/b')) as files(f) "
+                "where id = 'finished'"
+            )
+        )
+        c.execute(
+            text(
+                "insert into yaraxruleset (source_sha256, engine_version, "
+                "options, status, warnings, compile_seconds, created) "
+                "values ('s', 'e', 'o', 'compiled', 0, 0, 0)"
+            )
+        )
+        c.execute(
+            text(
+                "insert into yaraxbatch (job_id, ruleset_id, attempt, "
+                "batch_key, state, files, manifest_sha256, n_match, "
+                "n_no_match, n_error, n_timeout, n_incomplete, n_excluded, "
+                "n_disagree, bytes_scanned, cpu_seconds, queued_at) "
+                "select internal_id, (select id from yaraxruleset), 1, 'k', "
+                "'queued', 50, '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 from job "
+                "where id = 'finished'"
+            )
+        )
+
+    alembic(tmp_path, "upgrade", QUEUE)
+    with engine.connect() as c:
+        rows = c.execute(
+            text("select id, status, retry_at is not null, error from job")
+        ).all()
+        state = {row[0]: row[1:] for row in rows}
+        # The running search starts over in the new queue, at once.
+        assert state["running"][:2] == ("incomplete", True)
+        assert "Postgres work queue" in state["running"][2]
+        assert state["finished"] == ("done", False, None)
+        # Its steps meant something else; the finished one's are kept,
+        # and know their job and group now.
+        steps = c.execute(
+            text(
+                "select j.id, d.agent_id is not null from jobdelivery d "
+                "join job j on j.internal_id = d.job_id"
+            )
+        ).all()
+        assert steps == [("finished", True)]
+        # One match per file.
+        files = c.execute(text("select file from match order by file")).all()
+        assert [row[0] for row in files] == ["/a", "/b"]
+        with pytest.raises(Exception, match="duplicate key"):
+            with c.begin():
+                c.execute(
+                    text(
+                        "insert into match (job_id, file, meta, matches, "
+                        "context) select job_id, file, meta, matches, "
+                        "context from match where file = '/a'"
+                    )
+                )
+        # The batch YARA-X never got: its names were in Redis.
+        batch = c.execute(text("select state, reason from yaraxbatch")).one()
+        assert tuple(batch) == ("aborted", "queue_moved")
+
+    alembic(tmp_path, "downgrade", COMPLETION)
+    with engine.connect() as c:
+
+        def columns(table):
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select column_name from information_schema.columns "
+                        "where table_name = :table"
+                    ),
+                    {"table": table},
+                )
+            }
+
+        assert not columns("jobdelivery") & {"job_id", "lease_until", "files"}
+        assert not columns("yaraxbatch") & {
+            "group_id",
+            "payload",
+            "lease_until",
+        }
+        indexes = c.execute(
+            text(
+                "select 1 from pg_indexes where indexname = 'uq_match_job_file'"
+            )
+        ).all()
+        assert indexes == []
+
+    # And forward again, on the same database.
+    alembic(tmp_path, "upgrade", "head")
