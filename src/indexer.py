@@ -63,6 +63,17 @@ def is_empty(path: str) -> bool:
     return snapshot is not None and snapshot[0] == 0
 
 
+def supports_empty_files(ursa: UrsaDb) -> bool:
+    try:
+        result = ursa.status().get("result")
+    except Again:
+        return False
+    capabilities = (
+        result.get("capabilities") if isinstance(result, dict) else None
+    )
+    return isinstance(capabilities, list) and "empty_files" in capabilities
+
+
 def save_record(db: Database, path: str) -> None:
     """Keep YARA-X's view of the file, so that rules which need nothing
     else can later be answered without reading it again. The stamp comes
@@ -173,6 +184,8 @@ def index_batch(
             sleep(15)
 
     try:
+        if index_empty is None:
+            index_empty = supports_empty_files(ursa)
         prepared = [
             (row, filter_paths(plugins, [row.path], pid)) for row in ready
         ]
@@ -194,7 +207,7 @@ def index_batch(
                 continue
             if not index_empty and any(is_empty(path) for path in final):
                 logging.warning(
-                    "%s: %s is empty and mquery.index_empty_files is off, "
+                    "%s: %s is empty and empty file indexing is disabled, "
                     "leaving it queued",
                     pid,
                     row.path,

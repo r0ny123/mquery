@@ -42,7 +42,7 @@ Currently, supported configuration keys are:
 - `mquery.yara_limit`: Maximum number of yara-scanned files per query (0 means no limit).
 - `mquery.match_limit`: Most matches one search may store (default 1000000, 0 means no limit). A search that finds more keeps what it has and ends incomplete.
 - `mquery.index_min_file_age`: The indexer leaves a local file in the queue until it has not been written to for this many seconds (default 60). Set it to 0 only if every producer renames finished files into place.
-- `mquery.index_empty_files`: Set to `true` once the ursadb in use indexes empty files (older releases, v1.5.1 included, skip them silently). Until then the indexer leaves empty files in the queue (default `false`).
+- `mquery.index_empty_files`: By default, index empty files when ursadb reports the `empty_files` capability. Older releases leave empty files in the queue. Set `true` or `false` to override detection.
 - `mquery.about`: HTML code to be displayed on the about page.
 - `queue.job_timeout`: Seconds one search step (a dataset select or a batch scan) may run (default 300, must be more than 0). Replaces `rq.job_timeout`.
 - `queue.wait`: Seconds a search may sit in the queue with no worker touching it before that attempt is given up as incomplete (default 86400, 0 means wait forever). Replaces `rq.queue_wait`.
