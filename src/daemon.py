@@ -5,8 +5,7 @@ import logging
 from time import sleep
 
 from .util import setup_logging
-from . import tasks, shadow, scanworker, lanes
-from .config import app_config
+from . import tasks, lanes
 from .db import Database, lease_seconds
 
 
@@ -53,15 +52,6 @@ def main() -> None:
     children = [
         Process(target=start_worker, args=(args, i)) for i in range(args.scale)
     ]
-
-    if shadow.enabled() and app_config.yarax.workers > 0:
-        # The YARA-X scan processes live under their own supervisor.
-        children.append(
-            Process(
-                target=scanworker.supervise,
-                args=(args.group_id, app_config.yarax.workers),
-            )
-        )
 
     for child in children:
         child.start()

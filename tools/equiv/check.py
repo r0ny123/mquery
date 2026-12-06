@@ -5,19 +5,14 @@ not select it. Extra candidates are fine.
 """
 
 import collections
-import contextlib
 import hashlib
-import importlib.util
-import io
 import json
-import logging
 import os
 import subprocess
 import tempfile
 
 import yara_x
 from irev import ev_ir, ev_text
-from ursaeval import evaluate as ev_legacy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -123,25 +118,6 @@ def yx2ursa_backend(spec, mutate=None, args=()):
     return Yx2ursaCli(spec, mutate, args)
 
 
-class Legacy:
-    """mquery's yaraparse (needs yaramod), called the way tasks.py calls it."""
-
-    name = "legacy yaraparse"
-
-    def __init__(self, path=None):
-        path = path or os.path.join(REPO, "src", "lib", "yaraparse.py")
-        spec = importlib.util.spec_from_file_location("equiv_yaraparse", path)
-        assert spec and spec.loader
-        self.yp = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.yp)
-        logging.getLogger().setLevel(logging.CRITICAL)
-
-    def query(self, src):
-        # yaraparse prints "unsupported expression" for some conditions
-        with contextlib.redirect_stdout(io.StringIO()):
-            return self.yp.prefilter_yara(src).query
-
-
 def _hex(data, limit=4096):
     h = data.hex()
     return h if len(h) <= 2 * limit else h[: 2 * limit] + "..."
@@ -224,33 +200,6 @@ class Report:
                     **ctx,
                 )
 
-    def legacy(self, query, matched, data, src, ctx=None):
-        st = self.stats
-        st["legacy_pairs"] += 1
-        try:
-            sel = ev_legacy(query, data)
-        except Exception as e:
-            self.fail(
-                "legacy bad query",
-                src,
-                data,
-                query,
-                error=str(e),
-                **(ctx or {}),
-            )
-            return
-        if matched:
-            st["legacy_positive"] += 1
-            if not sel:
-                self.fail(
-                    "FALSE NEGATIVE (legacy yaraparse)",
-                    src,
-                    data,
-                    query,
-                    matched=sorted(matched),
-                    **(ctx or {}),
-                )
-
     def translated(self, tr, src):
         """Counts a translation; returns False if the translator failed."""
         if "error" in tr:
@@ -271,7 +220,6 @@ class Report:
             for k, v in self.stats.items()
             if k.startswith("FALSE NEGATIVE")
             or k in ("bad query", "text/IR mismatch", "matched rule missing")
-            or k.startswith("legacy bad")
             or k == "translator error"
         )
 

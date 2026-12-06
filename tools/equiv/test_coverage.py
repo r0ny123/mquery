@@ -6,7 +6,6 @@ import os
 
 import pytest
 
-import agree
 import coverage
 import faults
 import plant
@@ -468,7 +467,7 @@ def test_translator_and_harness_must_agree_on_private_and_global():
     report = coverage.Coverage("t")
     units, _, _ = coverage.accept([coverage.Unit("s", "f.yar", TWO)], report)
     good = FakeBackend([fake_rule("p", private=True), fake_rule("a")])
-    queries, _ = coverage.translate(units, good, None, report)
+    queries, _ = coverage.translate(units, good, report)
     assert list(queries) == ["s:f.yar:a"] and not report.n_failures()
 
     for rules in (
@@ -476,9 +475,7 @@ def test_translator_and_harness_must_agree_on_private_and_global():
         [fake_rule("p", private=True), fake_rule("a", glob=True)],
     ):
         report = coverage.Coverage("t")
-        queries, _ = coverage.translate(
-            units, FakeBackend(rules), None, report
-        )
+        queries, _ = coverage.translate(units, FakeBackend(rules), report)
         assert kinds(report) == [
             "translator and harness disagree on private or global"
         ]
@@ -493,34 +490,6 @@ def test_a_rule_may_be_called_like_the_probe():
     assert not report.n_failures()
 
 
-class FakeLegacy:
-    """yaraparse that cannot take a file apart, and its fallback."""
-
-    class yp:
-        @staticmethod
-        def parse_yara(src):
-            raise ValueError("no")
-
-    @staticmethod
-    def query(src):
-        return "{}"
-
-
-def test_yaraparse_fallback_is_checked_and_counted():
-    report = coverage.Coverage("t")
-    units, _, _ = coverage.accept([coverage.Unit("s", "f.yar", TWO)], report)
-    backend = FakeBackend([fake_rule("p", private=True), fake_rule("a")])
-    queries, _ = coverage.translate(units, backend, FakeLegacy(), report)
-    assert queries["s:f.yar:a"]["yaraparse rule"] == "{}"
-    assert queries["s:f.yar:a"]["yaraparse combined"] == "{}"
-    assert report.stats[coverage.NO_RULE_QUERIES] == 1
-
-
-def test_every_file_query_in_brackets():
-    assert coverage.every_file("{}") and coverage.every_file("(({}))")
-    assert not coverage.every_file("({} & {aabbcc})")
-
-
 SIZED = 'rule r { strings: $a = "x" condition: $a or filesize < 5 }'
 PLAIN = 'rule r { strings: $a = "x" condition: $a }'
 
@@ -533,7 +502,7 @@ def test_a_planted_bug_must_show_up_as_its_own_misses():
         "size", miss, [SIZED, PLAIN]
     )
     assert "other problems" in coverage.mutation_verdict(
-        "size", miss | {"MISS (yaraparse rule)"}, [SIZED]
+        "size", miss | {"MISS (some other rule)"}, [SIZED]
     )
     assert "other problems" in coverage.mutation_verdict(
         "size", miss | {"file not scanned"}, [SIZED]
@@ -652,30 +621,3 @@ def test_file_names_that_are_not_utf8_can_be_sampled(tmp_path):
     for i in range(4):
         (tmp_path / os.fsdecode(b"f\xff%d" % i)).write_bytes(b"x")
     assert len(coverage._corpus_files("c", str(tmp_path), 2, 1)) == 2
-
-
-def test_rules_are_renamed_apart_with_their_references():
-    source = (
-        'private rule p { strings: $p = "p" condition: $p and #p > 0 }\n'
-        "rule r { strings: $a = /p\\rr/ condition: p and $a }"
-    )
-    renamed = agree.rename(source, 7)
-    assert agree.rule_names(renamed) == ["p_7", "r_7"]
-    assert "$p and #p > 0" in renamed and "/p\\rr/" in renamed
-    assert "condition: p_7 and $a" in renamed
-    compile_yx(renamed + "\n" + agree.rename(source, 8))
-
-
-def test_renaming_leaves_comments_strings_and_regexes_alone():
-    source = (
-        "// rule p is private\n"
-        'private rule p { meta: d = "rule q \\" p" strings: $a = "p"\n'
-        'condition: $a or "p" matches /p\\/rule p/ } /* p */\n'
-        "rule r { condition: p }"
-    )
-    renamed = agree.rename(source, 7)
-    assert agree.rule_names(renamed) == ["p_7", "r_7"]
-    assert renamed == source.replace("rule p {", "rule p_7 {").replace(
-        "rule r { condition: p }", "rule r_7 { condition: p_7 }"
-    )
-    compile_yx(renamed)

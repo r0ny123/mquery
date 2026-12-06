@@ -13,16 +13,6 @@ def strict_bool(value: str) -> bool:
     raise ValueError(f"Not a boolean: {value!r} (use true or false)")
 
 
-def translator_mode(value: str) -> str:
-    """Parse yarax.translator. A typo must not quietly mean "off"."""
-    text = str(value).strip().lower()
-    if text not in ("off", "shadow", "on"):
-        raise ValueError(
-            f"Not a translator mode: {value!r} (use off, shadow or on)"
-        )
-    return text
-
-
 def share(value: str) -> float:
     """Parse a share of the indexed bytes, from 0 to 1."""
     number = float(value)
@@ -91,76 +81,46 @@ class MqueryConfig(Config):
 
 @section("yarax")
 class YaraxConfig(Config):
-    # "off" keeps YARA-X out of the picture. "shadow" compiles every
-    # submitted rule with YARA-X and has YARA-X workers re-check the files
-    # libyara scanned. libyara's results stay the ones users see.
-    mode = key(cast=str, required=False, default="off")
-    # Refuse a submission when YARA-X rejects the rule. Off by default, so
-    # that turning shadow mode on can't change what users are able to run.
-    strict_submit = key(cast=strict_bool, required=False, default=False)
     # Compile with YARA-X's relaxed regex syntax, for rules written for
-    # libyara. Recorded with the compiled ruleset.
+    # classic YARA. Recorded with the compiled ruleset.
     legacy_regex = key(cast=strict_bool, required=False, default=False)
     # Comma separated externals to declare and bind for every file
-    # (filename, filepath, extension). None by default, like libyara here.
+    # (filename, filepath, extension). None by default.
     externals = key(cast=str, required=False, default="")
-    # Long-lived YARA-X scan processes per daemon. One per core you want
-    # to give them, the binding holds the GIL while it scans.
-    workers = key(cast=int, required=False, default=1)
     # Seconds YARA-X may spend on one file before it gives up by itself.
     scan_timeout = key(cast=int, required=False, default=60)
-    # Seconds one file may take from fetch to verdict before the
-    # supervisor kills the scan process. Must be above scan_timeout.
-    hard_timeout = key(cast=int, required=False, default=180)
     # Files above this many bytes are not read into memory (0: no limit).
     max_file_size = key(cast=int, required=False, default=1 << 30)
     # Upper bound for the per-pattern match cap (0: none). A file whose
     # size + 2 is above it can't be certified and is left incomplete.
     match_cap_limit = key(cast=int, required=False, default=0)
-    # Compiled rulesets each scan process keeps loaded.
-    rules_cache = key(cast=int, required=False, default=8)
     # Rules are compiled in a child process, so a rule that takes forever
     # or eats memory can't take the web server with it. Seconds and bytes
     # that child may use; a rule that needs more is treated as rejected.
     compile_timeout = key(cast=int, required=False, default=30)
     compile_memory = key(cast=int, required=False, default=2 << 30)
     # Compiles allowed to run at once in one web process. When they are
-    # all busy a new rule is not compiled by YARA-X at all (and with
-    # strict_submit on the submission gets a "try again" answer).
+    # all busy a new submission gets a "try again" answer.
+    compile_concurrency = key(cast=int, required=False, default=2)
     # Seconds to remember that a rule's compile gave no answer, so a rule
     # that always times out doesn't keep taking the compile slots.
     compile_retry_after = key(cast=int, required=False, default=600)
-    compile_concurrency = key(cast=int, required=False, default=2)
-    # Secret used to sign compiled rules stored in the database. With it,
-    # scan processes load the stored rules. Without it they don't trust
-    # the database with something the engine will execute, and compile
-    # the job's source themselves, once per process.
-    artifact_key = key(cast=str, required=False, default="")
-    # Address space limit of one scan process in bytes (0: none).
+    # Address space limit, in bytes, of the process each worker scans
+    # in (0: none).
     worker_memory = key(cast=int, required=False, default=0)
-    # Batches allowed to wait for the YARA-X workers. Past that, new
-    # batches are not handed over (and are reported as such).
-    max_queued_batches = key(cast=int, required=False, default=10000)
 
-    # What the yx2ursa translator (YARA-X's parser) does with a rule that
-    # YARA-X compiled. "off": nothing. "shadow": its ursadb query is stored
-    # with the job, next to the one the old parser made, and the old one
-    # is still the one sent to ursadb. "on": its query is the one sent,
-    # and the old parser's only when there is none to trust. Needs mode =
-    # shadow and the yx2ursa package; without them it stays off.
-    translator = key(cast=translator_mode, required=False, default="off")
-    # Let the translator use ursadb's filesize filter. Leave off until
-    # every ursadb this server talks to understands `filesize < N`.
+    # Let the translator (yx2ursa) use ursadb's filesize filter. Leave off
+    # until every ursadb this server talks to understands `filesize < N`.
     translator_filesize = key(cast=strict_bool, required=False, default=False)
-    # Longest query, in bytes, the translator may hand to ursadb. A longer
-    # one is not used and not stored (a file with thousands of rules can
-    # translate to megabytes).
+    # Longest query, in bytes, the translator may hand to ursadb. A rule
+    # whose query is longer has no plan and needs a full scan (a file with
+    # thousands of rules can translate to megabytes).
     translator_max_query = key(cast=int, required=False, default=1 << 20)
     # Keep a record of every file indexed from now on (YARA-X's pe, elf,
     # dotnet and macho output, the first 4 KiB and the size), and answer
     # a job from those records instead of reading the files when every
     # one of its rules needs nothing else. Files without a current record
-    # are read as usual. Needs mode = shadow and the yx2ursa package.
+    # are read as usual. Needs the yx2ursa package.
     # Records assume samples are written once: a file changed in place
     # through a shared memory mapping keeps its size and times, and its
     # old record would still be used.

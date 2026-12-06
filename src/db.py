@@ -1055,7 +1055,7 @@ class Database:
         )
         estimate = job.estimate or {}
         if lane == lanes.SWEEP and not estimate.get("sweepable"):
-            # The sweep scans with YARA-X, which doesn't take this rule.
+            # The sweep reads every file, past the search's file limit.
             job.byte_budget = 0
             job.lane_reason = f"{spent}. It stays, as the sweep cannot take it"
             return
@@ -1583,7 +1583,6 @@ class Database:
         ursadb_query: str,
         required_plugins: List[str],
         yarax_ruleset: Optional[int] = None,
-        yarax_unavailable: Optional[str] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
         lane: str = lanes.BATCH,
         lane_reason: Optional[str] = None,
@@ -1674,20 +1673,14 @@ class Database:
                 .with_for_update()
             ).all():
                 self._reset_member(session, obj, member, now)
-            if (
-                yarax_ruleset is not None
-                or yarax_unavailable
-                or yarax_translator
-            ):
+            if yarax_ruleset is not None or yarax_translator:
                 # Tie the job to the exact YARA-X compile it was admitted
-                # with (or note that there is none) and to the query the
-                # translator made for it, in the same commit that
-                # creates it.
+                # with and to the query the translator made for it, in the
+                # same commit that creates it.
                 session.add(
                     YaraxJob(
                         job_id=obj.internal_id,
                         ruleset_id=yarax_ruleset,
-                        unavailable=yarax_unavailable,
                         **(yarax_translator or {}),
                     )
                 )

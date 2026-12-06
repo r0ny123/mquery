@@ -16,9 +16,9 @@ the index instead, by rule and by file:
      datasets. Each dataset holds a canary file with a canary rule of its
      own.
   5. Each rule's query is run per dataset through mquery's own client
-     (select into an iterator, then pop), for the yx2ursa translation and
-     with --legacy for yaraparse too: the rule's own query, and the
-     combined query of its file, which is the one mquery sends.
+     (select into an iterator, then pop), for the yx2ursa translation: the
+     rule's own query, and the combined query of its file, which is the
+     one mquery sends.
 
 The run fails on a match that is not among the candidates, and also on
 anything that would let one hide: a file without a scan outcome, with two,
@@ -28,25 +28,22 @@ iterator that hands out fewer files than it counted; a dataset without a
 canary, or a canary that does not come back.
 
   python tools/equiv/coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
-      --ursadb ~/ursadb/build --legacy --work /tmp/cov \\
+      --ursadb ~/ursadb/build --work /tmp/cov \\
       --rules signator=~/signator-rules/rules --corpus malpedia=~/malpedia
 
 `slice` writes the crafted and regression cases of equiv.py out as a rule
 set and a corpus, which is what CI runs. Files are read, never executed.
 
 `faults` runs whole searches with a fault injected in each (a missing
-object, a killed worker or daemon, the match caps, a timeout), see
-faults.py. `agree` runs whole searches in shadow mode, where libyara and
-YARA-X must agree on every file, see agree.py.
+object, a killed worker or daemon, the match cap, a timeout), see
+faults.py.
 """
 
 import argparse
 import collections
-import contextlib
 import hashlib
 import importlib.metadata
 import importlib.util
-import io
 import json
 import multiprocessing
 import multiprocessing.pool
@@ -64,7 +61,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plant  # noqa: E402
 from check import (  # noqa: E402
     REPO,
-    Legacy,
     Report,
     compile_yx,
     scanner,
@@ -75,7 +71,6 @@ INDEX_TYPES = ["gram3", "text4", "wide8", "hash4"]  # utils/index.py default
 EVERY_FILE = "{}"
 LOCK_PATIENCE = 60  # seconds a pop may keep finding its iterator locked
 CANARY, PLANTED = "canary", "planted"
-NO_RULE_QUERIES = "yaraparse: files without per-rule queries"
 
 # What a rule has to contain for a bug planted in the translator (yx2ursa
 # built with the mutate feature) to be able to touch it. A miss on a rule
@@ -672,9 +667,7 @@ def check_index(listing, expected_paths, canary_paths, report):
 
 
 def every_file(query):
-    """Does the query select every file? yaraparse wraps its own in
-    brackets, `({})`."""
-    return query.replace("(", "").replace(")", "").strip() == EVERY_FILE
+    return query.strip() == EVERY_FILE
 
 
 def check_rule(
@@ -720,14 +713,6 @@ def cmd_faults(a):
     failed = [r["case"] for r in results if not r["ok"]]
     print(f"{len(results) - len(failed)} fault cases passed, failed: {failed}")
     return 1 if failed else 0
-
-
-def cmd_agree(a):
-    import agree
-
-    out = agree.run(a.ursadb, a.rules, a.corpus, a.work, a.database_url)
-    print(json.dumps({k: v for k, v in out.items() if k != "detail"}))
-    return 1 if out["problems"] else 0
 
 
 # ---- one run --------------------------------------------------------------
@@ -776,7 +761,7 @@ def _corpus_files(name, root, limit, seed):
     return [(f"{name}/{os.path.relpath(p, root)}", p) for p in paths]
 
 
-def translate(units, backend, legacy, report):
+def translate(units, backend, report):
     """{rule id: {kind: query}} for every public rule, plus the pattern
     sources per unit for planting."""
     queries = collections.defaultdict(dict)
@@ -815,27 +800,6 @@ def translate(units, backend, legacy, report):
             if not private:
                 queries[u.rid(n)]["yx2ursa rule"] = by[n]["query"]
                 queries[u.rid(n)]["yx2ursa combined"] = tr["combined"]
-    if legacy:
-        for u in units:
-            own = {}
-            try:
-                # prefilter_yara in two steps, to parse only once.
-                # yaraparse prints what it does not support.
-                with contextlib.redirect_stdout(io.StringIO()):
-                    parsed = legacy.yp.parse_yara(u.src)
-                    combined = legacy.yp.combine_rules(parsed).query
-                    own = {r.name: r.parse().query for r in parsed}
-            except Exception:
-                # yaraparse could not take the file apart. A search gets
-                # prefilter_yara's answer then, and so does every rule
-                # here: checked against that, and counted in the report.
-                combined = legacy.query(u.src)
-                own = {}
-                report.stats[NO_RULE_QUERIES] += 1
-            for rid in u.public:
-                queries[rid]["yaraparse combined"] = combined
-                name = rid[len(u.ns) + 1 :]
-                queries[rid]["yaraparse rule"] = own.get(name, combined)
     return queries, patterns
 
 
@@ -902,7 +866,6 @@ def cmd_run(a):
         )
     args = [] if a.filesize else ["--no-filesize"]
     backend = yx2ursa_backend(a.yx2ursa, a.mutate, args)
-    legacy = Legacy() if a.legacy else None
 
     # files, in a fixed number of batches, each with its canary
     corpus = []
@@ -927,7 +890,7 @@ def cmd_run(a):
     n_files = collections.Counter(u.set for u in units)
     units, rejected, empty = accept(units, report)
     rule_ids = {rid for u in units for rid in u.public}
-    queries, patterns = translate(units, backend, legacy, report)
+    queries, patterns = translate(units, backend, report)
     for rid in rule_ids:
         if "yx2ursa rule" not in queries.get(rid, {}):
             report.problem("rule without a query", rule=rid)
@@ -1220,7 +1183,6 @@ def summarise(
         "rules": len(rows),
         "canary_files": n_canaries,
         "pairs": len(rows) * (len(corpus) + len(planted) + n_canaries),
-        "yaraparse_files_without_rule_queries": report.stats[NO_RULE_QUERIES],
         "checked": {
             k: {
                 "rules": report.stats[f"{k}: rules"],
@@ -1285,9 +1247,6 @@ def main(argv=None):
     )
     sp.add_argument("--report", help="default: WORK/report.json")
     sp.add_argument(
-        "--legacy", action="store_true", help="yaraparse queries too"
-    )
-    sp.add_argument(
         "--no-filesize",
         dest="filesize",
         action="store_false",
@@ -1317,15 +1276,6 @@ def main(argv=None):
     sp.add_argument("--work", required=True)
     sp.add_argument("--database-url", required=True, help="wiped")
     sp.set_defaults(func=cmd_faults)
-    sp = sub.add_parser(
-        "agree", help="libyara and YARA-X agree on searches in shadow mode"
-    )
-    sp.add_argument("--ursadb", required=True)
-    sp.add_argument("--rules", required=True, help="directory of rule files")
-    sp.add_argument("--corpus", required=True)
-    sp.add_argument("--work", required=True)
-    sp.add_argument("--database-url", required=True, help="wiped")
-    sp.set_defaults(func=cmd_agree)
     sp = sub.add_parser("slice", help="write the crafted cases as a corpus")
     sp.add_argument("--out", required=True)
     sp.add_argument("--seed", type=int, default=20261205)

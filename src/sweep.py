@@ -25,7 +25,8 @@ member, which then ends incomplete instead of done.
 
 The scans run in a child process (Engine), so a slow file never holds up
 the worker's heartbeat. A child that dies or hangs costs the file it was
-on, and the next file gets a new one.
+on, and the next file gets a new one. A search outside the sweep scans
+with the same engine, loaded with its own rules alone (see tasks).
 """
 
 import logging
@@ -36,14 +37,18 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 import yara_x
 from sqlmodel import col, select
 
-from . import lanes, shadow
+from . import admission, lanes
 from .config import app_config
 from .db import Claim
 from .jobqueue import StepTimeout
-from .lib import yarax
+from .lib import filerecord, yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
 from .models.match import Match
+
+
+# How a file a filter plugin left out shows among a batch's exceptions.
+FILTERED = "filtered"
 
 
 class Member(NamedTuple):
@@ -151,9 +156,14 @@ class SharedScanner:
         return self.alone[member.internal_id]
 
     def scan(
-        self, data: bytes, externals: Dict[str, str]
+        self,
+        data: bytes,
+        externals: Dict[str, str],
+        outputs: Optional[Dict[str, bytes]] = None,
     ) -> Dict[int, yarax.Outcome]:
-        """The outcome of the scan of `data` for each member."""
+        """The outcome of the scan of `data` for each member. `outputs`
+        are module outputs from a file record, to use instead of what
+        the modules would make of `data` (see lib.filerecord)."""
         outcomes = {
             member_id: yarax.Outcome(
                 yarax.ERROR, f"rule_rejected:{error}"[:200]
@@ -162,11 +172,20 @@ class SharedScanner:
         }
         if self.together is None:
             return outcomes
-        shared = self.together.scan(data, externals)
+        if outputs is not None:
+            filerecord.reset()
+            modules = set(self.together.rules.imports())
+            outputs = {m: o for m, o in outputs.items() if m in modules}
+        shared = self.together.scan(data, externals, None, outputs)
         if not shared.is_verdict:
+            # A scan for one search alone would end the same, and a
+            # record that can't be replayed is read instead.
+            alone = len(self.members) > 1 and outputs is None
             for member in self.members:
-                outcomes[member.internal_id] = self._alone(member).scan(
-                    data, externals
+                outcomes[member.internal_id] = (
+                    self._alone(member).scan(data, externals)
+                    if alone
+                    else shared
                 )
             return outcomes
         for member in self.members:
@@ -192,17 +211,21 @@ class SharedScanner:
         return outcomes
 
 
-def _engine_main(conn, *load) -> None:
-    """Body of the engine process: compile a sweep's rules, then scan
-    what it is sent, one file at a time, until the pipe closes."""
+def _engine_main(conn, memory: int, *load) -> None:
+    """Body of the engine process: compile the rules, then scan what it
+    is sent, one file at a time, until the pipe closes."""
+    if memory:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     scanner = SharedScanner(*load)
     conn.send(None)  # ready
     while True:
         try:
-            data, externals = conn.recv()
+            request = conn.recv()
         except EOFError:
             return
-        conn.send(scanner.scan(data, externals))
+        conn.send(scanner.scan(*request))
 
 
 class EngineError(RuntimeError):
@@ -210,10 +233,11 @@ class EngineError(RuntimeError):
 
 
 class Engine:
-    """A child process that holds a sweep's compiled rules and scans for
-    it. YARA-X keeps the GIL for as long as a scan takes, so a scan in
-    the worker itself would stop its heartbeat, and a slow file would
-    cost the worker its lease. Waiting on a pipe does not.
+    """A child process that holds the compiled rules of a search, or of
+    a sweep's searches, and scans for them. YARA-X keeps the GIL for as
+    long as a scan takes, so a scan in the worker itself would stop its
+    heartbeat, and a slow file would cost the worker its lease. Waiting
+    on a pipe does not.
 
     One request is in the pipe at a time. Anything that interrupts the
     wait for its reply (a step timeout, a hang, a dead child) stops the
@@ -242,8 +266,9 @@ class Engine:
         self.conn, child = context.Pipe()
         config = app_config.yarax
         load = (
+            config.worker_memory,
             self.searches,
-            shadow.options(),
+            admission.options(),
             config.scan_timeout,
             config.match_cap_limit,
         )
@@ -255,12 +280,12 @@ class Engine:
         limit = config.compile_timeout * (len(self.searches) + 1) + 60
         try:
             if not self.conn.poll(limit):
-                raise EngineError("The sweep's rules did not compile in time")
+                raise EngineError("The rules did not compile in time")
             self.conn.recv()
         except BaseException as exc:
             self.stop()
             if isinstance(exc, (EOFError, OSError)):
-                raise EngineError("The sweep's engine died loading") from exc
+                raise EngineError("The scan engine died loading") from exc
             raise
 
     def limit(self) -> int:
@@ -269,17 +294,20 @@ class Engine:
         return app_config.yarax.scan_timeout * (len(self.searches) + 1) + 60
 
     def scan(
-        self, data: bytes, externals: Dict[str, str]
+        self,
+        data: bytes,
+        externals: Dict[str, str],
+        outputs: Optional[Dict[str, bytes]] = None,
     ) -> Dict[int, yarax.Outcome]:
-        """The outcome per member. A scan that outlasts every timeout it
-        could have, or a child that dies, is a timeout or an error for
-        everyone on this file."""
+        """The outcome per member (see SharedScanner.scan). A scan that
+        outlasts every timeout it could have, or a child that dies, is a
+        timeout or an error for everyone on this file."""
         if self.process is None or not self.process.is_alive():
             self.stop()
             self._start()
         assert self.conn is not None
         try:
-            self.conn.send((data, externals))
+            self.conn.send((data, externals, outputs))
             if self.conn.poll(self.limit()):
                 return self.conn.recv()
             outcome = yarax.Outcome(yarax.TIMEOUT, "hard_timeout")
@@ -295,11 +323,13 @@ class Engine:
 _engine = Engine()
 
 
-def engine(sweep: Job, searches: List[Member]) -> Engine:
+def engine(job: Job, searches: List[Member]) -> Engine:
+    """The worker's engine, loaded with the rules of `searches`, for an
+    attempt of `job`: a sweep, or a search of its own."""
     _engine.load(
         (
-            sweep.internal_id,
-            sweep.attempt_no,
+            job.internal_id,
+            job.attempt_no,
             tuple((m.internal_id, m.raw_yara) for m in searches),
         ),
         searches,
@@ -326,7 +356,7 @@ def scan_file(
             path, handle, _ = opened
             data = yarax.read_file(handle, app_config.yarax.max_file_size)
             outcomes = scanner.scan(
-                data, yarax.externals_for(name, shadow.options())
+                data, yarax.externals_for(name, admission.options())
             )
     except (StepTimeout, EngineError):
         raise
@@ -378,7 +408,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             outcomes, size, path = scan_file(agent, sweep, scanner, name)
             if outcomes is None:
                 filtered += 1
-                exceptions.append([name, shadow.LIBYARA_FILTERED])
+                exceptions.append([name, FILTERED])
                 continue
             scanned_bytes += size
             for member_id, outcome in outcomes.items():

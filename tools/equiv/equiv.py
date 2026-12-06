@@ -11,7 +11,7 @@ rule, the sample and the query are printed.
 Layers:
 
   cases     crafted cases (crafted.py, fixed seed) and the regression cases in
-            regressions.jsonl. --legacy also checks src/lib/yaraparse.py.
+            regressions.jsonl.
   fuzz      the property generator (fuzz.py) with a fixed seed budget.
   mutation  needs the debug CLI built with `cargo build -p yx2ursa --features
             mutate`. Plants each known bug in turn and fails unless the fuzz
@@ -50,7 +50,6 @@ import crafted  # noqa: E402
 import fuzz  # noqa: E402
 from check import (  # noqa: E402
     HERE,
-    Legacy,
     Report,
     compile_yx,
     matching,
@@ -74,8 +73,7 @@ def load_regressions(path=os.path.join(HERE, "regressions.jsonl")):
                 }
 
 
-def run_cases(cases, backend, report, legacy=None, stop_on_fn=False):
-    """backend and legacy may each be None (skip that translator)."""
+def run_cases(cases, backend, report, stop_on_fn=False):
     by_rule = collections.OrderedDict()
     for c in cases:
         by_rule.setdefault(c["rule"], []).append(c)
@@ -87,10 +85,9 @@ def run_cases(cases, backend, report, legacy=None, stop_on_fn=False):
                 chunk.append((src, compile_yx(src)))
             except Exception:
                 report.stats["sources_rejected_by_yarax"] += 1
-        trs = backend.translate_many([s for s, _ in chunk]) if backend else []
+        trs = backend.translate_many([s for s, _ in chunk])
         for j, (src, rules) in enumerate(chunk):
-            ok = backend is not None and report.translated(trs[j], src)
-            lq = legacy.query(src) if legacy else None
+            ok = report.translated(trs[j], src)
             for c in by_rule[src]:
                 try:
                     m = matching(rules, c["sample"])
@@ -100,8 +97,6 @@ def run_cases(cases, backend, report, legacy=None, stop_on_fn=False):
                 ctx = {"case": c["id"]}
                 if ok:
                     report.yx2ursa(trs[j], m, c["sample"], src, ctx)
-                if legacy:
-                    report.legacy(lq, m, c["sample"], src, ctx)
         if stop_on_fn and report.n_false_negatives():
             return
 
@@ -144,15 +139,11 @@ def finish(reports):
 
 
 def cmd_cases(a):
-    if not (a.yx2ursa or a.legacy):
-        raise SystemExit("nothing to check: give --yx2ursa and/or --legacy")
-    backend = yx2ursa_backend(a.yx2ursa) if a.yx2ursa else None
-    legacy = Legacy() if a.legacy else None
+    backend = yx2ursa_backend(a.yx2ursa)
     t = time.time()
     cases = crafted.generate(a.seed, a.crafted_fuzz) + list(load_regressions())
-    names = [x.name for x in (backend, legacy) if x]
-    r = Report(f"cases ({', '.join(names)})")
-    run_cases(cases, backend, r, legacy)
+    r = Report(f"cases ({backend.name})")
+    run_cases(cases, backend, r)
     r.stats["cases"] = len(cases)
     r.stats["secs"] = round(time.time() - t)
     return finish([r])
@@ -251,7 +242,6 @@ def _scan(path):
 
 def cmd_real(a):
     backend = yx2ursa_backend(a.yx2ursa)
-    legacy = Legacy() if a.legacy else None
     rule_files = {}
     rejected = 0
     for p in sorted(
@@ -305,7 +295,6 @@ def cmd_real(a):
         )
     )
     ok = {n: r.translated(trs[n], rule_files[n]) for n in names}
-    lq = {}
     st = r.stats
     st["rule_files"] = len(rule_files)
     st["samples"] = sum(1 for p in samples if p in scans)
@@ -327,10 +316,6 @@ def cmd_real(a):
             ctx = {"rule_file": ns, "sample": os.path.relpath(p, a.corpus)}
             if ok[ns]:
                 r.yx2ursa(trs[ns], matched, data, rule_files[ns], ctx)
-            if legacy:
-                if ns not in lq:
-                    lq[ns] = legacy.query(rule_files[ns])
-                r.legacy(lq[ns], matched, data, rule_files[ns], ctx)
     st["secs"] = round(time.time() - t)
     return finish([r])
 
@@ -345,16 +330,13 @@ def main(argv=None):
         )
 
     sp = sub.add_parser("cases", help="layer 1: crafted and regression cases")
-    sp.add_argument("--yx2ursa", help="binary path or 'module'")
+    common(sp)
     sp.add_argument("--seed", type=int, default=20261205)
     sp.add_argument(
         "--crafted-fuzz",
         type=int,
         default=0,
         help="extra random cases per fuzzer",
-    )
-    sp.add_argument(
-        "--legacy", action="store_true", help="also check src/lib/yaraparse.py"
     )
     sp.set_defaults(func=cmd_cases)
 
@@ -383,7 +365,6 @@ def main(argv=None):
     sp.add_argument("--corpus", required=True)
     sp.add_argument("--scan-cache")
     sp.add_argument("--workers", type=int, default=os.cpu_count() or 1)
-    sp.add_argument("--legacy", action="store_true")
     sp.set_defaults(func=cmd_real)
 
     a = p.parse_args(argv)
