@@ -7,6 +7,7 @@ import os
 import pytest
 
 import coverage
+import faults
 import plant
 from check import compile_yx, matching
 
@@ -226,8 +227,51 @@ def test_every_canary_matches_its_own_rule_only():
         assert hits == [i]
 
 
-def test_fault_cases_are_reported_as_not_run():
-    assert [c["status"] for c in coverage.fault_cases()] == ["not run"] * 4
+def ended(status, error=None, finished=1):
+    return dict(status=status, error=error, finished=finished)
+
+
+DONE = faults.Case("c", "probe", "done")
+CAPPED = faults.Case("c", "probe", "incomplete", "match limit")
+
+
+@pytest.mark.parametrize(
+    "case, job, found",
+    [
+        (DONE, ended("done"), {"a", "b"}),
+        (CAPPED, ended("incomplete", "hit its match limit for $c"), {"a"}),
+    ],
+)
+def test_a_fault_that_ends_as_its_case_says_passes(case, job, found):
+    assert faults.verdict(case, job, found, {"a", "b"}, True) == []
+
+
+@pytest.mark.parametrize(
+    "case, job, found, injected, complaint",
+    [
+        (CAPPED, ended("done"), {"a"}, True, "done, short of 1"),
+        (DONE, ended("processing", finished=None), {"a"}, True, "still"),
+        (DONE, ended("cancelled"), {"a", "b"}, True, "ended cancelled"),
+        (DONE, ended("incomplete", "x"), {"a", "b"}, True, "not done"),
+        # The fault never fired: the search found everything.
+        (CAPPED, ended("done"), {"a", "b"}, True, "not incomplete"),
+        # It ended incomplete, but not because of the fault.
+        (CAPPED, ended("incomplete", "timeout"), {"a"}, True, "does not say"),
+        (CAPPED, ended("incomplete", None), {"a"}, True, "does not say"),
+        (DONE, ended("done"), {"a", "b", "c"}, True, "YARA-X does not have"),
+        (
+            CAPPED,
+            ended("incomplete", "match limit"),
+            {"c"},
+            True,
+            "YARA-X does not have",
+        ),
+        (DONE, ended("done"), {"a", "b"}, False, "could not be injected"),
+    ],
+)
+def test_a_fault_that_ends_wrong_fails(case, job, found, injected, complaint):
+    problems = faults.verdict(case, job, found, {"a", "b"}, injected)
+    assert any(complaint in p for p in problems), problems
 
 
 # ---- planted positives ----------------------------------------------------
