@@ -30,7 +30,7 @@ import tempfile
 import time
 from multiprocessing import Process
 from multiprocessing.sharedctypes import RawArray, RawValue
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from sqlmodel import select
 
@@ -38,7 +38,7 @@ from . import jobqueue, shadow
 from .config import app_config
 from .db import Database
 from .jobqueue import StepTimeout
-from .lib import yarax
+from .lib import filerecord, yarax
 from .models.job import Job
 from .models.yarax import YaraxBatch, YaraxRuleset
 from .plugins import PluginManager
@@ -274,13 +274,66 @@ def load_scanner(
             load=True,
         ).rules
         state.compiles += 1
-    return yarax.FileScanner(
+    scanner = yarax.FileScanner(
         rules,
         options,
         timeout=app_config.yarax.scan_timeout,
         cap_limit=app_config.yarax.match_cap_limit,
         passthrough=(StepTimeout,),
     )
+    if (
+        app_config.yarax.file_records
+        and filerecord.usable()
+        and filerecord.eligible(raw_yara)
+    ):
+        scanner.record_modules = set(rules.imports()) & set(filerecord.MODULES)
+    return scanner
+
+
+def load_record(
+    state: ProcessState, name: str, path: str
+) -> Optional[filerecord.Record]:
+    """The file's record, if this YARA-X made one and the file at `path`
+    is still the one it was made from. Anything else is None, and the
+    file is read as usual."""
+    try:
+        found = state.db.file_record(name, yarax.engine_version())
+        # Same file, same version, as far as fstat can tell. Records assume
+        # write-once samples: a write through a shared mapping keeps the
+        # stamp, and is not caught here.
+        if found is None or found.stamp != filerecord.current_stamp(path):
+            return None
+        record = filerecord.unpack(found.sha256, found.size, found.record)
+    except StepTimeout:
+        raise
+    except Exception:
+        logging.exception("Unusable YARA-X record for %s", name)
+        return None
+    limit = app_config.yarax.max_file_size
+    return None if limit and record.size > limit else record
+
+
+def replay(
+    scanner: yarax.FileScanner,
+    record: filerecord.Record,
+    modules: Set[str],
+    externals: Dict[str, str],
+    deadline: float,
+) -> Optional[yarax.Outcome]:
+    """Answer a file from its record. None when that did not work out
+    (no memory for the stand-in data, output YARA-X refused, ...): the
+    file is then read as usual."""
+    try:
+        filerecord.reset()
+        outputs = {m: record.outputs[m] for m in modules}
+        replica = filerecord.replica(record)
+        outcome = scanner.scan(replica, externals, deadline, outputs)
+    except StepTimeout:
+        raise
+    except Exception:
+        logging.exception("Could not answer %s from its record", record.sha256)
+        return None
+    return None if outcome.kind == yarax.ERROR else outcome
 
 
 # Outcomes after which the engine's state in this process is suspect.
@@ -291,11 +344,13 @@ def verify_file(
     state: ProcessState,
     scanner: yarax.FileScanner,
     name: str,
-) -> Tuple[yarax.Outcome, Optional[bytes]]:
+) -> Tuple[yarax.Outcome, Optional[bytes], Optional[str]]:
     """Fetch, read and scan one file. Always comes back with an outcome.
 
     The bytes are returned with the outcome, so that whatever else needs
     them (a digest, match context) uses the very buffer that was scanned.
+    A file answered from its record is not read: its digest comes with
+    the outcome instead.
     """
     deadline = time.monotonic() + app_config.yarax.hard_timeout
     state.slot.begin(name, deadline)
@@ -311,28 +366,48 @@ def verify_file(
                     yarax.ERROR, f"fetch_failed:{type(exc).__name__}"
                 ),
                 None,
+                None,
             )
         if not path:
             # A filter plugin said to skip it. Fine as a policy, but it is
             # not a scan, so it is not a "no match" either.
-            return yarax.Outcome(yarax.INCOMPLETE, "excluded_by_filter"), None
+            return (
+                yarax.Outcome(yarax.INCOMPLETE, "excluded_by_filter"),
+                None,
+                None,
+            )
         if time.monotonic() > deadline:
-            return yarax.Outcome(yarax.TIMEOUT, "deadline:fetch"), None
+            return yarax.Outcome(yarax.TIMEOUT, "deadline:fetch"), None, None
+
+        externals = yarax.externals_for(name, scanner.options)
+        modules = scanner.record_modules
+        record = None if modules is None else load_record(state, name, path)
+        if modules is not None and record is not None:
+            state.slot.stage("scan")
+            outcome = replay(scanner, record, modules, externals, deadline)
+            if outcome is not None:
+                return outcome, None, record.sha256
+            if time.monotonic() > deadline:
+                return (
+                    yarax.Outcome(yarax.TIMEOUT, "deadline:record"),
+                    None,
+                    None,
+                )
 
         state.slot.stage("read")
         try:
             data = yarax.read_file(path, app_config.yarax.max_file_size)
         except yarax.ReadFailed as failed:
-            return failed.outcome, None
+            return failed.outcome, None, None
         if time.monotonic() > deadline:
             return (
                 yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data)),
                 None,
+                None,
             )
 
         state.slot.stage("scan")
-        externals = yarax.externals_for(name, scanner.options)
-        return scanner.scan(data, externals, deadline), data
+        return scanner.scan(data, externals, deadline), data, None
     finally:
         state.slot.end()
 
@@ -389,17 +464,16 @@ def scan_batch(
         recycle = False
         try:
             for name in files:
-                outcome, data = verify_file(state, scanner, name)
+                outcome, data, sha256 = verify_file(state, scanner, name)
                 libyara, libyara_rules = shadow.libyara_side(name, verdicts)
                 keep = not (
                     outcome.kind == yarax.NO_MATCH
                     and libyara == yarax.NO_MATCH
                 )
-                sha256 = (
-                    hashlib.sha256(data).hexdigest()
-                    if keep and data is not None
-                    else None
-                )
+                if not keep:
+                    sha256 = None
+                elif data is not None:
+                    sha256 = hashlib.sha256(data).hexdigest()
                 disagreement = result.add(
                     name, outcome, libyara, libyara_rules, sha256
                 )

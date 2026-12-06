@@ -190,3 +190,24 @@ class YaraxOutcome(SQLModel, table=True):
     libyara_rules: List[str] = Field(default=[], sa_column=Column(JSON))
     disagreement: Optional[str] = Field(default=None, index=True)
     context: Any = Field(default={}, sa_column=Column(JSON))
+
+
+class YaraxFileRecord(SQLModel, table=True):
+    """YARA-X's module output, first 4 KiB and size of one file content,
+    as made by one YARA-X release at indexing time (lib.filerecord)."""
+
+    sha256: str = Field(primary_key=True)
+    build: str = Field(primary_key=True)
+    """The YARA-X release that made the record. A record made by another
+    one is not used."""
+    size: int = Field(sa_column=Column(BigInteger, nullable=False))
+    record: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
+
+
+class YaraxFilePath(SQLModel, table=True):
+    """Which content an indexed file had, and how to tell it changed."""
+
+    path: str = Field(primary_key=True)
+    sha256: str
+    stamp: str
+    """Device, inode, size, mtime and ctime when it was read."""

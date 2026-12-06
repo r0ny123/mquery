@@ -25,7 +25,7 @@ import sys
 import time
 from collections import OrderedDict
 from importlib import metadata
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import yara_x
 
@@ -605,6 +605,17 @@ def read_file(
 ) -> bytes:
     """Return the complete content of a file, or raise ReadFailed.
 
+    See read_file_stat, which also says which file the bytes came from.
+    """
+    return read_file_stat(path, max_size, expected_size)[0]
+
+
+def read_file_stat(
+    path: str, max_size: int = 0, expected_size: Optional[int] = None
+) -> Tuple[bytes, os.stat_result]:
+    """The complete content of a file and the fstat of the descriptor it
+    was read from, or ReadFailed.
+
     One open, one pass. The length is checked against what the file said
     before and after the read (and against `expected_size` when the
     caller has one pinned), because a short read handed to the engine
@@ -656,7 +667,7 @@ def read_file(
         before.st_ino,
     ):
         raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
-    return data
+    return data, after
 
 
 def _is_binding_panic(exc: BaseException) -> bool:
@@ -731,6 +742,9 @@ class FileScanner:
         self._clock = clock
         self._scanner: Optional[Any] = None
         self.scanners_built = 0
+        # Set when every rule can be answered from file records: the
+        # modules whose stored output the rules need.
+        self.record_modules: Optional[Set[str]] = None
 
     def _take_scanner(self) -> Any:
         scanner, self._scanner = self._scanner, None
@@ -744,8 +758,13 @@ class FileScanner:
         data: bytes,
         externals: Optional[Dict[str, str]] = None,
         deadline: Optional[float] = None,
+        outputs: Optional[Dict[str, bytes]] = None,
     ) -> Outcome:
-        """Scan one verified buffer and say what happened."""
+        """Scan one verified buffer and say what happened.
+
+        `outputs` are serialized module outputs to use instead of what
+        the modules would make of the buffer.
+        """
         size = len(data)
         externals = externals or {}
 
@@ -768,7 +787,9 @@ class FileScanner:
             scanner.max_matches_per_pattern(cap)
             for name in self.options.externals:
                 scanner.set_global(name, externals[name])
-        except (ValueError, TypeError, OverflowError) as exc:
+            for module, output in (outputs or {}).items():
+                scanner.set_module_output(module, output)
+        except (ValueError, TypeError, OverflowError, yara_x.ScanError) as exc:
             return Outcome(
                 ERROR, f"scanner_setup:{type(exc).__name__}", size=size
             )
