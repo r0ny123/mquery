@@ -3,13 +3,11 @@ import argparse
 from multiprocessing import Process
 import logging
 from time import sleep
-from redis import Redis
-from rq import Connection, Worker  # type: ignore
 
 from .util import setup_logging
 from . import tasks, shadow, scanworker
 from .config import app_config
-from .db import Database
+from .db import Database, lease_seconds
 
 
 def start_worker(args: argparse.Namespace, process_index: int) -> None:
@@ -17,10 +15,7 @@ def start_worker(args: argparse.Namespace, process_index: int) -> None:
     logging.info(
         "Agent [%s] running (process %s)...", args.group_id, process_index
     )
-
-    with Connection(Redis(app_config.redis.host, app_config.redis.port)):
-        w = Worker([args.group_id])
-        w.work()
+    tasks.serve(args.group_id)
 
 
 def main() -> None:
@@ -64,13 +59,15 @@ def main() -> None:
     for child in children:
         child.start()
     try:
-        db = Database(app_config.redis.host, app_config.redis.port)
+        db = Database()
+        # The reaper: leases of dead workers go back to the queue.
+        interval = min(5.0, lease_seconds() / 3)
         while all(child.is_alive() for child in children):
             try:
                 db.watch_searches(db.now())
             except Exception:
                 logging.exception("Search watchdog failed")
-            sleep(5)
+            sleep(interval)
         # Let the service supervisor restart the daemon and workers together.
         raise SystemExit("An mquery worker exited")
     finally:

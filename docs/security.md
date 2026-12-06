@@ -15,15 +15,13 @@ and disallow anonymous users or at least don't give them admin rights.
 ### Mquery daemon (agent)
 
 No special considerations. Every daemon process must have network
-access to Redis and UrsaDB.
+access to PostgreSQL and UrsaDB.
 
-### Redis
+### PostgreSQL
 
-Mquery web and daemon must have network access to Redis. No other access to
-the Redis database is necessary. There is no support for securing Redis
-with a password in the current version, so network isolation is
-the only way to prevent attacks. Most importantly, Redis must not
-be available from the public network.
+Mquery web and daemon must have network access to PostgreSQL. No other
+access to the database is necessary. Restrict network access to it, and
+most importantly, it must not be available from the public network.
 
 ### Ursadb
 

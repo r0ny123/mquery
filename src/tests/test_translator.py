@@ -17,7 +17,6 @@ from ..lib import yarax
 from ..lib.ursadb import UrsaDb
 from ..lib.yaraparse import prefilter_yara
 from ..models.job import JobStatus
-from ..models.jobdataset import JobDelivery
 from ..models.yarax import YaraxJob, YaraxRuleset
 from ..plugins import PluginManager
 from . import test_shadow as base
@@ -679,9 +678,6 @@ def run_select(env, monkeypatch, job_id, refuse):
 
     monkeypatch.setattr(UrsaDb, "query", ursa_query)
     monkeypatch.setattr(tasks, "Database", lambda *args: env.db)
-    monkeypatch.setattr(
-        tasks, "get_current_job", lambda: SimpleNamespace(origin="default")
-    )
     monkeypatch.setattr(tasks.Agent, "ursa_url", "fake://ursa", raising=False)
     monkeypatch.setattr(
         tasks.Agent,
@@ -693,9 +689,8 @@ def run_select(env, monkeypatch, job_id, refuse):
             plugins=PluginManager("", db),
         ),
     )
-    token = env.rows_of(JobDelivery)[-1].token
     try:
-        tasks.query_ursadb(job_id, token)
+        tasks.run_claim(env.db, "default", env.db.lease("default"))
     except RuntimeError:
         pass
     return asked, env.db.get_job(job_id)

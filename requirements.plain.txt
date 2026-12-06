@@ -1,7 +1,6 @@
 fastapi
 pydantic
 pyzmq
-redis
 requests
 typing-extensions
 uvicorn

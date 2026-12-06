@@ -1,25 +1,32 @@
 import base64
-import hashlib
 import os
-from typing import List, Optional, Dict
+import threading
+from typing import Callable, Dict, List, Optional
 from time import monotonic, sleep
 import logging
-from rq import get_current_job  # type: ignore
-from rq.timeouts import JobTimeoutException
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError
 import yara  # type: ignore
 
-from .db import Claim, Database, JobId, PermanentSearchError
+from .db import (
+    BATCH_SIZE,
+    Claim,
+    Database,
+    JobId,
+    PermanentSearchError,
+    lease_seconds,
+    manifest_digest,
+)
+from .jobqueue import StepTimeout
 from .util import make_sha256_tag
 from .config import app_config
 from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib.ursadb import Json, QuarantinedDatasetsError, UrsaDb
+from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
 from .metadata import CandidateChanged, Metadata, changed_since
-from . import shadow, translator
+from . import jobqueue, shadow, translator
 
 
 class ScanError(RuntimeError):
@@ -104,12 +111,6 @@ def opened_once(path: str):
         os.close(fd)
 
 
-def manifest_digest(files: List[str]) -> str:
-    return hashlib.sha256(
-        "\n".join(files).encode("utf-8", "surrogateescape")
-    ).hexdigest()
-
-
 class Agent:
     def __init__(self, group_id: str, db: Optional[Database] = None) -> None:
         """Creates a new agent instance. Every agents belongs to some group
@@ -119,11 +120,7 @@ class Agent:
         """
         self.group_id = group_id
         self.ursa_url = app_config.mquery.backend
-        self.db = (
-            db
-            if db is not None
-            else Database(app_config.redis.host, app_config.redis.port)
-        )
+        self.db = db if db is not None else Database()
         self.ursa = UrsaDb(self.ursa_url)
         self.plugins = PluginManager(app_config.mquery.plugins, self.db)
 
@@ -238,7 +235,7 @@ class Agent:
                                 f"{orig_name!r} changed while it was scanned"
                             )
                 except (
-                    JobTimeoutException,
+                    StepTimeout,
                     PermanentSearchError,
                     CandidateChanged,
                 ):
@@ -253,32 +250,12 @@ class Agent:
         return matches, filtered
 
 
-def _recorded(db: Database, token: str) -> bool:
-    """After a database error: is the step on record anyway? The commit
-    may have gone through with only its answer lost."""
-    for delay in (0, 1, 3):
-        sleep(delay)
-        try:
-            db.engine.dispose()
-            return db.delivery_done(token)
-        except Exception:
-            logging.exception("Cannot check the record of step %s", token)
-    return False
-
-
 @contextmanager
-def search_step(job_id: JobId, token: object, legacy: tuple):
-    """Claim the step of this delivery and run it. Yields None when the
-    delivery has nothing to run (see Database.claim_delivery)."""
-    if legacy or not isinstance(token, str) or not token.startswith("mquery-"):
-        raise RuntimeError("Search delivery lacks an attempt token")
-    db = Database(app_config.redis.host, app_config.redis.port)
-    group = get_current_job().origin  # type: ignore
-    claim = db.claim_delivery(job_id, token, group)
-    if claim is None:
-        logging.info("Nothing to do for search delivery %s", token)
-        yield None
-        return
+def search_step(db: Database, group: str, claim: Claim):
+    """Run a leased step: check that this worker may run it, and turn
+    any failure into the end of the attempt (for the lease's holder
+    only, see Database.fail_attempt)."""
+    job_id, token = claim.job.id, claim.token
     try:
         agent = Agent(group, db)
         if agent.ursa_url != claim.endpoint:
@@ -295,13 +272,16 @@ def search_step(job_id: JobId, token: object, legacy: tuple):
                 f"Worker plugins unavailable: {', '.join(sorted(missing))}"
             )
         agent.plugins.pin(job_pin(claim.job))
-        yield agent, claim
+        yield agent
     except Exception as exc:
-        if isinstance(exc, DBAPIError) and _recorded(db, token):
-            # Recorded after all. Carry on from what the database says.
-            logging.warning("Step %s was recorded, its answer got lost", token)
-            db.publish_queued(job_id)
-            return
+        if isinstance(exc, DBAPIError):
+            # The step may be on record or not. Either way the attempt goes
+            # on: if it is not, its lease runs out and the step goes back
+            # to the queue for another try.
+            logging.exception(
+                "Search %s step %s: database error", job_id, token
+            )
+            raise
         logging.exception("Search %s step %s failed", job_id, token)
         try:
             db.fail_attempt(
@@ -322,85 +302,41 @@ def search_step(job_id: JobId, token: object, legacy: tuple):
                         ScanError,
                         MatchLimitError,
                         CandidateChanged,
-                        JobTimeoutException,
+                        StepTimeout,
                     ),
                 ),
             )
         except Exception:
-            # The claim stays, and the watchdog ends the attempt when it
-            # runs out.
+            # The lease stays until it runs out, and then the reaper
+            # queues the step again.
             logging.exception("Could not record the failure of %s", token)
         raise
 
 
-def make_agent(group_override: Optional[str] = None):
+def make_agent(group_id: str) -> Agent:
     """Creates a new agent using the default settings from config."""
-    if group_override is not None:
-        group_id = group_override
-    else:
-        group_id = get_current_job().origin  # type: ignore
     return Agent(group_id)
 
 
-def ursadb_command(command: str) -> Json:
-    """Executes a raw ursadb command using this backend."""
-    agent = make_agent()
-    json = agent.ursa.execute_command(command)
-    return json
-
-
-# How long a batch keeps asking for an iterator that other batches of
-# the dataset hold, sends and waits included.
+# How long a select keeps asking for its iterator when ursadb says it is
+# locked, sends and waits included.
 POP_BUDGET_SECONDS = 60
+# Candidates a select reads from its iterator at a time.
+POP_SIZE = 20 * BATCH_SIZE
 
 
-def query_ursadb(job_id: JobId, token: object = None, *legacy) -> None:
-    """Select a pinned dataset and queue its first scan batches."""
-    with search_step(job_id, token, legacy) as work:
-        if work is None:
-            return
-        agent, claim = work
-        job = claim.job
-        if claim.part != SELECT_PART or job.ursadb_query is None:
-            raise RuntimeError("Not a dataset select")
-
-        # Eligibility was decided at admission. Live tags cannot change it.
-        # A quarantine flag raises from here, past the retry below: the
-        # other query would skip the same datasets.
-        result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
-        if "error" in result:
-            # ursadb refused the translator's query (an ursadb without
-            # the filesize filter, say): the old parser's still works.
-            retry = translator.fallback_query(agent.db, job, job.ursadb_query)
-            if retry is not None:
-                logging.warning("Translator query failed, using yaraparse's")
-                result = agent.ursa.query(retry, dataset=claim.dataset_id)
-        if "error" in result:
-            reason = result["error"]
-            if "Invalid dataset specified in query" in reason:
-                reason = f"Pinned dataset {claim.dataset_id} missing or compacted: {reason}"
-            raise RuntimeError(reason)
-
-        agent.db.record_select(
-            job_id, claim.token, result["iterator"], result["file_count"]
-        )
-
-
-def pop_batch(agent: Agent, claim: Claim):
-    """Pop the batch's files. ursadb refuses the iterator's lock while
-    another batch of the dataset is popping, before it does anything, so
-    asking again is safe. Any other failure leaves the iterator in an
-    unknown place and ends the attempt."""
-    assert claim.iterator is not None
+def pop_batch(agent: Agent, iterator: str, count: int):
+    """Pop `count` names. ursadb refuses the iterator's lock while
+    someone else is popping, before it does anything, so asking again is
+    safe. Any other failure leaves the iterator in an unknown place and
+    ends the attempt."""
     deadline = monotonic() + POP_BUDGET_SECONDS
     refusals = 0
     while True:
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise RuntimeError("ursadb iterator stayed locked")
-        pop = agent.ursa.pop(
-            claim.iterator, claim.count, timeout_ms=int(remaining * 1000)
-        )
+        pop = agent.ursa.pop(iterator, count, timeout_ms=int(remaining * 1000))
         if not pop.was_locked:
             return pop
         refusals += 1
@@ -409,46 +345,143 @@ def pop_batch(agent: Agent, claim: Claim):
             sleep(pause)
 
 
-def run_yara_batch(job_id: JobId, token: object = None, *legacy) -> None:
-    """Pop, scan and acknowledge one batch of a pinned dataset."""
-    with search_step(job_id, token, legacy) as work:
-        if work is None:
-            return
-        agent, claim = work
-        if (
-            claim.part == SELECT_PART
-            or claim.expected is None
-            or claim.iterator is None
-        ):
-            raise RuntimeError("Scan delivery has no validated iterator")
+def select_dataset(
+    agent: Agent,
+    claim: Claim,
+    renew: Optional[Callable[[], None]] = None,
+) -> None:
+    """Select a pinned dataset, read its iterator to the end into batch
+    rows, and queue them. The iterator is done with before the step is,
+    so no batch depends on ursadb keeping it.
 
-        pop = pop_batch(agent, claim)
-        if pop.total_files != claim.expected:
+    Every chunk written renews the step's timeout (`renew`, and the
+    deadline in the database), so a long candidate list needs each
+    chunk, not the whole list, to come within the timeout."""
+    job = claim.job
+    if claim.part != SELECT_PART or job.ursadb_query is None:
+        raise RuntimeError("Not a dataset select")
+
+    # Eligibility was decided at admission. Live tags cannot change it.
+    # A quarantine flag raises from here, past the retry below: the
+    # other query would skip the same datasets.
+    result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
+    if "error" in result:
+        # ursadb refused the translator's query (an ursadb without
+        # the filesize filter, say): the old parser's still works.
+        retry = translator.fallback_query(agent.db, job, job.ursadb_query)
+        if retry is not None:
+            logging.warning("Translator query failed, using yaraparse's")
+            result = agent.ursa.query(retry, dataset=claim.dataset_id)
+    if "error" in result:
+        reason = result["error"]
+        if "Invalid dataset specified in query" in reason:
+            reason = f"Pinned dataset {claim.dataset_id} missing or compacted: {reason}"
+        raise RuntimeError(reason)
+
+    iterator, expected = result["iterator"], result["file_count"]
+    position = 0
+    while position < expected:
+        count = min(POP_SIZE, expected - position)
+        pop = pop_batch(agent, iterator, count)
+        if pop.total_files != expected:
             raise RuntimeError("ursadb pop changed the candidate total")
-        end = pop.iterator_pos
-        start = end - claim.count
-        verdicts: shadow.LibyaraVerdicts = {}
-        matches, filtered = agent.execute_yara(claim.job, pop.files, verdicts)
-        if not agent.db.acknowledge_batch(
-            job_id,
-            claim.token,
-            start,
-            end,
-            manifest_digest(pop.files),
-            matches,
-            filtered,
+        if pop.iterator_pos != position + count:
+            raise RuntimeError("Overlapping ursadb cursor ranges")
+        if not agent.db.stage_batches(
+            job.id, claim.token, expected, position, pop.files
         ):
             return
-        # Only a batch that counts is checked by YARA-X as well.
-        shadow.hand_over(
-            agent.db,
-            agent.group_id,
-            claim.job,
-            f"{claim.iterator}:{end}",
-            pop.files,
-            verdicts,
-            claim.attempt_no,
-        )
+        if renew is not None:
+            renew()
+        position += count
+    agent.db.record_select(job.id, claim.token, iterator, expected)
+
+
+def scan_batch(agent: Agent, claim: Claim) -> None:
+    """Scan and acknowledge one queued batch."""
+    files = claim.files
+    if (
+        claim.part == SELECT_PART
+        or files is None
+        or claim.start is None
+        or claim.expected is None
+    ):
+        raise RuntimeError("Scan step has no queued candidates")
+    if len(files) != claim.count or (
+        manifest_digest(files) != claim.manifest_sha256
+    ):
+        raise RuntimeError("Batch names differ from the queued ones")
+    verdicts: shadow.LibyaraVerdicts = {}
+    matches, filtered = agent.execute_yara(claim.job, files, verdicts)
+    exceptions = [
+        [name, verdict]
+        for name, verdict in verdicts.items()
+        if verdict == shadow.LIBYARA_FILTERED
+    ]
+    if not agent.db.acknowledge_batch(
+        claim.job.id,
+        claim.token,
+        claim.start,
+        claim.start + claim.count,
+        manifest_digest(files),
+        matches,
+        filtered,
+        exceptions,
+    ):
+        return
+    # Only a batch that counts is checked by YARA-X as well.
+    shadow.hand_over(
+        agent.db,
+        agent.group_id,
+        claim.job,
+        f"{claim.dataset_pk}:{claim.part}",
+        files,
+        verdicts,
+        claim.attempt_no,
+    )
+
+
+def run_claim(db: Database, group: str, claim: Claim) -> None:
+    """Run a step this worker has leased, keeping the lease alive while
+    it runs and stopping it at its timeout."""
+    interval = max(0.5, lease_seconds() / 3)
+    with jobqueue.Heartbeat(lambda: db.heartbeat(claim.token), interval):
+        with jobqueue.time_limit(claim.timeout) as renew:
+            with search_step(db, group, claim) as agent:
+                if claim.part == SELECT_PART:
+                    select_dataset(agent, claim, renew)
+                else:
+                    scan_batch(agent, claim)
+
+
+def work_once(db: Database, group: str) -> bool:
+    """Lease and run one step. False when there was nothing to do."""
+    claim = db.lease(group)
+    if claim is None:
+        return False
+    try:
+        run_claim(db, group, claim)
+    except Exception:
+        logging.exception("Search step %s failed", claim.token)
+    return True
+
+
+def serve(group: str, stop: Optional[threading.Event] = None) -> None:
+    """Body of a worker process: take steps of the group's searches from
+    the queue, one at a time, until told to stop."""
+    db = Database()
+    waiter = jobqueue.Waiter(db.engine)
+    try:
+        while stop is None or not stop.is_set():
+            try:
+                busy = work_once(db, group)
+            except Exception:
+                logging.exception("Cannot take work from the queue")
+                busy = False
+            if not busy:
+                waiter.wait(jobqueue.POLL_SECONDS)
+    finally:
+        waiter.close()
 
 
 def get_match_contexts(

@@ -19,15 +19,12 @@ services:
     ports:
     - "5000:5000"
     depends_on:
-      redis:
-        condition: service_started
       postgres:
         condition: service_healthy
     volumes:
     - "${SAMPLES_DIR}:/mnt/samples"
     - .:/usr/src/app
     environment:
-      - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "MQUERY_PLUGINS=${MQUERY_PLUGINS}"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
@@ -41,7 +38,6 @@ services:
       context: .
       dockerfile: deploy/docker/dev.daemon.Dockerfile
     links:
-    - redis
     - ursadb
     - postgres
     volumes:
@@ -50,14 +46,11 @@ services:
     depends_on:
       dev-web:
         condition: service_healthy
-      redis:
-        condition: service_started
       ursadb:
         condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "MQUERY_PLUGINS=${MQUERY_PLUGINS}"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
@@ -66,7 +59,6 @@ services:
       context: .
       dockerfile: deploy/docker/dev.indexer.Dockerfile
     links:
-    - redis
     - ursadb
     - postgres
     volumes:
@@ -76,14 +68,11 @@ services:
     depends_on:
       dev-web:
         condition: service_healthy
-      redis:
-        condition: service_started
       ursadb:
         condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      - "REDIS_HOST=redis"
       - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "MQUERY_PLUGINS=${MQUERY_PLUGINS}"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
@@ -104,8 +93,6 @@ services:
     - KEYCLOAK_USER=admin
     - KEYCLOAK_PASSWORD=admin
     - DB_VENDOR=h2
-  redis:
-    image: redis
   postgres:
     image: postgres
     restart: always

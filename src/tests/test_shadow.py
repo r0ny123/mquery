@@ -1,4 +1,4 @@
-"""Shadow mode end to end, without Redis or PostgreSQL: admission, the
+"""Shadow mode end to end, without PostgreSQL: admission, the
 hand-over from the libyara worker, the YARA-X scan task, the supervisor,
 and the accounting that decides whether a shadow run is complete."""
 
@@ -10,13 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from rq.timeouts import JobTimeoutException
 from sqlalchemy import JSON, create_engine
-from sqlmodel import ARRAY, SQLModel, select
+from sqlmodel import ARRAY, SQLModel, col, select, update
 
 from .. import app, scanworker, shadow, tasks
 from ..config import app_config
 from ..db import Database
+from ..jobqueue import StepTimeout
 from ..lib import yarax
 from ..lib.ursadb import UrsaDb
 from ..models.job import Job, JobStatus
@@ -42,27 +42,67 @@ def env(monkeypatch, tmp_path):
         for column in table.columns:
             if isinstance(column.type, ARRAY):
                 monkeypatch.setattr(column, "type", JSON())
-    db = Database("localhost", 6379)
+    db = Database()
     db.engine = create_engine(f"sqlite:///{tmp_path / 'mquery.db'}")
     SQLModel.metadata.create_all(db.engine)
     # No memory of compiles that gave no answer, unless a test asks.
     monkeypatch.setattr(shadow, "_unavailable_until", {})
     configure(monkeypatch, compile_retry_after=0)
 
-    queued = []
+    class Queued:
+        """The batches a YARA-X worker could take now, as deliveries."""
 
-    class FakeQueue:
-        def __init__(self, name, connection=None):
-            self.name = name
+        def _free(self):
+            with db.session() as session:
+                return session.exec(
+                    select(YaraxBatch)
+                    .where(YaraxBatch.state == shadow.QUEUED)
+                    .where(col(YaraxBatch.lease_until).is_(None))
+                    .order_by(YaraxBatch.id)
+                ).all()
 
-        def enqueue(self, func, *args, **kwargs):
-            queued.append((self.name, func, args))
+        def _entries(self):
+            return [
+                (
+                    batch.group_id,
+                    scanworker.scan_batch,
+                    (
+                        batch.id,
+                        batch.group_id,
+                        batch.payload["files"],
+                        batch.payload["verdicts"],
+                    ),
+                )
+                for batch in self._free()
+            ]
 
         def __len__(self):
-            return len(queued)
+            return len(self._free())
 
-    monkeypatch.setattr(shadow, "Queue", FakeQueue)
-    monkeypatch.setattr(shadow, "_queues", {})
+        def __eq__(self, other):
+            return self._entries() == other
+
+        def __getitem__(self, index):
+            return self._entries()[index]
+
+        def __iter__(self):
+            return iter(self._entries())
+
+        def pop(self):
+            """A worker takes the batch: it is no longer free."""
+            batch_id, files, verdicts = shadow.lease_batch(db, "default")
+            return (
+                "default",
+                scanworker.scan_batch,
+                (batch_id, "default", files, verdicts),
+            )
+
+        def clear(self):
+            """Workers took them, and went away with them."""
+            while shadow.lease_batch(db, "default"):
+                pass
+
+    queued = Queued()
     monkeypatch.setattr(scanworker.tempfile, "tempdir", str(tmp_path))
     state = scanworker.ProcessState(db)
     state.journal = scanworker.Journal(str(tmp_path / "journal"))
@@ -122,9 +162,11 @@ def env(monkeypatch, tmp_path):
             return session.exec(select(model)).all()
 
     def run_queued():
-        while queued:
-            _, func, args = queued.pop(0)
-            func(*args)
+        while True:
+            leased = shadow.lease_batch(db, "default")
+            if leased is None:
+                return
+            scanworker.scan_batch(leased[0], "default", *leased[1:])
 
     yield SimpleNamespace(
         db=db,
@@ -458,11 +500,10 @@ def test_strict_submit_false_does_not_reject(env, monkeypatch):
 
 def submit(env, monkeypatch, raw_yara):
     monkeypatch.setattr(app, "db", env.db)
-    # One pinned dataset, so the search waits for a worker, and no Redis.
+    # One pinned dataset, so the search waits for a worker.
     monkeypatch.setattr(
         UrsaDb, "searchable_datasets", lambda self, taints=None: ["dataset"]
     )
-    monkeypatch.setattr(Database, "_publish", lambda self, steps: None)
     env.db.register_active_agent("default", "fake://ursa", {}, [])
     request = QueryRequestSchema(raw_yara=raw_yara, taints=[], method="query")
     user = app.User(None)
@@ -519,18 +560,18 @@ def test_libyara_worker_reports_its_verdict_for_every_file(env):
 
 def test_hand_over_failure_never_reaches_the_libyara_path(env, monkeypatch):
     def broken(*args):
-        raise RuntimeError("redis is down")
+        raise RuntimeError("the database is down")
 
     job = env.job()
     monkeypatch.setattr(shadow, "job_ruleset", broken)
     shadow.hand_over(env.db, "default", job, "it:0", ["/x"], {})
 
-    # The one thing it lets through is the queue's own job timeout.
+    # The one thing it lets through is the step's own timeout.
     def timed_out(*args):
-        raise JobTimeoutException("libyara batch took too long")
+        raise StepTimeout("libyara batch took too long")
 
     monkeypatch.setattr(shadow, "job_ruleset", timed_out)
-    with pytest.raises(JobTimeoutException):
+    with pytest.raises(StepTimeout):
         shadow.hand_over(env.db, "default", job, "it:0", ["/x"], {})
 
 
@@ -547,8 +588,38 @@ def test_full_queue_is_not_made_longer(env, monkeypatch):
     assert (report["status"], report["never_handed_over"]) == ("incomplete", 2)
 
 
-def test_hand_over_reuses_one_queue_connection(env):
-    assert shadow.scan_queue("default") is shadow.scan_queue("default")
+def test_batch_is_queued_as_a_row_with_what_a_worker_needs(env):
+    job = env.job(total_files=2)
+    verdicts = {"/a": ["marker"]}
+    shadow.hand_over(env.db, "default", job, "it:0", ["/a", "/b"], verdicts)
+    (batch,) = env.rows(YaraxBatch)
+    assert (batch.group_id, batch.state) == ("default", "queued")
+    assert batch.payload == {"files": ["/a", "/b"], "verdicts": verdicts}
+    # One worker gets it. Another one gets it only once the first one's
+    # lease has run out (it went away with its daemon).
+    assert shadow.lease_batch(env.db, "default") == (
+        batch.id,
+        ["/a", "/b"],
+        verdicts,
+    )
+    assert shadow.lease_batch(env.db, "default") is None
+    assert shadow.lease_batch(env.db, "other") is None
+    with env.db.session() as session:
+        session.execute(
+            update(YaraxBatch).values(lease_until=env.db.now() - 1)
+        )
+        session.commit()
+    assert shadow.lease_batch(env.db, "default")[0] == batch.id
+
+
+def test_closed_batch_drops_its_payload(env):
+    hit = env.sample("hit", b"..MARKER_ABC..")
+    batch = shadow_scan(env, env.job(total_files=1), [hit], {hit: ["marker"]})
+    assert (batch.state, batch.payload, batch.lease_until) == (
+        "committed",
+        None,
+        None,
+    )
 
 
 # The YARA-X side
@@ -781,16 +852,16 @@ def test_batch_cut_short_keeps_what_it_has(env, monkeypatch):
 
     def filter_(name):
         if name == files[1]:
-            raise JobTimeoutException("batch took too long")
+            raise StepTimeout("batch took too long")
         return name
 
     monkeypatch.setattr(env.state.plugins, "filter", filter_)
     job = env.job(total_files=3, status=JobStatus.done)
-    with pytest.raises(JobTimeoutException):
+    with pytest.raises(StepTimeout):
         shadow_scan(env, job, files, {name: ["marker"] for name in files})
     (batch,) = env.rows(YaraxBatch)
     assert batch.state == shadow.ABORTED
-    assert batch.reason == "batch_cut_short:JobTimeoutException"
+    assert batch.reason == "batch_cut_short:StepTimeout"
     # The first file keeps its verdict, the other two are incomplete.
     assert (batch.n_match, batch.n_incomplete) == (1, 2)
     assert cleaned == [True]
@@ -818,7 +889,7 @@ def test_failed_commit_leaves_the_batch_pending(env, monkeypatch):
 def test_batch_that_was_never_delivered_keeps_the_job_incomplete(env):
     job = env.job(total_files=2, status=JobStatus.done)
     shadow.hand_over(env.db, "default", job, "it:0", ["/a", "/b"], {})
-    env.queued.clear()  # the queue lost it
+    env.queued.clear()  # a worker took it and was never heard of again
     report = shadow.report(env.db, job.id)
     assert (report["status"], report["pending"]) == ("incomplete", 2)
 

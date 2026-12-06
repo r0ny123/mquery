@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey
+from sqlalchemy import DDL, ForeignKey, event
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, JSON, Relationship
 from typing import List, Union, Dict, Any
 
@@ -29,3 +29,16 @@ class Match(SQLModel, table=True):
     context: Dict[str, Dict[str, Dict[str, str]]] = Field(
         sa_column=Column(JSON, nullable=False)
     )
+
+
+# A file is one result of a job, however many batches or datasets named
+# it (a retry re-lists the datasets, and a file can sit in two of them).
+# Names can be longer than a btree entry may be, hence the digest.
+MATCH_UNIQUE_INDEX = "uq_match_job_file"
+event.listen(
+    Match.__table__,  # type: ignore
+    "after_create",
+    DDL(
+        f"CREATE UNIQUE INDEX {MATCH_UNIQUE_INDEX} ON match (job_id, md5(file))"
+    ).execute_if(dialect="postgresql"),
+)

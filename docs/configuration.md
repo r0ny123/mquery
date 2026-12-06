@@ -9,8 +9,8 @@ Mquery is configured with [typed-config](https://github.com/bwindsor/typed-confi
 a config file, or a environment variable. For example:
 
 ```ini
-[redis]
-host=redis-server.example.com
+[database]
+url=postgresql://postgres@db-server.example.com:5432/mquery
 
 [mquery]
 backend=tcp://ursadb-server.example.com:9281
@@ -27,24 +27,26 @@ following locations (checked in that order):
 
 Alternatively, you can use environment variables to configure mquery. All
 field names are mapped intuitively to environment variables by joining
-the ini section name with a key name - for example, to change redis host
-value use `REDIS_HOST`. Environment variables take precedence over values
+the ini section name with a key name - for example, to change the database
+url use `DATABASE_URL`. Environment variables take precedence over values
 from the config file!
 
 Currently, supported configuration keys are:
 
-- `redis.host`: Hostname of a main redis server.
-- `redis.port`: Port of a main redis server.
+- `database.url`: The Postgres database. It holds the searches and is
+  also their work queue: workers lease steps from it (there is no Redis).
 - `mquery.backend`: URL to a ursadb instance (for example,
   `tcp://ursadb-server:9281`)
 - `mquery.plugins`: List of supported plugins, separated by commas (for
   example `plugins.archive:GzipPlugin, plugins.custom:CustomPlugin`)
 - `mquery.yara_limit`: Maximum number of yara-scanned files per query (0 means no limit).
+- `mquery.match_limit`: Most matches one search may store (default 1000000, 0 means no limit). A search that finds more keeps what it has and ends incomplete.
 - `mquery.index_min_file_age`: The indexer leaves a local file in the queue until it has not been written to for this many seconds (default 60). Set it to 0 only if every producer renames finished files into place.
 - `mquery.index_empty_files`: Set to `true` once the ursadb in use indexes empty files (older releases, v1.5.1 included, skip them silently). Until then the indexer leaves empty files in the queue (default `false`).
 - `mquery.about`: HTML code to be displayed on the about page.
-- `rq.job_timeout`: Timeout value for rq jobs. The default is OK for most users.
-- `rq.queue_wait`: Seconds a search may sit in the queue with no worker touching it before that attempt is given up as incomplete (default 86400, 0 means wait forever).
+- `queue.job_timeout`: Seconds one search step (a dataset select or a batch scan) may run (default 300, must be more than 0). Replaces `rq.job_timeout`.
+- `queue.wait`: Seconds a search may sit in the queue with no worker touching it before that attempt is given up as incomplete (default 86400, 0 means wait forever). Replaces `rq.queue_wait`.
+- `queue.lease`: Seconds a worker holds a step without a heartbeat (default 30). A step whose worker died goes back to the queue after this.
 
 ## Mquery plugin configuration
 

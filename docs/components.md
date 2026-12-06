@@ -5,9 +5,9 @@ There are four main independent components in mquery deployments:
 - web frontend
 - daemons (also called "agents" or "workers")
 - UrsaDB (backend database)
-- Redis
+- PostgreSQL
 
-In a normal situation, there is one web frontend, one shared Redis database, and
+In a normal situation, there is one web frontend, one shared PostgreSQL database, and
 for every UrsaDB instance, there is a group of one or more agents dedicated to
 it:
 
@@ -26,7 +26,7 @@ with internal and external sample index:
 Mquery is a standard web application written in Python (using the
 Fastapi framework).
 
-It talks with Redis directly, and schedules tasks for the workers.
+It talks with PostgreSQL directly, and queues tasks for the workers there.
 
 For some administrative tasks (like checking ongoing tasks) it also sends requests
 to UrsaDB directly.
@@ -37,13 +37,11 @@ The workhorse of the entire setup. There must be at least one daemon for
 every UrsaDB instance. Daemon's tasks include querying the assigned UrsaDB
 instance for samples and running YARA rules on candidate samples.
 
-### Redis
+### PostgreSQL
 
-It's a shared database that's used for several purposes. The main one being communication between daemon and mquery.
-It is also used as a task queue for jobs scheduled for agents. And it's also
-used for persistent storage of job results. Finally, it's utilized to store
-plugin configuration and job cache for agents. To sum up, it's pretty overloaded
-and used to store everything as the main database of the project.
+The shared database of the web frontend and the daemons. It holds the
+searches, their results and the configuration, and it is the work queue:
+daemons lease search steps from it.
 
 ### UrsaDB
 

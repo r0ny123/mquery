@@ -3,17 +3,16 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import List, NamedTuple, Optional, Dict, Any
+from typing import List, NamedTuple, Optional, Dict, Any, Tuple
 from time import time, time_ns
+import hashlib
+import json
 import logging
 import secrets
 import string
-from redis import StrictRedis
 from enum import Enum, auto
-from rq import Queue  # type: ignore
-from rq.utils import as_text  # type: ignore
-from rq.registry import StartedJobRegistry  # type: ignore
-from sqlalchemy import func, or_, text, update
+from sqlalchemy import case, func, insert, not_, or_, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import (
     Session,
     create_engine,
@@ -29,10 +28,14 @@ from .models.configentry import ConfigEntry
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.jobdataset import (
+    CANCELLED,
     CLAIMED,
     DONE,
+    FAILED,
     QUEUED,
     SELECT_PART,
+    STAGED,
+    WAITING,
     JobDelivery,
     JobDataset,
 )
@@ -46,17 +49,11 @@ from .schema import (
     QueueStatusDatabaseSchema,
 )
 from .config import app_config
-from .lib.ursadb import UrsaDb
+from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
+from . import jobqueue
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
-
-
-class TaskType(Enum):
-    SEARCH = "search"
-    YARA = "yara"
-    RELOAD = "reload"
-    COMMAND = "command"
 
 
 # See docs/users.md for documentation on the permission model.
@@ -129,14 +126,17 @@ def pending_group_query(ursadb_id: str, now: int):
 MAX_SEARCH_ATTEMPTS = 3
 SEARCH_RETRY_DELAY = 5
 BATCH_SIZE = 50
-# Batches of one dataset that may be queued or running at once. The next
-# one is queued when one of them is done.
+# Batches of one dataset in the queue at a time. The rest wait behind
+# them, so a search submitted later gets workers before an earlier,
+# bigger one has drained.
 BATCH_WINDOW = 128
-# A queued step that is in no Redis queue for this long gets a new delivery.
-HANDOFF_GRACE = 30
-# A claimed step gets the RQ job timeout plus this many seconds.
+# A step is leased this many times in one attempt of a search. A step
+# whose worker keeps getting lost (a file that kills it, say) ends the
+# attempt instead of going round for ever.
+MAX_STEP_LEASES = 3
+# A leased step must be done within its timeout plus this many seconds,
+# whatever its heartbeat says.
 CLAIM_MARGIN = 60
-DEFAULT_STEP_TIMEOUT = 300
 
 
 class SearchTopologyError(RuntimeError):
@@ -147,18 +147,18 @@ class PermanentSearchError(RuntimeError):
     pass
 
 
-def step_timeout() -> int:
-    """Seconds one search step may run. RQ takes a timeout of -1 for "no
-    limit", but a claim has to run out at some point, so a search step
-    always gets a finite one. It is written down with the step when that
-    is reserved, and both RQ and the claim take it from there: a worker
-    whose own setting differs still gets the time RQ gives it."""
-    timeout = app_config.rq.job_timeout
-    return timeout if timeout > 0 else DEFAULT_STEP_TIMEOUT
+def lease_seconds() -> int:
+    return app_config.queue.lease
+
+
+def manifest_digest(files: List[str]) -> str:
+    return hashlib.sha256(
+        "\n".join(files).encode("utf-8", "surrogateescape")
+    ).hexdigest()
 
 
 class Claim(NamedTuple):
-    """A step this worker now owns, and what it needs to run it."""
+    """A step this worker now holds, and what it needs to run it."""
 
     job: Job
     attempt_no: int
@@ -168,12 +168,11 @@ class Claim(NamedTuple):
     dataset_id: str
     part: int
     count: int
-    iterator: Optional[str]
     expected: Optional[int]
-
-
-def batch_count(expected: int, part: int) -> int:
-    return min(BATCH_SIZE, expected - part * BATCH_SIZE)
+    timeout: int
+    files: Optional[List[str]] = None
+    start: Optional[int] = None
+    manifest_sha256: Optional[str] = None
 
 
 class UserModelConfig:
@@ -213,13 +212,7 @@ class UserModelConfig:
 
 
 class Database:
-    def __init__(self, redis_host: str, redis_port: int) -> None:
-        self.redis: Any = StrictRedis(
-            host=redis_host,
-            port=redis_port,
-            socket_timeout=5,
-            socket_connect_timeout=5,
-        )
+    def __init__(self) -> None:
         self.engine = create_engine(app_config.database.url)
 
     @property
@@ -232,7 +225,9 @@ class Database:
             yield session
 
     def cancel_job(self, job_id: JobId) -> None:
-        """Cancel an active search or a pending retry."""
+        """Cancel an active search or a pending retry. Its steps are
+        cancelled with it, so no worker takes them any more, and one
+        that holds a step can no longer record it."""
         with self.session() as session:
             job = self._job_for_update(session, job_id)
             if job is not None and job.finished is None:
@@ -240,17 +235,44 @@ class Database:
                 job.finished = int(time())
                 job.retry_at = None
                 job.error = None
-                job.files_in_progress = 0
+                self._end_steps(session, job, CANCELLED)
                 session.commit()
 
     def __get_job(self, session: Session, job: JobId) -> Job:
         """Internal helper to get a job from the database."""
         return session.exec(select(Job).where(Job.id == job)).one()
 
+    def _with_progress(self, session: Session, jobs: List[Job]) -> None:
+        """Fill in files_in_progress: the candidates in the batches that
+        workers hold right now. It is worked out when a job is read, not
+        kept up to date on every change."""
+        running = [
+            job.internal_id
+            for job in jobs
+            if job.status == JobStatus.processing
+        ]
+        held: Dict[int, int] = {}
+        if running:
+            held = dict(
+                session.execute(
+                    select(  # type: ignore
+                        JobDelivery.job_id, func.sum(JobDelivery.count)
+                    )
+                    .where(col(JobDelivery.job_id).in_(running))
+                    .where(JobDelivery.state == CLAIMED)
+                    .group_by(col(JobDelivery.job_id))
+                ).all()
+            )
+        for job in jobs:
+            session.expunge(job)
+            job.files_in_progress = held.get(job.internal_id, 0)  # type: ignore
+
     def get_job(self, job: JobId) -> Job:
         """Retrieves a job from the database."""
         with self.session() as session:
-            return self.__get_job(session, job)
+            found = self.__get_job(session, job)
+            self._with_progress(session, [found])
+            return found
 
     def get_valid_jobs(self, username_filter: Optional[str]) -> List[Job]:
         """Retrieves valid (accessible) jobs from the database."""
@@ -258,7 +280,9 @@ class Database:
             query = select(Job).order_by(col(Job.submitted).desc())
             if username_filter:
                 query = query.where(Job.rule_author == username_filter)
-            return session.exec(query).all()
+            jobs = list(session.exec(query).all())
+            self._with_progress(session, jobs)
+            return jobs
 
     def remove_query(self, job: JobId) -> None:
         """Delete the job, linked match and job agent from the database."""
@@ -297,11 +321,26 @@ class Database:
     ) -> Optional[Job]:
         """Lock the job row. Every change of a search's state happens
         under this lock and is on disk before its commit returns."""
-        if self.engine.dialect.name == "postgresql":
-            session.execute(text("SET LOCAL synchronous_commit = on"))
+        self._synchronous(session)
         return session.exec(
             select(Job).where(Job.id == job_id).with_for_update()
         ).one_or_none()
+
+    def _postgres(self) -> bool:
+        return self.engine.dialect.name == "postgresql"
+
+    def _synchronous(self, session: Session, on: bool = True) -> None:
+        """Results wait for the disk. A lease or a heartbeat need not: if
+        the database loses one in a crash, the step is simply queued (or
+        due) again, and the worker's result is refused by the fence."""
+        if self._postgres():
+            value = "on" if on else "off"
+            session.execute(text(f"SET LOCAL synchronous_commit = {value}"))
+
+    def _notify(self, session: Session) -> None:
+        """Wake idle workers once this transaction commits."""
+        if self._postgres():
+            session.execute(text(f"NOTIFY {jobqueue.CHANNEL}"))
 
     def _datasets(self, job: Job):
         return (
@@ -319,12 +358,7 @@ class Database:
         )
 
     def _deliveries(self, job: Job):
-        return (
-            select(JobDelivery)
-            .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
-            .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-            .where(JobAgent.job_id == job.internal_id)
-        )
+        return select(JobDelivery).where(JobDelivery.job_id == job.internal_id)
 
     def _finalize(self, session: Session, job: Job) -> None:
         """Call under the job lock, or within the admission transaction."""
@@ -348,16 +382,26 @@ class Database:
         ).scalar_one()
         if dataset_count == job.total_datasets:
             job.status = JobStatus.done
-            job.files_in_progress = 0
             job.finished = int(time())
 
+    def _end_steps(self, session: Session, job: Job, state: str) -> None:
+        """Take every unfinished step of the search out of the queue and
+        out of its workers' hands."""
+        session.execute(
+            update(JobDelivery)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(
+                col(JobDelivery.state).in_([STAGED, WAITING, QUEUED, CLAIMED])
+            )
+            .values(state=state, lease_until=None, deadline=None)
+            .execution_options(synchronize_session=False)
+        )
+
     def _dataset_drained(
-        self, session: Session, job: Job, dataset: JobDataset, now: int
-    ) -> Optional[JobDelivery]:
-        """Count a dataset as covered and reserve the select of the
-        group's next one. Not earlier: ursadb drops an iterator nobody
-        reads, so one made while this dataset still had files to scan
-        could be gone by the time its turn comes."""
+        self, session: Session, job: Job, dataset: JobDataset
+    ) -> None:
+        """Count a dataset as covered, and its group once all of the
+        group's datasets are."""
         job.datasets_left -= 1
         if (
             session.exec(
@@ -368,8 +412,17 @@ class Database:
             is None
         ):
             job.agents_left -= 1
-        return self._reserve_next_select(
-            session, job, dataset.job_agent_id, now
+
+    def _agent_of(self, session: Session, job_agent_id: int) -> int:
+        return session.exec(
+            select(JobAgent.agent_id).where(JobAgent.id == job_agent_id)
+        ).one()
+
+    @staticmethod
+    def _token(job: Job, dataset_pk: Optional[int], part: int) -> str:
+        return (
+            f"mquery-{job.id}-{job.attempt_no}-{dataset_pk}-{part}-"
+            f"{secrets.token_hex(4)}"
         )
 
     def _reserve(
@@ -381,28 +434,28 @@ class Database:
         count: int,
         now: int,
     ) -> JobDelivery:
-        """Write down a step before it is queued, with the id its
-        delivery will carry."""
-        token = (
-            f"mquery-{job.id}-{job.attempt_no}-{dataset.id}-{part}-"
-            f"{secrets.token_hex(4)}"
-        )
+        """Put a step in the queue."""
         step = JobDelivery(
             dataset_id=dataset.id,
+            job_id=job.internal_id,
+            agent_id=self._agent_of(session, dataset.job_agent_id),
             part=part,
             count=count,
-            token=token,
-            timeout=step_timeout(),
+            token=self._token(job, dataset.id, part),
+            timeout=app_config.queue.job_timeout,
             queued_at=now,
             issued_at=now,
         )
         session.add(step)
+        self._notify(session)
         return step
 
     def _reserve_next_select(
         self, session: Session, job: Job, job_agent_id: int, now: int
     ) -> Optional[JobDelivery]:
-        """The select of the group's next dataset that has none yet."""
+        """The select of the group's next dataset that has none yet.
+        Selects of a group run one after the other, so ursadb gets one
+        query of a search at a time per group."""
         session.flush()
         selected = select(JobDelivery.dataset_id).where(
             JobDelivery.part == SELECT_PART
@@ -418,133 +471,192 @@ class Database:
             return None
         return self._reserve(session, job, dataset, SELECT_PART, 0, now)
 
-    def _reserve_next_batch(
-        self, session: Session, job: Job, dataset: JobDataset, now: int
-    ) -> Optional[JobDelivery]:
-        assert dataset.expected is not None
-        session.flush()
-        last = session.exec(
-            select(JobDelivery.part)
-            .where(JobDelivery.dataset_id == dataset.id)
-            .order_by(col(JobDelivery.part).desc())
-            .limit(1)
-        ).first()
-        part = 0 if last is None or last < 0 else last + 1
-        if part * BATCH_SIZE >= dataset.expected:
-            return None
-        return self._reserve(
-            session,
-            job,
-            dataset,
-            part,
-            batch_count(dataset.expected, part),
-            now,
+    def _pick(self, session: Session, group: str) -> Optional[JobDelivery]:
+        """The first queued step for the group that nobody has locked."""
+        agent_id = (
+            select(AgentGroup.id)
+            .where(AgentGroup.name == group)
+            .scalar_subquery()
         )
-
-    def _publish(self, steps: List[tuple[str, JobId, str, bool, int]]) -> None:
-        """Queue reserved steps: (group, job, token, is it a select, its
-        timeout). Losing one here is fine, the watchdog queues it again."""
-        from . import tasks
-
-        for group, job_id, token, is_select, timeout in steps:
-            try:
-                Queue(group, connection=self.redis).enqueue(
-                    tasks.query_ursadb if is_select else tasks.run_yara_batch,
-                    job_id,
-                    token,
-                    job_id=token,
-                    job_timeout=timeout,
-                )
-            except Exception:
-                logging.exception("Could not queue search step %s", token)
-
-    def publish_queued(self, job_id: JobId) -> None:
-        """Queue every step of a search that waits for a worker. One that
-        is in the queue already gets a second delivery, which finds its
-        step taken and does nothing."""
-        with self.session() as session:
-            job = session.exec(select(Job).where(Job.id == job_id)).one()
-            if job.status != JobStatus.processing:
-                return
-            steps = session.exec(
-                self._deliveries(job).where(JobDelivery.state == QUEUED)
-            ).all()
-            publish = self._publishable(session, job, list(steps))
-        self._publish(publish)
-
-    def _publishable(
-        self, session: Session, job: Job, steps: List[Optional[JobDelivery]]
-    ) -> List[tuple[str, JobId, str, bool, int]]:
-        """Call before the commit, while the rows are still loaded."""
-        result = []
-        for step in steps:
-            if step is None:
-                continue
-            group = session.exec(
-                select(AgentGroup.name)
-                .join(JobAgent, JobAgent.agent_id == AgentGroup.id)
-                .join(JobDataset, JobDataset.job_agent_id == JobAgent.id)
-                .where(JobDataset.id == step.dataset_id)
-            ).one()
-            result.append(
-                (
-                    group,
-                    job.id,
-                    step.token,
-                    step.part == SELECT_PART,
-                    step.timeout,
-                )
+        pick = (
+            select(JobDelivery)
+            .join(Job, Job.internal_id == JobDelivery.job_id)
+            .where(JobDelivery.agent_id == agent_id)
+            .where(JobDelivery.state == QUEUED)
+            .where(Job.status == JobStatus.processing)
+            .order_by(col(JobDelivery.queued_at), col(JobDelivery.id))
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        if self._postgres():
+            pick = pick.with_for_update(
+                of=JobDelivery,
+                skip_locked=True,  # type: ignore
             )
-        return result
+        return session.exec(pick).first()
 
-    def claim_delivery(
-        self, job_id: JobId, token: str, group: str
-    ) -> Optional[Claim]:
-        """Take the step `token` was queued for, or None when this
-        delivery has no business running it: a repeat, one that was
-        replaced, or one of an attempt that is over. Nothing may be asked
-        of ursadb before this returns a claim."""
+    # Take the first queued step of the group in one statement. The token
+    # names the step and its lease, so no two leases ever share one.
+    LEASE = text(
+        """
+        WITH pick AS (
+            SELECT d.id FROM jobdelivery d
+            JOIN job j ON j.internal_id = d.job_id
+            WHERE d.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
+              AND d.state = 'queued' AND j.status = 'processing'
+            ORDER BY d.queued_at, d.id
+            LIMIT 1
+            FOR UPDATE OF d SKIP LOCKED
+        )
+        UPDATE jobdelivery d SET
+            state = 'claimed',
+            attempts = d.attempts + 1,
+            token = 'mquery-' || d.id || '-' || (d.attempts + 1) || '-' || :nonce,
+            deadline = :now + d.timeout + :margin,
+            lease_until = LEAST(:now + d.timeout + :margin, :now + :lease)
+        FROM pick WHERE d.id = pick.id
+        RETURNING d.id
+        """
+    )
+
+    def lease(self, group: str) -> Optional[Claim]:
+        """Take the first queued step of a running search for this worker
+        group, or None when there is none. Workers that ask at the same
+        time get different steps (SKIP LOCKED); without Postgres a
+        conditional update does the same for one process at a time.
+
+        The step gets a fresh token, a lease that the worker's heartbeat
+        has to keep extending, and a deadline. Nothing may be asked of
+        ursadb before this returns a claim."""
         with self.session() as session:
-            job = self._job_for_update(session, job_id)
+            self._synchronous(session, on=False)
             now = self._clock(session)
-            if job is None or job.status != JobStatus.processing:
+            if self._postgres():
+                step_id = session.execute(
+                    self.LEASE,
+                    dict(
+                        group=group,
+                        now=now,
+                        margin=CLAIM_MARGIN,
+                        lease=lease_seconds(),
+                        nonce=secrets.token_hex(4),
+                    ),
+                ).scalar()
+            else:
+                step_id = self._lease_compare_and_swap(session, group, now)
+            if step_id is None:
                 return None
             row = session.exec(
-                select(JobDelivery, JobDataset, JobAgent.ursadb_url)
+                select(JobDelivery, Job, JobDataset, JobAgent.ursadb_url)
                 .select_from(JobDelivery)
                 .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
                 .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-                .join(AgentGroup, AgentGroup.id == JobAgent.agent_id)
-                .where(JobAgent.job_id == job.internal_id)
-                .where(JobDelivery.token == token, AgentGroup.name == group)
-            ).one_or_none()
-            if row is None:
-                return None
-            step, dataset, endpoint = row
-            if step.state != QUEUED:
-                return None
-            step.state = CLAIMED
-            step.deadline = now + step.timeout + CLAIM_MARGIN
-            job.files_in_progress += step.count
-            job.last_progress = now
-            attempt_no, part, count = job.attempt_no, step.part, step.count
-            dataset_pk, dataset_id = dataset.id, dataset.dataset_id
-            iterator, expected = dataset.iterator, dataset.expected
-            session.commit()
-            session.refresh(job)
-            assert dataset_pk is not None
-            return Claim(
+                .join(Job, Job.internal_id == JobAgent.job_id)
+                .where(JobDelivery.id == step_id)
+                .execution_options(populate_existing=True)
+            ).one()
+            step, job, dataset, endpoint = row
+            claim = Claim(
                 job=job,
-                attempt_no=attempt_no,
-                token=token,
+                attempt_no=job.attempt_no,
+                token=step.token,
                 endpoint=endpoint,
-                dataset_pk=dataset_pk,
-                dataset_id=dataset_id,
-                part=part,
-                count=count,
-                iterator=iterator,
-                expected=expected,
+                dataset_pk=dataset.id,  # type: ignore
+                dataset_id=dataset.dataset_id,
+                part=step.part,
+                count=step.count,
+                expected=dataset.expected,
+                files=step.files,
+                start=step.start_offset,
+                manifest_sha256=step.manifest_sha256,
+                timeout=step.timeout,
             )
+            # Keep what was loaded: the commit would expire it.
+            session.expunge(job)
+            session.commit()
+            return claim
+
+    def _lease_compare_and_swap(
+        self, session: Session, group: str, now: int
+    ) -> Optional[int]:
+        """The lease without SKIP LOCKED: read the oldest queued step,
+        and take it only if it is still queued."""
+        for _ in range(10):
+            step = self._pick(session, group)
+            if step is None:
+                return None
+            deadline = now + step.timeout + CLAIM_MARGIN
+            attempts = step.attempts + 1
+            taken = session.execute(
+                update(JobDelivery)
+                .where(JobDelivery.id == step.id)
+                .where(JobDelivery.state == QUEUED)
+                .values(
+                    state=CLAIMED,
+                    token=f"mquery-{step.id}-{attempts}-"
+                    f"{secrets.token_hex(4)}",
+                    attempts=attempts,
+                    deadline=deadline,
+                    lease_until=min(deadline, now + lease_seconds()),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if taken.rowcount == 1:  # type: ignore
+                return step.id
+            session.rollback()
+        return None
+
+    def heartbeat(self, token: str) -> bool:
+        """Extend the lease of a step this worker holds, never past its
+        deadline. False when the lease is gone: it ran out, the step was
+        recorded, or the search is over."""
+        with self.session() as session:
+            self._synchronous(session, on=False)
+            now = self._clock(session)
+            extended = now + lease_seconds()
+            running = select(Job.internal_id).where(
+                Job.status == JobStatus.processing
+            )
+            beat = session.execute(
+                update(JobDelivery)
+                .where(JobDelivery.token == token)
+                .where(JobDelivery.state == CLAIMED)
+                .where(col(JobDelivery.lease_until) > now)
+                .where(col(JobDelivery.job_id).in_(running))
+                .values(
+                    lease_until=case(
+                        (
+                            col(JobDelivery.deadline) < extended,
+                            JobDelivery.deadline,
+                        ),
+                        else_=extended,
+                    )
+                )
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return beat.rowcount == 1
+
+    def _expire(
+        self, session: Session, job: Job, step: JobDelivery, now: int
+    ) -> None:
+        """A lease ran out: its worker is gone or too slow. The step goes
+        back to the queue, where any worker can take it, unless it has
+        lost its worker too often already. Call under the job lock."""
+        step.lease_until = step.deadline = None
+        if step.attempts >= MAX_STEP_LEASES:
+            step.state = FAILED
+            step.error = f"Lease ran out {step.attempts} times"
+            self._mark_incomplete(
+                session,
+                job,
+                f"A search step lost its worker {step.attempts} times",
+                now,
+            )
+            return
+        step.state = QUEUED
+        step.issued_at = now
+        self._notify(session)
 
     def _claimed(
         self,
@@ -553,11 +665,11 @@ class Database:
         token: str,
         on_time: bool = False,
     ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
-        """The job, step and dataset of a claim that still stands.
+        """The job, step and dataset of a lease that still stands.
 
-        With `on_time`, a claim past its deadline does not stand, and the
-        attempt ends right here. Whether a late result counts must not
-        depend on when the watchdog last looked."""
+        With `on_time`, a lease that ran out does not stand, and the step
+        goes back to the queue right here. Whether a late result counts
+        must not depend on when the reaper last looked."""
         job = self._job_for_update(session, job_id)
         if job is None or job.status != JobStatus.processing:
             return None
@@ -565,8 +677,7 @@ class Database:
             select(JobDelivery, JobDataset)
             .select_from(JobDelivery)
             .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
-            .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-            .where(JobAgent.job_id == job.internal_id)
+            .where(JobDelivery.job_id == job.internal_id)
             .where(JobDelivery.token == token)
             .where(JobDelivery.state == CLAIMED)
         ).one_or_none()
@@ -575,26 +686,95 @@ class Database:
         step, dataset = row
         if on_time:
             now = self._clock(session)
-            if step.deadline is None or step.deadline <= now:
-                self._mark_incomplete(
-                    job, "A search step finished after its claim ran out", now
-                )
+            if step.lease_until is None or step.lease_until <= now:
+                self._expire(session, job, step, now)
                 session.commit()
                 return None
         return job, step, dataset
 
-    def delivery_done(self, token: str) -> bool:
-        """Did the step of this delivery get recorded? This is how a
-        worker finds out after a commit whose answer never arrived."""
+    def _check_files_limit(self, job: Job, expected: int) -> None:
+        total = job.total_files + expected
+        if job.files_limit and total > job.files_limit:
+            raise PermanentSearchError(
+                f"Too many candidates after prefiltering (limit: {job.files_limit}). "
+                "Try a more precise query."
+            )
+
+    def stage_batches(
+        self,
+        job_id: JobId,
+        token: str,
+        expected: int,
+        start: int,
+        files: List[str],
+    ) -> bool:
+        """Write candidates a select has read from its iterator, from
+        position `start` on, as batch rows. They are not work yet: the
+        select makes them so when it has read them all. Rows a lost
+        earlier lease of the select wrote are dropped with the first
+        chunk.
+
+        Each chunk renews the select's deadline: a long candidate list is
+        read in many steps of the timeout each, as long as every chunk
+        comes in time."""
+        if start % BATCH_SIZE:
+            raise RuntimeError("Batches must start on a batch boundary")
         with self.session() as session:
-            state = session.exec(
-                select(JobDelivery.state).where(JobDelivery.token == token)
-            ).one_or_none()
-            return state == DONE
+            claimed = self._claimed(session, job_id, token, on_time=True)
+            if claimed is None:
+                return False
+            job, step, dataset = claimed
+            if step.part != SELECT_PART or dataset.expected is not None:
+                raise RuntimeError("Not a pending dataset select")
+            self._check_files_limit(job, expected)
+            if not files or start + len(files) > expected:
+                raise RuntimeError("Invalid ursadb batch range")
+            if start == 0:
+                session.execute(
+                    delete(JobDelivery)
+                    .where(JobDelivery.dataset_id == dataset.id)
+                    .where(JobDelivery.state == STAGED)
+                    .where(not_(col(JobDelivery.token).like(token + ":%")))
+                    .execution_options(synchronize_session=False)
+                )
+            now = self._clock(session)
+            step.deadline = now + step.timeout + CLAIM_MARGIN
+            step.lease_until = min(step.deadline, now + lease_seconds())
+            rows = []
+            for offset in range(0, len(files), BATCH_SIZE):
+                names = files[offset : offset + BATCH_SIZE]
+                part = (start + offset) // BATCH_SIZE
+                rows.append(
+                    dict(
+                        dataset_id=dataset.id,
+                        job_id=job.internal_id,
+                        agent_id=step.agent_id,
+                        part=part,
+                        count=len(names),
+                        token=f"{token}:{part}",
+                        timeout=step.timeout,
+                        state=STAGED,
+                        queued_at=now,
+                        issued_at=now,
+                        attempts=0,
+                        start_offset=start + offset,
+                        end_offset=start + offset + len(names),
+                        manifest_sha256=manifest_digest(names),
+                        files=names,
+                        filtered=0,
+                        matched=0,
+                    )
+                )
+            session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
+            session.commit()
+        return True
 
     def record_select(
         self, job_id: JobId, token: str, iterator: str, expected: int
     ) -> bool:
+        """The select has read its iterator to the end and staged every
+        candidate: queue its first BATCH_WINDOW batches (the rest wait
+        behind them), and the group's next select."""
         with self.session() as session:
             claimed = self._claimed(session, job_id, token, on_time=True)
             if claimed is None:
@@ -603,31 +783,241 @@ class Database:
             now = self._clock(session)
             if step.part != SELECT_PART or dataset.expected is not None:
                 raise RuntimeError("Not a pending dataset select")
-            total = job.total_files + expected
-            if job.files_limit and total > job.files_limit:
-                raise PermanentSearchError(
-                    f"Too many candidates after prefiltering (limit: {job.files_limit}). "
-                    "Try a more precise query."
+            self._check_files_limit(job, expected)
+            mine = and_(
+                JobDelivery.dataset_id == dataset.id,
+                JobDelivery.state == STAGED,
+                col(JobDelivery.token).like(token + ":%"),
+            )
+            session.execute(
+                delete(JobDelivery)
+                .where(JobDelivery.dataset_id == dataset.id)
+                .where(JobDelivery.state == STAGED)
+                .where(not_(col(JobDelivery.token).like(token + ":%")))
+                .execution_options(synchronize_session=False)
+            )
+            staged, staged_files, last_end = session.execute(
+                select(  # type: ignore
+                    func.count(),
+                    func.coalesce(func.sum(JobDelivery.count), 0),
+                    func.coalesce(func.max(JobDelivery.end_offset), 0),
+                ).where(mine)
+            ).one()
+            batches = -(-expected // BATCH_SIZE)
+            if (staged, staged_files, last_end) != (
+                batches,
+                expected,
+                expected,
+            ):
+                raise RuntimeError("Staged batches do not cover the select")
+            session.execute(
+                update(JobDelivery)
+                .where(mine)
+                .values(
+                    state=case(
+                        (col(JobDelivery.part) < BATCH_WINDOW, QUEUED),
+                        else_=WAITING,
+                    ),
+                    queued_at=now,
+                    issued_at=now,
                 )
-            job.total_files = total
+                .execution_options(synchronize_session=False)
+            )
+            job.total_files += expected
             job.last_progress = now
             dataset.iterator = iterator
             dataset.expected = expected
             step.state = DONE
-            step.deadline = None
-            steps: List[Optional[JobDelivery]] = []
-            for _ in range(BATCH_WINDOW):
-                batch = self._reserve_next_batch(session, job, dataset, now)
-                if batch is None:
-                    break
-                steps.append(batch)
+            step.lease_until = step.deadline = None
             if expected == 0:
-                steps.append(self._dataset_drained(session, job, dataset, now))
+                self._dataset_drained(session, job, dataset)
+            else:
+                self._notify(session)
+            self._reserve_next_select(session, job, dataset.job_agent_id, now)
             session.flush()
             self._finalize(session, job)
-            publish = self._publishable(session, job, steps)
             session.commit()
-        self._publish(publish)
+        return True
+
+    def _insert_matches(
+        self, session: Session, job: Job, matches: List[Match]
+    ) -> int:
+        """Add a batch's matches in one statement, each file once per
+        job. Returns how many are new."""
+        table = Match.__table__  # type: ignore
+        rows = []
+        seen = set()
+        for match in matches:
+            if match.file in seen:
+                continue
+            seen.add(match.file)
+            rows.append(
+                dict(
+                    job_id=job.internal_id,
+                    file=match.file,
+                    meta=match.meta,
+                    matches=match.matches,
+                    context=match.context,
+                )
+            )
+        if not rows:
+            return 0
+        if self._postgres():
+            statement = (
+                pg_insert(table)
+                .values(rows)
+                .on_conflict_do_nothing(
+                    index_elements=[table.c.job_id, func.md5(table.c.file)]
+                )
+                .returning(table.c.id)
+            )
+            return len(session.execute(statement).all())
+        known = set(
+            session.exec(
+                select(Match.file)
+                .where(Match.job_id == job.internal_id)
+                .where(col(Match.file).in_(list(seen)))
+            ).all()
+        )
+        rows = [row for row in rows if row["file"] not in known]
+        if rows:
+            session.execute(insert(table), rows)
+        return len(rows)
+
+    # A batch result in two statements for the case where everything
+    # checks out: take the job lock, then record. Anything else (a lease
+    # that ran out, a bad range, a limit) finds no row and goes the long
+    # way, which says what is wrong. The lock must be its own statement:
+    # a statement sees the database as it was when it started, so one
+    # that waited for the lock would not see what the holder changed
+    # (a lease it took back, say).
+    ACKNOWLEDGE_LOCK = text(
+        """
+        SELECT internal_id FROM job
+        WHERE id = :job AND status = 'processing'
+          AND files_processed + :scanned <= :yara_limit
+          AND files_matched + :found <= :match_limit
+        FOR UPDATE
+        """
+    )
+    ACKNOWLEDGE = text(
+        """
+        WITH step AS (
+            SELECT d.id, d.job_id, d.dataset_id, d.count FROM jobdelivery d
+            WHERE d.job_id = :internal_id AND d.token = :token
+              AND d.state = 'claimed' AND d.lease_until > :now
+              AND d.part >= 0 AND d.start_offset = :start
+              AND d.end_offset = :end AND d.count = :end - :start
+              AND d.manifest_sha256 = :manifest
+              AND :filtered BETWEEN 0 AND d.count
+            FOR UPDATE OF d
+        ), added AS (
+            INSERT INTO match (job_id, file, meta, matches, context)
+            SELECT step.job_id, m.file, m.meta, m.matches, m.context
+            FROM step, json_to_recordset(CAST(:matches AS json))
+                AS m(file text, meta json, matches text[], context json)
+            ON CONFLICT (job_id, md5(file)) DO NOTHING
+            RETURNING 1
+        ), done AS (
+            UPDATE jobdelivery d
+            SET state = 'done', lease_until = NULL, deadline = NULL,
+                filtered = :filtered, matched = (SELECT count(*) FROM added),
+                exceptions = CAST(:exceptions AS json)
+            FROM step WHERE d.id = step.id
+            RETURNING d.id
+        ), promoted AS (
+            UPDATE jobdelivery w SET state = 'queued', queued_at = :now,
+                issued_at = :now
+            FROM step WHERE w.id = (
+                SELECT x.id FROM jobdelivery x
+                WHERE x.dataset_id = step.dataset_id AND x.state = 'waiting'
+                ORDER BY x.part LIMIT 1
+            )
+            RETURNING w.id
+        ), dataset AS (
+            UPDATE jobdataset s SET covered = s.covered + step.count
+            FROM step WHERE s.id = step.dataset_id
+            RETURNING s.covered, s.expected
+        ), counters AS (
+            UPDATE job SET
+                files_processed = files_processed + :scanned,
+                files_filtered = files_filtered + :filtered,
+                files_matched = files_matched + (SELECT count(*) FROM added),
+                last_progress = :now
+            FROM step WHERE job.internal_id = step.job_id
+            RETURNING files_processed + files_filtered = total_files
+        )
+        SELECT (SELECT count(*) FROM done), dataset.covered = dataset.expected,
+               (SELECT * FROM counters)
+        FROM dataset
+        """
+    )
+
+    def _acknowledge_fast(
+        self,
+        session: Session,
+        job_id: JobId,
+        token: str,
+        start: int,
+        end: int,
+        manifest_sha256: str,
+        matches: List[Match],
+        filtered: int,
+        exceptions: Optional[List[Any]],
+    ) -> bool:
+        self._synchronous(session)
+        unlimited = 2**62
+        limits = dict(
+            job=job_id,
+            scanned=end - start - filtered,
+            found=len(matches),
+            yara_limit=app_config.mquery.yara_limit or unlimited,
+            match_limit=app_config.mquery.match_limit or unlimited,
+        )
+        internal_id = session.execute(self.ACKNOWLEDGE_LOCK, limits).scalar()
+        if internal_id is None:
+            return False
+        now = self._clock(session)
+        rows = [
+            dict(
+                file=match.file,
+                meta=match.meta,
+                matches=match.matches,
+                context=match.context,
+            )
+            for match in matches
+        ]
+        found = session.execute(
+            self.ACKNOWLEDGE,
+            dict(
+                internal_id=internal_id,
+                token=token,
+                now=now,
+                start=start,
+                end=end,
+                manifest=manifest_sha256,
+                filtered=filtered,
+                scanned=end - start - filtered,
+                matches=json.dumps(rows),
+                exceptions=json.dumps(exceptions) if exceptions else None,
+            ),
+        ).first()
+        if found is None or found[0] != 1:
+            return False
+        _, drained, complete = found
+        if drained or complete:
+            # The rare end of a dataset or of the search: the long way.
+            job = session.exec(select(Job).where(Job.id == job_id)).one()
+            if drained:
+                dataset = session.exec(
+                    select(JobDataset)
+                    .join(JobDelivery, JobDelivery.dataset_id == JobDataset.id)
+                    .where(JobDelivery.token == token)
+                ).one()
+                self._dataset_drained(session, job, dataset)
+            session.flush()
+            self._finalize(session, job)
+        session.commit()
         return True
 
     def acknowledge_batch(
@@ -639,9 +1029,25 @@ class Database:
         manifest_sha256: str,
         matches: List[Match],
         filtered: int,
+        exceptions: Optional[List[Any]] = None,
     ) -> bool:
-        """Record the outcome of a batch: its matches, its range and the
-        job counters, all or nothing, for the claim's holder only."""
+        """Record the outcome of a batch: its matches, its counts and the
+        files that were not plainly scanned, all or nothing, for the
+        lease's holder only."""
+        if self._postgres():
+            with self.session() as session:
+                if self._acknowledge_fast(
+                    session,
+                    job_id,
+                    token,
+                    start,
+                    end,
+                    manifest_sha256,
+                    matches,
+                    filtered,
+                    exceptions,
+                ):
+                    return True
         with self.session() as session:
             claimed = self._claimed(session, job_id, token, on_time=True)
             if claimed is None:
@@ -653,24 +1059,14 @@ class Database:
                 step.part == SELECT_PART
                 or dataset.expected is None
                 or not 0 <= start < end <= dataset.expected
+                or (start, end) != (step.start_offset, step.end_offset)
                 or count != step.count
             ):
                 raise RuntimeError("Invalid ursadb batch range")
+            if manifest_sha256 != step.manifest_sha256:
+                raise RuntimeError("Batch names differ from the queued ones")
             if not 0 <= filtered <= count:
                 raise RuntimeError("Invalid count of filtered files")
-
-            # Finished ranges don't overlap. The last one starting before
-            # this end is enough to detect any overlap.
-            previous_end = session.exec(
-                select(JobDelivery.end_offset)
-                .where(JobDelivery.dataset_id == dataset.id)
-                .where(JobDelivery.state == DONE)
-                .where(col(JobDelivery.start_offset) < end)
-                .order_by(col(JobDelivery.start_offset).desc())
-                .limit(1)
-            ).first()
-            if previous_end is not None and previous_end > start:
-                raise RuntimeError("Overlapping ursadb cursor ranges")
 
             scanned = count - filtered
             yara_limit = app_config.mquery.yara_limit
@@ -678,51 +1074,68 @@ class Database:
                 raise PermanentSearchError(
                     f"Configured YARA scan limit of {yara_limit} exceeded"
                 )
+            match_limit = app_config.mquery.match_limit
+            if match_limit and job.files_matched + len(matches) > match_limit:
+                raise PermanentSearchError(
+                    f"Search stopped at its limit of {match_limit} matches"
+                )
 
-            for match in matches:
-                match.job = job
-                session.add(match)
+            added = self._insert_matches(session, job, matches)
             step.state = DONE
-            step.deadline = None
-            step.start_offset = start
-            step.end_offset = end
-            step.manifest_sha256 = manifest_sha256
+            step.lease_until = step.deadline = None
             step.filtered = filtered
+            step.matched = added
+            step.exceptions = list(exceptions or []) or None
             job.files_processed += scanned
             job.files_filtered += filtered
-            job.files_in_progress = max(0, job.files_in_progress - count)
-            job.files_matched += len(matches)
+            job.files_matched += added
             job.last_progress = now
             dataset.covered += count
-            steps = [self._reserve_next_batch(session, job, dataset, now)]
+            self._queue_next(session, dataset, now)
             # Disjoint ranges contained in [0, expected) tile it exactly
             # when their total length is expected, in any arrival order.
             if dataset.covered == dataset.expected:
-                steps.append(self._dataset_drained(session, job, dataset, now))
+                self._dataset_drained(session, job, dataset)
             session.flush()
             self._finalize(session, job)
-            publish = self._publishable(session, job, steps)
             session.commit()
-        self._publish(publish)
         return True
+
+    def _queue_next(
+        self, session: Session, dataset: JobDataset, now: int
+    ) -> None:
+        """A batch of the dataset is done: the next one waiting behind
+        the window joins the queue, at its end."""
+        following = session.exec(
+            select(JobDelivery)
+            .where(JobDelivery.dataset_id == dataset.id)
+            .where(JobDelivery.state == WAITING)
+            .order_by(col(JobDelivery.part))
+            .limit(1)
+        ).first()
+        if following is not None:
+            following.state = QUEUED
+            following.queued_at = following.issued_at = now
 
     def _mark_incomplete(
         self,
+        session: Session,
         job: Job,
         reason: str,
         now: int,
         retryable: bool = True,
         scan_error: bool = False,
     ) -> None:
+        session.flush()
         job.status = JobStatus.incomplete
         job.error = reason
-        job.files_in_progress = 0
         job.files_errored += int(scan_error)
         if retryable and job.attempt_no < MAX_SEARCH_ATTEMPTS:
             job.retry_at = now + job.attempt_no * SEARCH_RETRY_DELAY
         else:
             job.retry_at = None
             job.finished = now
+        self._end_steps(session, job, CANCELLED)
 
     def fail_attempt(
         self,
@@ -733,14 +1146,20 @@ class Database:
         retryable: bool = True,
         scan_error: bool = False,
     ) -> None:
-        """A claimed step failed, so its attempt cannot finish. Only the
-        claim's holder can say so: a stray delivery fails nothing."""
+        """A leased step failed, so its attempt cannot finish. Only the
+        lease's holder can say so: a stray worker fails nothing."""
         with self.session() as session:
             claimed = self._claimed(session, job_id, token)
             if claimed is None:
                 return
+            job, step, _ = claimed
+            step.state = FAILED
+            step.error = reason
+            step.lease_until = step.deadline = None
+            session.flush()
             self._mark_incomplete(
-                claimed[0],
+                session,
+                job,
                 reason,
                 self._clock(session),
                 retryable,
@@ -748,63 +1167,156 @@ class Database:
             )
             session.commit()
 
-    def _queued_in_redis(self, group: str) -> set[str]:
-        """Ids of the deliveries of a group that Redis still holds: in
-        the queue, between the queue and a worker, or with a worker."""
-        queue = Queue(group, connection=self.redis)
-        found = set(queue.get_job_ids())
-        found.update(
-            as_text(job_id)
-            for job_id in self.redis.lrange(
-                queue.intermediate_queue_key, 0, -1
-            )
-        )
-        found.update(StartedJobRegistry(queue=queue).get_job_ids())
-        return found
+    def _pins(
+        self, job: Job
+    ) -> Optional[Tuple[Dict[int, List[str]], List[str]]]:
+        """The datasets the search was pinned to, group by group, and the
+        ones of them ursadb no longer has. A retry searches the same
+        datasets: one that is gone (dropped, or merged by compaction)
+        means the search cannot be complete, and a new submission picks
+        up what ursadb has now. None when a group cannot say now."""
+        with self.session() as session:
+            pins: Dict[int, List[str]] = {}
+            for binding_id, dataset_id in session.exec(
+                select(JobDataset.job_agent_id, JobDataset.dataset_id)
+                .join(JobAgent)
+                .where(JobAgent.job_id == job.internal_id)
+                .order_by(col(JobDataset.id))
+            ).all():
+                pins.setdefault(binding_id, []).append(dataset_id)
+            bindings = session.exec(
+                select(JobAgent).where(JobAgent.job_id == job.internal_id)
+            ).all()
+        gone = []
+        for binding in bindings:
+            assert binding.id is not None
+            pinned = pins.setdefault(binding.id, [])
+            try:
+                existing = set(
+                    UrsaDb(
+                        binding.ursadb_url or app_config.mquery.backend
+                    ).searchable_datasets()
+                )
+            except QuarantinedDatasetsError:
+                raise
+            except Exception:
+                logging.exception(
+                    "Cannot list the datasets for a retry of %s", job.id
+                )
+                return None
+            gone += [dataset for dataset in pinned if dataset not in existing]
+        return pins, gone
 
-    def _restart(self, session: Session, job: Job, now: int) -> list:
-        """Begin the next attempt from the pinned datasets, with nothing
-        kept from the previous one."""
-        datasets = session.exec(self._datasets(job)).all()
-        dataset_ids = [dataset.id for dataset in datasets]
+    def _restart(
+        self,
+        session: Session,
+        job: Job,
+        now: int,
+        pins: Dict[int, List[str]],
+    ) -> None:
+        """Begin the next attempt on the same datasets, with nothing kept
+        from the previous one."""
+        bindings = session.exec(
+            select(JobAgent).where(JobAgent.job_id == job.internal_id)
+        ).all()
+        if {binding.id for binding in bindings} != set(pins):
+            return  # The groups changed under us. Next round.
         session.execute(
-            delete(JobDelivery).where(
-                col(JobDelivery.dataset_id).in_(dataset_ids)
-            )
+            delete(JobDelivery)
+            .where(JobDelivery.job_id == job.internal_id)
+            .execution_options(synchronize_session=False)
         )
         session.execute(
-            delete(Match).where(col(Match.job_id) == job.internal_id)
+            delete(JobDataset)
+            .where(col(JobDataset.job_agent_id).in_(list(pins)))
+            .execution_options(synchronize_session=False)
         )
-        for dataset in datasets:
-            dataset.iterator = None
-            dataset.expected = None
-            dataset.covered = 0
+        session.execute(
+            delete(Match)
+            .where(col(Match.job_id) == job.internal_id)
+            .execution_options(synchronize_session=False)
+        )
+        for binding_id, dataset_ids in pins.items():
+            for dataset_id in dataset_ids:
+                session.add(
+                    JobDataset(job_agent_id=binding_id, dataset_id=dataset_id)
+                )
+        total = sum(len(ids) for ids in pins.values())
         job.attempt_no += 1
         job.status = JobStatus.processing
         job.last_progress = now
         job.retry_at = job.finished = job.error = None
         job.files_processed = job.files_filtered = job.files_matched = 0
-        job.files_in_progress = job.files_errored = job.total_files = 0
-        job.datasets_left = job.total_datasets
-        bindings = sorted({dataset.job_agent_id for dataset in datasets})
-        job.agents_left = len(bindings)
-        steps = [
-            self._reserve_next_select(session, job, binding, now)
-            for binding in bindings
-        ]
+        job.files_errored = job.total_files = 0
+        job.datasets_left = job.total_datasets = total
+        job.agents_left = sum(bool(ids) for ids in pins.values())
+        session.flush()
+        for binding_id in sorted(pins):
+            self._reserve_next_select(session, job, binding_id, now)
         session.flush()
         self._finalize(session, job)
-        return self._publishable(session, job, steps)
+
+    def _give_up(self, job_id: JobId, now: int, reason: str) -> None:
+        """End a search that waits for a retry for good."""
+        with self.session() as session:
+            job = self._job_for_update(session, job_id)
+            if job is not None and job.status == JobStatus.incomplete:
+                job.error = reason
+                job.retry_at = None
+                job.finished = now
+                session.commit()
+
+    def _retry(self, job_id: JobId, now: int) -> None:
+        with self.session() as session:
+            job = session.exec(select(Job).where(Job.id == job_id)).one()
+        try:
+            plan = self._pins(job)
+        except QuarantinedDatasetsError as exc:
+            self._give_up(job_id, now, str(exc))
+            return
+        if plan is None:
+            # ursadb is away. The next round tries again, for as long as
+            # a search may wait for a worker.
+            wait = app_config.queue.wait
+            if wait > 0 and job.retry_at is not None:
+                if now - job.retry_at >= wait:
+                    self._give_up(
+                        job_id,
+                        now,
+                        f"{job.error}. The datasets could not be listed "
+                        f"for a retry for {wait} s",
+                    )
+            return
+        pins, gone = plan
+        if gone:
+            self._give_up(
+                job_id,
+                now,
+                "Datasets the search was submitted with are gone (dropped "
+                f"or compacted), submit it again: {', '.join(gone)}",
+            )
+            return
+        with self.session() as session:
+            job = self._job_for_update(session, job_id)
+            if (
+                job is None
+                or job.status != JobStatus.incomplete
+                or job.retry_at is None
+                or job.retry_at > now
+            ):
+                return
+            self._restart(session, job, now, pins)
+            session.commit()
 
     def watch_searches(self, now: int) -> None:
-        """Keep searches moving, whatever happened to RQ or to a worker.
+        """Keep searches moving, whatever happened to a worker.
 
-        Postgres says which steps are due. A step that is queued there but
-        gone from Redis is queued again under a new id, which is safe
-        because the old delivery can no longer claim it. A step that was
-        claimed and not finished in time lost its worker: the files it
-        popped are gone, so the attempt is over and the next one starts
-        from the pinned datasets. A due retry is started here too.
+        A lease that ran out lost its worker (or the worker is stuck): the
+        step goes back to the queue, and the worker can no longer record
+        it. A step that keeps losing its worker ends the attempt. A search
+        no worker has touched for queue.wait is given up for this
+        attempt, and a due retry is started here, on the datasets ursadb
+        lists now.
         """
         with self.session() as session:
             retries = session.exec(
@@ -816,14 +1328,12 @@ class Database:
             expired = session.exec(
                 select(Job.id, JobDelivery.token)
                 .select_from(JobDelivery)
-                .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
-                .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-                .join(Job, Job.internal_id == JobAgent.job_id)
-                .where(Job.status == JobStatus.processing)
+                .join(Job, Job.internal_id == JobDelivery.job_id)
                 .where(JobDelivery.state == CLAIMED)
-                .where(col(JobDelivery.deadline) <= now)
+                .where(col(JobDelivery.lease_until) <= now)
+                .where(Job.status == JobStatus.processing)
             ).all()
-            queue_wait = app_config.rq.queue_wait
+            queue_wait = app_config.queue.wait
             idle = []
             if queue_wait > 0:
                 idle = session.exec(
@@ -832,17 +1342,6 @@ class Database:
                         col(Job.last_progress) <= now - queue_wait,
                     )
                 ).all()
-            waiting = session.exec(
-                select(Job.id, JobDelivery.token, AgentGroup.name)
-                .select_from(JobDelivery)
-                .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
-                .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-                .join(AgentGroup, AgentGroup.id == JobAgent.agent_id)
-                .join(Job, Job.internal_id == JobAgent.job_id)
-                .where(Job.status == JobStatus.processing)
-                .where(JobDelivery.state == QUEUED)
-                .where(col(JobDelivery.issued_at) <= now - HANDOFF_GRACE)
-            ).all()
 
         for job_id, token in expired:
             with self.session() as session:
@@ -850,13 +1349,10 @@ class Database:
                 if claimed is None:
                     continue  # It was recorded, or the attempt is over.
                 job, step, _ = claimed
-                if step.deadline is None or step.deadline > now:
-                    continue
-                self._mark_incomplete(
-                    job,
-                    "A worker was lost in the middle of a search step",
-                    now,
-                )
+                if step.lease_until is None or step.lease_until > now:
+                    continue  # Its heartbeat came in meanwhile.
+                logging.warning("Lease of search step %s ran out", token)
+                self._expire(session, job, step, now)
                 session.commit()
 
         for job_id in idle:
@@ -876,54 +1372,15 @@ class Database:
                 ):
                     continue
                 self._mark_incomplete(
-                    job, f"No worker took the search for {queue_wait} s", now
+                    session,
+                    job,
+                    f"No worker took the search for {queue_wait} s",
+                    now,
                 )
                 session.commit()
-
-        in_redis: Dict[str, set[str]] = {}
-        for job_id, token, group in waiting:
-            if group not in in_redis:
-                try:
-                    in_redis[group] = self._queued_in_redis(group)
-                except Exception:
-                    # Redis is away. Nothing can be queued now anyway.
-                    logging.exception("Cannot list the queue of %s", group)
-                    break
-            if token in in_redis[group]:
-                continue
-            with self.session() as session:
-                job = self._job_for_update(session, job_id)
-                if job is None or job.status != JobStatus.processing:
-                    continue
-                step = session.exec(
-                    self._deliveries(job)
-                    .where(JobDelivery.token == token)
-                    .where(JobDelivery.state == QUEUED)
-                ).one_or_none()
-                if step is None:
-                    continue  # Claimed in the meantime.
-                step.token = (
-                    token.rsplit("-", 1)[0] + "-" + secrets.token_hex(4)
-                )
-                step.issued_at = now
-                publish = self._publishable(session, job, [step])
-                session.commit()
-            logging.warning("Search step %s was lost, queued again", token)
-            self._publish(publish)
 
         for job_id in retries:
-            with self.session() as session:
-                job = self._job_for_update(session, job_id)
-                if (
-                    job is None
-                    or job.status != JobStatus.incomplete
-                    or job.retry_at is None
-                    or job.retry_at > now
-                ):
-                    continue
-                publish = self._restart(session, job, now)
-                session.commit()
-            self._publish(publish)
+            self._retry(job_id, now)
 
     def create_search_task(
         self,
@@ -940,7 +1397,8 @@ class Database:
         yarax_unavailable: Optional[str] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
     ) -> JobId:
-        """Pin submission-time coverage before publishing any deliveries.
+        """Pin submission-time coverage and queue the first selects, in one
+        transaction.
 
         Job ids double as the only handle to a job's results, so they come
         from the OS CSPRNG, not the seeded `random` module.
@@ -971,8 +1429,7 @@ class Database:
         now = pinned_ns // 10**9
         total = sum(len(ids) for ids in pinned.values())
         with self.session() as session:
-            if self.engine.dialect.name == "postgresql":
-                session.execute(text("SET LOCAL synchronous_commit = on"))
+            self._synchronous(session)
             obj = Job(
                 id=job,
                 status=JobStatus.processing,
@@ -1016,7 +1473,6 @@ class Database:
                         **(yarax_translator or {}),
                     )
                 )
-            steps = []
             for group, agent in agents.items():
                 binding = JobAgent(
                     job_id=obj.internal_id,
@@ -1031,15 +1487,10 @@ class Database:
                             job_agent_id=binding.id, dataset_id=dataset_id
                         )
                     )
-                steps.append(
-                    self._reserve_next_select(session, obj, binding.id, now)
-                )
+                self._reserve_next_select(session, obj, binding.id, now)
             session.flush()
             self._finalize(session, obj)
-            publish = self._publishable(session, obj, steps)
             session.commit()
-
-        self._publish(publish)
         return job
 
     def get_job_matches(

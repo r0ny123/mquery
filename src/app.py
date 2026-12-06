@@ -59,7 +59,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-db = Database(app_config.redis.host, app_config.redis.port)
+db = Database()
 app = FastAPI(lifespan=lifespan)
 
 

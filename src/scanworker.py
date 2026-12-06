@@ -1,7 +1,7 @@
 """The long-lived YARA-X scan processes and the supervisor above them.
 
 A scan process is started once and then takes batch after batch from its
-queue without forking. It keeps one database handle, its plugins, and a
+group's queue (rows of the yaraxbatch table) without forking. It keeps one database handle, its plugins, and a
 small cache of compiled rulesets with a scanner each, so the steady state
 is: fetch a file, read it once, scan those bytes, note the outcome.
 
@@ -32,14 +32,12 @@ from multiprocessing import Process
 from multiprocessing.sharedctypes import RawArray, RawValue
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from redis import Redis
-from rq import Connection, SimpleWorker
-from rq.timeouts import JobTimeoutException
 from sqlmodel import select
 
-from . import shadow
+from . import jobqueue, shadow
 from .config import app_config
 from .db import Database
+from .jobqueue import StepTimeout
 from .lib import yarax
 from .models.job import Job
 from .models.yarax import YaraxBatch, YaraxRuleset
@@ -195,7 +193,7 @@ class ProcessState:
     """Everything a scan process sets up once and then keeps."""
 
     def __init__(self, db: Optional[Database] = None) -> None:
-        self.db = db or Database(app_config.redis.host, app_config.redis.port)
+        self.db = db or Database()
         self.plugins = PluginManager(app_config.mquery.plugins, self.db)
         self.cache = yarax.ScannerCache(app_config.yarax.rules_cache)
         self.slot = Slot()
@@ -281,7 +279,7 @@ def load_scanner(
         options,
         timeout=app_config.yarax.scan_timeout,
         cap_limit=app_config.yarax.match_cap_limit,
-        passthrough=(JobTimeoutException,),
+        passthrough=(StepTimeout,),
     )
 
 
@@ -304,7 +302,7 @@ def verify_file(
     try:
         try:
             path = state.plugins.filter(name)
-        except JobTimeoutException:
+        except StepTimeout:
             raise
         except Exception as exc:
             logging.exception("Could not fetch %s", name)
@@ -345,7 +343,7 @@ def scan_batch(
     files: List[str],
     verdicts: shadow.LibyaraVerdicts,
 ) -> None:
-    """Queue task: verify one batch and commit one outcome per file."""
+    """Verify one batch and commit one outcome per file."""
     state = process_state()
     with state.db.session() as session:
         found = session.exec(
@@ -457,8 +455,35 @@ def run_worker(
 
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     logging.info("YARA-X worker [%s] %s running", group_id, index)
-    with Connection(Redis(app_config.redis.host, app_config.redis.port)):
-        SimpleWorker([shadow.queue_name(group_id)]).work()
+    stopping = []
+    # Asked to leave (by the supervisor, or by itself after an engine
+    # fault): finish the batch at hand first, then exit cleanly.
+    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.append(1))
+    serve_batches(group_id, lambda: bool(stopping))
+
+
+def serve_batches(group_id: str, stopping=lambda: False) -> None:
+    """Take the group's batches from the queue, one at a time."""
+    state = process_state()
+    waiter = jobqueue.Waiter(state.db.engine)
+    try:
+        while not stopping():
+            try:
+                leased = shadow.lease_batch(state.db, group_id)
+            except Exception:
+                logging.exception("Cannot take a YARA-X batch")
+                leased = None
+            if leased is None:
+                waiter.wait(jobqueue.POLL_SECONDS)
+                continue
+            batch_id, files, verdicts = leased
+            try:
+                with jobqueue.time_limit(app_config.queue.job_timeout):
+                    scan_batch(batch_id, group_id, files, verdicts)
+            except Exception:
+                logging.exception("YARA-X batch %s failed", batch_id)
+    finally:
+        waiter.close()
 
 
 def record_lost(
@@ -603,7 +628,7 @@ class Supervisor:
         # that refused to die.
         self.slots[index] = Slot()
         self.restarts += 1
-        # A process that keeps dying right after it starts (Redis down,
+        # A process that keeps dying right after it starts (database down,
         # a broken plugin) is restarted more and more slowly.
         if failed and now - self.started.get(index, now) < self.SETTLED_AFTER:
             self.failures[index] += 1
@@ -677,11 +702,7 @@ def supervise(group_id: str, workers: int) -> None:
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, leave)
-    supervisor = Supervisor(
-        group_id,
-        workers,
-        Database(app_config.redis.host, app_config.redis.port),
-    )
+    supervisor = Supervisor(group_id, workers, Database())
     supervisor.start()
     try:
         while True:

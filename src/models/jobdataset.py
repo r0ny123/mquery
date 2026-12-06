@@ -1,10 +1,14 @@
-from typing import Optional
+from typing import Any, List, Optional
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     CheckConstraint,
     ForeignKey,
+    Index,
+    Integer,
     UniqueConstraint,
+    text,
 )
 from sqlmodel import Column, Field, SQLModel
 
@@ -33,6 +37,7 @@ class JobDataset(SQLModel, table=True):
     )
     dataset_id: str
     iterator: Optional[str] = None
+    """The ursadb iterator its select read to the end."""
     expected: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     covered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
@@ -41,19 +46,35 @@ class JobDataset(SQLModel, table=True):
 
 SELECT_PART = -1
 
+# Written by a select that is still reading its iterator: not work yet.
+STAGED = "staged"
+# A batch behind its dataset's window: queued when one ahead of it is
+# done, so that later searches get workers before this one drains.
+WAITING = "waiting"
+# Waiting for a worker to lease it.
 QUEUED = "queued"
+# Leased by a worker (the row's token), until lease_until.
 CLAIMED = "claimed"
 DONE = "done"
+# Ended with its attempt: the step failed, or the search was cancelled
+# or given up while the step waited or ran.
+FAILED = "failed"
+CANCELLED = "cancelled"
 
 
 class JobDelivery(SQLModel, table=True):
     """One step of the current attempt: the select of a pinned dataset
     (part -1) or one batch of its candidates.
 
-    The row is written before the step is queued. A worker has to claim
-    it, with the token its delivery carries, before it talks to ursadb,
-    and only the claim's holder can record the step as done. So a step
-    runs at most once per attempt however often it is delivered.
+    This table is the work queue. A worker leases a queued row (SELECT
+    ... FOR UPDATE SKIP LOCKED), which gives the row a fresh token and a
+    lease that the worker's heartbeat extends, never past the step's
+    deadline. Only the holder of the current token can record the step,
+    and only while its lease runs. A lease that runs out goes back to the
+    queue, so a step whose worker died is run again, and a late answer
+    from that worker is refused. A select reads its whole iterator into
+    batch rows, so a batch holds its own file names and can be run again
+    from them.
     """
 
     __table_args__ = (
@@ -64,6 +85,28 @@ class JobDelivery(SQLModel, table=True):
             "end_offset = start_offset + count))",
             name="ck_jobdelivery_counts",
         ),
+        # What a worker of a group looks for, first queued first.
+        Index(
+            "ix_jobdelivery_queued",
+            "agent_id",
+            "queued_at",
+            "id",
+            postgresql_where=text("state = 'queued'"),
+        ),
+        # The next batch of a dataset to queue.
+        Index(
+            "ix_jobdelivery_waiting",
+            "dataset_id",
+            "part",
+            postgresql_where=text("state = 'waiting'"),
+        ),
+        # What the reaper looks for.
+        Index(
+            "ix_jobdelivery_leased",
+            "lease_until",
+            postgresql_where=text("state = 'claimed'"),
+        ),
+        Index("ix_jobdelivery_job_state", "job_id", "state"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -74,30 +117,64 @@ class JobDelivery(SQLModel, table=True):
             index=True,
         )
     )
+    job_id: int = Field(
+        sa_column=Column(
+            ForeignKey("job.internal_id", ondelete="CASCADE"), nullable=False
+        )
+    )
+    agent_id: int = Field(
+        sa_column=Column(
+            ForeignKey("agentgroup.id", ondelete="CASCADE"), nullable=False
+        )
+    )
+    """The worker group that runs the step."""
     part: int = Field(sa_column=Column(BigInteger, nullable=False))
     count: int = Field(default=0, sa_column=Column(BigInteger, nullable=False))
-    """Candidates this batch pops. Zero for a select."""
+    """Candidates in this batch. Zero for a select."""
     token: str = Field(index=True)
-    """RQ id of the one delivery that may claim the step."""
+    """Names the current lease. Only its holder may record the step."""
     timeout: int = Field(sa_column=Column(BigInteger, nullable=False))
-    """Seconds a worker gets for the step: RQ stops it after that, and
-    its claim runs out a little later."""
+    """Seconds a worker gets for the step. Its lease can be extended up to
+    then and a little longer, never further."""
     state: str = QUEUED
     queued_at: int = Field(sa_column=Column(BigInteger, nullable=False))
-    """When the step was first queued."""
+    """When the step was first queued. Workers take steps in this order."""
     issued_at: int = Field(sa_column=Column(BigInteger, nullable=False))
-    """When its current delivery was queued."""
+    """When it last went (back) into the queue."""
+    attempts: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, default=0)
+    )
+    """Leases this step has had in the current attempt of the search."""
+    lease_until: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """A leased step goes back to the queue after this, unless the
+    worker's heartbeat moved it on."""
     deadline: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
-    """A claimed step must be done by then, or its worker is gone."""
+    """A leased step must be done by then, heartbeat or not."""
     start_offset: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
     end_offset: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
-    """The candidates a finished batch covered, as the iterator numbered
-    them, and a digest of their names in that order."""
+    """The candidates a batch covers, as the iterator numbered them, and
+    a digest of their names in that order."""
     manifest_sha256: Optional[str] = None
+    files: Optional[List[str]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    """The batch's candidate names."""
     filtered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
     )
+    matched: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False, default=0)
+    )
+    exceptions: Optional[List[Any]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    """Outcomes per batch: every file was scanned, except the ones listed
+    here as [name, outcome] (a filter plugin left it out, say)."""
+    error: Optional[str] = None
+    """Why the step failed, for a failed one."""
