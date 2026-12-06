@@ -5,6 +5,10 @@ name: Query equivalence
 # fixed-seed fuzz cases; the nightly run uses a bigger budget plus two fresh
 # seeds. The real-corpus layer (tools/equiv/equiv.py real) needs a Malpedia
 # API key, so it is run by hand and not here.
+#
+# The coverage job runs the same crafted cases through a real ursadb: index
+# the samples, send each rule's query, and require every YARA-X match among
+# the files that come back (tools/equiv/coverage.py).
 
 on:
   push:
@@ -99,3 +103,76 @@ jobs:
       - name: "layer 1: crafted and regression cases"
         run: >-
           "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py cases --legacy
+
+  coverage:
+    name: coverage on a real ursadb
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # extern/libzmq still says cmake_minimum_required(2.8), which CMake 4
+      # refuses.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ursadb's dev branch, pinned: the queries use its filesize filter and
+      # the client reads its quarantine flag. Move the pin along with dev.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: r0ny123/ursadb
+          ref: 39ffde94437bb67e76df3a89711a3bf6bd28118b
+          path: ursadb-src
+          submodules: true
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: build ursadb
+        run: |
+          cmake -S ursadb-src -B ursadb-src/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build ursadb-src/build -j "$(nproc)" --target ursadb ursadb_new
+      - name: build the translator
+        working-directory: yx2ursa
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked -p yx2ursa
+          cargo build --locked -p yx2ursa --features mutate
+      - name: install YARA-X, yaramod and pyzmq
+        run: |
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" \
+            "$(grep '^yara-x==' requirements.txt)" \
+            "$(grep '^yaramod==' requirements.txt)" \
+            "$(grep '^pyzmq==' requirements.txt)"
+      - name: write the crafted cases out as rules and samples
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py slice
+          --out "$RUNNER_TEMP/slice" --every 10
+      - name: every YARA-X match is among the ursadb candidates
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          --rules "crafted=$RUNNER_TEMP/slice/rules"
+          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
+          --yx2ursa yx2ursa/target/release/yx2ursa --legacy
+          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov" --datasets 3
+      # The same run with a bug planted in the translator has to come out
+      # as misses, or the run above proves nothing. The bug lives in the
+      # debug build, so that build goes first without it and has to pass:
+      # the misses are then down to the planted bug and not to the build.
+      - name: the debug build without a planted bug passes
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          --rules "crafted=$RUNNER_TEMP/slice/rules"
+          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
+          --yx2ursa yx2ursa/target/debug/yx2ursa
+          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-control"
+          --datasets 3
+      - name: a planted bug shows up as misses, on the rules it can touch
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
+          --rules "crafted=$RUNNER_TEMP/slice/rules"
+          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
+          --yx2ursa yx2ursa/target/debug/yx2ursa --mutate size
+          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-mutate"
+          --datasets 3

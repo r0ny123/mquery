@@ -27,6 +27,9 @@ Layers:
 
 --yx2ursa takes the path of the yx2ursa binary or `module` for the installed
 Python binding.
+
+coverage.py is the next layer: the same question asked of a real ursadb
+index, rule by rule and file by file.
 """
 
 import argparse
@@ -51,6 +54,7 @@ from check import (  # noqa: E402
     Report,
     compile_yx,
     matching,
+    scanner,
     yx2ursa_backend,
 )
 
@@ -233,7 +237,7 @@ def _scan(path):
     try:
         with open(path, "rb") as fh:
             data = fh.read()
-        s = yara_x.Scanner(_G["rules"])
+        s = scanner(_G["rules"], data)
         s.set_timeout(300)
         res = s.scan(data)
         out["hits"] = sorted(
