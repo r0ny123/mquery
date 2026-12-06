@@ -207,6 +207,8 @@ def estimate(
     """Try the query on the pilot of every worker group's ursadb. None
     when any of them has no pilot or can't answer: a guess from part of
     the index is no estimate of the whole."""
+    if app_config.mquery.index_backend == "s2":
+        return None
     found = []
     for backend in sorted({agent.ursadb_url for agent in agents.values()}):
         try:

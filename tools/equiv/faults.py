@@ -376,7 +376,69 @@ def verdict(case, job, found, expected, injected):
     return problems
 
 
-def run_case(case, work, database_url, backend, expected):
+def _build_s2_segments(s2_bin, work, paths):
+    """Build a base segment and a delta segment covering `paths`."""
+    s2dir = os.path.join(work, "s2db")
+    os.makedirs(s2dir, exist_ok=True)
+    mid = len(paths) // 2
+    built = []
+    for label, group, start_id in (
+        ("base", paths[:mid], 1),
+        ("delta", paths[mid:], mid + 1),
+    ):
+        manifest = os.path.join(s2dir, f"{label}.manifest")
+        seg_path = os.path.join(s2dir, f"{label}.s2seg")
+        if os.path.exists(seg_path):
+            os.remove(seg_path)
+        with open(
+            manifest, "w", encoding="utf-8", errors="surrogateescape"
+        ) as fh:
+            for offset, path in enumerate(group):
+                fh.write(f"{start_id + offset}\t{path}\n")
+        subprocess.run(
+            [s2_bin, "build", seg_path, manifest],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        built.append(seg_path)
+    return built[0], built[1]
+
+
+def _seed_s2_database(work, database_url, paths, s2_segments):
+    """Register `paths` in catalogfile and publish the s2 generation."""
+    import sqlalchemy
+
+    pkg = os.path.join(work, "pkg")
+    if pkg not in sys.path:
+        sys.path.insert(0, pkg)
+    from mquery.db import Database  # type: ignore[import-not-found]
+
+    db = Database.__new__(Database)
+    db.engine = sqlalchemy.create_engine(database_url)
+    try:
+        ids = db.register_catalog_files(
+            "default", [(p, (), None, None) for p in paths]
+        )
+        assert ids == list(range(1, len(paths) + 1))
+        db.publish_generation(
+            "default",
+            len(paths),
+            [s2_segments[0]],
+            [s2_segments[1]],
+        )
+    finally:
+        db.engine.dispose()
+
+
+def run_case(
+    case,
+    work,
+    database_url,
+    backend,
+    expected,
+    paths=None,
+    s2_segments=None,
+):
     t0 = time.time()
     sql(database_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
     gone = case.remove or case.stuck
@@ -387,7 +449,12 @@ def run_case(case, work, database_url, backend, expected):
             os.rename(gone, hidden)
         if case.stuck:
             os.mkfifo(case.stuck)
-        stack = Stack(work, case.name, database_url, backend, case.env)
+        env = dict(case.env)
+        if s2_segments is not None:
+            env["MQUERY_INDEX_BACKEND"] = "s2"
+        stack = Stack(work, case.name, database_url, backend, env)
+        if s2_segments is not None:
+            _seed_s2_database(work, database_url, paths, s2_segments)
         job_id = stack.submit(RULES[case.rule])
         injected = case.inject(stack, job_id) if case.inject else True
         deadline = time.time() + FINISH_WITHIN
@@ -419,7 +486,14 @@ def run_case(case, work, database_url, backend, expected):
     )
 
 
-def run(ursadb_build, work, database_url, seed=20261206):
+def run(
+    ursadb_build,
+    work,
+    database_url,
+    seed=20261206,
+    backend="ursadb_v6",
+    s2_bin=None,
+):
     """Run every case. Returns their results, one dict each, and keeps
     WORK/faults.json up to date as they come in."""
     work = os.path.abspath(work)
@@ -427,13 +501,30 @@ def run(ursadb_build, work, database_url, seed=20261206):
     paths = make_corpus(os.path.join(work, "corpus"), seed)
     expected = positives(paths)
     results = []
-    ursa = Ursadb(ursadb_build, work)
-    try:
+    ursa = None
+    s2_segments = None
+    address = "s2://local"
+    if backend == "s2":
+        if not s2_bin:
+            raise SystemExit("--s2 is required with --backend s2")
+        s2_segments = _build_s2_segments(s2_bin, work, paths)
+    else:
+        if not ursadb_build:
+            raise SystemExit("--ursadb is required with --backend ursadb_v6")
+        ursa = Ursadb(ursadb_build, work)
         ursa.index(paths, "faults")
+        address = ursa.address
+    try:
         for case in cases(paths):
             try:
                 res = run_case(
-                    case, work, database_url, ursa.address, expected[case.rule]
+                    case,
+                    work,
+                    database_url,
+                    address,
+                    expected[case.rule],
+                    paths=paths,
+                    s2_segments=s2_segments,
                 )
             except Exception as e:
                 res = dict(case=case.name, ok=False, problems=[repr(e)])
@@ -442,5 +533,6 @@ def run(ursadb_build, work, database_url, seed=20261206):
             with open(os.path.join(work, "faults.json"), "w") as fh:
                 json.dump(results, fh, indent=1)
     finally:
-        ursa.close()
+        if ursa is not None:
+            ursa.close()
     return results

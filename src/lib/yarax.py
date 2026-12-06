@@ -291,9 +291,13 @@ def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
         "includes": int(result.get("includes") or 0),
         "rules": [],
     }
+    if "combined_ir" in result:
+        kept["combined_ir"] = result["combined_ir"]
     size = len(combined.encode("utf-8"))
     if size > max_query:
         kept["combined"] = None
+        if "combined_ir" in kept:
+            kept["combined_ir"] = None
         kept["combined_dropped"] = (
             f"the combined query is {size} bytes, "
             f"over the limit of {max_query}"

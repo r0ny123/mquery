@@ -684,3 +684,61 @@ def test_match_file_bytea_up_and_down(tmp_path):
         ]
 
     alembic(tmp_path, "upgrade", "head")
+
+
+INDEX_GENERATIONS = "8a3c9e1f4d20"
+
+
+def test_index_generations_up_and_down(tmp_path):
+    from sqlalchemy.exc import IntegrityError
+
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", MATCH_BYTEA)
+
+    def tables():
+        with engine.connect() as c:
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select table_name from information_schema.tables "
+                        "where table_schema = 'public'"
+                    )
+                ).all()
+            }
+
+    assert not {"catalogfile", "indexgeneration"} & tables()
+
+    alembic(tmp_path, "upgrade", INDEX_GENERATIONS)
+    assert {"catalogfile", "indexgeneration"}.issubset(tables())
+
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into indexgeneration "
+                "(agent_group, generation, watermark, manifest, current, "
+                "published_at) values "
+                "('default', 1, 10, :m, true, 1)"
+            ),
+            {"m": '{"version":1,"watermark":10,"base_segments":[]}'},
+        )
+        with pytest.raises(IntegrityError):
+            with c.begin_nested():
+                c.execute(
+                    text(
+                        "insert into indexgeneration "
+                        "(agent_group, generation, watermark, manifest, "
+                        "current, published_at) values "
+                        "('default', 2, 20, :m, true, 2)"
+                    ),
+                    {"m": '{"version":1,"watermark":20,"base_segments":[]}'},
+                )
+
+    alembic(tmp_path, "downgrade", MATCH_BYTEA)
+    assert not {"catalogfile", "indexgeneration"} & tables()
+
+    alembic(tmp_path, "upgrade", "head")
+    assert {"catalogfile", "indexgeneration"}.issubset(tables())

@@ -25,7 +25,7 @@ from .. import (
 )
 from ..db import Database
 from ..jobqueue import StepTimeout
-from ..lib import yarax
+from ..lib import indexbackend, yarax
 from ..lib.ursadb import PopResult, UrsaDb
 from ..metadata import CandidateChanged
 from ..models.job import JobStatus
@@ -1468,7 +1468,7 @@ def test_database_error_without_a_record_runs_the_batch_again(
     again, not the whole search."""
     hunt.files("a", 1)
     job_id = hunt.submit()
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
+    monkeypatch.setattr(indexbackend, "sleep", lambda seconds: None)
 
     def no_commit(*args, **kwargs):
         raise OperationalError("COMMIT", {}, Exception("connection lost"))
@@ -1746,7 +1746,7 @@ def test_locked_iterator_is_retried(hunt, monkeypatch):
         return pop(ursa, iterator, count, **kwargs)
 
     monkeypatch.setattr(UrsaDb, "pop", contended)
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
+    monkeypatch.setattr(indexbackend, "sleep", lambda seconds: None)
     job_id = hunt.submit()
     hunt.drain()
 
@@ -1765,8 +1765,8 @@ def test_lock_refusals_stop_at_the_budget(hunt, monkeypatch):
         return PopResult(True, [], 0, 0)
 
     monkeypatch.setattr(UrsaDb, "pop", locked)
-    monkeypatch.setattr(tasks, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
+    monkeypatch.setattr(indexbackend, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(indexbackend, "sleep", lambda seconds: None)
     job_id = hunt.submit()
     hunt.drain()
 

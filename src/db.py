@@ -3,7 +3,15 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import List, NamedTuple, Optional, Dict, Any, Tuple
+from typing import (
+    List,
+    NamedTuple,
+    Optional,
+    Dict,
+    Any,
+    Sequence,
+    Tuple,
+)
 from time import time, time_ns
 import base64
 import hashlib
@@ -28,6 +36,7 @@ from sqlmodel import (
 
 from .models.agentgroup import AgentGroup
 from .models.configentry import ConfigEntry
+from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.jobdataset import (
@@ -52,9 +61,16 @@ from .schema import (
     QueueStatusDatabaseSchema,
 )
 from .config import app_config
+from .lib.indexbackend import (
+    IndexBackend,
+    PinnedScope,
+    SegmentSpec,
+    file_sha256,
+    get_backend,
+    make_manifest,
+)
 from .lib.ursadb import (
     QuarantinedDatasetsError,
-    UrsaDb,
     display_path,
     encode_path,
     encodable,
@@ -249,6 +265,29 @@ class Claim(NamedTuple):
     timeout: int
     files: Optional[List[str]] = None
     manifest_sha256: Optional[str] = None
+    generation_id: Optional[int] = None
+    tail_watermark: Optional[int] = None
+
+
+def _pin_agents(
+    backend: IndexBackend,
+    session: Optional[Session],
+    agents: Dict[str, AgentGroup],
+    taints: List[str],
+    waits: bool,
+) -> Dict[str, PinnedScope]:
+    pinned: Dict[str, PinnedScope] = {}
+    for group, agent in agents.items():
+        if waits:
+            pinned[group] = PinnedScope(datasets=[])
+            continue
+        try:
+            pinned[group] = backend.pin(session, group, agent, taints)
+        except Exception as exc:
+            raise SearchTopologyError(
+                f"Cannot pin index for worker group {group}: {exc}"
+            ) from exc
+    return pinned
 
 
 class UserModelConfig:
@@ -658,8 +697,15 @@ class Database:
             )
             if taken is None:
                 return None
-            row = session.exec(
-                select(JobDelivery, Job, JobDataset, JobAgent.ursadb_url)
+            row = session.execute(
+                sa_select(
+                    JobDelivery,
+                    Job,
+                    JobDataset,
+                    JobAgent.ursadb_url,
+                    JobAgent.generation_id,
+                    JobAgent.tail_watermark,
+                )
                 .select_from(JobDelivery)
                 .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
                 .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
@@ -667,7 +713,14 @@ class Database:
                 .where(JobDelivery.id == taken.id)
                 .execution_options(populate_existing=True)
             ).one()
-            step, job, dataset, endpoint = row
+            (
+                step,
+                job,
+                dataset,
+                endpoint,
+                generation_id,
+                tail_watermark,
+            ) = row
             claim = Claim(
                 job=job,
                 token=step.token,
@@ -679,6 +732,8 @@ class Database:
                 files=step.files,
                 manifest_sha256=step.manifest_sha256,
                 timeout=step.timeout,
+                generation_id=generation_id,
+                tail_watermark=tail_watermark,
             )
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
@@ -1357,11 +1412,10 @@ class Database:
     def _pins(
         self, job: Job
     ) -> Optional[Tuple[Dict[int, List[str]], List[str]]]:
-        """The datasets the search was pinned to, group by group, and the
-        ones of them ursadb no longer has. A retry searches the same
-        datasets: one that is gone (dropped, or merged by compaction)
-        means the search cannot be complete, and a new submission picks
-        up what ursadb has now. None when a group cannot say now."""
+        """The datasets/generation the search was pinned to, group by group,
+        and any of them that no longer exist. A retry searches the same
+        pinned scope; if it is gone, the search cannot be complete. None when
+        a group cannot answer now."""
         with self.session() as session:
             pins: Dict[int, List[str]] = {}
             for binding_id, dataset_id in session.exec(
@@ -1374,24 +1428,12 @@ class Database:
             bindings = session.exec(
                 select(JobAgent).where(JobAgent.job_id == job.internal_id)
             ).all()
-        gone = []
         for binding in bindings:
             assert binding.id is not None
-            pinned = pins.setdefault(binding.id, [])
-            try:
-                existing = set(
-                    UrsaDb(
-                        binding.ursadb_url or app_config.mquery.backend
-                    ).searchable_datasets()
-                )
-            except QuarantinedDatasetsError:
-                raise
-            except Exception:
-                logging.exception(
-                    "Cannot list the datasets for a retry of %s", job.id
-                )
-                return None
-            gone += [dataset for dataset in pinned if dataset not in existing]
+            pins.setdefault(binding.id, [])
+        gone = get_backend().verify_pins(self, bindings, pins)
+        if gone is None:
+            return None
         return pins, gone
 
     def _restart(
@@ -1652,33 +1694,26 @@ class Database:
         shared_sweep = sweep_members is not None
         waits = lane == lanes.SWEEP and not shared_sweep
 
-        # Before the datasets are listed: whatever is written to a file
-        # from here on is not what those datasets describe.
+        # Before the datasets/generation are pinned: whatever is written to
+        # a file from here on is not what that index snapshot describes.
         pinned_ns = time_ns()
-        pinned: Dict[str, List[str]] = {}
-        for group, agent in agents.items():
-            if waits:
-                pinned[group] = []
-                continue
-            try:
-                # Raises when ursadb has quarantined datasets: a search
-                # that cannot cover them must not be admitted as complete.
-                pinned[group] = UrsaDb(agent.ursadb_url).searchable_datasets(
-                    taints
-                )
-            except Exception as exc:
-                raise SearchTopologyError(
-                    f"Cannot pin datasets for worker group {group}: {exc}"
-                ) from exc
+        backend = get_backend()
+        pinned = (
+            _pin_agents(backend, None, agents, taints, waits)
+            if backend.name == "ursadb_v6"
+            else {}
+        )
 
         job = "".join(
             secrets.choice(string.ascii_uppercase + string.digits)
             for _ in range(12)
         )
         now = pinned_ns // 10**9
-        total = sum(len(ids) for ids in pinned.values())
         with self.session() as session:
             self._synchronous(session)
+            if not pinned:
+                pinned = _pin_agents(backend, session, agents, taints, waits)
+            total = sum(len(scope.datasets) for scope in pinned.values())
             obj = Job(
                 id=job,
                 status=JobStatus.processing,
@@ -1698,7 +1733,9 @@ class Database:
                 files_matched=0,
                 files_errored=0,
                 total_files=0,
-                agents_left=sum(bool(ids) for ids in pinned.values()),
+                agents_left=sum(
+                    bool(scope.datasets) for scope in pinned.values()
+                ),
                 datasets_left=total,
                 total_datasets=total,
                 taints=taints,
@@ -1731,14 +1768,17 @@ class Database:
                     )
                 )
             for group, agent in agents.items():
+                scope = pinned[group]
                 binding = JobAgent(
                     job_id=obj.internal_id,
                     agent_id=agent.id,
                     ursadb_url=agent.ursadb_url,
+                    generation_id=scope.generation_id,
+                    tail_watermark=scope.tail_watermark,
                 )
                 session.add(binding)
                 session.flush()
-                for dataset_id in pinned[group]:
+                for dataset_id in scope.datasets:
                     session.add(
                         JobDataset(
                             job_agent_id=binding.id, dataset_id=dataset_id
@@ -2067,3 +2107,79 @@ class Database:
                 .where(YaraxFileRecord.build == build)
             )
             return {row.path: row for row in rows}
+
+    def register_catalog_files(
+        self,
+        agent_group: str,
+        entries: Sequence[
+            Tuple[str, Sequence[str], Optional[str], Optional[int]]
+        ],
+    ) -> List[int]:
+        """Insert catalog file rows for `agent_group` and return their IDs."""
+        if not entries:
+            return []
+        now = int(time())
+        rows = [
+            CatalogFile(
+                agent_group=agent_group,
+                path=path,
+                taints=list(taints),
+                sha256=sha256,
+                size=size,
+                created_at=now,
+            )
+            for path, taints, sha256, size in entries
+        ]
+        with self.session() as session:
+            self._synchronous(session)
+            session.add_all(rows)
+            session.commit()
+            return [int(row.id) for row in rows if row.id is not None]
+
+    def publish_generation(
+        self,
+        agent_group: str,
+        watermark: int,
+        base_segments: Sequence[str | Path | SegmentSpec],
+        delta_segments: Sequence[str | Path | SegmentSpec] = (),
+    ) -> IndexGeneration:
+        """Publish generation N+1 for `agent_group` in one transaction."""
+
+        def to_spec(item: str | Path | SegmentSpec) -> SegmentSpec:
+            if isinstance(item, SegmentSpec):
+                return item
+            path = str(item)
+            return SegmentSpec(path=path, sha256=file_sha256(path))
+
+        base = [to_spec(s) for s in base_segments]
+        delta = [to_spec(s) for s in delta_segments]
+        manifest = make_manifest(watermark, base, delta)
+        now = int(time())
+        with self.session() as session:
+            self._synchronous(session)
+            current = session.exec(
+                select(IndexGeneration)
+                .where(IndexGeneration.agent_group == agent_group)
+                .where(IndexGeneration.current)
+                .with_for_update()
+            ).one_or_none()
+            max_gen = session.execute(
+                sa_select(
+                    func.coalesce(func.max(IndexGeneration.generation), 0)
+                ).where(IndexGeneration.agent_group == agent_group)
+            ).scalar_one()
+            if current is not None:
+                current.current = False
+                session.flush()
+            gen = IndexGeneration(
+                agent_group=agent_group,
+                generation=int(max_gen) + 1,
+                watermark=watermark,
+                manifest=manifest,
+                current=True,
+                published_at=now,
+            )
+            session.add(gen)
+            session.commit()
+            session.refresh(gen)
+            return gen

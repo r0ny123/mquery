@@ -1,6 +1,6 @@
 import os
 from typing import Callable, Dict, List, Optional
-from time import monotonic, sleep
+from time import monotonic
 import logging
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError
@@ -23,6 +23,7 @@ from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
 from .lib import filerecord, yarax
+from .lib.indexbackend import get_backend
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, scanworker, sweep
@@ -268,72 +269,15 @@ def search_step(db: Database, group: str, claim: Claim):
         raise
 
 
-# How long a select keeps asking for its iterator when ursadb says it is
-# locked, sends and waits included.
-POP_BUDGET_SECONDS = 60
-# Candidates a select reads from its iterator at a time.
+# Candidates a select reads from an ursadb iterator at a time.
 POP_SIZE = 20 * BATCH_SIZE
-
-
-def pop_batch(agent: Agent, iterator: str, count: int):
-    """Pop `count` names. ursadb refuses the iterator's lock while
-    someone else is popping, before it does anything, so asking again is
-    safe. Any other failure leaves the iterator in an unknown place and
-    ends the attempt."""
-    deadline = monotonic() + POP_BUDGET_SECONDS
-    refusals = 0
-    while True:
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise RuntimeError("ursadb iterator stayed locked")
-        pop = agent.ursa.pop(iterator, count, timeout_ms=int(remaining * 1000))
-        if not pop.was_locked:
-            return pop
-        refusals += 1
-        pause = min(0.05 * 2**refusals, 0.5, deadline - monotonic())
-        if pause > 0:
-            sleep(pause)
 
 
 def select_dataset(
     agent: Agent, claim: Claim, renew: Callable[[], None]
 ) -> None:
-    """Select a pinned dataset, read its iterator to the end into batch
-    rows, and queue them. The iterator is done with before the step is,
-    so no batch depends on ursadb keeping it.
-
-    Every chunk written renews the step's timeout (`renew`, and the
-    deadline in the database), so a long candidate list needs each
-    chunk, not the whole list, to come within the timeout."""
-    job = claim.job
-    if claim.part != SELECT_PART or job.ursadb_query is None:
-        raise RuntimeError("Not a dataset select")
-
-    # Eligibility was decided at admission. Live tags cannot change it.
-    # A quarantine flag raises from here.
-    result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
-    if "error" in result:
-        reason = result["error"]
-        if "Invalid dataset specified in query" in reason:
-            reason = f"Pinned dataset {claim.dataset_id} missing or compacted: {reason}"
-        raise RuntimeError(reason)
-
-    iterator, expected = result["iterator"], result["file_count"]
-    position = 0
-    while position < expected:
-        count = min(POP_SIZE, expected - position)
-        pop = pop_batch(agent, iterator, count)
-        if pop.total_files != expected:
-            raise RuntimeError("ursadb pop changed the candidate total")
-        if pop.iterator_pos != position + count:
-            raise RuntimeError("Overlapping ursadb cursor ranges")
-        if not agent.db.stage_batches(
-            job.id, claim.token, expected, position, pop.files
-        ):
-            return
-        renew()
-        position += count
-    agent.db.record_select(job.id, claim.token, expected)
+    """Select a pinned dataset/generation via the configured IndexBackend."""
+    get_backend().select_dataset(agent, claim, renew, POP_SIZE)
 
 
 def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
