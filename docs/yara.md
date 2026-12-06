@@ -39,7 +39,7 @@ naive subset of Yara. Additionaly, false positives are possible during the
 filtering stage. Thus, we still have to re-check all the potential
 results with the original Yara binary.
 
-Parsing Yara rules is possible thanks to the highly recommended [yaramod](https://github.com/avast/yaramod) library by Avast.
+Rules are compiled and scanned with [YARA-X](https://github.com/VirusTotal/yara-x), and turned into index queries with YARA-X's own parser.
 
 The following examples will give you a rough idea of what works and what is not,
 due to the accelerator limitations:

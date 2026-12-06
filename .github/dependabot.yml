@@ -30,7 +30,3 @@ updates:
     groups:
       python:
         patterns: ["*"]
-    ignore:
-      # Both are removed by the YARA-X migration.
-      - dependency-name: yaramod
-      - dependency-name: yara-python

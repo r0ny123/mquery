@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import os
+import re
 
 import uvicorn  # type: ignore
 from pathlib import Path
@@ -26,10 +27,9 @@ from cryptography.hazmat.primitives import serialization
 from .config import app_config
 from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
-from .lib.yaraparse import engine_differences, parse_yara, prefilter_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
-from . import lanes, shadow, translator
+from . import admission, lanes, translator
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -411,6 +411,11 @@ def download_files(
     return StreamingResponse(zip_files(plugins, matches))
 
 
+# Rule names, for a rule the translator could not take apart. They only
+# label the search.
+RULE_NAME = re.compile(r"\brule\s+([A-Za-z_]\w*)")
+
+
 @app.post(
     "/api/query",
     response_model=Union[QueryResponseSchema, List[ParseResponseSchema]],  # type: ignore
@@ -423,51 +428,52 @@ def query(
     """Starts a new search. Response will contain a new job ID that can be used
     to check the job status and download matched files.
     """
-    try:
-        rules = parse_yara(data.raw_yara)
-        parsed_rules = [rule.parse() for rule in rules]
-    except Exception as e:
+    # YARA-X compiles the rule once, here, in a bounded child process, and
+    # yx2ursa (on YARA-X's parser) plans its ursadb query.
+    admitted = admission.admit_quietly(db, data.raw_yara)
+    if admitted.unavailable:
         raise HTTPException(
-            status_code=400, detail=f"Yara rule parsing failed: {e}"
+            status_code=503,
+            detail=(
+                "YARA-X could not check the rule right now "
+                f"({admitted.unavailable}). Try again."
+            ),
+            headers={"Retry-After": "30"},
         )
-
-    if not rules:
+    if admitted.error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"YARA-X rejected the rule: {admitted.error}",
+        )
+    plan = translator.plan(admitted)
+    names = [str(rule["rule"]) for rule in plan.rules] or RULE_NAME.findall(
+        data.raw_yara
+    )
+    if not names:
         raise HTTPException(status_code=400, detail="No rule was specified.")
-
-    # Rules whose matches depend on the engine are refused, at parse time
-    # too, while mquery moves from libyara to YARA-X, or come back with a
-    # warning when only libyara's false positives are at stake.
-    refused, warnings = engine_differences(rules)
-    if refused:
-        raise HTTPException(status_code=400, detail="; ".join(refused))
 
     if data.method == RequestQueryMethod.parse:
         return [
             ParseResponseSchema(
-                rule_name=rule.name,
+                rule_name=rule["rule"],
                 rule_author=user.name,
-                is_global=rule.is_global,
-                is_private=rule.is_private,
-                is_degenerate=parsed.is_degenerate,
-                parsed=parsed.query,
+                is_global=bool(rule.get("global")),
+                is_private=bool(rule.get("private")),
+                is_degenerate=bool(rule.get("all")),
+                parsed=str(rule.get("query") or translator.EVERY_FILE),
             )
-            for rule, parsed in zip(rules, parsed_rules, strict=True)
+            for rule in plan.rules
         ]
 
-    degenerate_rules = [
-        rule.name
-        for rule, parsed in zip(rules, parsed_rules, strict=True)
-        if parsed.is_degenerate
-    ]
+    slow_rules = plan.slow_rules()
     allow_slow = db.config.query_allow_slow
-    if degenerate_rules and not (allow_slow and data.force_slow_queries):
+    if slow_rules and not (allow_slow and data.force_slow_queries):
         if allow_slow:
             # Warning: "You can force a slow query" literal is used to
             # pattern match on the error message in the frontend.
             help_message = "You can force a slow query if you want."
         else:
             help_message = "This is not allowed by this server."
-        degenerate_rule_names = ", ".join(degenerate_rules)
         doc_url = "https://cert-polska.github.io/mquery/docs/goodyara.html"
         raise HTTPException(
             status_code=400,
@@ -475,28 +481,9 @@ def query(
                 "Invalid query. Some of the rules require a full Yara scan of "
                 "every indexed file. "
                 f"{help_message} "
-                f"Slow rules: {degenerate_rule_names}. "
+                f"Slow rules: {', '.join(slow_rules)}. "
                 f"Read {doc_url} for more details."
             ),
-        )
-
-    # Compile the rule with YARA-X once, here, in a bounded child process.
-    # While libyara is in charge a YARA-X rejection is only recorded,
-    # unless the operator asked for it to stop the submission.
-    admission = shadow.admit_quietly(db, data.raw_yara)
-    if admission.unavailable and app_config.yarax.strict_submit:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "YARA-X could not check the rule right now "
-                f"({admission.unavailable}). Try again."
-            ),
-            headers={"Retry-After": "30"},
-        )
-    if admission.error and app_config.yarax.strict_submit:
-        raise HTTPException(
-            status_code=400,
-            detail=f"YARA-X rejected the rule: {admission.error}",
         )
 
     active_agents = db.get_active_agents()
@@ -515,42 +502,28 @@ def query(
     if not data.taints:
         data.taints = []
 
-    # The query is settled here and stored with the job, so every attempt
-    # sends the same one: the translator's when the job was admitted with
-    # one, the old parser's otherwise (and as the fallback if ursadb
-    # refuses the translator's).
-    yarax_translator = translator.plan(admission, rules)
-    ursadb_query = (yarax_translator or {}).get(
-        "translator_query"
-    ) or prefilter_yara(data.raw_yara).query
     # The cost guard: which lane the search goes to, and its byte budget
     # there.
     lane = lanes.route(
         db,
         active_agents,
-        ursadb_query,
-        no_plan=bool(degenerate_rules),
-        sweepable=lanes.enabled()
-        and lanes.sweepable(
-            data.raw_yara, admission.ruleset_id, bool(admission.error)
-        ),
+        plan.query,
         taints=data.taints or [],
         files_limit=data.files_limit or 0,
     )
     try:
         job = db.create_search_task(
-            rules[-1].name,
+            names[-1],
             user.name,
             data.raw_yara,
             data.files_limit or 0,
             data.reference or "",
             data.taints,
             active_agents,
-            ursadb_query,
+            plan.query,
             data.required_plugins,
-            yarax_ruleset=admission.ruleset_id,
-            yarax_unavailable=admission.unavailable,
-            yarax_translator=yarax_translator,
+            yarax_ruleset=admitted.ruleset_id,
+            yarax_translator=plan.columns,
             lane=lane.lane,
             lane_reason=lane.reason,
             byte_budget=lane.byte_budget,
@@ -558,7 +531,7 @@ def query(
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return QueryResponseSchema(query_hash=job, warnings=warnings)
+    return QueryResponseSchema(query_hash=job)
 
 
 @app.get(
@@ -597,28 +570,12 @@ def job_info(job_id: str) -> Job:
 
 
 @app.get(
-    "/api/job/{job_id}/yarax",
-    dependencies=[Depends(can_view_queries)],
-)
-def job_yarax(
-    job_id: str,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(200, ge=1, le=1000),
-) -> Dict[str, Any]:
-    """What the YARA-X shadow run made of this job: coverage by outcome,
-    and the files where it disagreed with libyara or could not finish,
-    a page of them at a time.
-    """
-    return shadow.report(db, job_id, limit, offset)
-
-
-@app.get(
     "/api/job/{job_id}/translation",
     dependencies=[Depends(can_view_queries)],
 )
 def job_translation(job_id: str) -> Dict[str, Any]:
     """The ursadb query the YARA-X based translator made for this job,
-    rule by rule, next to the old parser's, and which one was used.
+    rule by rule, and the query the search ran on.
     """
     return translator.report(db, job_id)
 

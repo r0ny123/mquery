@@ -5,27 +5,26 @@ import hashlib
 import importlib
 import os
 import struct
-import time
+from time import time_ns
+from types import SimpleNamespace
 
 import pytest
 import yara_x
-from sqlalchemy import create_engine, event
-from sqlmodel import SQLModel
+from sqlalchemy import event
 
-from .. import indexer, scanworker
-from ..db import Database
+from .. import indexer, tasks
 from ..lib import filerecord, yarax
-from ..models.yarax import YaraxFilePath, YaraxFileRecord, YaraxOutcome
-from . import test_shadow as base
-from .test_shadow import configure, shadow_scan
+from ..models.yarax import YaraxFilePath, YaraxFileRecord
+from ..plugins import PluginManager
+from . import test_admission
+from .test_admission import configure
+
+env = test_admission.env
 
 if os.environ.get("MQUERY_REQUIRE_YX2URSA"):
     importlib.import_module("yx2ursa")
 else:
     pytest.importorskip("yx2ursa")
-
-env = base.env
-local_batch = base.local_batch
 
 
 def pe(imports, code_size):
@@ -193,7 +192,7 @@ def test_stored_output_reads_back_as_yara_x_made_it():
         assert replayed == yara_x.Scanner(rules).scan(data).module_outputs
 
 
-# In the scan worker
+# In the worker
 
 
 SOURCE = 'import "pe"\nrule big_pe { condition: pe.is_pe and filesize > 8KB }'
@@ -203,39 +202,45 @@ SOURCE = 'import "pe"\nrule big_pe { condition: pe.is_pe and filesize > 8KB }'
 def records(env, monkeypatch):
     configure(monkeypatch, file_records="true")
     read_paths = []
-    read = yarax.read_file_stat
+    read = yarax.read_file
 
     def counting_read(path, *args):
-        read_paths.append(path)
+        # The worker reads the file it has open, by its descriptor.
+        read_paths.append(os.path.realpath(path))
         return read(path, *args)
 
-    monkeypatch.setattr(yarax, "read_file_stat", counting_read)
+    monkeypatch.setattr(yarax, "read_file", counting_read)
     env.read_paths = read_paths
     return env
 
 
-def scan(env, files):
-    job = env.job(raw_yara=SOURCE, total_files=len(files))
-    env.read_paths.clear()
-    shadow_scan(env, job, files, {})
-    return {row.file: row for row in env.rows(YaraxOutcome)}
-
-
-def test_scan_batch_looks_up_records_in_one_query(
-    local_batch, tmp_path, monkeypatch
-):
-    db = Database()
-    db.engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        db.engine, tables=[YaraxFileRecord.__table__, YaraxFilePath.__table__]
+def scan(env, files, source=SOURCE):
+    """What a worker's scan of a batch of `files` matches, by file."""
+    agent = object.__new__(tasks.Agent)
+    agent.db = env.db
+    agent.plugins = PluginManager("", env.db)
+    # Pinned well after the samples were written.
+    job = SimpleNamespace(
+        id="JOB",
+        internal_id=1,
+        attempt_no=1,
+        raw_yara=source,
+        pinned_ns=time_ns() + 60 * 10**9,
     )
+    env.read_paths.clear()
+    matches, filtered, _ = agent.execute_yara(job, files)
+    assert filtered == []
+    return {match.file: match.matches for match in matches}
+
+
+def test_batch_looks_up_its_records_in_one_query(records, tmp_path):
     files = [tmp_path / name for name in ("first", "second", "wrong-build")]
     contents = [
         FILES["kernel32_big"],
         FILES["user32_big"],
         FILES["user32_big_again"],
     ]
-    with db.session() as session:
+    with records.db.session() as session:
         for path, data, build in zip(
             files,
             contents,
@@ -264,22 +269,14 @@ def test_scan_batch_looks_up_records_in_one_query(
 
     queries = []
     event.listen(
-        db.engine,
+        records.db.engine,
         "before_cursor_execute",
         lambda *args: queries.append(args[2]),
     )
-    reads = []
-    read = yarax.read_file
-
-    def count_read(name, *args):
-        reads.append(name)
-        return read(name, *args)
-
-    monkeypatch.setattr(yarax, "read_file", count_read)
-    result = local_batch([str(path) for path in files], SOURCE, {"pe"}, db)
+    found = scan(records, [str(path) for path in files])
     assert len(queries) == 1
-    assert reads == [str(files[-1])]
-    assert [row["rules"] for row in result.rows] == [["big_pe"]] * 3
+    assert records.read_paths == [str(files[-1])]
+    assert list(found.values()) == [["big_pe"]] * 3
 
 
 def test_indexed_file_is_answered_from_its_record(records):
@@ -288,12 +285,9 @@ def test_indexed_file_is_answered_from_its_record(records):
     unindexed = records.sample("unindexed", FILES["user32_big"])
     for path in (big, small):
         indexer.save_record(records.db, path)
-    rows = scan(records, [big, small, unindexed])
+    found = scan(records, [big, small, unindexed])
     assert records.read_paths == [unindexed]
-    assert set(rows) == {big, unindexed}
-    data = FILES["kernel32_big"]
-    assert rows[big].rules == ["big_pe"] and rows[big].size == len(data)
-    assert rows[big].sha256 == hashlib.sha256(data).hexdigest()
+    assert found == {big: ["big_pe"], unindexed: ["big_pe"]}
 
 
 def test_record_of_another_release_is_not_used(records, monkeypatch):
@@ -301,8 +295,8 @@ def test_record_of_another_release_is_not_used(records, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(yarax, "engine_version", lambda: "1.24.0")
         indexer.save_record(records.db, path)
-    rows = scan(records, [path])
-    assert records.read_paths == [path] and rows[path].rules == ["big_pe"]
+    found = scan(records, [path])
+    assert records.read_paths == [path] and found == {path: ["big_pe"]}
 
 
 def test_record_of_a_file_changed_since_is_not_used(records):
@@ -310,8 +304,8 @@ def test_record_of_a_file_changed_since_is_not_used(records):
     indexer.save_record(records.db, path)
     with open(path, "r+b") as handle:
         handle.write(b"XX")  # Same length, no longer a PE.
-    rows = scan(records, [path])
-    assert records.read_paths == [path] and not rows
+    found = scan(records, [path])
+    assert records.read_paths == [path] and not found
 
 
 def test_record_is_tied_to_the_file_its_bytes_came_from(records, monkeypatch):
@@ -333,8 +327,8 @@ def test_record_is_tied_to_the_file_its_bytes_came_from(records, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(yarax, "read_file_stat", retargeted)
         indexer.save_record(records.db, link)
-    rows = scan(records, [link])
-    assert records.read_paths == [link] and rows[link].rules == ["big_pe"]
+    found = scan(records, [link])
+    assert records.read_paths == [pe_file] and found == {link: ["big_pe"]}
 
 
 def _symlink(target, path):
@@ -361,43 +355,21 @@ def test_record_that_cannot_be_replayed_falls_back_to_the_file(
         raise MemoryError
 
     monkeypatch.setattr(filerecord, "unpack", broken)
-    rows = scan(records, [big, damaged])
+    found = scan(records, [big, damaged])
     assert records.read_paths == [damaged]
-    assert rows[damaged].rules == ["big_pe"] and rows[big].rules == ["big_pe"]
+    assert found == {big: ["big_pe"], damaged: ["big_pe"]}
     monkeypatch.setattr(filerecord, "replica", no_memory)
-    rows = scan(records, [big])
-    assert records.read_paths == [big] and rows[big].rules == ["big_pe"]
-
-
-def test_failed_replay_past_the_deadline_does_not_read_the_file(
-    records, monkeypatch
-):
-    path = records.sample("big", FILES["kernel32_big"])
-    indexer.save_record(records.db, path)
-    configure(monkeypatch, file_records="true", hard_timeout=1)
-
-    def slow_failure(*args):
-        time.sleep(1.1)
-
-    monkeypatch.setattr(scanworker, "replay", slow_failure)
-    rows = scan(records, [path])
-    assert records.read_paths == []
-    assert (rows[path].outcome, rows[path].reason) == (
-        "timeout",
-        "deadline:record",
-    )
+    found = scan(records, [big])
+    assert records.read_paths == [big] and found == {big: ["big_pe"]}
 
 
 def test_rule_that_reads_the_data_never_uses_records(records):
     path = records.sample("big", FILES["kernel32_big"])
     indexer.save_record(records.db, path)
     source = SOURCE + "\nrule data { condition: uint8(0x3000) == 0xcc }"
-    job = records.job(raw_yara=source, total_files=1)
-    records.read_paths.clear()
-    shadow_scan(records, job, [path], {})
+    found = scan(records, [path], source)
     assert records.read_paths == [path]
-    (row,) = records.rows(YaraxOutcome)
-    assert row.rules == ["big_pe", "data"]
+    assert found == {path: ["big_pe", "data"]}
 
 
 def test_records_stay_off_by_default(records, monkeypatch):
@@ -405,6 +377,6 @@ def test_records_stay_off_by_default(records, monkeypatch):
     configure(monkeypatch)
     path = records.sample("big", FILES["kernel32_big"])
     indexer.save_record(records.db, path)
-    assert scanworker.app_config.yarax.file_records is False
+    assert tasks.app_config.yarax.file_records is False
     scan(records, [path])
     assert records.read_paths == [path]

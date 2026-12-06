@@ -17,11 +17,6 @@ ignore = [
 [tool.ty.environment]
 python-version = "3.10"
 
-[tool.ty.analysis]
-# yaramod and yara-python are on their way out (YARA-X migration), so CI
-# does not install them just to type-check.
-allowed-unresolved-imports = ["yaramod", "yaramod.**", "yara"]
-
 [[tool.ty.overrides]]
 include = ["src/models/**"]
 # SQLModel's inner `class Config` trips this; it is a pydantic idiom, not a bug.
@@ -33,7 +28,7 @@ incompatible-attribute-override = "ignore"
 # because the app itself uses relative imports. CI type-checks tests with
 # src/ as a search path, where `..` can't resolve, so skip just these rules.
 include = [
-    "src/tests/test_shadow.py",
+    "src/tests/test_admission.py",
     "src/tests/test_yarax.py",
     "src/tests/test_translator.py",
     "src/tests/test_completion.py",

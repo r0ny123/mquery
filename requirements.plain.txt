@@ -5,9 +5,7 @@ pyzmq
 requests
 typing-extensions
 uvicorn
-yara-python
 yara-x==1.25.0
-yaramod
 cachetools
 pyjwt[crypto]
 typed-config

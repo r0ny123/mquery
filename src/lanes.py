@@ -23,9 +23,7 @@ the next lane instead of finishing where it is.
 
 A query that selects every file has no plan worth the name, so it goes
 straight to the sweep (with the reason recorded), and so does any search
-the pilot puts past the batch boundary. Only a rule YARA-X compiles can
-join the sweep, which scans with YARA-X; any other stays in the batch
-lane without a budget.
+the pilot puts past the batch boundary.
 """
 
 import logging
@@ -232,57 +230,24 @@ def estimate(
     )
 
 
-def sweepable(
-    raw_yara: str, ruleset_id: Optional[int], rejected: bool
-) -> bool:
-    """Can the shared sweep take this rule? It scans with YARA-X. The
-    rule's admission says, when YARA-X saw it there; otherwise it is
-    compiled here, in the bounded child."""
-    if rejected:
-        return False
-    if ruleset_id is not None:
-        return True
-    from .lib import yarax
-
-    config = app_config.yarax
-    try:
-        yarax.compile_isolated(
-            raw_yara,
-            yarax.Options(
-                legacy_regex=config.legacy_regex,
-                externals=yarax.parse_externals(config.externals),
-            ),
-            timeout=config.compile_timeout,
-            memory=config.compile_memory,
-        )
-    except (yarax.RuleRejected, yarax.CompileUnavailable):
-        return False
-    return True
-
-
 def route(
     db: "Database",
     agents: Dict[str, "AgentGroup"],
     query: str,
-    no_plan: bool,
-    sweepable: bool,
     taints: List[str],
     files_limit: int = 0,
 ) -> Route:
-    """Pick the lane of a new search and its byte budget there.
-
-    `no_plan`: the old parser found no part of a rule that the index can
-    narrow down. `sweepable`: YARA-X compiles the rule, so the shared
-    sweep can take it. A search with a file limit (or under a YARA scan
-    limit) is never sweepable: the sweep reads every file.
+    """Pick the lane of a new search and its byte budget there. A search
+    with a file limit (or under a YARA scan limit) is never sweepable:
+    the sweep reads every file.
     """
     if not enabled():
         return Route(BATCH, None, 0, None)
     if app_config.lanes.interactive > app_config.lanes.batch:
         raise ValueError("lanes.interactive must not be above lanes.batch")
     limited = bool(files_limit or app_config.mquery.yara_limit)
-    record: Dict[str, Any] = {"sweepable": sweepable and not limited}
-    if no_plan or query.strip() == EVERY_FILE:
+    record: Dict[str, Any] = {"sweepable": not limited}
+    if query.strip() == EVERY_FILE:
         lane: str = SWEEP
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"
@@ -303,15 +268,11 @@ def route(
             f"Candidates estimated at {found.share:.4%} of the indexed bytes "
             f"({found.pilot_candidates} of {found.pilot_files} pilot files)"
         )
-    if lane == SWEEP and not record["sweepable"]:
-        why = (
-            "reads every file, past this search's file or YARA scan limit"
-            if limited
-            else "scans with YARA-X, which does not take this rule"
-        )
+    if lane == SWEEP and limited:
         return Route(
             BATCH,
-            f"{reason}. The shared sweep {why}, so it runs in the batch lane",
+            f"{reason}. The shared sweep reads every file, past this "
+            "search's file or YARA scan limit, so it runs in the batch lane",
             0,
             record,
         )

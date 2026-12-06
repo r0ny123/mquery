@@ -9,7 +9,7 @@ import pytest
 import yara_x
 from sqlmodel import delete, select, update
 
-from .. import app, lanes, pilot, shadow, sweep, tasks
+from .. import app, lanes, pilot, sweep, tasks
 from ..jobqueue import StepTimeout
 from ..config import app_config
 from ..lib import yarax
@@ -18,10 +18,9 @@ from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
 from ..models.pilotfile import PilotFile
 from ..schema import QueryRequestSchema
-from .test_completion import REAL_COMPILE, WORKER, hunt  # noqa: F401 (fixture)
+from .test_completion import WORKER, hunt  # noqa: F401 (fixture)
 
 MATCHING = 'rule r { strings: $a = "candidate" condition: $a }'
-SLOW_PATTERN = 'rule r { strings: $a = "a" condition: $a }'
 
 
 @pytest.fixture
@@ -163,46 +162,6 @@ def test_rule_without_index_plan_goes_to_the_sweep(lane_hunt):
     # It has nothing to do on its own: it waits for a sweep.
     assert job.status == JobStatus.processing
     assert lane_hunt.steps(job.id) == []
-
-
-def test_broad_rule_yara_x_rejects_stays_in_batch(lane_hunt):
-    lane_hunt.pilot_hits["xyzw"] = 500
-    # libyara takes this, YARA-X does not (a slow pattern).
-    rule = 'rule r { strings: $a = "xyzw" $b = "a" condition: $a or $b }'
-    job = lane_hunt.db.get_job(lane_hunt.submit(raw_yara=rule))
-    assert (job.lane, job.byte_budget) == ("batch", 0)
-    assert "YARA-X" in job.lane_reason
-
-
-def test_rejected_ruleset_is_not_sweepable():
-    with pytest.raises(yarax.RuleRejected, match="slow pattern"):
-        yarax.compile_rules(SLOW_PATTERN)
-    assert not lanes.sweepable(SLOW_PATTERN, ruleset_id=1, rejected=True)
-
-
-def test_admitted_rejected_rule_finishes_in_batch(lane_hunt, monkeypatch):
-    monkeypatch.setenv("YARAX_MODE", "shadow")
-    monkeypatch.setenv("YARAX_STRICT_SUBMIT", "false")
-    monkeypatch.setattr(tasks.yara, "compile", REAL_COMPILE)
-    app_config.yarax.clear_cache()
-    try:
-        lane_hunt.files("a", 1)
-        job_id = lane_hunt.submit(raw_yara=SLOW_PATTERN)
-        assert shadow.report(lane_hunt.db, job_id)["status"] == "rejected"
-        lane_hunt.db.watch_searches(lane_hunt.db.now())
-        lane_hunt.drain()
-    finally:
-        app_config.yarax.clear_cache()
-
-    job = lane_hunt.db.get_job(job_id)
-    assert (job.status, job.files_processed, job.files_matched) == (
-        JobStatus.done,
-        1,
-        1,
-    )
-    assert job.lane == "batch"
-    assert job.estimate["sweepable"] is False
-    assert job.sweep_id is None
 
 
 def test_interactive_steps_are_leased_before_queued_batch_steps(lane_hunt):
@@ -381,7 +340,7 @@ def test_one_sweep_scans_for_all_waiting_searches(tmp):
     lane_hunt.drain()
 
     # Each file was read once for the three of them.
-    assert lane_hunt.scanned == []  # libyara never ran
+    assert lane_hunt.scanned == []  # no search scanned on its own
     for key, expected in (("all", 60), ("none", 0), ("some", 30)):
         job = lane_hunt.db.get_job(ids[key])
         assert (job.status, job.total_files, job.files_matched) == (

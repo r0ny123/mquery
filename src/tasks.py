@@ -1,11 +1,10 @@
-import base64
 import os
 from typing import Callable, Dict, List, Optional
 from time import monotonic, sleep
 import logging
 from contextlib import contextmanager
+from sqlalchemy.engine import Row
 from sqlalchemy.exc import DBAPIError
-import yara  # type: ignore
 
 from .db import (
     BATCH_SIZE,
@@ -23,46 +22,59 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
+from .lib import filerecord, yarax
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
 from .metadata import CandidateChanged, Metadata, changed_since
-from . import jobqueue, lanes, shadow, sweep, translator
+from . import admission, jobqueue, lanes, sweep
 
 
 class ScanError(RuntimeError):
     pass
 
 
-class MatchLimitError(PermanentSearchError):
-    """libyara stopped counting the matches of a string, so what it says
-    about the file means nothing. Scanning again would end the same."""
+class NoVerdictError(PermanentSearchError):
+    """YARA-X can't give a verdict on a file (it is over the size limit,
+    say, or the engine refuses the rule). Scanning again would end the
+    same."""
 
 
-def scan_file(rule, path: str, orig_name: str):
-    """Run libyara on a file and return its matches, or raise.
-
-    A string that matches more than libyara's cap makes it give up on the
-    rule with nothing more than a warning (and usually no match). That
-    is not a verdict, so the warning stops the scan here."""
-    capped = []
-
-    def on_warning(kind, message):
-        if kind == yara.CALLBACK_TOO_MANY_MATCHES:
-            capped.append(getattr(message, "string", message))
-            return yara.CALLBACK_ABORT
-        return yara.CALLBACK_CONTINUE
-
+def scan(engine: sweep.Engine, handle: str, name: str) -> yarax.Outcome:
+    """YARA-X's outcome for the open file `handle`, indexed as `name`."""
     try:
-        hits = rule.match(path, warnings_callback=on_warning)
-    except yara.Error:
-        if not capped:
-            raise
-        hits = None
-    if capped:
-        raise MatchLimitError(
-            f"libyara hit its match limit for {capped[0]} in {orig_name!r}, "
-            "so there is no result for that file"
-        )
-    return hits
+        data = yarax.read_file(handle, app_config.yarax.max_file_size)
+    except yarax.ReadFailed as failed:
+        return failed.outcome
+    externals = yarax.externals_for(name, admission.options())
+    (outcome,) = engine.scan(data, externals).values()
+    return outcome
+
+
+def replay(
+    engine: sweep.Engine, found: Row, name: str, handle: str
+) -> Optional[yarax.Outcome]:
+    """YARA-X's outcome for a file from its record, or None when there
+    is no record to trust or it gave no verdict: the file is then read
+    as usual."""
+    try:
+        # Same file, same version, as far as fstat can tell. Records assume
+        # write-once samples: a write through a shared mapping keeps the
+        # stamp, and is not caught here.
+        if found.stamp != filerecord.current_stamp(handle):
+            return None
+        record = filerecord.unpack(found.sha256, found.size, found.record)
+        limit = app_config.yarax.max_file_size
+        if limit and record.size > limit:
+            return None
+        externals = yarax.externals_for(name, admission.options())
+        (outcome,) = engine.scan(
+            filerecord.replica(record), externals, record.outputs
+        ).values()
+    except (StepTimeout, sweep.EngineError):
+        raise
+    except Exception:
+        logging.exception("Unusable YARA-X record for %s", name)
+        return None
+    return outcome if outcome.is_verdict else None
 
 
 def job_pin(job: Job) -> int:
@@ -198,56 +210,79 @@ class Agent:
             file=orig_name, meta=metadata, matches=matches, context=context
         )
 
-    def execute_yara(
-        self,
-        job: Job,
-        files: List[str],
-        verdicts: shadow.LibyaraVerdicts,
-    ) -> tuple[List[Match], int, int]:
-        """Scan a batch. Returns its matches, how many files a filter
-        excluded and the bytes scanned, or raises: a batch has an outcome
-        for every file or it has none.
-
-        `verdicts` collects what libyara said about each file, for the
-        YARA-X shadow comparison. It changes nothing in here.
-        """
-        matches = []
-        filtered = scanned_bytes = 0
+    def records(self, job: Job, files: List[str]) -> Dict[str, Row]:
+        """The file records the job's rules can be answered from, by
+        name. Empty unless file records are on and every rule needs
+        nothing else."""
+        if not (
+            app_config.yarax.file_records
+            and filerecord.usable()
+            and filerecord.eligible(job.raw_yara)
+        ):
+            return {}
         try:
-            try:
-                rule = yara.compile(source=job.raw_yara)
-            except yara.Error as exc:
-                raise PermanentSearchError(
-                    f"Could not compile YARA rule: {exc}"
-                ) from exc
+            return self.db.file_records(files, yarax.engine_version())
+        except StepTimeout:
+            raise
+        except Exception:
+            logging.exception("Could not load the YARA-X file records")
+            return {}
+
+    def execute_yara(
+        self, job: Job, files: List[str]
+    ) -> tuple[List[Match], List[str], int]:
+        """Scan a batch with YARA-X. Returns its matches, the files a
+        filter excluded and the bytes scanned, or raises: a batch has an
+        outcome for every file or it has none."""
+        engine = sweep.engine(
+            job,
+            [sweep.Member(job.internal_id, job.id, job.raw_yara)],  # type: ignore
+        )
+        records = self.records(job, files)
+        matches = []
+        filtered = []
+        scanned_bytes = 0
+        try:
             for orig_name in files:
                 try:
                     with candidate(self.plugins, job, orig_name) as opened:
                         if opened is None:
-                            filtered += 1
-                            verdicts[orig_name] = shadow.LIBYARA_FILTERED
+                            filtered.append(orig_name)
                             continue
                         path, handle, size = opened
-                        hits = scan_file(rule, handle, orig_name)
+                        found = records.get(orig_name)
+                        outcome = (
+                            found and replay(engine, found, orig_name, handle)
+                        ) or scan(engine, handle, orig_name)
+                        if outcome.kind == yarax.INCOMPLETE or (
+                            outcome.reason.startswith("rule_rejected")
+                        ):
+                            raise NoVerdictError(
+                                f"No verdict for {orig_name!r}: "
+                                f"{outcome.reason}"
+                            )
+                        if not outcome.is_verdict:
+                            raise ScanError(
+                                f"Could not scan {orig_name!r}: "
+                                f"{outcome.kind} ({outcome.reason})"
+                            )
                         scanned_bytes += size
-                        if hits:
-                            with open(handle, "rb") as file:
-                                data = file.read()
+                        if outcome.kind == yarax.MATCH:
                             matches.append(
                                 self.make_match(
                                     job.id,
                                     orig_name,
                                     path,
-                                    [hit.rule for hit in hits],
-                                    get_match_contexts(data, hits),
+                                    list(outcome.rules),
+                                    outcome.context or {},
                                     handle,
                                 )
                             )
-                            verdicts[orig_name] = [hit.rule for hit in hits]
                 except (
                     StepTimeout,
                     PermanentSearchError,
                     CandidateChanged,
+                    ScanError,
                 ):
                     raise
                 except Exception as exc:
@@ -310,7 +345,7 @@ def search_step(db: Database, group: str, claim: Claim):
                     exc,
                     (
                         ScanError,
-                        MatchLimitError,
+                        NoVerdictError,
                         CandidateChanged,
                         StepTimeout,
                     ),
@@ -365,16 +400,8 @@ def select_dataset(
         raise RuntimeError("Not a dataset select")
 
     # Eligibility was decided at admission. Live tags cannot change it.
-    # A quarantine flag raises from here, past the retry below: the
-    # other query would skip the same datasets.
+    # A quarantine flag raises from here.
     result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
-    if "error" in result:
-        # ursadb refused the translator's query (an ursadb without
-        # the filesize filter, say): the old parser's still works.
-        retry = translator.fallback_query(agent.db, job, job.ursadb_query)
-        if retry is not None:
-            logging.warning("Translator query failed, using yaraparse's")
-            result = agent.ursa.query(retry, dataset=claim.dataset_id)
     if "error" in result:
         reason = result["error"]
         if "Invalid dataset specified in query" in reason:
@@ -411,33 +438,14 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     if claim.job.shared_sweep:
         sweep.scan_batch(agent, claim, renew)
         return
-    verdicts: shadow.LibyaraVerdicts = {}
-    matches, filtered, scanned_bytes = agent.execute_yara(
-        claim.job, files, verdicts
-    )
-    exceptions = [
-        [name, verdict]
-        for name, verdict in verdicts.items()
-        if verdict == shadow.LIBYARA_FILTERED
-    ]
-    if not agent.db.acknowledge_batch(
+    matches, filtered, scanned_bytes = agent.execute_yara(claim.job, files)
+    agent.db.acknowledge_batch(
         claim.job.id,
         claim.token,
         matches,
-        filtered,
-        exceptions,
+        len(filtered),
+        [[name, sweep.FILTERED] for name in filtered],
         scanned_bytes,
-    ):
-        return
-    # Only a batch that counts is checked by YARA-X as well.
-    shadow.hand_over(
-        agent.db,
-        agent.group_id,
-        claim.job,
-        f"{claim.dataset_pk}:{claim.part}",
-        files,
-        verdicts,
-        claim.job.attempt_no,
     )
 
 
@@ -475,37 +483,3 @@ def serve(group: str, last_lane: int = lanes.LAST_LANE) -> None:
     of that lane and the ones before."""
     db = Database()
     jobqueue.serve(db.engine, lambda: work_once(db, group, last_lane))
-
-
-def get_match_contexts(
-    data: bytes, matches: List[yara.Match]
-) -> Dict[str, Dict[str, Dict[str, str]]]:
-    context = {}
-    for yara_match in matches:
-        match_context = {}
-        for string_match in yara_match.strings:
-            # A private string is listed without its instances.
-            if not string_match.instances:
-                continue
-            first = string_match.instances[0]
-
-            before, matching, after = read_bytes_with_context(
-                data, first.offset, first.matched_length
-            )
-            match_context[string_match.identifier] = {
-                "before": base64.b64encode(before).decode("utf-8"),
-                "matching": base64.b64encode(matching).decode("utf-8"),
-                "after": base64.b64encode(after).decode("utf-8"),
-            }
-        context[yara_match.rule] = match_context
-    return context
-
-
-def read_bytes_with_context(
-    data: bytes, offset: int, length: int, context: int = 32
-) -> tuple[bytes, bytes, bytes]:
-    """Return `matched_length` bytes from `offset`, along with `byte_range` bytes before and after the match."""
-    before = data[max(0, offset - context) : offset]
-    matching = data[offset : offset + length]
-    after = data[offset + length : offset + length + context]
-    return before, matching, after
