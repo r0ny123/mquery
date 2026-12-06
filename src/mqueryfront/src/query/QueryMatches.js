@@ -92,15 +92,15 @@ const QueryMatches = (props) => {
                 `${api_url}/download`,
                 document.baseURI
             );
-            downloadUrl.search = new URLSearchParams({
-                job_id: qhash,
-                ordinal: index,
-                file_path: match.file,
-            });
+            const params =
+                match.id !== undefined && match.id !== null
+                    ? { job_id: qhash, match_id: match.id }
+                    : { job_id: qhash, file_path: match.file };
+            downloadUrl.search = new URLSearchParams(params);
 
             return (
                 <QueryMatchesItem
-                    key={match.file}
+                    key={match.id ?? match.file}
                     match={match}
                     download_url={downloadUrl.href}
                     filters={filters}

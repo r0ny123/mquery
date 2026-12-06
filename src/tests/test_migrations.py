@@ -593,3 +593,94 @@ def test_lanes_both_ways_with_a_sweep_waiting(tmp_path):
         assert not names & {"lane", "sweep_id", "byte_budget"}
 
     alembic(tmp_path, "upgrade", "head")
+
+
+FILE_RECORDS = "c2d8e5f1a7b3"
+MATCH_BYTEA = "f4a1c8e2b9d0"
+
+
+def test_match_file_bytea_up_and_down(tmp_path):
+    from sqlalchemy.exc import IntegrityError
+
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", FILE_RECORDS)
+
+    def column_type():
+        with engine.connect() as c:
+            return c.execute(
+                text(
+                    "select data_type from information_schema.columns "
+                    "where table_name = 'match' and column_name = 'file'"
+                )
+            ).scalar_one()
+
+    def insert_match(file_value):
+        with engine.begin() as c:
+            c.execute(
+                text(
+                    "insert into match (job_id, file, meta, matches, context) "
+                    "select internal_id, :f, '{}'::json, '{}'::text[], "
+                    "'{}'::json from job where id = 'j'"
+                ),
+                {"f": file_value},
+            )
+
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                "total_datasets, agents_left, attempt_no) values ('j', "
+                "'done', 'r', 'a', '', 1, 0, '', 0, 0, 0, 0, 0, '{}', 0, "
+                "0, 0, 1)"
+            )
+        )
+    insert_match("zażółć")
+
+    alembic(tmp_path, "upgrade", MATCH_BYTEA)
+    assert column_type() == "bytea"
+    with engine.connect() as c:
+        assert (
+            bytes(c.execute(text("select file from match")).scalar_one())
+            == "zażółć".encode()
+        )
+
+    alembic(tmp_path, "downgrade", FILE_RECORDS)
+    assert column_type() == "character varying"
+    with engine.connect() as c:
+        assert (
+            c.execute(text("select file from match")).scalar_one() == "zażółć"
+        )
+
+    alembic(tmp_path, "upgrade", MATCH_BYTEA)
+
+    insert_match(b"/tmp/bad\xff")
+    with pytest.raises(IntegrityError):
+        insert_match(b"/tmp/bad\xff")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        alembic(tmp_path, "downgrade", FILE_RECORDS)
+    assert column_type() == "bytea"
+
+    insert_match(b"/tmp/bad\\377")
+    with pytest.raises(subprocess.CalledProcessError):
+        alembic(tmp_path, "downgrade", FILE_RECORDS)
+    with engine.connect() as c:
+        files = [
+            bytes(row[0])
+            for row in c.execute(
+                text("select file from match order by id")
+            ).all()
+        ]
+        assert files == [
+            "zażółć".encode(),
+            b"/tmp/bad\xff",
+            b"/tmp/bad\\377",
+        ]
+
+    alembic(tmp_path, "upgrade", "head")

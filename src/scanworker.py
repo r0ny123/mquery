@@ -30,7 +30,17 @@ import tempfile
 import time
 from multiprocessing import Process
 from multiprocessing.sharedctypes import RawArray, RawValue
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from sqlmodel import select
 
@@ -311,7 +321,7 @@ def replay(
     scanner: yarax.FileScanner,
     record: filerecord.Record,
     modules: Set[str],
-    externals: Dict[str, str],
+    externals: Mapping[str, Union[str, bytes]],
     deadline: float,
 ) -> Optional[yarax.Outcome]:
     """Answer a file from its record. None when that did not work out

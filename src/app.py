@@ -15,7 +15,17 @@ from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
 from zmq import Again
-from typing import Any, Callable, List, Union, Dict, Iterable, Optional
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 import tempfile
 import zipfile
 import jwt
@@ -28,7 +38,7 @@ from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
 from .lib.yaraparse import parse_yara, prefilter_yara
 from .plugins import PluginManager
-from .lib.ursadb import UrsaDb
+from .lib.ursadb import UrsaDb, display_path, fs_path
 from . import lanes, shadow, translator
 from .models.job import Job, JobView
 from .schema import (
@@ -338,29 +348,41 @@ def backend_status_datasets() -> BackendStatusDatasetsSchema:
 )
 def download(
     job_id: str,
-    ordinal: int,
-    file_path: str,
+    ordinal: int = 0,
+    file_path: Optional[str] = None,
+    match_id: Optional[int] = None,
     plugins: PluginManager = Depends(with_plugins),
 ) -> Response:
-    """Sends a file from given `file_path`. This path should come from
-    results of one of the previous searches.
-
-    This endpoint needs `job_id` that found the specified file, and `ordinal`
-    (index of the file in that job), to ensure that user can't download
-    arbitrary files (for example "/etc/passwd").
+    """Sends a file from given `match_id` or `file_path`.
+    The match must belong to `job_id`, so users cannot download arbitrary
+    files (for example "/etc/passwd").
     """
-    if not db.job_contains(job_id, ordinal, file_path):
+    if match_id is None:
+        if file_path is None:
+            return Response("Specify match_id or file_path.", status_code=400)
+        if "\ufffd" in file_path:
+            return Response(
+                "Ambiguous file_path containing U+FFFD; use match_id.",
+                status_code=400,
+            )
+    real_path = db.get_match_file(
+        job_id, match_id=match_id, file_path=file_path
+    )
+    if real_path is None:
         return Response("No such file in result set.", status_code=404)
 
-    attach_name, ext = os.path.splitext(os.path.basename(file_path))
-    final_path = plugins.filter(file_path)
+    attach_name, ext = os.path.splitext(
+        os.path.basename(display_path(real_path))
+    )
+    final_path = plugins.filter(real_path)
     if final_path is None:
         raise RuntimeError(
             "Unexpected: trying to download a file excluded by filters"
         )
 
+    # FileResponse accepts POSIX bytes paths at runtime; stubs only list str.
     return FileResponse(
-        final_path,
+        cast(str, fs_path(final_path)),
         filename=attach_name + ext + "_",
     )
 
@@ -378,9 +400,7 @@ def download_hashes(job_id: str) -> Response:
     return Response(hashes + "\n")
 
 
-def zip_files(
-    plugins: PluginManager, matches: List[Dict[str, Any]]
-) -> Iterable[bytes]:
+def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
     """Adds all the samples to a zip archive (replacing original filename
     with sha256) and returns it as a stream of bytes.
     """
@@ -389,12 +409,11 @@ def zip_files(
     with tempfile.NamedTemporaryFile() as writer:
         with open(writer.name, "rb") as reader:
             with zipfile.ZipFile(writer, mode="w") as zipwriter:
-                for match in matches:
-                    sha256 = match["meta"]["sha256"]["display_text"]
-                    file_path = plugins.filter(match["file"])
+                for sha256, raw_path in entries:
+                    file_path = plugins.filter(raw_path)
                     if file_path is None:
                         raise RuntimeError("Zipped file excluded by filters")
-                    zipwriter.write(file_path, sha256)
+                    zipwriter.write(cast(str, fs_path(file_path)), sha256)
                     yield reader.read()
             writer.flush()
             yield reader.read()
@@ -407,8 +426,7 @@ def zip_files(
 def download_files(
     job_id: str, plugins: PluginManager = Depends(with_plugins)
 ) -> StreamingResponse:
-    matches = db.get_job_matches(job_id).matches
-    return StreamingResponse(zip_files(plugins, matches))
+    return StreamingResponse(zip_files(db.get_job_download_targets(job_id)))
 
 
 @app.post(

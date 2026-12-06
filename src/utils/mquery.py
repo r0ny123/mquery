@@ -30,6 +30,29 @@ def query(mquery_server: str, yara_rule: str) -> str:
     return res["query_hash"]
 
 
+def download_match(
+    mquery_server: str, job_id: str, offset: int, match: dict
+) -> bytes:
+    if "id" in match:
+        r = requests.get(
+            f"{mquery_server}/api/download",
+            {"job_id": job_id, "match_id": match["id"]},
+        )
+        if r.status_code != 422:
+            r.raise_for_status()
+            return r.content
+    r = requests.get(
+        f"{mquery_server}/api/download",
+        {
+            "job_id": job_id,
+            "ordinal": offset,
+            "file_path": match["file"],
+        },
+    )
+    r.raise_for_status()
+    return r.content
+
+
 def process_job(
     mquery_server: str, job_id: str, output: OutputSettings
 ) -> None:
@@ -61,18 +84,11 @@ def process_job(
             print(line)
 
             if output.save_to_directory is not None:
+                data = download_match(mquery_server, job_id, offset, match)
                 with open(
                     f"{output.save_to_directory}/{sha256}", "wb"
                 ) as outf:
-                    r = requests.get(
-                        f"{mquery_server}/api/download",
-                        {
-                            "job_id": job_id,
-                            "ordinal": offset,
-                            "file_path": file_path,
-                        },
-                    )
-                    outf.write(r.content)
+                    outf.write(data)
 
             offset += 1
 

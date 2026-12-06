@@ -31,6 +31,7 @@ from .config import app_config
 from .db import CLAIM_MARGIN, Database, take_next
 from .jobqueue import StepTimeout
 from .lib import yarax
+from .lib.ursadb import display_path
 from .models.job import Job, JobStatus
 from .models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
 
@@ -539,7 +540,12 @@ def commit(
             session.bulk_insert_mappings(
                 YaraxOutcome,
                 [
-                    dict(row, batch_id=batch_id, job_id=job_id)
+                    dict(
+                        row,
+                        file=display_path(row["file"]),
+                        batch_id=batch_id,
+                        job_id=job_id,
+                    )
                     for row in result.rows
                 ],
             )

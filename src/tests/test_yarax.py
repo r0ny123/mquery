@@ -1,12 +1,17 @@
 """The YARA-X engine layer: every way a scan can end has its own outcome."""
 
 import os
+import time
+from types import SimpleNamespace
 
 import pytest
 import yara_x
 
+from .. import scanworker, shadow, sweep
+from ..config import app_config
 from ..lib import yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
+from ..models.job import Job
 
 RULES = """
 rule has_marker { strings: $a = "MARKER_ABC" condition: $a }
@@ -516,3 +521,70 @@ def test_no_scan_file_and_no_fast_scan_in_the_worker():
     with open(yarax.__file__) as source:
         code = source.read()
     assert ".scan_file" not in code and ".fast_scan" not in code
+
+
+def test_non_utf8_filename_external_in_shadow_and_sweep(tmp_path, monkeypatch):
+    raw_dir = str(tmp_path).encode("utf-8", "surrogateescape")
+    raw_path = raw_dir + b"/bad\xff.bin"
+    payload = b"marker_external_payload"
+    with open(raw_path, "wb") as fh:
+        fh.write(payload)
+    name = raw_path.decode("utf-8", "surrogateescape")
+
+    monkeypatch.setenv("YARAX_EXTERNALS", "filename")
+    app_config.yarax.clear_cache()
+    try:
+        options = shadow.options()
+        assert options.externals == ("filename",)
+
+        # Shadow scan path (scanworker.verify_file).
+        source = (
+            'rule by_name { condition: filename == "bad\\xff.bin" }\n'
+            'rule by_content { strings: $a = "marker_external" condition: $a }'
+        )
+        rules = yarax.compile_rules(source, options).rules
+        scanner = yarax.FileScanner(rules, options, timeout=5)
+        state = SimpleNamespace(
+            slot=SimpleNamespace(
+                begin=lambda *a: None,
+                stage=lambda *a: None,
+                end=lambda: None,
+            ),
+            plugins=SimpleNamespace(filter=lambda p: p),
+        )
+        outcome, data, _ = scanworker.verify_file(state, scanner, name)
+        assert outcome.kind == MATCH
+        assert outcome.rules == ("by_content", "by_name")
+        assert data == payload
+
+        # Shared sweep path (sweep.scan_file + SharedScanner).
+        members = [
+            sweep.Member(
+                1,
+                "j1",
+                'rule by_name { condition: filename == "bad\\xff.bin" }',
+            ),
+            sweep.Member(
+                2,
+                "j2",
+                'rule by_content { strings: $a = "marker_external" condition: $a }',
+            ),
+        ]
+        shared = sweep.SharedScanner(members, options, timeout=5)
+        agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
+        sweep_job = Job(
+            id="sweep-1",
+            raw_yara="",
+            submitted=0,
+            pinned_ns=int(time.time() * 10**9) + 10**10,
+        )
+        outcomes, scanned_bytes, _ = sweep.scan_file(
+            agent, sweep_job, shared, name
+        )
+        assert scanned_bytes == len(payload)
+        assert outcomes[1].kind == MATCH and outcomes[1].rules == ("by_name",)
+        assert outcomes[2].kind == MATCH and outcomes[2].rules == (
+            "by_content",
+        )
+    finally:
+        app_config.yarax.clear_cache()

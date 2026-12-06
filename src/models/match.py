@@ -1,8 +1,28 @@
-from sqlalchemy import DDL, ForeignKey, event
+from sqlalchemy import DDL, ForeignKey, LargeBinary, TypeDecorator, event
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, JSON, Relationship
 from typing import List, Union, Dict, Any
 
+from ..lib.ursadb import decode_path, encode_path
 from ..models.job import Job
+
+
+class FsPath(TypeDecorator):
+    """Stores POSIX file paths (including surrogateescape bytes) in BYTEA."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, bytes):
+            return value
+        return encode_path(value)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return decode_path(bytes(value))
 
 
 class Match(SQLModel, table=True):
@@ -11,7 +31,7 @@ class Match(SQLModel, table=True):
     id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique match ID"""
 
-    file: str
+    file: str = Field(sa_column=Column(FsPath, nullable=False))
     """A file path on one of the daemons"""
 
     meta: Dict[str, Any] = Field(sa_column=Column(JSON))
