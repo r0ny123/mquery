@@ -4,8 +4,10 @@ and the accounting that decides whether a shadow run is complete."""
 
 import json
 import logging
+import os
 import time
 import types
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +28,80 @@ from ..schema import QueryRequestSchema
 from .conftest import reset_database
 
 RULE = 'rule marker { strings: $a = "MARKER_ABC" condition: $a }'
+
+
+@pytest.fixture
+def local_batch(monkeypatch, tmp_path):
+    """Run the scan loop with a leased batch and capture its commit."""
+
+    def run(files, source=RULE, modules=None, db=None):
+        scanner = yarax.FileScanner(yarax.compile_rules(source).rules)
+        scanner.record_modules = modules
+        batch = SimpleNamespace(
+            state=shadow.QUEUED,
+            files=len(files),
+            manifest_sha256=shadow.manifest_digest(files),
+            ruleset_id=1,
+        )
+        db = db or SimpleNamespace()
+        leased = SimpleNamespace(
+            exec=lambda query: SimpleNamespace(
+                first=lambda: (batch, "job", source)
+            )
+        )
+        session = getattr(
+            db, "session", lambda: pytest.fail("unexpected query")
+        )
+        contexts = iter([lambda: nullcontext(leased)])
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                db, "session", lambda: next(contexts, session)(), raising=False
+            )
+            state = SimpleNamespace(
+                db=db,
+                cache=SimpleNamespace(get=lambda *args: scanner),
+                plugins=PluginManager("", None),
+                slot=scanworker.Slot(),
+                journal=scanworker.Journal(str(tmp_path / "local-journal")),
+            )
+            results = []
+            patch.setattr(scanworker, "_state", state)
+            patch.setattr(
+                shadow,
+                "commit",
+                lambda db, bid, result, *args: results.append(result),
+            )
+            scanworker.scan_batch(1, "default", files, {})
+        (result,) = results
+        return result
+
+    return run
+
+
+def test_scan_batch_reads_file_limits_once_and_picks_up_changes(
+    local_batch, tmp_path, monkeypatch
+):
+    class Config:
+        reads = 0
+        size = 0
+
+        @property
+        def yarax(self):
+            self.reads += 1
+            return SimpleNamespace(hard_timeout=180, max_file_size=self.size)
+
+    config = Config()
+    monkeypatch.setattr(scanworker, "app_config", config)
+    files = [str(tmp_path / name) for name in ("first", "second")]
+    for name in files:
+        with open(name, "wb") as handle:
+            handle.write(b"MARKER_ABC")
+    assert local_batch(files).counts[yarax.MATCH] == 2
+    assert config.reads == 1
+    config.size = 1
+    result = local_batch(files)
+    assert config.reads == 2
+    assert [row["reason"] for row in result.rows] == ["size_budget"] * 2
 
 
 def configure(monkeypatch, **values):
@@ -1131,6 +1207,56 @@ def worker_stuck_on(env, supervisor, files, stuck, verdicts=None, now=None):
         if stuck is None and name == files[1]:
             break
     return job, batch_id
+
+
+def test_journal_reuses_its_file_after_a_committed_batch(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "journal"
+    journal = scanworker.Journal(str(path))
+    journal.start(1, "default", ["first", "second"], {})
+    journal.add("first", yarax.Outcome(yarax.MATCH, rules=("marker",)), "ab")
+    journal.add("second", yarax.Outcome(yarax.NO_MATCH), None)
+    capacity = path.stat().st_size
+    monkeypatch.setattr(
+        os, "truncate", lambda *args: pytest.fail("truncated journal")
+    )
+    journal.finish()
+    assert scanworker.Journal.read(str(path)) is None
+
+    journal.start(2, "default", ["third"], {})
+    outcome = yarax.Outcome(yarax.NO_MATCH, size=42)
+    journal.add("third", outcome, None)
+    assert path.stat().st_size == capacity
+    assert scanworker.Journal.read(str(path)) == (
+        dict(batch_id=2, group_id="default", files=["third"], verdicts={}),
+        [("third", outcome, None)],
+    )
+
+
+def test_journal_recovers_published_entries_before_an_interrupted_write(
+    tmp_path,
+):
+    path = tmp_path / "journal"
+    journal = scanworker.Journal(str(path))
+    journal.start(1, "default", ["first", "second"], {})
+    outcome = yarax.Outcome(
+        yarax.MATCH,
+        rules=("marker",),
+        context={
+            "marker": {f"$s{i}": {"matching": "YWJj" * 50} for i in range(400)}
+        },
+        size=42,
+    )
+    journal.add("first", outcome, "ab")
+    end = path.read_bytes().index(b"\0")
+    with path.open("r+b") as handle:
+        # The payload can reach the file before its leading byte is published.
+        handle.seek(end + 1)
+        handle.write(b'["second", ["match", ')
+    batch, done = scanworker.Journal.read(str(path))
+    assert batch["files"] == ["first", "second"]
+    assert done == [("first", outcome, "ab")]
 
 
 def test_watchdog_kills_an_overdue_scan_and_records_a_timeout(

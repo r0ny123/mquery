@@ -12,6 +12,7 @@ import secrets
 import string
 from enum import Enum, auto
 from sqlalchemy import case, func, insert, not_, or_, text, update
+from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Row
 from sqlmodel import (
@@ -1981,12 +1982,12 @@ class Database:
             )
             session.commit()
 
-    def file_record(self, path: str, build: str) -> Optional[Row]:
-        """Stamp, sha256, size and record of the file at `path`, as `build`
-        recorded it."""
+    def file_records(self, paths: List[str], build: str) -> Dict[str, Row]:
+        """File records from one YARA-X build, keyed by path."""
         with self.session() as session:
-            return session.execute(
-                select(
+            rows = session.execute(
+                sa_select(
+                    YaraxFilePath.path,
                     YaraxFilePath.stamp,
                     YaraxFileRecord.sha256,
                     YaraxFileRecord.size,
@@ -1996,6 +1997,7 @@ class Database:
                     YaraxFileRecord,
                     YaraxFileRecord.sha256 == YaraxFilePath.sha256,  # type: ignore
                 )
-                .where(YaraxFilePath.path == path)
+                .where(col(YaraxFilePath.path).in_(paths))
                 .where(YaraxFileRecord.build == build)
-            ).first()
+            )
+            return {row.path: row for row in rows}

@@ -9,10 +9,13 @@ import time
 
 import pytest
 import yara_x
+from sqlalchemy import create_engine, event
+from sqlmodel import SQLModel
 
 from .. import indexer, scanworker
+from ..db import Database
 from ..lib import filerecord, yarax
-from ..models.yarax import YaraxOutcome
+from ..models.yarax import YaraxFilePath, YaraxFileRecord, YaraxOutcome
 from . import test_shadow as base
 from .test_shadow import configure, shadow_scan
 
@@ -22,6 +25,7 @@ else:
     pytest.importorskip("yx2ursa")
 
 env = base.env
+local_batch = base.local_batch
 
 
 def pe(imports, code_size):
@@ -215,6 +219,67 @@ def scan(env, files):
     env.read_paths.clear()
     shadow_scan(env, job, files, {})
     return {row.file: row for row in env.rows(YaraxOutcome)}
+
+
+def test_scan_batch_looks_up_records_in_one_query(
+    local_batch, tmp_path, monkeypatch
+):
+    db = Database()
+    db.engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(
+        db.engine, tables=[YaraxFileRecord.__table__, YaraxFilePath.__table__]
+    )
+    files = [tmp_path / name for name in ("first", "second", "wrong-build")]
+    contents = [
+        FILES["kernel32_big"],
+        FILES["user32_big"],
+        FILES["user32_big_again"],
+    ]
+    with db.session() as session:
+        for path, data, build in zip(
+            files,
+            contents,
+            [yarax.engine_version()] * 2 + ["older"],
+            strict=True,
+        ):
+            path.write_bytes(data)
+            name = str(path)
+            digest = hashlib.sha256(data).hexdigest()
+            session.add(
+                YaraxFilePath(
+                    path=name,
+                    sha256=digest,
+                    stamp=filerecord.current_stamp(name),
+                )
+            )
+            session.add(
+                YaraxFileRecord(
+                    sha256=digest,
+                    build=build,
+                    size=len(data),
+                    record=filerecord.extract(data),
+                )
+            )
+        session.commit()
+
+    queries = []
+    event.listen(
+        db.engine,
+        "before_cursor_execute",
+        lambda *args: queries.append(args[2]),
+    )
+    reads = []
+    read = yarax.read_file
+
+    def count_read(name, *args):
+        reads.append(name)
+        return read(name, *args)
+
+    monkeypatch.setattr(yarax, "read_file", count_read)
+    result = local_batch([str(path) for path in files], SOURCE, {"pe"}, db)
+    assert len(queries) == 1
+    assert reads == [str(files[-1])]
+    assert [row["rules"] for row in result.rows] == [["big_pe"]] * 3
 
 
 def test_indexed_file_is_answered_from_its_record(records):
