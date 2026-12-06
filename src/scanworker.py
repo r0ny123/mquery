@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import logging
+import mmap
 import os
 import shutil
 import signal
@@ -32,6 +33,7 @@ from multiprocessing import Process
 from multiprocessing.sharedctypes import RawArray, RawValue
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from sqlalchemy.engine import Row
 from sqlmodel import select
 
 from . import jobqueue, shadow
@@ -127,13 +129,14 @@ class Journal:
     """The current batch of one scan process, on disk, for the supervisor.
 
     A line for the batch (its files and libyara's verdicts), then a line
-    for every file as soon as it has an outcome. Nothing is synced: the
-    reader is on the same machine and only looks after the writer died.
+    for every file as soon as it has an outcome. The shared mapping
+    makes each line visible to the supervisor without a write syscall.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
-        self._file: Optional[Any] = None
+        self._data: Optional[mmap.mmap] = None
+        self._end = 0
 
     def start(
         self,
@@ -142,7 +145,14 @@ class Journal:
         files: List[str],
         verdicts: shadow.LibyaraVerdicts,
     ) -> None:
-        self._file = open(self.path, "w", encoding="utf-8")
+        if self.path is None:
+            return
+        if self._data is None:
+            with open(self.path, "w+b") as handle:
+                handle.truncate(64 * 1024)
+                self._data = mmap.mmap(handle.fileno(), 0)
+        self._end = 0
+        self._data[0] = 0
         self._write(
             dict(
                 batch_id=batch_id,
@@ -152,38 +162,45 @@ class Journal:
             )
         )
 
-    def _write(self, line: Dict[str, Any]) -> None:
-        if self._file is not None:
-            self._file.write(json.dumps(line) + "\n")
-            self._file.flush()
+    def _write(self, line: object) -> None:
+        data = self._data
+        if data is None:
+            return
+        payload = (json.dumps(line) + "\n\0").encode("ascii")
+        end = self._end + len(payload)
+        if end >= len(data):
+            data.resize(max(len(data) * 2, end + 1))
+        # Publish the line by replacing the old NUL only after the whole
+        # payload and the next NUL are in place.
+        data[self._end + 1 : end + 1] = payload
+        data[self._end] = ord(" ")
+        self._end = end
 
     def add(
         self, name: str, outcome: yarax.Outcome, sha256: Optional[str]
     ) -> None:
-        self._write(dict(name=name, outcome=outcome._asdict(), sha256=sha256))
+        self._write((name, outcome, sha256))
 
     def finish(self) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-            os.truncate(self.path, 0)
+        if self._data is not None:
+            self._data[0] = 0
 
     @staticmethod
     def read(path: str) -> Optional[Tuple[Dict[str, Any], List[Any]]]:
         """The batch line and the finished files, or None if unusable."""
         try:
-            with open(path, encoding="utf-8") as handle:
-                lines = handle.read().split("\n")
+            with open(path, "rb") as handle:
+                lines = handle.read().split(b"\0", 1)[0].split(b"\n")
             batch = json.loads(lines[0])
             done = []
-            # The last piece is empty, or a line cut off by the kill.
+            # Every published line ends in a newline.
             for line in lines[1:-1]:
-                entry = json.loads(line)
-                outcome = entry["outcome"]
-                outcome["rules"] = tuple(outcome["rules"])
-                done.append(
-                    (entry["name"], yarax.Outcome(**outcome), entry["sha256"])
+                name, fields, sha256 = json.loads(line)
+                kind, reason, rules, context, size = fields
+                outcome = yarax.Outcome(
+                    kind, reason, tuple(rules), context, size
                 )
+                done.append((name, outcome, sha256))
             return batch, done
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return None
@@ -197,7 +214,7 @@ class ProcessState:
         self.plugins = PluginManager(app_config.mquery.plugins, self.db)
         self.cache = yarax.ScannerCache(app_config.yarax.rules_cache)
         self.slot = Slot()
-        self.journal = Journal(os.devnull)
+        self.journal = Journal()
         self.compiles = 0
 
 
@@ -285,17 +302,16 @@ def load_scanner(
 
 
 def load_record(
-    state: ProcessState, name: str, path: str
+    found: Row, name: str, path: str, max_file_size: int
 ) -> Optional[filerecord.Record]:
     """The file's record, if this YARA-X made one and the file at `path`
     is still the one it was made from. Anything else is None, and the
     file is read as usual."""
     try:
-        found = state.db.file_record(name, yarax.engine_version())
         # Same file, same version, as far as fstat can tell. Records assume
         # write-once samples: a write through a shared mapping keeps the
         # stamp, and is not caught here.
-        if found is None or found.stamp != filerecord.current_stamp(path):
+        if found.stamp != filerecord.current_stamp(path):
             return None
         record = filerecord.unpack(found.sha256, found.size, found.record)
     except StepTimeout:
@@ -303,8 +319,7 @@ def load_record(
     except Exception:
         logging.exception("Unusable YARA-X record for %s", name)
         return None
-    limit = app_config.yarax.max_file_size
-    return None if limit and record.size > limit else record
+    return None if max_file_size and record.size > max_file_size else record
 
 
 def replay(
@@ -338,6 +353,9 @@ def verify_file(
     state: ProcessState,
     scanner: yarax.FileScanner,
     name: str,
+    hard_timeout: int,
+    max_file_size: int,
+    records: Dict[str, Row],
 ) -> Tuple[yarax.Outcome, Optional[bytes], Optional[str]]:
     """Fetch, read and scan one file. Always comes back with an outcome.
 
@@ -346,7 +364,7 @@ def verify_file(
     A file answered from its record is not read: its digest comes with
     the outcome instead.
     """
-    deadline = time.monotonic() + app_config.yarax.hard_timeout
+    deadline = time.monotonic() + hard_timeout
     state.slot.begin(name, deadline)
     try:
         try:
@@ -375,8 +393,12 @@ def verify_file(
 
         externals = yarax.externals_for(name, scanner.options)
         modules = scanner.record_modules
-        record = None if modules is None else load_record(state, name, path)
-        if modules is not None and record is not None:
+        record = (
+            load_record(found, name, path, max_file_size)
+            if modules is not None and (found := records.get(name)) is not None
+            else None
+        )
+        if record is not None and modules is not None:
             state.slot.stage("scan")
             outcome = replay(scanner, record, modules, externals, deadline)
             if outcome is not None:
@@ -390,7 +412,7 @@ def verify_file(
 
         state.slot.stage("read")
         try:
-            data = yarax.read_file(path, app_config.yarax.max_file_size)
+            data = yarax.read_file(path, max_file_size)
         except yarax.ReadFailed as failed:
             return failed.outcome, None, None
         if time.monotonic() > deadline:
@@ -457,8 +479,25 @@ def scan_batch(
         state.journal.start(batch_id, group_id, files, verdicts)
         recycle = False
         try:
+            config = app_config.yarax
+            hard_timeout = config.hard_timeout
+            max_file_size = config.max_file_size
+            records = {}
+            if scanner.record_modules is not None and files:
+                try:
+                    records = state.db.file_records(
+                        files, yarax.engine_version()
+                    )
+                except StepTimeout:
+                    raise
+                except Exception:
+                    logging.exception(
+                        "Could not load YARA-X records for batch %s", batch_id
+                    )
             for name in files:
-                outcome, data, sha256 = verify_file(state, scanner, name)
+                outcome, data, sha256 = verify_file(
+                    state, scanner, name, hard_timeout, max_file_size, records
+                )
                 libyara, libyara_rules = shadow.libyara_side(name, verdicts)
                 keep = not (
                     outcome.kind == yarax.NO_MATCH
@@ -683,7 +722,8 @@ class Supervisor:
             except Exception:
                 logging.exception("Could not record the lost batch")
         try:
-            os.truncate(self.journal_path(index), 0)
+            # A process still stuck in the kernel may have this mapped.
+            os.unlink(self.journal_path(index))
         except OSError:
             pass
         # A fresh slot: the old one may still be written to by a process
