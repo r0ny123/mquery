@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     UniqueConstraint,
     text,
 )
@@ -83,10 +84,12 @@ class JobDelivery(SQLModel, table=True):
             "end_offset = start_offset + count))",
             name="ck_jobdelivery_counts",
         ),
-        # What a worker of a group looks for, first queued first.
+        # What a worker of a group looks for: the first lane first, and
+        # in a lane the first queued first.
         Index(
             "ix_jobdelivery_queued",
             "agent_id",
+            "lane",
             "queued_at",
             "id",
             postgresql_where=text("state = 'queued'"),
@@ -127,6 +130,12 @@ class JobDelivery(SQLModel, table=True):
     )
     """The worker group that runs the step."""
     part: int = Field(sa_column=Column(BigInteger, nullable=False))
+    lane: int = Field(
+        default=1,
+        sa_column=Column(SmallInteger, nullable=False, server_default="1"),
+    )
+    """The search's lane when the step was queued, as a priority:
+    0 interactive, 1 batch, 2 sweep. Workers take lower numbers first."""
     count: int = Field(default=0, sa_column=Column(BigInteger, nullable=False))
     """Candidates in this batch. Zero for a select."""
     token: Optional[str] = Field(default=None, index=True)

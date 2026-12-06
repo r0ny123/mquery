@@ -23,6 +23,21 @@ def translator_mode(value: str) -> str:
     return text
 
 
+def share(value: str) -> float:
+    """Parse a share of the indexed bytes, from 0 to 1."""
+    number = float(value)
+    if not 0 <= number <= 1:
+        raise ValueError(f"Must be from 0 to 1: {value!r}")
+    return number
+
+
+def non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise ValueError(f"Must not be negative: {value!r}")
+    return number
+
+
 def positive_int(value: str) -> int:
     """Parse a number of seconds that must be more than 0."""
     number = int(value)
@@ -146,11 +161,40 @@ class YaraxConfig(Config):
     translator_max_query = key(cast=int, required=False, default=1 << 20)
 
 
+@section("lanes")
+class LanesConfig(Config):
+    # True puts every search in a lane when it is submitted: interactive,
+    # batch, or the shared sweep that scans every file once for all the
+    # broad rules waiting for it. Workers take interactive steps first.
+    # False keeps every search in the batch lane, first come first served.
+    enabled = key(cast=strict_bool, required=False, default=False)
+    # Lane boundaries, as the share of the indexed bytes a search's
+    # candidates are estimated to take, from the pilot sample (see
+    # mquery-pilot). Below `interactive` a search is interactive, below
+    # `batch` it is batch, and from there on it goes to the sweep. The
+    # same shares of the indexed bytes are the lanes' byte budgets: a
+    # search that scans more than its lane allows moves down a lane.
+    # `interactive` may not be above `batch`.
+    interactive = key(cast=share, required=False, default=0.001)
+    batch = key(cast=share, required=False, default=0.025)
+    # The longest a search waits for a shared sweep, in seconds. A sweep
+    # starts sooner once the searches waiting for it would together read
+    # as much as the whole index (or one of them can't be narrowed down).
+    sweep_interval = key(cast=non_negative_int, required=False, default=3600)
+    # Workers of each mquery-daemon process (out of its --scale) that
+    # take interactive steps only, so a selective search does not wait
+    # for a worker to finish a step of a broad one. -1 (the default)
+    # means half of them, rounded down. One worker of each process always
+    # takes every lane, so --scale 1 reserves none.
+    reserved_workers = key(cast=int, required=False, default=-1)
+
+
 class AppConfig(Config):
     database = group_key(DatabaseConfig)
     queue = group_key(QueueConfig)
     mquery = group_key(MqueryConfig)
     yarax = group_key(YaraxConfig)
+    lanes = group_key(LanesConfig)
 
 
 def _config_sources():
@@ -170,3 +214,4 @@ app_config = AppConfig(sources=_config_sources())
 # strict_submit=flase stops the web server and the daemon at startup
 # instead of failing a request later.
 app_config.yarax.read()
+app_config.lanes.read()

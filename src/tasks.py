@@ -26,7 +26,7 @@ from .models.jobdataset import SELECT_PART
 from .models.match import Match
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
 from .metadata import CandidateChanged, Metadata, changed_since
-from . import jobqueue, shadow, translator
+from . import jobqueue, lanes, shadow, sweep, translator
 
 
 class ScanError(RuntimeError):
@@ -111,6 +111,28 @@ def opened_once(path: str):
         os.close(fd)
 
 
+@contextmanager
+def candidate(plugins: PluginManager, job: Job, name: str):
+    """Fetch a candidate through the filter plugins and open it once.
+    Gives (path, handle, size), or None when a plugin left the file out.
+    Raises CandidateChanged when the file is not what the search was
+    pinned to, or changes while the caller reads it."""
+    path = plugins.filter(name)
+    if path is None:
+        yield None
+        return
+    if path != name and os.path.exists(name):
+        # A plugin made the file to scan out of this one.
+        check_not_changed(os.stat(name), job, name)
+    with opened_once(path) as (fd, handle):
+        before = os.fstat(fd)
+        if path == name:
+            check_not_changed(before, job, name)
+        yield path, handle, before.st_size
+        if file_state(os.fstat(fd)) != file_state(before):
+            raise CandidateChanged(f"{name!r} changed while it was scanned")
+
+
 class Agent:
     def __init__(self, group_id: str, db: Optional[Database] = None) -> None:
         """Creates a new agent instance. Every agents belongs to some group
@@ -182,10 +204,10 @@ class Agent:
         job: Job,
         files: List[str],
         verdicts: Optional[shadow.LibyaraVerdicts] = None,
-    ) -> tuple[List[Match], int]:
-        """Scan a batch. Returns its matches and how many files a filter
-        excluded, or raises: a batch has an outcome for every file or it
-        has none.
+    ) -> tuple[List[Match], int, int]:
+        """Scan a batch. Returns its matches, how many files a filter
+        excluded and the bytes scanned, or raises: a batch has an outcome
+        for every file or it has none.
 
         `verdicts` collects what libyara said about each file, for the
         YARA-X shadow comparison. It changes nothing in here.
@@ -193,7 +215,7 @@ class Agent:
         if verdicts is None:
             verdicts = {}
         matches = []
-        filtered = 0
+        filtered = scanned_bytes = 0
         try:
             try:
                 rule = yara.compile(source=job.raw_yara)
@@ -203,19 +225,14 @@ class Agent:
                 ) from exc
             for orig_name in files:
                 try:
-                    path = self.plugins.filter(orig_name)
-                    if path is None:
-                        filtered += 1
-                        verdicts[orig_name] = shadow.LIBYARA_FILTERED
-                        continue
-                    if path != orig_name and os.path.exists(orig_name):
-                        # A plugin made the file to scan out of this one.
-                        check_not_changed(os.stat(orig_name), job, orig_name)
-                    with opened_once(path) as (fd, handle):
-                        before = os.fstat(fd)
-                        if path == orig_name:
-                            check_not_changed(before, job, orig_name)
+                    with candidate(self.plugins, job, orig_name) as opened:
+                        if opened is None:
+                            filtered += 1
+                            verdicts[orig_name] = shadow.LIBYARA_FILTERED
+                            continue
+                        path, handle, size = opened
                         hits = scan_file(rule, handle, orig_name)
+                        scanned_bytes += size
                         if hits:
                             with open(handle, "rb") as file:
                                 data = file.read()
@@ -230,10 +247,6 @@ class Agent:
                                 )
                             )
                             verdicts[orig_name] = [hit.rule for hit in hits]
-                        if file_state(os.fstat(fd)) != file_state(before):
-                            raise CandidateChanged(
-                                f"{orig_name!r} changed while it was scanned"
-                            )
                 except (
                     StepTimeout,
                     PermanentSearchError,
@@ -247,7 +260,7 @@ class Agent:
         finally:
             self.plugins.cleanup()
 
-        return matches, filtered
+        return matches, filtered, scanned_bytes
 
 
 @contextmanager
@@ -397,7 +410,9 @@ def select_dataset(
     agent.db.record_select(job.id, claim.token, expected)
 
 
-def scan_batch(agent: Agent, claim: Claim) -> None:
+def scan_batch(
+    agent: Agent, claim: Claim, renew=lambda at_least=0: None
+) -> None:
     """Scan and acknowledge one queued batch."""
     files = claim.files
     if claim.part == SELECT_PART or files is None:
@@ -406,8 +421,13 @@ def scan_batch(agent: Agent, claim: Claim) -> None:
         manifest_digest(files) != claim.manifest_sha256
     ):
         raise RuntimeError("Batch names differ from the queued ones")
+    if claim.job.shared_sweep:
+        sweep.scan_batch(agent, claim, renew)
+        return
     verdicts: shadow.LibyaraVerdicts = {}
-    matches, filtered = agent.execute_yara(claim.job, files, verdicts)
+    matches, filtered, scanned_bytes = agent.execute_yara(
+        claim.job, files, verdicts
+    )
     exceptions = [
         [name, verdict]
         for name, verdict in verdicts.items()
@@ -419,6 +439,7 @@ def scan_batch(agent: Agent, claim: Claim) -> None:
         matches,
         filtered,
         exceptions,
+        scanned_bytes,
     ):
         return
     # Only a batch that counts is checked by YARA-X as well.
@@ -443,12 +464,15 @@ def run_claim(db: Database, group: str, claim: Claim) -> None:
                 if claim.part == SELECT_PART:
                     select_dataset(agent, claim, renew)
                 else:
-                    scan_batch(agent, claim)
+                    scan_batch(agent, claim, renew)
 
 
-def work_once(db: Database, group: str) -> bool:
-    """Lease and run one step. False when there was nothing to do."""
-    claim = db.lease(group)
+def work_once(
+    db: Database, group: str, last_lane: int = lanes.LAST_LANE
+) -> bool:
+    """Lease and run one step. False when there was nothing to do.
+    `last_lane`: the last lane to take steps from."""
+    claim = db.lease(group, last_lane)
     if claim is None:
         return False
     try:
@@ -458,15 +482,20 @@ def work_once(db: Database, group: str) -> bool:
     return True
 
 
-def serve(group: str, stop: Optional[threading.Event] = None) -> None:
+def serve(
+    group: str,
+    stop: Optional[threading.Event] = None,
+    last_lane: int = lanes.LAST_LANE,
+) -> None:
     """Body of a worker process: take steps of the group's searches from
-    the queue, one at a time, until told to stop."""
+    the queue, one at a time, until told to stop. A worker with
+    `last_lane` takes only steps of that lane and the ones before."""
     db = Database()
     waiter = jobqueue.Waiter(db.engine)
     try:
         while stop is None or not stop.is_set():
             try:
-                busy = work_once(db, group)
+                busy = work_once(db, group, last_lane)
             except Exception:
                 logging.exception("Cannot take work from the queue")
                 busy = False

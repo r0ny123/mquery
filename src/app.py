@@ -29,7 +29,7 @@ from .db import Database, SearchTopologyError, UserRole
 from .lib.yaraparse import parse_yara, prefilter_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
-from . import shadow, translator
+from . import lanes, shadow, translator
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -513,6 +513,20 @@ def query(
     ursadb_query = (yarax_translator or {}).get(
         "translator_query"
     ) or prefilter_yara(data.raw_yara).query
+    # The cost guard: which lane the search goes to, and its byte budget
+    # there.
+    lane = lanes.route(
+        db,
+        active_agents,
+        ursadb_query,
+        no_plan=bool(degenerate_rules),
+        sweepable=lanes.enabled()
+        and lanes.sweepable(
+            data.raw_yara, admission.ruleset_id, bool(admission.error)
+        ),
+        taints=data.taints or [],
+        files_limit=data.files_limit or 0,
+    )
     try:
         job = db.create_search_task(
             rules[-1].name,
@@ -527,6 +541,10 @@ def query(
             yarax_ruleset=admission.ruleset_id,
             yarax_unavailable=admission.unavailable,
             yarax_translator=yarax_translator,
+            lane=lane.lane,
+            lane_reason=lane.reason,
+            byte_budget=lane.byte_budget,
+            estimate=lane.estimate,
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

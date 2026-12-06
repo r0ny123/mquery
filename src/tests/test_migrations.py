@@ -522,3 +522,74 @@ def test_unused_queue_columns_both_ways(tmp_path):
         assert "iterator" in columns(c, "jobdataset")
         assert "task_in_progress" in columns(c, "jobagent")
     alembic(tmp_path, "upgrade", "head")
+
+
+UNUSED = "e1f4a7c2b9d3"
+LANES = "c5d2e8f4a1b6"
+
+
+def test_lanes_both_ways_with_a_sweep_waiting(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", UNUSED)
+
+    def add_job(c, name, extra_columns="", extra_values=""):
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                f"total_datasets, agents_left, attempt_no{extra_columns}) "
+                f"values ('{name}', 'processing', 'r', 'a', '', 1, 0, '', "
+                f"0, 0, 0, 0, 0, '{{}}', 0, 0, 0, 1{extra_values})"
+            )
+        )
+
+    with engine.begin() as c:
+        add_job(c, "old")
+    alembic(tmp_path, "upgrade", LANES)
+    with engine.begin() as c:
+        row = c.execute(
+            text("select lane, byte_budget, shared_sweep from job")
+        ).one()
+        assert tuple(row) == ("batch", 0, False)
+        add_job(c, "sweep", ", lane, shared_sweep", ", 'sweep', true")
+        add_job(
+            c,
+            "member",
+            ", lane, sweep_id",
+            ", 'sweep', (select internal_id from job where id = 'sweep')",
+        )
+        add_job(c, "waiting", ", lane", ", 'sweep'")
+
+    alembic(tmp_path, "downgrade", UNUSED)
+    with engine.connect() as c:
+        rows = c.execute(
+            text(
+                "select id, status, retry_at is not null, "
+                "finished is not null from job"
+            )
+        ).all()
+        # Searches of the sweep lane end for good: they may have no
+        # datasets pinned, and a retry over none would call them done.
+        # The sweep itself is gone.
+        assert sorted(tuple(row) for row in rows) == [
+            ("member", "incomplete", False, True),
+            ("old", "processing", False, False),
+            ("waiting", "incomplete", False, True),
+        ]
+        names = {
+            row[0]
+            for row in c.execute(
+                text(
+                    "select column_name from information_schema.columns "
+                    "where table_name in ('job', 'jobdelivery')"
+                )
+            )
+        }
+        assert not names & {"lane", "sweep_id", "byte_budget"}
+
+    alembic(tmp_path, "upgrade", "head")

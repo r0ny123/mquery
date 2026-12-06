@@ -50,7 +50,7 @@ from .schema import (
 )
 from .config import app_config
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb
-from . import jobqueue
+from . import jobqueue, lanes
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
@@ -149,6 +149,33 @@ class PermanentSearchError(RuntimeError):
 
 def lease_seconds() -> int:
     return app_config.queue.lease
+
+
+def match_rows(matches: List[Match]) -> str:
+    """Matches as the JSON that ADD_MATCHES reads."""
+    return json.dumps(
+        [
+            dict(
+                file=match.file,
+                meta=match.meta,
+                matches=match.matches,
+                context=match.context,
+            )
+            for match in matches
+        ]
+    )
+
+
+# Add matches, each file once per search. Returns a row for each new one.
+ADD_MATCHES_SQL = """
+    INSERT INTO match (job_id, file, meta, matches, context)
+    SELECT :job, m.file, m.meta, m.matches, m.context
+    FROM json_to_recordset(CAST(:matches AS json))
+        AS m(file text, meta json, matches text[], context json)
+    ON CONFLICT (job_id, md5(file)) DO NOTHING
+    RETURNING 1
+"""
+ADD_MATCHES = text(ADD_MATCHES_SQL)
 
 
 def manifest_digest(files: List[str]) -> str:
@@ -264,6 +291,8 @@ class Database:
                 job.retry_at = None
                 job.error = None
                 self._end_steps(session, job, CANCELLED)
+                if job.shared_sweep:
+                    self._close_sweep(session, job, job.finished)
                 session.commit()
 
     def __get_job(self, session: Session, job: JobId) -> Job:
@@ -291,9 +320,34 @@ class Database:
                     .group_by(col(JobDelivery.job_id))
                 ).all()
             )
+        # A search in a shared sweep shows the sweep's progress.
+        sweeps = {
+            job.sweep_id
+            for job in jobs
+            if job.sweep_id and job.status == JobStatus.processing
+        }
+        progress = {}
+        if sweeps:
+            progress = {
+                row[0]: row[1:]
+                for row in session.execute(
+                    select(  # type: ignore
+                        Job.internal_id,
+                        Job.total_files,
+                        Job.files_processed,
+                        Job.files_filtered,
+                    ).where(col(Job.internal_id).in_(sweeps))
+                ).all()
+            }
         for job in jobs:
             session.expunge(job)
             job.files_in_progress = held.get(job.internal_id, 0)  # type: ignore
+            if job.sweep_id in progress and job.status == JobStatus.processing:
+                (
+                    job.total_files,
+                    job.files_processed,
+                    job.files_filtered,
+                ) = progress[job.sweep_id]
 
     def get_job(self, job: JobId) -> Job:
         """Retrieves a job from the database."""
@@ -305,7 +359,11 @@ class Database:
     def get_valid_jobs(self, username_filter: Optional[str]) -> List[Job]:
         """Retrieves valid (accessible) jobs from the database."""
         with self.session() as session:
-            query = select(Job).order_by(col(Job.submitted).desc())
+            query = (
+                select(Job)
+                .where(not_(Job.shared_sweep))
+                .order_by(col(Job.submitted).desc())
+            )
             if username_filter:
                 query = query.where(Job.rule_author == username_filter)
             jobs = list(session.exec(query).all())
@@ -382,7 +440,13 @@ class Database:
         return select(JobDelivery).where(JobDelivery.job_id == job.internal_id)
 
     def _finalize(self, session: Session, job: Job) -> None:
-        """Call under the job lock, or within the admission transaction."""
+        """Call under the job lock, or within the admission transaction.
+
+        A search in the sweep lane is never finished here, whatever it
+        has scanned so far: only the end of its shared sweep finishes it
+        (see _close_sweep). What it has until then is a preview."""
+        if job.lane == lanes.SWEEP and not job.shared_sweep:
+            return
         if (
             job.status != JobStatus.processing
             or job.datasets_left
@@ -404,6 +468,8 @@ class Database:
         if dataset_count == job.total_datasets:
             job.status = JobStatus.done
             job.finished = int(time())
+            if job.shared_sweep:
+                self._close_sweep(session, job, job.finished)
 
     def _end_steps(self, session: Session, job: Job, state: str) -> None:
         """Take every unfinished step of the search out of the queue and
@@ -454,6 +520,7 @@ class Database:
             job_id=job.internal_id,
             agent_id=self._agent_of(session, dataset.job_agent_id),
             part=part,
+            lane=lanes.PRIORITY[job.lane],
             count=count,
             timeout=app_config.queue.job_timeout,
             queued_at=now,
@@ -483,14 +550,19 @@ class Database:
             return None
         return self._reserve(session, job, dataset, SELECT_PART, 0, now)
 
-    def lease(self, group: str) -> Optional[Claim]:
+    def lease(
+        self, group: str, last_lane: int = lanes.LAST_LANE
+    ) -> Optional[Claim]:
         """Take the first queued step of a running search for this worker
-        group, or None when there is none. Workers that ask at the same
-        time get different steps.
+        group, from the first lane that has one, or None when there is
+        none. Workers that ask at the same time get different steps.
 
         The step gets a fresh token, a lease that the worker's heartbeat
         has to keep extending, and a deadline. Nothing may be asked of
-        ursadb before this returns a claim."""
+        ursadb before this returns a claim.
+
+        `last_lane` is the lowest lane (highest number) to take: a worker
+        kept for interactive steps passes 0."""
         with self.session() as session:
             self._synchronous(session, on=False)
             now = self._clock(session)
@@ -499,11 +571,14 @@ class Database:
                 "jobdelivery",
                 """
                 t.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
-                AND t.state = 'queued' AND EXISTS (
+                AND t.state = 'queued' AND t.lane <= :last_lane
+                AND EXISTS (
                     SELECT 1 FROM job j WHERE j.internal_id = t.job_id
                     AND j.status = 'processing')
                 """,
-                "t.queued_at, t.id",
+                # In index order. watch_searches lifts a sweep step that
+                # waited to the batch lane, so the sweep is not starved.
+                "t.lane, t.queued_at, t.id",
                 # The token names the step and its lease, so no two
                 # leases ever share one.
                 """
@@ -520,6 +595,7 @@ class Database:
                     margin=CLAIM_MARGIN,
                     lease=lease_seconds(),
                     nonce=secrets.token_hex(4),
+                    last_lane=last_lane,
                 ),
             )
             if taken is None:
@@ -582,6 +658,20 @@ class Database:
             )
             session.commit()
             return beat.rowcount == 1
+
+    def renew_deadline(self, token: str, seconds: int) -> None:
+        """Move the deadline of a step this worker holds to `seconds`
+        from now: a sweep batch renews it as it gets through its files."""
+        with self.session() as session:
+            now = self._clock(session)
+            session.execute(
+                update(JobDelivery)
+                .where(JobDelivery.token == token)
+                .where(JobDelivery.state == CLAIMED)
+                .values(deadline=now + seconds + CLAIM_MARGIN)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
 
     def _expire(
         self, session: Session, job: Job, step: JobDelivery, now: int
@@ -695,6 +785,8 @@ class Database:
                         job_id=job.internal_id,
                         agent_id=step.agent_id,
                         part=part,
+                        # The job's lane: the select may have aged.
+                        lane=lanes.PRIORITY[job.lane],
                         count=len(names),
                         token=f"{token}:{part}",
                         timeout=step.timeout,
@@ -784,15 +876,8 @@ class Database:
     # the window, the dataset's coverage and the job's counters. The
     # names leave the row: the batch is never run again.
     ACKNOWLEDGE = text(
-        """
-        WITH added AS (
-            INSERT INTO match (job_id, file, meta, matches, context)
-            SELECT :internal_id, m.file, m.meta, m.matches, m.context
-            FROM json_to_recordset(CAST(:matches AS json))
-                AS m(file text, meta json, matches text[], context json)
-            ON CONFLICT (job_id, md5(file)) DO NOTHING
-            RETURNING 1
-        ), done AS (
+        f"""
+        WITH added AS ({ADD_MATCHES_SQL}), done AS (
             UPDATE jobdelivery
             SET state = 'done', lease_until = NULL, deadline = NULL,
                 files = NULL, filtered = :filtered,
@@ -815,12 +900,15 @@ class Database:
                 files_processed = files_processed + :scanned,
                 files_filtered = files_filtered + :filtered,
                 files_matched = files_matched + (SELECT count(*) FROM added),
+                bytes_scanned = bytes_scanned + :bytes,
                 last_progress = :now
             WHERE internal_id = :internal_id
             RETURNING files_processed + files_filtered = total_files
-                AS complete
+                AS complete,
+                byte_budget > 0 AND bytes_scanned > byte_budget AS over
         )
-        SELECT dataset.drained, counters.complete FROM dataset, counters
+        SELECT dataset.drained, counters.complete, counters.over
+        FROM dataset, counters
         """
     )
 
@@ -831,11 +919,18 @@ class Database:
         matches: List[Match],
         filtered: int,
         exceptions: Optional[List[Any]] = None,
+        scanned_bytes: int = 0,
+        fan_out: Optional[Dict[int, Tuple[List[Match], int, int]]] = None,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
         nothing, for the lease's holder only. The token names the batch,
-        and with it the files it covers."""
+        and with it the files it covers.
+
+        A batch of a shared sweep has no matches of its own. `fan_out`
+        has the outcome for each member search instead (by its internal
+        id): its matches, how many files got no verdict for it, and how
+        many of those its own scan timed out on."""
         with self.session() as session:
             self._synchronous(session)
             # The lock is a statement of its own: a statement sees the
@@ -844,8 +939,9 @@ class Database:
             # took back, say).
             job = session.execute(
                 text(
-                    "SELECT internal_id, files_processed, files_matched "
-                    "FROM job WHERE id = :job AND status = 'processing' "
+                    "SELECT internal_id, files_processed, files_matched, "
+                    "shared_sweep FROM job WHERE id = :job "
+                    "AND status = 'processing' "
                     "FOR UPDATE"
                 ),
                 dict(job=job_id),
@@ -879,8 +975,19 @@ class Database:
             if not 0 <= filtered <= step.count:
                 raise RuntimeError("Invalid count of filtered files")
             scanned = step.count - filtered
+            if fan_out is not None:
+                sweep = session.get(Job, job.internal_id)
+                assert sweep is not None
+                self._fan_out(session, sweep, fan_out, now)
+                session.flush()
+            elif job.shared_sweep:
+                raise RuntimeError("A sweep batch needs outcomes per member")
             yara_limit = app_config.mquery.yara_limit
-            if yara_limit and job.files_processed + scanned > yara_limit:
+            if (
+                yara_limit
+                and not job.shared_sweep
+                and job.files_processed + scanned > yara_limit
+            ):
                 raise PermanentSearchError(
                     f"Configured YARA scan limit of {yara_limit} exceeded"
                 )
@@ -889,37 +996,37 @@ class Database:
                 raise PermanentSearchError(
                     f"Search stopped at its limit of {match_limit} matches"
                 )
-            rows = [
-                dict(
-                    file=match.file,
-                    meta=match.meta,
-                    matches=match.matches,
-                    context=match.context,
-                )
-                for match in matches
-            ]
-            drained, complete = session.execute(
+            drained, complete, over = session.execute(
                 self.ACKNOWLEDGE,
                 dict(
                     internal_id=job.internal_id,
+                    job=job.internal_id,
                     step=step.id,
                     dataset=step.dataset_id,
                     count=step.count,
                     now=now,
                     filtered=filtered,
                     scanned=scanned,
-                    matches=json.dumps(rows),
+                    matches=match_rows(matches),
                     exceptions=json.dumps(exceptions) if exceptions else None,
+                    bytes=scanned_bytes,
                 ),
             ).one()
-            if drained or complete:
-                # The rare end of a dataset or of the search.
-                record = session.get(Job, job.internal_id)
+            if drained or complete or over:
+                # The rare end of a dataset or of the search, or a search
+                # that ran past its lane's budget.
+                record = session.get(
+                    Job, job.internal_id, populate_existing=True
+                )
                 assert record is not None
                 if drained:
                     dataset = session.get(JobDataset, step.dataset_id)
                     assert dataset is not None
                     self._dataset_drained(session, record, dataset)
+                if over and not complete:
+                    # A search that just scanned its last file is done,
+                    # whatever that file cost.
+                    self._demote(session, record, now)
                 session.flush()
                 self._finalize(session, record)
             session.commit()
@@ -944,6 +1051,262 @@ class Database:
             job.retry_at = None
             job.finished = now
         self._end_steps(session, job, CANCELLED)
+        if job.shared_sweep and job.finished is not None:
+            self._close_sweep(session, job, now)
+
+    def _demote(self, session: Session, job: Job, now: int) -> None:
+        """The search scanned more than its lane allows: move it to the
+        next lane rather than let it finish here. Into the batch lane its
+        queued steps simply follow it. Into the sweep lane its steps end
+        and it waits for the next shared sweep, which scans it again from
+        the start; what it found so far is a preview. Call under the job
+        lock."""
+        lane = lanes.NEXT_LANE.get(job.lane)
+        if lane is None or job.shared_sweep:
+            return
+        spent = (
+            f"Scanned {job.bytes_scanned} bytes, more than the "
+            f"{job.lane} lane's budget of {job.byte_budget}"
+        )
+        estimate = job.estimate or {}
+        if lane == lanes.SWEEP and not estimate.get("sweepable"):
+            # The sweep scans with YARA-X, which doesn't take this rule.
+            job.byte_budget = 0
+            job.lane_reason = f"{spent}. It stays, as the sweep cannot take it"
+            return
+        logging.info(
+            "Search %s: %s, moved to the %s lane", job.id, spent, lane
+        )
+        job.lane = lane
+        job.lane_reason = spent
+        if lane == lanes.SWEEP:
+            job.byte_budget = 0
+            job.sweep_id = None
+            job.last_progress = now
+            self._end_steps(session, job, CANCELLED)
+            return
+        job.byte_budget = lanes.budget(lane, estimate.get("corpus_bytes"))
+        session.execute(
+            update(JobDelivery)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(
+                col(JobDelivery.state).in_([STAGED, WAITING, QUEUED, CLAIMED])
+            )
+            .values(lane=lanes.PRIORITY[lane])
+            .execution_options(synchronize_session=False)
+        )
+
+    def _members(self, session: Session, sweep: Job) -> List[Job]:
+        """The running member searches of a shared sweep, locked."""
+        return list(
+            session.exec(
+                select(Job)
+                .where(Job.sweep_id == sweep.internal_id)
+                .where(Job.status == JobStatus.processing)
+                .order_by(col(Job.internal_id))
+                .with_for_update()
+            ).all()
+        )
+
+    def _reset_member(
+        self, session: Session, sweep: Job, member: Job, now: int
+    ) -> None:
+        """A sweep (or a new attempt of one) starts: the member search
+        starts over with it, with nothing kept from before."""
+        session.execute(
+            delete(Match)
+            .where(col(Match.job_id) == member.internal_id)
+            .execution_options(synchronize_session=False)
+        )
+        member.sweep_id = sweep.internal_id
+        member.files_matched = member.files_errored = 0
+        member.sweep_timeouts = 0
+        member.error = None
+        member.last_progress = now
+
+    def _fan_out(
+        self,
+        session: Session,
+        sweep: Job,
+        outcomes: Dict[int, Tuple[List[Match], int, int]],
+        now: int,
+    ) -> None:
+        """Record what a sweep batch found for each of its members. A
+        member that reaches one of its limits, or timed out too often,
+        ends here on its own, as it would in the other lanes."""
+        if not sweep.shared_sweep:
+            raise RuntimeError("Not a shared sweep")
+        match_limit = app_config.mquery.match_limit
+        for member in self._members(session, sweep):
+            outcome = outcomes.get(member.internal_id)
+            if outcome is None:
+                raise RuntimeError(f"No outcome for search {member.id}")
+            matches, errored, timeouts = outcome
+            member.sweep_timeouts += timeouts
+            if member.sweep_timeouts >= lanes.SWEEP_TIMEOUTS:
+                reason = (
+                    f"Timed out on {member.sweep_timeouts} files in the "
+                    "shared sweep, so it was taken out of the sweep"
+                )
+            elif (
+                match_limit
+                and member.files_matched + len(matches) > match_limit
+            ):
+                reason = (
+                    f"Search stopped at its limit of {match_limit} matches"
+                )
+            else:
+                reason = None
+            if reason is not None:
+                self._end_member(member, reason, now)
+                continue
+            if matches:
+                member.files_matched += len(
+                    session.execute(
+                        ADD_MATCHES,
+                        dict(
+                            job=member.internal_id, matches=match_rows(matches)
+                        ),
+                    ).all()
+                )
+            if errored:
+                member.files_errored += errored
+            if matches or errored:
+                member.last_progress = now
+
+    def _end_member(self, member: Job, reason: str, now: int) -> None:
+        member.status = JobStatus.incomplete
+        member.error = reason
+        member.retry_at = None
+        member.finished = now
+
+    def _close_sweep(self, session: Session, sweep: Job, now: int) -> None:
+        """The sweep is over: its members are too. A member is done only
+        if the sweep is and every file has a verdict for it. A member of
+        a sweep that was cancelled or failed waits for the next one, the
+        latter for as many sweeps as a search has attempts."""
+        for member in self._members(session, sweep):
+            member.total_files = sweep.total_files
+            member.files_processed = sweep.files_processed
+            member.files_filtered = sweep.files_filtered
+            member.datasets_left = sweep.datasets_left
+            member.agents_left = sweep.agents_left
+            member.last_progress = now
+            if sweep.status != JobStatus.done:
+                failed = sweep.status != JobStatus.cancelled
+                if failed and member.attempt_no >= MAX_SEARCH_ATTEMPTS:
+                    self._end_member(
+                        member,
+                        f"The shared sweep did not finish: {sweep.error}",
+                        now,
+                    )
+                    continue
+                member.attempt_no += failed
+                member.sweep_id = None
+            elif member.files_errored:
+                self._end_member(
+                    member,
+                    f"{member.files_errored} files have no verdict from the "
+                    "shared sweep (a timeout, or a file that could not be "
+                    "read)",
+                    now,
+                )
+            else:
+                member.status = JobStatus.done
+                member.finished = now
+
+    # Held while a watchdog decides on and starts a sweep, so that two
+    # watchdogs never start two.
+    SWEEP_LOCK = 0x6D717377  # "mqsw"
+
+    def _start_sweep(self, now: int) -> None:
+        """Start a shared sweep for the searches waiting for one, unless
+        one is running (or due to be retried). It starts once the waiting
+        searches would together read as much as the whole index, or the
+        first of them has waited lanes.sweep_interval. Searches with other
+        taints than the oldest waiting one wait for a later sweep."""
+        with self.engine.connect() as lock:
+            if not lock.execute(
+                text("SELECT pg_try_advisory_lock(:key)"),
+                dict(key=self.SWEEP_LOCK),
+            ).scalar():
+                return
+            try:
+                self._start_sweep_locked(now)
+            finally:
+                lock.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    dict(key=self.SWEEP_LOCK),
+                )
+
+    def _sweep_busy(self, session: Session) -> bool:
+        """A shared sweep is running, or due to be retried."""
+        return (
+            session.exec(
+                select(Job.internal_id)
+                .where(Job.shared_sweep)
+                .where(
+                    or_(
+                        Job.status == JobStatus.processing,
+                        and_(
+                            Job.status == JobStatus.incomplete,
+                            col(Job.retry_at).is_not(None),
+                        ),
+                    )
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    def _start_sweep_locked(self, now: int) -> None:
+        interval = app_config.lanes.sweep_interval
+        with self.session() as session:
+            if self._sweep_busy(session):
+                return
+            waiting = session.exec(
+                select(Job)
+                .where(Job.lane == lanes.SWEEP)
+                .where(not_(Job.shared_sweep))
+                .where(Job.status == JobStatus.processing)
+                .where(col(Job.sweep_id).is_(None))
+                .order_by(col(Job.internal_id))
+            ).all()
+            if not waiting:
+                return
+            taints = sorted(waiting[0].taints or [])
+            members = [
+                job for job in waiting if sorted(job.taints or []) == taints
+            ]
+            # A search with no estimate (one the index can't narrow)
+            # reads everything anyway.
+            share = sum(
+                (job.estimate or {}).get("share", 1.0) for job in members
+            )
+            oldest = min(job.last_progress or 0 for job in members)
+            if share < 1.0 and now < oldest + interval:
+                return
+            member_ids = [job.id for job in members]
+            plugins = sorted(
+                {name for job in members for name in job.required_plugins}
+            )
+        try:
+            self.create_search_task(
+                "shared sweep",
+                "mquery",
+                "",
+                0,
+                "",
+                taints,
+                self.get_active_agents(),
+                lanes.EVERY_FILE,
+                plugins,
+                lane=lanes.SWEEP,
+                lane_reason=f"Shared sweep for {len(member_ids)} searches",
+                sweep_members=member_ids,
+            )
+        except SearchTopologyError:
+            logging.exception("Cannot start a shared sweep now")
 
     def fail_attempt(
         self,
@@ -1059,6 +1422,14 @@ class Database:
         job.datasets_left = job.total_datasets = total
         job.agents_left = sum(bool(ids) for ids in pins.values())
         session.flush()
+        if job.shared_sweep:
+            for member in session.exec(
+                select(Job)
+                .where(Job.sweep_id == job.internal_id)
+                .where(Job.status == JobStatus.processing)
+                .with_for_update()
+            ).all():
+                self._reset_member(session, job, member, now)
         for binding_id in sorted(pins):
             self._reserve_next_select(session, job, binding_id, now)
         session.flush()
@@ -1072,6 +1443,8 @@ class Database:
                 job.error = reason
                 job.retry_at = None
                 job.finished = now
+                if job.shared_sweep:
+                    self._close_sweep(session, job, now)
                 session.commit()
 
     def _retry(self, job_id: JobId, now: int) -> None:
@@ -1124,7 +1497,12 @@ class Database:
         it. A step that keeps losing its worker ends the attempt. A search
         no worker has touched for queue.wait is given up for this
         attempt, and a due retry is started here, on the datasets ursadb
-        lists now.
+        lists now. A search waiting for a shared sweep has lanes.
+        sweep_interval more, and none while a sweep runs.
+
+        A sweep step that waited lanes.LANE_AGE moves up to the batch
+        lane, so steady batch work can't starve the sweep. It goes no
+        higher: interactive steps always go first.
         """
         with self.session() as session:
             retries = session.exec(
@@ -1141,13 +1519,34 @@ class Database:
                 .where(col(JobDelivery.lease_until) <= now)
                 .where(Job.status == JobStatus.processing)
             ).all()
+            session.execute(
+                update(JobDelivery)
+                .where(JobDelivery.state == QUEUED)
+                .where(JobDelivery.lane == lanes.PRIORITY[lanes.SWEEP])
+                .where(col(JobDelivery.queued_at) <= now - lanes.LANE_AGE)
+                .values(lane=lanes.PRIORITY[lanes.BATCH])
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
             queue_wait = app_config.queue.wait
+            interval = app_config.lanes.sweep_interval
             idle = []
             if queue_wait > 0:
+                # A member of a sweep is not idle: its sweep has the steps.
+                watched = [Job.lane != lanes.SWEEP, col(Job.shared_sweep)]
+                if not self._sweep_busy(session):
+                    watched.append(
+                        and_(
+                            col(Job.sweep_id).is_(None),
+                            col(Job.last_progress)
+                            <= now - queue_wait - interval,
+                        )
+                    )
                 idle = session.exec(
                     select(Job.id).where(
                         Job.status == JobStatus.processing,
                         col(Job.last_progress) <= now - queue_wait,
+                        or_(*watched),
                     )
                 ).all()
 
@@ -1166,11 +1565,17 @@ class Database:
         for job_id in idle:
             with self.session() as session:
                 job = self._job_for_update(session, job_id)
+                waits = (
+                    job is not None
+                    and job.lane == lanes.SWEEP
+                    and not job.shared_sweep
+                )
                 if (
                     job is None
                     or job.status != JobStatus.processing
                     or job.last_progress is None
-                    or job.last_progress > now - queue_wait
+                    or job.last_progress > now - queue_wait - interval * waits
+                    or (waits and job.sweep_id is not None)
                     or session.exec(
                         self._deliveries(job)
                         .where(JobDelivery.state == CLAIMED)
@@ -1179,16 +1584,29 @@ class Database:
                     is not None
                 ):
                     continue
-                self._mark_incomplete(
-                    session,
-                    job,
-                    f"No worker took the search for {queue_wait} s",
-                    now,
-                )
+                if waits:
+                    self._end_member(
+                        job,
+                        "No shared sweep took the search for "
+                        f"{now - job.last_progress} s",
+                        now,
+                    )
+                else:
+                    self._mark_incomplete(
+                        session,
+                        job,
+                        f"No worker took the search for {queue_wait} s",
+                        now,
+                    )
                 session.commit()
 
         for job_id in retries:
             self._retry(job_id, now)
+
+        try:
+            self._start_sweep(now)
+        except Exception:
+            logging.exception("Cannot start a shared sweep")
 
     def create_search_task(
         self,
@@ -1204,21 +1622,36 @@ class Database:
         yarax_ruleset: Optional[int] = None,
         yarax_unavailable: Optional[str] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
+        lane: str = lanes.BATCH,
+        lane_reason: Optional[str] = None,
+        byte_budget: int = 0,
+        estimate: Optional[Dict[str, Any]] = None,
+        sweep_members: Optional[List[JobId]] = None,
     ) -> JobId:
         """Pin submission-time coverage and queue the first selects, in one
         transaction.
+
+        A search for the sweep lane pins nothing and queues nothing: it
+        waits for a shared sweep. With `sweep_members` this creates that
+        shared sweep, which pins and selects every file, and takes those
+        searches in.
 
         Job ids double as the only handle to a job's results, so they come
         from the OS CSPRNG, not the seeded `random` module.
         """
         if not agents:
             raise SearchTopologyError("No worker groups are registered")
+        shared_sweep = sweep_members is not None
+        waits = lane == lanes.SWEEP and not shared_sweep
 
         # Before the datasets are listed: whatever is written to a file
         # from here on is not what those datasets describe.
         pinned_ns = time_ns()
-        pinned = {}
+        pinned: Dict[str, List[str]] = {}
         for group, agent in agents.items():
+            if waits:
+                pinned[group] = []
+                continue
             try:
                 # Raises when ursadb has quarantined datasets: a search
                 # that cannot cover them must not be admitted as complete.
@@ -1261,9 +1694,23 @@ class Database:
                 datasets_left=total,
                 total_datasets=total,
                 taints=taints,
+                lane=lane,
+                lane_reason=lane_reason,
+                byte_budget=byte_budget,
+                estimate=estimate,
+                shared_sweep=shared_sweep,
             )
             session.add(obj)
             session.flush()
+            for member in session.exec(
+                select(Job)
+                .where(col(Job.id).in_(sweep_members or []))
+                .where(Job.status == JobStatus.processing)
+                .where(Job.lane == lanes.SWEEP)
+                .where(col(Job.sweep_id).is_(None))
+                .with_for_update()
+            ).all():
+                self._reset_member(session, obj, member, now)
             if (
                 yarax_ruleset is not None
                 or yarax_unavailable
@@ -1323,7 +1770,9 @@ class Database:
             if limit and len(matches) == limit:
                 next_cursor = matches[-1].id
             return MatchesSchema(
-                job=job, matches=matches, next_cursor=next_cursor
+                job=job,
+                matches=matches,
+                next_cursor=next_cursor,
             )
 
     def register_active_agent(

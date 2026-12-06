@@ -1,10 +1,17 @@
 from enum import Enum
 
-from sqlalchemy import BigInteger, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Integer,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects import postgresql
 
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, Relationship
-from typing import Optional, List, Union, TYPE_CHECKING
+from typing import Any, Dict, Optional, List, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..models.match import Match
@@ -73,6 +80,14 @@ class JobView(SQLModel):
     datasets_left: int
     total_datasets: int
     agents_left: int
+    lane: str = Field(
+        default="batch",
+        sa_column=Column(String, nullable=False, server_default="batch"),
+    )
+    """Where the search runs: "interactive", "batch" or "sweep" (the
+    shared pass over every file). See lanes.py."""
+    lane_reason: Optional[str] = None
+    """Why the search is in its lane, in words."""
 
     class Config:
         arbitrary_types_allowed = True
@@ -99,6 +114,43 @@ class Job(JobView, table=True):
     required_plugins: List[str] = Field(
         default_factory=list, sa_column=Column(ARRAY(String), nullable=False)
     )
+    byte_budget: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default="0"),
+    )
+    """Bytes the search may scan in its lane before it is moved to the
+    next one (0: no limit)."""
+    bytes_scanned: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default="0"),
+    )
+    sweep_timeouts: int = Field(
+        default=0,
+        sa_column=Column(Integer, nullable=False, server_default="0"),
+    )
+    """Files of its shared sweep that this search's own scan timed out
+    on. At lanes.SWEEP_TIMEOUTS it leaves the sweep."""
+    estimate: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    """What the cost guard estimated at submission."""
+    shared_sweep: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    """This is not a user's search but a shared sweep: one pass over
+    every file that scans for the rules of all its member searches."""
+    sweep_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("job.internal_id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    """For a search in the sweep lane: the shared sweep it is part of,
+    or None while it waits for the next one."""
 
     internal_id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique job database ID."""

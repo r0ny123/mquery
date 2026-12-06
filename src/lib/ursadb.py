@@ -55,6 +55,12 @@ def get_context() -> zmq.Context:
 LOCK_REFUSAL = "Can't acquire lock"
 
 
+# Datasets with this taint hold the cost guard's pilot: a sample of files
+# that are indexed in other datasets too. Searches leave them out unless
+# they ask for this taint by name.
+PILOT_TAINT = "mquery-pilot"
+
+
 class UrsaDbError(RuntimeError):
     """An explicit error returned by ursadb."""
 
@@ -232,6 +238,11 @@ class UrsaDb:
             raise RuntimeError("Invalid ursadb pop files or cursor")
         return PopResult(False, files, position, total)
 
+    def drop_empty_iterator(self, iterator: str) -> None:
+        """ursadb keeps an iterator until it has been popped, even one
+        with nothing in it. One pop lets it go."""
+        self.__execute(f"iterator {escape(iterator)} pop 1;")
+
     def iter_files(self, query: str, batch_size: int) -> Iterator[str]:
         """Read a query iterator serially, for the indexing utilities."""
         result = self.query(query)
@@ -275,7 +286,9 @@ class UrsaDb:
 
         topology lists only the healthy datasets, so a search over that
         list alone would quietly skip the quarantined ones. With `taints`,
-        only the datasets that carry all of them (ursadb's own rule).
+        only the datasets that carry all of them (ursadb's own rule). The
+        pilot's datasets repeat files of the others, so they are left out
+        unless `taints` names the pilot.
         """
         topology = self.topology()
         if not isinstance(topology, dict):
@@ -302,6 +315,8 @@ class UrsaDb:
                 raise RuntimeError(
                     f"Invalid ursadb taints for dataset {dataset_id}"
                 )
+            if PILOT_TAINT in dataset_taints and PILOT_TAINT not in requested:
+                continue
             if requested.issubset(dataset_taints):
                 eligible.append(dataset_id)
         return eligible
