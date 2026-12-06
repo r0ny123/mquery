@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey
+from sqlalchemy import BigInteger, ForeignKey, Integer
 from sqlmodel import SQLModel, Field, Relationship, Column
 from typing import Optional, Union, TYPE_CHECKING
 
@@ -12,6 +12,19 @@ class JobAgent(SQLModel, table=True):
 
     id: Union[int, None] = Field(default=None, primary_key=True)
     ursadb_url: Optional[str] = None
+    generation_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("indexgeneration.id", ondelete="RESTRICT"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    tail_watermark: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
 
     job_id: int = Field(
         sa_column=Column(

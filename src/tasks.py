@@ -22,7 +22,7 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib import filerecord, yarax
+from .lib import filerecord, indexbackend, yarax
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, scanworker, sweep
@@ -306,6 +306,9 @@ def select_dataset(
     deadline in the database), so a long candidate list needs each
     chunk, not the whole list, to come within the timeout."""
     job = claim.job
+    if job.index_backend == indexbackend.S2:
+        indexbackend.select_dataset(agent, claim, renew, POP_SIZE)
+        return
     if claim.part != SELECT_PART or job.ursadb_query is None:
         raise RuntimeError("Not a dataset select")
 

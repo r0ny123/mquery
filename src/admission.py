@@ -186,7 +186,10 @@ def translate_known(
             .where(col(YaraxJob.translation).is_not(None))
             .order_by(col(YaraxJob.job_id).desc())
         ).first()
-    if earlier is not None:
+    if earlier is not None and (
+        earlier.translation.get("combined") is None
+        or "combined_ir" in earlier.translation
+    ):
         return yarax.Translation(result=earlier.translation)
     key = dict(
         source_sha256=ruleset.source_sha256,

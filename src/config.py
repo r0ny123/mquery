@@ -28,6 +28,12 @@ def non_negative_int(value: str) -> int:
     return number
 
 
+def backend_name(value: str) -> str:
+    if value not in ("ursadb_v6", "s2"):
+        raise ValueError(f"Not an index backend: {value!r} (ursadb_v6 or s2)")
+    return value
+
+
 def positive_int(value: str) -> int:
     """Parse a number of seconds that must be more than 0."""
     number = int(value)
@@ -58,6 +64,9 @@ class QueueConfig(Config):
 
 @section("mquery")
 class MqueryConfig(Config):
+    # Index new searches are pinned on: "ursadb_v6" or "s2". A search
+    # keeps the one it was pinned on.
+    index_backend = key(cast=backend_name, required=False, default="ursadb_v6")
     # URL to a UrsaDB instance.
     backend = key(cast=str, required=False, default="tcp://127.0.0.1:9281")
     # List of plugin specifications separated by comma, for example
@@ -181,8 +190,9 @@ def _config_sources():
 
 app_config = AppConfig(sources=_config_sources())
 
-# Read the YARA-X settings once now, so that a typo like
-# strict_submit=flase stops the web server and the daemon at startup
+# Read these settings once now, so that a typo like strict_submit=flase
+# or index_backend=s3 stops the web server and the daemon at startup
 # instead of failing a request later.
+app_config.mquery.read()
 app_config.yarax.read()
 app_config.lanes.read()

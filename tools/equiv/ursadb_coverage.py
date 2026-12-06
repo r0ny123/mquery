@@ -666,8 +666,72 @@ def check_index(listing, expected_paths, canary_paths, report):
             report.problem("file missing from the index", path=p)
 
 
+class S2Index:
+    """In-process stage-2 index built with the `s2` CLI and queried with s2py."""
+
+    def __init__(self, s2_bin, work):
+        import s2py
+
+        self.s2_bin = s2_bin
+        self.s2py = s2py
+        self.dir = os.path.join(work, "s2db")
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        self.version = "s2"
+        self.next_id = 1
+        self.catalog = {}
+        self.segments = {}
+
+    def close(self, keep_log=False):
+        pass
+
+    def datasets(self):
+        return {name: [name] for name in self.segments}
+
+    def index(self, paths, taint):
+        manifest = os.path.join(self.dir, f"{taint}.manifest")
+        seg_path = os.path.join(self.dir, f"{taint}.s2seg")
+        with open(
+            manifest, "w", encoding="utf-8", errors="surrogateescape"
+        ) as fh:
+            for path in paths:
+                cid = self.next_id
+                self.next_id += 1
+                self.catalog[cid] = path
+                fh.write(f"{cid}\t{path}\n")
+        subprocess.run(
+            [self.s2_bin, "build", seg_path, manifest],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        seg = self.s2py.open(seg_path)
+        seg.verify()
+        self.segments[taint] = seg
+
+    def files_of(self, dataset):
+        ids, complete = self.s2py.select([self.segments[dataset]], '"all"')
+        if not complete:
+            raise RuntimeError(f"listing {dataset} did not complete")
+        return [self.catalog[cid] for cid in ids]
+
+    def candidates(self, query, datasets):
+        try:
+            segs = [self.segments[d] for d in datasets]
+            ids, complete = self.s2py.select(segs, query)
+        except Exception as exc:
+            return [], f"s2 select failed: {exc}"
+        if not complete:
+            return [], "s2 select did not complete"
+        out = []
+        for cid in ids:
+            if cid not in self.catalog:
+                return out, f"s2 returned unknown catalog id {cid}"
+            out.append(self.catalog[cid])
+        return out, None
+
+
 def every_file(query):
-    return query.strip() == EVERY_FILE
+    return query.strip() in (EVERY_FILE, '"all"')
 
 
 def check_rule(
@@ -709,7 +773,13 @@ def check_rule(
 def cmd_faults(a):
     import faults
 
-    results = faults.run(a.ursadb, a.work, a.database_url)
+    results = faults.run(
+        a.ursadb,
+        a.work,
+        a.database_url,
+        backend=a.backend,
+        s2_bin=a.s2,
+    )
     failed = [r["case"] for r in results if not r["ok"]]
     print(f"{len(results) - len(failed)} fault cases passed, failed: {failed}")
     return 1 if failed else 0
@@ -761,7 +831,7 @@ def _corpus_files(name, root, limit, seed):
     return [(f"{name}/{os.path.relpath(p, root)}", p) for p in paths]
 
 
-def translate(units, backend, report):
+def translate(units, backend, report, use_ir=False):
     """{rule id: {kind: query}} for every public rule, plus the pattern
     sources per unit for planting."""
     queries = collections.defaultdict(dict)
@@ -798,8 +868,12 @@ def translate(units, backend, report):
         }
         for n, (private, _) in mine.items():
             if not private:
-                queries[u.rid(n)]["yx2ursa rule"] = by[n]["query"]
-                queries[u.rid(n)]["yx2ursa combined"] = tr["combined"]
+                queries[u.rid(n)]["yx2ursa rule"] = (
+                    json.dumps(by[n]["ir"]) if use_ir else by[n]["query"]
+                )
+                queries[u.rid(n)]["yx2ursa combined"] = (
+                    json.dumps(tr["combined_ir"]) if use_ir else tr["combined"]
+                )
     return queries, patterns
 
 
@@ -890,7 +964,9 @@ def cmd_run(a):
     n_files = collections.Counter(u.set for u in units)
     units, rejected, empty = accept(units, report)
     rule_ids = {rid for u in units for rid in u.public}
-    queries, patterns = translate(units, backend, report)
+    queries, patterns = translate(
+        units, backend, report, use_ir=(a.backend == "s2")
+    )
     for rid in rule_ids:
         if "yx2ursa rule" not in queries.get(rid, {}):
             report.problem("rule without a query", rule=rid)
@@ -946,7 +1022,16 @@ def cmd_run(a):
     per = -(-len(corpus) // a.datasets) or 1
     batches = [corpus[i * per : (i + 1) * per] for i in range(a.datasets)]
     batches.append(planted)
-    ursa = Ursadb(a.ursadb, work)
+    if a.backend == "s2":
+        if not a.s2:
+            raise SystemExit("--s2 is required with --backend s2")
+        ursa = S2Index(a.s2, work)
+        every_query = '"all"'
+    else:
+        if not a.ursadb:
+            raise SystemExit("--ursadb is required with --backend ursadb_v6")
+        ursa = Ursadb(a.ursadb, work)
+        every_query = EVERY_FILE
     try:
         for i, batch in enumerate(batches):
             ursa.index(
@@ -959,7 +1044,9 @@ def cmd_run(a):
             if not unchanged(expected[fid], row):
                 report.problem("file changed since it was scanned", file=fid)
         t = phase("index", t)
-        print(f"ursadb {ursa.version}: {len(datasets)} datasets", flush=True)
+        print(
+            f"{a.backend} {ursa.version}: {len(datasets)} datasets", flush=True
+        )
         canary_paths = {p for _, p in canary_files}
         check_index(listing, set(number), canary_paths, report)
         if len(datasets) != n_batches:
@@ -978,9 +1065,9 @@ def cmd_run(a):
                 bits = Bits(len(names))
                 for p in paths:
                     if p not in number:
-                        error = error or f"ursadb returned an unknown file {p}"
+                        error = error or f"index returned an unknown file {p}"
                     elif not bits.add(number[p]):
-                        error = error or f"ursadb returned {p} twice"
+                        error = error or f"index returned {p} twice"
                 cache[query] = (bits, error)
                 if len(cache) % 1000 == 0:
                     print(f"  {len(cache)}/{len(todo)} queries", flush=True)
@@ -1030,7 +1117,7 @@ def cmd_run(a):
         # the canaries once more, on their own: each must come back from
         # its own dataset for the every-file query too
         for d in listing:
-            got, error = ursa.candidates(EVERY_FILE, [d])
+            got, error = ursa.candidates(every_query, [d])
             if error or not canary_paths & set(got):
                 report.problem(
                     "canary not returned (every-file query)",
@@ -1240,8 +1327,10 @@ def main(argv=None):
     )
     sp.add_argument("--yx2ursa", required=True, help="binary path or 'module'")
     sp.add_argument(
-        "--ursadb", required=True, help="directory with ursadb and ursadb_new"
+        "--backend", choices=("ursadb_v6", "s2"), default="ursadb_v6"
     )
+    sp.add_argument("--ursadb", help="directory with ursadb and ursadb_new")
+    sp.add_argument("--s2", help="path to the stage-2 s2 CLI binary")
     sp.add_argument(
         "--work", required=True, help="scratch and output directory"
     )
@@ -1272,7 +1361,11 @@ def main(argv=None):
     )
     sp.set_defaults(func=cmd_run)
     sp = sub.add_parser("faults", help="only the fault cases")
-    sp.add_argument("--ursadb", required=True)
+    sp.add_argument(
+        "--backend", choices=("ursadb_v6", "s2"), default="ursadb_v6"
+    )
+    sp.add_argument("--ursadb")
+    sp.add_argument("--s2", help="path to the stage-2 s2 CLI binary")
     sp.add_argument("--work", required=True)
     sp.add_argument("--database-url", required=True, help="wiped")
     sp.set_defaults(func=cmd_faults)

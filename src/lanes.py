@@ -33,6 +33,7 @@ from sqlalchemy import and_, func
 from sqlmodel import col, select
 
 from .config import app_config
+from .lib import indexbackend
 from .lib.ursadb import PILOT_TAINT, UrsaDb
 from .models.pilotfile import PilotFile
 
@@ -207,6 +208,8 @@ def estimate(
     """Try the query on the pilot of every worker group's ursadb. None
     when any of them has no pilot or can't answer: a guess from part of
     the index is no estimate of the whole."""
+    if app_config.mquery.index_backend == indexbackend.S2:
+        return None
     found = []
     for backend in sorted({agent.ursadb_url for agent in agents.values()}):
         try:

@@ -6,6 +6,7 @@ from logging.config import fileConfig
 from mquery.config import app_config  # type: ignore
 from mquery.models.agentgroup import AgentGroup  # type: ignore # noqa
 from mquery.models.configentry import ConfigEntry  # type: ignore # noqa
+from mquery.models.generation import CatalogFile, IndexGeneration  # type: ignore # noqa
 from mquery.models.job import Job  # type: ignore # noqa
 from mquery.models.jobdataset import JobDelivery, JobDataset  # type: ignore # noqa
 from mquery.models.match import Match  # type: ignore # noqa
