@@ -22,13 +22,13 @@ from typing import (
     Union,
 )
 
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, update, col
 
 from . import translator
 from .config import app_config
-from .db import CLAIM_MARGIN, Database
+from .db import CLAIM_MARGIN, Database, take_next
 from .jobqueue import StepTimeout
 from .lib import yarax
 from .models.job import Job, JobStatus
@@ -338,39 +338,25 @@ def lease_batch(
     run twice still counts once."""
     with db.session() as session:
         now = db._clock(session)
-        free = or_(
-            col(YaraxBatch.lease_until).is_(None),
-            col(YaraxBatch.lease_until) <= now,
+        taken = take_next(
+            session,
+            "yaraxbatch",
+            "t.group_id = :group AND t.state = 'queued' "
+            "AND t.payload IS NOT NULL "
+            "AND (t.lease_until IS NULL OR t.lease_until <= :now)",
+            "t.id",
+            "lease_until = :now + :hold",
+            dict(
+                group=group_id,
+                now=now,
+                hold=app_config.queue.job_timeout + CLAIM_MARGIN,
+            ),
+            returning="t.id, t.payload",
         )
-        pick = (
-            select(YaraxBatch)
-            .where(YaraxBatch.group_id == group_id)
-            .where(YaraxBatch.state == QUEUED)
-            .where(free)
-            .order_by(col(YaraxBatch.id))
-            .limit(1)
-        )
-        if db.engine.dialect.name == "postgresql":
-            pick = pick.with_for_update(skip_locked=True)
-        batch = session.exec(pick).first()
-        if batch is None or not batch.payload:
-            return None
-        taken = session.execute(
-            update(YaraxBatch)
-            .where(col(YaraxBatch.id) == batch.id)
-            .where(col(YaraxBatch.state) == QUEUED)
-            .where(free)
-            .values(
-                lease_until=now + app_config.queue.job_timeout + CLAIM_MARGIN
-            )
-        )
-        if taken.rowcount != 1:
-            session.rollback()
-            return None
-        payload = batch.payload
         session.commit()
-        assert batch.id is not None
-        return batch.id, payload["files"], payload["verdicts"]
+        if taken is None:
+            return None
+        return taken.id, taken.payload["files"], taken.payload["verdicts"]
 
 
 def hand_over(

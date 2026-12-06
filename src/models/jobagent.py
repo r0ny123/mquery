@@ -11,7 +11,6 @@ class JobAgent(SQLModel, table=True):
     """Information about job relating to a specific agent group."""
 
     id: Union[int, None] = Field(default=None, primary_key=True)
-    task_in_progress: int = 0  # Retained for historical rows.
     ursadb_url: Optional[str] = None
 
     job_id: int = Field(

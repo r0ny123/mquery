@@ -32,7 +32,7 @@ class Match(SQLModel, table=True):
 
 
 # A file is one result of a job, however many batches or datasets named
-# it (a retry re-lists the datasets, and a file can sit in two of them).
+# it (a file can sit in two datasets).
 # Names can be longer than a btree entry may be, hence the digest.
 MATCH_UNIQUE_INDEX = "uq_match_job_file"
 event.listen(
@@ -40,5 +40,5 @@ event.listen(
     "after_create",
     DDL(
         f"CREATE UNIQUE INDEX {MATCH_UNIQUE_INDEX} ON match (job_id, md5(file))"
-    ).execute_if(dialect="postgresql"),
+    ),
 )

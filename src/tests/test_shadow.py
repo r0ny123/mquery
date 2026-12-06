@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import JSON, create_engine
-from sqlmodel import ARRAY, SQLModel, col, select, update
+from sqlalchemy import create_engine
+from sqlmodel import SQLModel, col, select, update
 
 from .. import app, scanworker, shadow, tasks
 from ..config import app_config
@@ -23,6 +23,7 @@ from ..models.job import Job, JobStatus
 from ..models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
 from ..plugins import PluginManager
 from ..schema import QueryRequestSchema
+from .conftest import reset_database
 
 RULE = 'rule marker { strings: $a = "MARKER_ABC" condition: $a }'
 
@@ -35,15 +36,10 @@ def configure(monkeypatch, **values):
 
 
 @pytest.fixture
-def env(monkeypatch, tmp_path):
-    # The production models use PostgreSQL arrays. JSON keeps the list
-    # values in the SQLite test database.
-    for table in SQLModel.metadata.tables.values():
-        for column in table.columns:
-            if isinstance(column.type, ARRAY):
-                monkeypatch.setattr(column, "type", JSON())
+def env(database_url, monkeypatch, tmp_path):
     db = Database()
-    db.engine = create_engine(f"sqlite:///{tmp_path / 'mquery.db'}")
+    db.engine = create_engine(database_url)
+    reset_database(db.engine)
     SQLModel.metadata.create_all(db.engine)
     # No memory of compiles that gave no answer, unless a test asks.
     monkeypatch.setattr(shadow, "_unavailable_until", {})
@@ -179,6 +175,7 @@ def env(monkeypatch, tmp_path):
         run_queued=run_queued,
     )
     app_config.yarax.clear_cache()
+    db.engine.dispose()
 
 
 def libyara_agent(env):

@@ -394,18 +394,13 @@ def select_dataset(
         if renew is not None:
             renew()
         position += count
-    agent.db.record_select(job.id, claim.token, iterator, expected)
+    agent.db.record_select(job.id, claim.token, expected)
 
 
 def scan_batch(agent: Agent, claim: Claim) -> None:
     """Scan and acknowledge one queued batch."""
     files = claim.files
-    if (
-        claim.part == SELECT_PART
-        or files is None
-        or claim.start is None
-        or claim.expected is None
-    ):
+    if claim.part == SELECT_PART or files is None:
         raise RuntimeError("Scan step has no queued candidates")
     if len(files) != claim.count or (
         manifest_digest(files) != claim.manifest_sha256
@@ -421,9 +416,6 @@ def scan_batch(agent: Agent, claim: Claim) -> None:
     if not agent.db.acknowledge_batch(
         claim.job.id,
         claim.token,
-        claim.start,
-        claim.start + claim.count,
-        manifest_digest(files),
         matches,
         filtered,
         exceptions,

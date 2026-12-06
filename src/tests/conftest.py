@@ -1,0 +1,113 @@
+"""Tests that touch the database run on Postgres, the only database
+mquery runs on. Set MQUERY_TEST_DATABASE_URL to a throwaway database (it
+gets wiped), or have Postgres installed (initdb and pg_ctl) and a
+throwaway server is started for the run."""
+
+import glob
+import os
+import shutil
+import subprocess
+import tempfile
+
+import pytest
+from sqlalchemy import create_engine, text
+
+URL_VARIABLE = "MQUERY_TEST_DATABASE_URL"
+
+
+def _postgres_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates = sorted(glob.glob(f"/usr/lib/postgresql/*/bin/{name}"))
+    return candidates[-1] if candidates else None
+
+
+def _start_postgres(tmp):
+    """Start a throwaway server in `tmp`, listening on a Unix socket there
+    and on no TCP port. Returns its URL and a function that stops it, or
+    None when it can't be started here."""
+    initdb, pg_ctl = _postgres_tool("initdb"), _postgres_tool("pg_ctl")
+    if not initdb or not pg_ctl or os.geteuid() == 0:
+        return None  # initdb refuses to run as root.
+    data = os.path.join(tmp, "data")
+    log = os.path.join(tmp, "log")
+
+    def stop():
+        subprocess.run(
+            [pg_ctl, "-D", data, "-m", "immediate", "stop"],
+            capture_output=True,
+        )
+
+    try:
+        subprocess.run(
+            [
+                initdb,
+                "-D",
+                data,
+                "-U",
+                "postgres",
+                "--auth=trust",
+                "-E",
+                "UTF8",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        options = f"-k {tmp} -c listen_addresses='' -c fsync=off"
+        subprocess.run(
+            [pg_ctl, "-D", data, "-o", options, "-l", log, "-w", "start"],
+            check=True,
+            capture_output=True,
+        )
+        engine = create_engine(f"postgresql://postgres@/postgres?host={tmp}")
+        with engine.connect() as connection:
+            connection.execution_options(isolation_level="AUTOCOMMIT")
+            connection.execute(text("CREATE DATABASE mqtest"))
+        engine.dispose()
+    except Exception as exc:
+        stop()
+        said = ""
+        if os.path.exists(log):
+            with open(log, errors="replace") as fh:
+                said = fh.read()[-2000:]
+        raise RuntimeError(f"Could not start Postgres: {exc}\n{said}") from exc
+    return f"postgresql://postgres@/mqtest?host={tmp}", stop
+
+
+@pytest.fixture(scope="session")
+def database_url():
+    if os.environ.get(URL_VARIABLE):
+        yield os.environ[URL_VARIABLE]
+        return
+    tmp = tempfile.mkdtemp(prefix="mquery-test-pg-")
+    stop = None
+    try:
+        started = _start_postgres(tmp)
+        if started is None:
+            pytest.fail(
+                f"These tests need Postgres: set {URL_VARIABLE} to a "
+                "throwaway database, or install Postgres (initdb, pg_ctl) "
+                "and run them as a user other than root"
+            )
+        url, stop = started
+        os.environ[URL_VARIABLE] = url  # For the alembic subprocesses.
+        yield url
+    finally:
+        if stop is not None:
+            stop()
+        os.environ.pop(URL_VARIABLE, None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def reset_database(engine):
+    """An empty database for the models to be created in."""
+    with engine.begin() as connection:
+        connection.execute(text("drop schema public cascade"))
+        connection.execute(text("create schema public"))
+        connection.execute(
+            text(
+                "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
+                "'cancelled', 'processing', 'incomplete')"
+            )
+        )

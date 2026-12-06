@@ -84,7 +84,7 @@ class Heartbeat:
 
 class Waiter:
     """Sleep until new work is queued (Postgres NOTIFY) or `timeout`
-    passes. Without Postgres it simply sleeps.
+    passes.
 
     The LISTEN connection is switched to autocommit, so it never goes
     back to the engine's pool: closing it closes it for good."""
@@ -94,10 +94,7 @@ class Waiter:
         self.connection: Optional[Any] = None
 
     def _listen(self):
-        if (
-            self.connection is None
-            and self.engine.dialect.name == "postgresql"
-        ):
+        if self.connection is None:
             connection = self.engine.raw_connection()
             try:
                 dbapi = connection.dbapi_connection  # type: ignore

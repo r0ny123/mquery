@@ -36,8 +36,6 @@ class JobDataset(SQLModel, table=True):
         )
     )
     dataset_id: str
-    iterator: Optional[str] = None
-    """The ursadb iterator its select read to the end."""
     expected: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     covered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
@@ -131,16 +129,15 @@ class JobDelivery(SQLModel, table=True):
     part: int = Field(sa_column=Column(BigInteger, nullable=False))
     count: int = Field(default=0, sa_column=Column(BigInteger, nullable=False))
     """Candidates in this batch. Zero for a select."""
-    token: str = Field(index=True)
-    """Names the current lease. Only its holder may record the step."""
+    token: Optional[str] = Field(default=None, index=True)
+    """Names the current lease. Only its holder may record the step.
+    None for a step that was never leased."""
     timeout: int = Field(sa_column=Column(BigInteger, nullable=False))
     """Seconds a worker gets for the step. Its lease can be extended up to
     then and a little longer, never further."""
     state: str = QUEUED
     queued_at: int = Field(sa_column=Column(BigInteger, nullable=False))
-    """When the step was first queued. Workers take steps in this order."""
-    issued_at: int = Field(sa_column=Column(BigInteger, nullable=False))
-    """When it last went (back) into the queue."""
+    """When the step was queued. Workers take steps in this order."""
     attempts: int = Field(
         default=0, sa_column=Column(Integer, nullable=False, default=0)
     )
@@ -164,7 +161,7 @@ class JobDelivery(SQLModel, table=True):
     files: Optional[List[str]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
-    """The batch's candidate names."""
+    """The batch's candidate names, until the batch is recorded."""
     filtered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
     )
