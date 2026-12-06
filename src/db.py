@@ -3,6 +3,7 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import zip_longest
 from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
 from time import time, time_ns
 import base64
@@ -62,6 +63,7 @@ from .lib.ursadb import (
     display_path,
     encode_path,
     encodable,
+    fs_path,
 )
 from . import jobqueue, lanes
 
@@ -1676,7 +1678,9 @@ class Database:
                     continue
                 try:
                     if index_backend == indexbackend.S2:
-                        pinned[group] = indexbackend.pin(session, group)
+                        pinned[group] = indexbackend.pin(
+                            session, group, lock=True
+                        )
                         continue
                     # Raises when ursadb has quarantined datasets: a search
                     # that cannot cover them must not be admitted as
@@ -2098,13 +2102,11 @@ class Database:
         with self.session() as session:
             rows = session.execute(
                 text(
-                    "SELECT g.agent_group, g.generation, (SELECT count(*)"
-                    " FROM catalogfile c WHERE c.agent_group = g.agent_group"
-                    " AND c.id <= g.watermark)"
-                    " FROM indexgeneration g WHERE g.current"
+                    "SELECT agent_group, generation, file_count"
+                    " FROM indexgeneration WHERE current"
                 )
             ).all()
-        return {f"{group}:gen:{gen}": files for group, gen, files in rows}
+        return {f"{group}:gen:{gen}": int(files) for group, gen, files in rows}
 
     def register_catalog_files(
         self, agent_group: str, entries: List[Tuple[str, List[str]]]
@@ -2150,11 +2152,28 @@ class Database:
             for path in paths:
                 # Segments are written by atomic rename and never modified
                 # after, and workers mmap them: keep them read-only.
-                os.chmod(path, os.stat(path).st_mode & ~0o222)
+                raw = fs_path(os.fspath(path))
+                try:
+                    mode = os.stat(raw).st_mode
+                    if mode & 0o222:
+                        os.chmod(raw, mode & ~0o222)
+                except OSError as exc:
+                    raise indexbackend.BackendError(
+                        f"Cannot make segment {str(path)!r} read-only: {exc}"
+                    ) from exc
                 entry, segment = indexbackend.verify_segment(path)
                 manifest[field].append(entry)
                 segments.append(segment)
                 held += segment.file_count
+        # Segments are immutable, so select all ids before taking the
+        # global catalog lock to avoid stalling catalog inserts.
+        ids, complete = indexbackend.s2py(
+            "select", lambda m: m.select(segments, '"all"')
+        )
+        if not complete or held != len(ids):
+            raise indexbackend.BackendError(
+                f"The segments hold {held} files, {len(ids)} distinct"
+            )
         with self.session() as session:
             self._synchronous(session)
             session.execute(
@@ -2166,15 +2185,14 @@ class Database:
                 .where(IndexGeneration.agent_group == agent_group)
                 .where(IndexGeneration.current)
             ).one_or_none()
-            last, top, below = session.execute(
+            last, top = session.execute(
                 text(
                     "SELECT (SELECT max(generation) FROM indexgeneration"
                     " WHERE agent_group = :group),"
-                    " coalesce(max(id), 0),"
-                    " count(*) FILTER (WHERE id <= :watermark)"
+                    " coalesce(max(id), 0)"
                     " FROM catalogfile WHERE agent_group = :group"
                 ),
-                {"group": agent_group, "watermark": watermark},
+                {"group": agent_group},
             ).one()
             if current is not None and watermark < current.watermark:
                 raise indexbackend.BackendError(
@@ -2184,29 +2202,34 @@ class Database:
                 raise indexbackend.BackendError(
                     f"Watermark {watermark} is past the last catalog id {top}"
                 )
-            ids, complete = indexbackend.s2py(
-                "select", lambda m: m.select(segments, '"all"')
+            catalog_rows = session.execute(
+                text(
+                    "SELECT id FROM catalogfile"
+                    " WHERE agent_group = :group AND id <= :watermark"
+                    " ORDER BY id"
+                ).execution_options(
+                    stream_results=True, max_row_buffer=indexbackend.ID_CHUNK
+                ),
+                {"group": agent_group, "watermark": watermark},
             )
-            known = 0
-            for start in range(0, len(ids), indexbackend.ID_CHUNK):
-                known += session.execute(
-                    text(
-                        "SELECT count(*) FROM catalogfile"
-                        " WHERE agent_group = :group AND id <= :watermark"
-                        " AND id = ANY(:ids)"
-                    ),
-                    {
-                        "group": agent_group,
-                        "watermark": watermark,
-                        "ids": ids[start : start + indexbackend.ID_CHUNK],
-                    },
-                ).scalar_one()
-            if not complete or not held == len(ids) == below == known:
-                raise indexbackend.BackendError(
-                    f"The segments hold {held} files, {len(ids)} distinct"
-                    f" and {known} of the group's catalog up to watermark"
-                    f" {watermark}, which has {below}"
-                )
+            try:
+                for seg_id, cat_id in zip_longest(
+                    ids, (row[0] for row in catalog_rows)
+                ):
+                    if seg_id != cat_id:
+                        first = (
+                            cat_id
+                            if seg_id is None
+                            or (cat_id is not None and cat_id < seg_id)
+                            else seg_id
+                        )
+                        raise indexbackend.BackendError(
+                            f"The segments hold {held} files, differing from"
+                            f" the group's catalog up to watermark {watermark}"
+                            f" at id {first}"
+                        )
+            finally:
+                catalog_rows.close()
             if current is not None:
                 current.current = False
                 session.flush()
@@ -2215,6 +2238,7 @@ class Database:
                 generation=(last or 0) + 1,
                 watermark=watermark,
                 manifest=manifest,
+                file_count=held,
                 current=True,
             )
             session.add(gen)

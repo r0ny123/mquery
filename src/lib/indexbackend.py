@@ -61,6 +61,7 @@ class PinnedScope(NamedTuple):
 class SegmentSpec(NamedTuple):
     path: str
     sha256: str
+    size: Optional[int] = None
 
 
 def s2py(what: str, call: Callable[[Any], Any]) -> Any:
@@ -77,21 +78,53 @@ def s2py(what: str, call: Callable[[Any], Any]) -> Any:
 
 
 def file_sha256(
-    path: str | Path, progress: Optional[Callable[[], None]] = None
+    path: str | Path,
+    progress: Optional[Callable[[], None]] = None,
+    limit: Optional[int] = None,
 ) -> str:
-    """The sha256 of a file; `progress` is called after every GiB."""
+    """The sha256 of a file; `progress` is called after every GiB.
+
+    When `limit` is given, hashing stops at `limit` bytes so a growing
+    file cannot keep renewing a worker's lease forever.
+    """
     digest = hashlib.sha256()
-    with open(fs_path(str(path)), "rb") as handle:
-        for n, chunk in enumerate(iter(lambda: handle.read(1 << 20), b"")):
+    total = 0
+    with open(fs_path(os.fspath(path)), "rb") as handle:
+        chunk_no = 0
+        while True:
+            step = 1 << 20
+            if limit is not None:
+                step = min(step, limit - total)
+                if step <= 0:
+                    break
+            chunk = handle.read(step)
+            if not chunk:
+                break
             digest.update(chunk)
-            if progress is not None and n % 1024 == 1023:
+            total += len(chunk)
+            if progress is not None and chunk_no % 1024 == 1023:
                 progress()
+            chunk_no += 1
+    if limit is not None and total != limit:
+        raise BackendError(
+            f"Segment {str(path)!r} ended at {total} bytes, expected {limit}"
+        )
     return digest.hexdigest()
 
 
-def verify_segment(path: str | Path) -> Tuple[Dict[str, str], Any]:
+def verify_segment(path: str | Path) -> Tuple[Dict[str, Any], Any]:
     """Check a segment's contents through. Gives its manifest entry and
     the open segment. Refuses a slice, which cannot answer every query."""
+    raw = fs_path(os.fspath(path))
+    try:
+        size = os.stat(raw).st_size
+        digest = file_sha256(path, limit=size)
+        if os.stat(raw).st_size != size:
+            raise BackendError(f"Segment {str(path)!r} changed while verified")
+    except OSError as exc:
+        raise BackendError(
+            f"Cannot read segment {str(path)!r}: {exc}"
+        ) from exc
 
     def check(module: Any) -> Any:
         segment = module.open(str(path))
@@ -100,32 +133,51 @@ def verify_segment(path: str | Path) -> Tuple[Dict[str, str], Any]:
             raise ValueError("it holds only a slice of gram space")
         return segment
 
-    entry = {"path": str(path), "sha256": file_sha256(path)}
+    entry = {"path": str(path), "sha256": digest, "size": size}
     return entry, s2py(f"verify of {path}", check)
 
 
-def parse_manifest(raw: Any) -> List[SegmentSpec]:
-    """The segments of a manifest: {"version": 1, "base_segments": [...],
-    "delta_segments": [...]}, each a {"path", "sha256"} object."""
+def parse_manifest_parts(
+    raw: Any,
+) -> Tuple[List[SegmentSpec], List[SegmentSpec]]:
+    """Return `(base_segments, delta_segments)` from a generation manifest."""
     if not isinstance(raw, dict) or raw.get("version") != MANIFEST_VERSION:
         raise BackendError("Unsupported generation manifest")
-    specs = []
+    parts: List[List[SegmentSpec]] = []
     for field in ("base_segments", "delta_segments"):
         items = raw.get(field)
         if not isinstance(items, list):
             raise BackendError(f"Manifest {field} must be a list")
+        specs: List[SegmentSpec] = []
         for item in items:
             path = item.get("path") if isinstance(item, dict) else None
             digest = item.get("sha256") if isinstance(item, dict) else None
+            size = item.get("size") if isinstance(item, dict) else None
             if (
                 not isinstance(path, str)
                 or not path
                 or not isinstance(digest, str)
                 or not _SHA256_RE.fullmatch(digest)
+                or (
+                    size is not None
+                    and (
+                        isinstance(size, bool)
+                        or not isinstance(size, int)
+                        or size < 0
+                    )
+                )
             ):
                 raise BackendError(f"Invalid segment in manifest {field}")
-            specs.append(SegmentSpec(path, digest))
-    return specs
+            specs.append(SegmentSpec(path, digest, size))
+        parts.append(specs)
+    return parts[0], parts[1]
+
+
+def parse_manifest(raw: Any) -> List[SegmentSpec]:
+    """The segments of a manifest: {"version": 1, "base_segments": [...],
+    "delta_segments": [...]}, each a {"path", "sha256", "size"} object."""
+    base, delta = parse_manifest_parts(raw)
+    return base + delta
 
 
 def _identity(path: str) -> Tuple[int, ...]:
@@ -144,11 +196,16 @@ def _identity(path: str) -> Tuple[int, ...]:
 def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
     try:
         identity = _identity(spec.path)
+        if spec.size is not None and identity[2] != spec.size:
+            raise BackendError(
+                f"Segment {spec.path!r} size mismatch"
+                f" (expected {spec.size}, got {identity[2]})"
+            )
         with _OPEN_LOCK:
             cached = _OPEN.get(spec.path)
         if cached is not None and cached[:2] == (spec.sha256, identity):
             return cached[2]
-        if file_sha256(spec.path, progress) != spec.sha256:
+        if file_sha256(spec.path, progress, limit=spec.size) != spec.sha256:
             raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
         segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
         if _identity(spec.path) != identity:
@@ -201,28 +258,88 @@ def _taints_match(file_taints: List[str], requested: List[str]) -> bool:
     return set(requested).issubset(file_taints)
 
 
-def pin(session: Session, group: str) -> PinnedScope:
+def pin(session: Session, group: str, lock: bool = False) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot. Nothing for a group with neither."""
-    generation, top = session.execute(
+    watermark, both from one snapshot. Nothing for a group with neither.
+
+    When `lock` is true, holds `FOR SHARE` on the pinned generation row so
+    GC cannot remove it before the job's `JobAgent` pin commits.
+    """
+    clause = " FOR SHARE" if lock else ""
+    generation = session.execute(
         text(
-            """
-            SELECT
-                (SELECT id FROM indexgeneration
-                 WHERE agent_group = :group AND current = true),
-                COALESCE(
-                    (SELECT max(id) FROM catalogfile
-                     WHERE agent_group = :group),
-                    0
-                )
-            """
+            "SELECT id FROM indexgeneration"
+            f" WHERE agent_group = :group AND current = true{clause}"
         ),
         {"group": group},
-    ).one()
+    ).scalar_one_or_none()
+    top = session.execute(
+        text(
+            "SELECT COALESCE(max(id), 0) FROM catalogfile"
+            " WHERE agent_group = :group"
+        ),
+        {"group": group},
+    ).scalar_one()
     if generation is None and top == 0:
         return PinnedScope([])
     label = f"s2:gen:{generation}" if generation is not None else "s2:tail"
     return PinnedScope([label], generation, int(top))
+
+
+def check_inventory(session: Session, agent_group: str) -> Dict[str, int]:
+    """Verify the inventory invariant for `agent_group` within `session`:
+    (ids in current generation's segments) U (catalog ids > W) == all
+    catalog ids of the group, and the two sets are disjoint.
+    """
+    current = session.exec(
+        select(IndexGeneration)
+        .where(IndexGeneration.agent_group == agent_group)
+        .where(IndexGeneration.current)
+    ).one_or_none()
+    watermark = current.watermark if current is not None else 0
+    seg_ids: List[int] = []
+    if current is not None:
+        segments = open_segments(parse_manifest(current.manifest))
+        held = sum(seg.file_count for seg in segments)
+        seg_ids, complete = s2py(
+            "select", lambda m: m.select(segments, '"all"')
+        )
+        if not complete or len(seg_ids) != held:
+            raise BackendError(
+                f"Generation {current.generation} segments hold {held} files"
+                f" ({len(seg_ids)} distinct), incomplete={not complete}"
+            )
+    all_ids = [
+        int(cid)
+        for cid in session.exec(
+            select(CatalogFile.id)
+            .where(CatalogFile.agent_group == agent_group)
+            .order_by(col(CatalogFile.id))
+        ).all()
+        if cid is not None
+    ]
+    below = [cid for cid in all_ids if cid <= watermark]
+    tail = [cid for cid in all_ids if cid > watermark]
+    overlap = set(seg_ids) & set(tail)
+    if overlap:
+        raise BackendError(
+            f"Inventory invariant violated for {agent_group}: "
+            f"ids in both segments and tail (first {min(overlap)})"
+        )
+    if seg_ids != below:
+        missing = sorted(set(below) - set(seg_ids))
+        extra = sorted(set(seg_ids) - set(below))
+        raise BackendError(
+            f"Inventory invariant violated for {agent_group}: "
+            f"missing={missing[:5]}, extra={extra[:5]}"
+        )
+    return {
+        "generation": int(current.generation) if current is not None else 0,
+        "watermark": int(watermark),
+        "segment_files": len(seg_ids),
+        "tail_files": len(tail),
+        "total_files": len(all_ids),
+    }
 
 
 def select_dataset(
