@@ -1,76 +1,103 @@
-"""The long-lived YARA-X scan processes and the supervisor above them.
+"""The scan process of a worker: where YARA-X scans the files of a
+search outside the shared sweep (the sweep has an engine of its own, see
+sweep.py).
 
-A scan process is started once and then takes batch after batch from its
-group's queue (rows of the yaraxbatch table) without forking. It keeps one database handle, its plugins, and a
-small cache of compiled rulesets with a scanner each, so the steady state
-is: fetch a file, read it once, scan those bytes, note the outcome.
+Each worker keeps one scan process, started with spawn and kept from one
+batch to the next. It has its plugins and a small cache of compiled
+rulesets, so the steady state is: fetch a file, read it once (or answer
+it from its file record), scan those bytes, note the outcome. YARA-X
+keeps the GIL while it scans, and in a process of its own that never
+holds up the worker's heartbeat.
 
 The engine's own timeout is cooperative and doesn't cover everything (a
-module parsing a hostile file, a hung fetch), so each process also
-publishes which file it is on and until when. The supervisor reads that
-from outside and kills a process that overruns. The file it was stuck on
-is recorded as a timeout, never as "no match".
+module parsing a hostile file, a hung fetch), so the process publishes
+which file it is on and until when (Slot). The worker reads that from
+outside and kills a process that overruns. The process also keeps a
+journal of the batch, a line per finished file. When it is killed or
+dies, the worker keeps the outcomes already earned, gives the file it
+was on a timeout or an error, never "no match", and hands the files it
+never reached to a new process. One hostile file costs one file, not
+the whole batch.
 
-A scan process also keeps a small journal of the batch it is on: the file
-list and one line per finished file. When a process is killed or dies,
-the supervisor reads the journal, commits the outcomes that were already
-earned, and queues the files that were never reached as a new batch. One
-hostile file costs one file, not the whole batch.
+Every file of a batch comes back with exactly one outcome. A file
+without a verdict counts against the search, which goes on and ends
+incomplete (see Database._finalize).
 """
 
 import ctypes
-import hashlib
-import hmac
 import json
 import logging
 import mmap
+import multiprocessing
 import os
-import shutil
-import signal
+import resource
 import tempfile
 import time
-from multiprocessing import Process
+from collections import OrderedDict
+from contextlib import contextmanager
 from multiprocessing.sharedctypes import RawArray, RawValue
 from typing import (
     Any,
+    Callable,
     Dict,
+    Iterator,
     List,
-    Mapping,
     NamedTuple,
     Optional,
-    Set,
     Tuple,
-    Union,
 )
 
-from sqlalchemy.engine import Row
-from sqlmodel import select
-
-from . import jobqueue, shadow
+from . import admission
 from .config import app_config
-from .db import Database
+from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
 from .lib.ursadb import decode_path, encode_path
-from .models.job import Job
-from .models.yarax import YaraxBatch, YaraxRuleset
+from .metadata import CandidateChanged
 from .plugins import PluginManager
 from .util import setup_logging
 
-STAGES = ("fetch", "read", "scan")
+STAGES = ("fetch", "read", "scan", "compile")
 NAME_BYTES = 4096
+# Outcomes after which the engine's state in the process is suspect.
+RECYCLE_AFTER = ("engine_panic", "memory_limit")
+
+
+class ScanError(RuntimeError):
+    """The scan process could not get through a batch (it could not
+    start, or died before it finished a file). Worth another attempt."""
+
+
+class ScanJob(NamedTuple):
+    id: str
+    raw_yara: str
+    pin: int  # when the search's datasets were pinned, in ns
+
+
+class Found(NamedTuple):
+    """A file record, as Database.file_records has it."""
+
+    path: str
+    stamp: Any
+    sha256: str
+    size: int
+    record: bytes
+
+
+# A file's name, its outcome (None when a filter plugin left it out) and
+# the metadata of a match.
+Result = Tuple[str, Optional[yarax.Outcome], Optional[Dict[str, Any]]]
 
 
 class InFlight(NamedTuple):
     seq: int
-    batch_id: int
     name: Optional[str]  # None between two files of the batch
     deadline: float
     stage: str
 
 
 class Slot:
-    """What one scan process is doing right now, readable from outside.
+    """What the scan process is doing right now, readable from outside.
 
     Plain shared memory with a sequence counter (odd while a write is in
     progress). No lock on purpose: the reader has to cope with a writer
@@ -80,24 +107,21 @@ class Slot:
     def __init__(self) -> None:
         self._seq = RawValue(ctypes.c_uint64, 0)
         self._deadline = RawValue(ctypes.c_double, 0.0)
-        self._batch = RawValue(ctypes.c_int64, 0)
+        self._busy = RawValue(ctypes.c_int, 0)
         self._stage = RawValue(ctypes.c_int, 0)
         self._length = RawValue(ctypes.c_int, 0)
         self._name = RawArray(ctypes.c_char, NAME_BYTES)
 
-    def batch_begin(self, batch_id: int) -> None:
+    def batch(self, busy: bool) -> None:
         self._seq.value += 1
-        self._batch.value = batch_id
+        self._busy.value = int(busy)
         self._deadline.value = 0.0
         self._seq.value += 1
 
-    def batch_end(self) -> None:
-        self.batch_begin(0)
-
-    def begin(self, name: str, deadline: float) -> None:
+    def begin(self, name: str, deadline: float, stage: str = "fetch") -> None:
         raw = encode_path(name)[:NAME_BYTES]
         self._seq.value += 1
-        self._stage.value = 0
+        self._stage.value = STAGES.index(stage)
         self._length.value = len(raw)
         self._name[: len(raw)] = raw
         self._deadline.value = deadline
@@ -112,7 +136,7 @@ class Slot:
         self._seq.value += 1
 
     def read(self) -> Optional[InFlight]:
-        """The batch (and file) in flight, or None when idle."""
+        """The file in flight, None when idle."""
         seq = self._seq.value
         if seq % 2:
             # Caught in the middle of an update. A live writer is done
@@ -120,40 +144,32 @@ class Slot:
             time.sleep(0.001)
             seq = self._seq.value
         deadline = self._deadline.value
-        batch_id = self._batch.value
+        busy = self._busy.value
         name = decode_path(bytes(self._name[: self._length.value]))
         stage = STAGES[self._stage.value % len(STAGES)]
         if seq % 2 == 0 and self._seq.value != seq:
             return None  # it moved on while we were reading
-        if not batch_id:
+        if not busy:
             return None
         if seq % 2 or not deadline:
             # Between files, or the writer died half way into an update:
-            # we know the batch, but can't name a file.
-            return InFlight(seq, batch_id, None, 0.0, stage)
-        return InFlight(seq, batch_id, name, deadline, stage)
+            # we know there is a batch, but can't name a file.
+            return InFlight(seq, None, 0.0, stage)
+        return InFlight(seq, name, deadline, stage)
 
 
 class Journal:
-    """The current batch of one scan process, on disk, for the supervisor.
-
-    A line for the batch (its files and libyara's verdicts), then a line
-    for every file as soon as it has an outcome. The shared mapping
-    makes each line visible to the supervisor without a write syscall.
-    """
+    """The batch of the scan process, on disk, for the worker: a line
+    with its files, then a line for every file as soon as it has an
+    outcome. The shared mapping makes each line visible to the worker
+    without a write syscall."""
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
         self._data: Optional[mmap.mmap] = None
         self._end = 0
 
-    def start(
-        self,
-        batch_id: int,
-        group_id: str,
-        files: List[str],
-        verdicts: shadow.LibyaraVerdicts,
-    ) -> None:
+    def start(self, files: List[str]) -> None:
         if self.path is None:
             return
         if self._data is None:
@@ -162,14 +178,7 @@ class Journal:
                 self._data = mmap.mmap(handle.fileno(), 0)
         self._end = 0
         self._data[0] = 0
-        self._write(
-            dict(
-                batch_id=batch_id,
-                group_id=group_id,
-                files=files,
-                verdicts=verdicts,
-            )
-        )
+        self._write(files)
 
     def _write(self, line: object) -> None:
         data = self._data
@@ -185,378 +194,305 @@ class Journal:
         data[self._end] = ord(" ")
         self._end = end
 
-    def add(
-        self, name: str, outcome: yarax.Outcome, sha256: Optional[str]
-    ) -> None:
-        self._write((name, outcome, sha256))
+    def add(self, result: Result) -> None:
+        self._write(result)
 
     def finish(self) -> None:
         if self._data is not None:
             self._data[0] = 0
 
     @staticmethod
-    def read(path: str) -> Optional[Tuple[Dict[str, Any], List[Any]]]:
-        """The batch line and the finished files, or None if unusable."""
+    def read(path: str) -> Optional[Tuple[List[str], List[Result]]]:
+        """The batch's files and the finished ones, or None if unusable."""
         try:
             with open(path, "rb") as handle:
                 lines = handle.read().split(b"\0", 1)[0].split(b"\n")
-            batch = json.loads(lines[0])
-            done = []
+            files = json.loads(lines[0])
+            done: List[Result] = []
             # Every published line ends in a newline.
             for line in lines[1:-1]:
-                name, fields, sha256 = json.loads(line)
-                kind, reason, rules, context, size = fields
-                outcome = yarax.Outcome(
-                    kind, reason, tuple(rules), context, size
-                )
-                done.append((name, outcome, sha256))
-            return batch, done
+                name, fields, meta = json.loads(line)
+                outcome = None
+                if fields is not None:
+                    kind, reason, rules, context, size = fields
+                    outcome = yarax.Outcome(
+                        kind, reason, tuple(rules), context, size
+                    )
+                done.append((name, outcome, meta))
+            return files, done
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return None
 
 
+class Settings(NamedTuple):
+    """The configuration a batch is scanned with, read once for it."""
+
+    options: yarax.Options
+    hard_timeout: int
+    max_file_size: int
+
+    @classmethod
+    def now(cls) -> "Settings":
+        config = app_config.yarax
+        return cls(
+            admission.options(), config.hard_timeout, config.max_file_size
+        )
+
+
+class Cache:
+    """A small LRU of compiled rulesets, each with its scanner."""
+
+    def __init__(self, size: int) -> None:
+        self.size = max(1, size)
+        self._items: "OrderedDict[Any, Any]" = OrderedDict()
+
+    def get(self, key: Any, load: Callable[[], Any]) -> Any:
+        if key in self._items:
+            self._items.move_to_end(key)
+            return self._items[key]
+        value = self._items[key] = load()
+        while len(self._items) > self.size:
+            self._items.popitem(last=False)
+        return value
+
+
 class ProcessState:
-    """Everything a scan process sets up once and then keeps."""
+    """Everything the scan process sets up once and then keeps."""
 
-    def __init__(self, db: Optional[Database] = None) -> None:
-        self.db = db or Database()
-        self.plugins = PluginManager(app_config.mquery.plugins, self.db)
-        self.cache = yarax.ScannerCache(app_config.yarax.rules_cache)
-        self.slot = Slot()
-        self.journal = Journal()
-        self.compiles = 0
+    def __init__(
+        self,
+        db: Database,
+        plugins: Optional[PluginManager] = None,
+        slot: Optional[Slot] = None,
+        journal: Optional[Journal] = None,
+    ) -> None:
+        self.db = db
+        self.plugins = plugins or PluginManager(app_config.mquery.plugins, db)
+        self.cache = Cache(app_config.yarax.rules_cache)
+        self.slot = slot or Slot()
+        self.journal = journal or Journal()
 
 
-_state: Optional[ProcessState] = None
-
-
-def process_state() -> ProcessState:
-    global _state
-    if _state is None:
-        _state = ProcessState()
-    return _state
+@contextmanager
+def memory_limit(extra: int) -> Iterator[None]:
+    """Address space for one compile: what the process has now, and
+    `extra` bytes more (0: no limit)."""
+    if not extra:
+        yield
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    with open("/proc/self/statm") as handle:
+        used = int(handle.read().split()[0]) * resource.getpagesize()
+    limit = used + extra
+    for bound in (soft, hard):
+        if bound != resource.RLIM_INFINITY:
+            limit = min(limit, bound)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
 
 def load_scanner(
-    state: ProcessState, ruleset_id: int, raw_yara: str
-) -> yarax.FileScanner:
-    """Build the scanner for a ruleset. Runs on a cache miss only.
-
-    The stored artifact is something the engine will trust blindly, and
-    the database is writable by more than just us. So it is loaded only
-    if it carries a signature made with the configured key. Otherwise
-    the job's own source is compiled here, once for this process, in the
-    same bounded child the submission uses.
-    """
-    with state.db.session() as session:
-        ruleset = session.exec(
-            select(YaraxRuleset).where(YaraxRuleset.id == ruleset_id)
-        ).one()
-    options = yarax.Options.from_key(ruleset.options)
-    digest = yarax.source_sha256(raw_yara)
-    if digest != ruleset.source_sha256:
-        raise yarax.ArtifactError("ruleset was compiled from another source")
-    if ruleset.engine_version != yarax.engine_version():
-        raise yarax.ArtifactError(
-            f"job was admitted with yara-x {ruleset.engine_version}, "
-            f"this worker runs {yarax.engine_version()}"
-        )
-
-    rules = None
-    secret = app_config.yarax.artifact_key
-    if secret and ruleset.compiled and ruleset.compiled_mac:
-        expected = yarax.artifact_mac(
-            secret,
-            digest,
-            ruleset.engine_version,
-            ruleset.options,
-            ruleset.compiled,
-        )
-        if hmac.compare_digest(expected, ruleset.compiled_mac):
-            try:
-                rules = yarax.load_rules(
-                    ruleset.compiled,
-                    ruleset.compiled_sha256 or "",
-                    ruleset.engine_version,
-                )
-            except yarax.ArtifactError as exc:
-                logging.warning("Ruleset %s: %s", ruleset_id, exc)
-        else:
-            logging.error(
-                "Ruleset %s has a bad signature, not loading it", ruleset_id
-            )
-    if rules is None:
-        rules = yarax.compile_isolated(
-            raw_yara,
-            options,
-            timeout=app_config.yarax.compile_timeout,
-            memory=app_config.yarax.compile_memory,
-            load=True,
-        ).rules
-        state.compiles += 1
+    state: ProcessState, raw_yara: str, settings: Settings
+) -> Tuple[yarax.FileScanner, Optional[frozenset]]:
+    """Compile a search's rules: their scanner, and the modules a file
+    record has to answer for, when the rules can be answered from one."""
+    config = app_config.yarax
+    state.slot.begin("", time.monotonic() + config.compile_timeout, "compile")
+    try:
+        with memory_limit(config.compile_memory):
+            rules = yarax.compile_rules(raw_yara, settings.options).rules
+    finally:
+        state.slot.end()
     scanner = yarax.FileScanner(
         rules,
-        options,
-        timeout=app_config.yarax.scan_timeout,
-        cap_limit=app_config.yarax.match_cap_limit,
-        passthrough=(StepTimeout,),
+        settings.options,
+        timeout=config.scan_timeout,
+        cap_limit=config.match_cap_limit,
     )
+    modules = None
     if (
-        app_config.yarax.file_records
+        config.file_records
         and filerecord.usable()
         and filerecord.eligible(raw_yara)
     ):
-        scanner.record_modules = set(rules.imports()) & set(filerecord.MODULES)
-    return scanner
-
-
-def load_record(
-    found: Row, name: str, path: str, max_file_size: int
-) -> Optional[filerecord.Record]:
-    """The file's record, if this YARA-X made one and the file at `path`
-    is still the one it was made from. Anything else is None, and the
-    file is read as usual."""
-    try:
-        # Same file, same version, as far as fstat can tell. Records assume
-        # write-once samples: a write through a shared mapping keeps the
-        # stamp, and is not caught here.
-        if found.stamp != filerecord.current_stamp(path):
-            return None
-        record = filerecord.unpack(found.sha256, found.size, found.record)
-    except StepTimeout:
-        raise
-    except Exception:
-        logging.exception("Unusable YARA-X record for %s", name)
-        return None
-    return None if max_file_size and record.size > max_file_size else record
+        modules = frozenset(rules.imports()) & frozenset(filerecord.MODULES)
+    return scanner, modules
 
 
 def replay(
     scanner: yarax.FileScanner,
-    record: filerecord.Record,
-    modules: Set[str],
-    externals: Mapping[str, Union[str, bytes]],
+    found: Found,
+    modules: frozenset,
+    handle: str,
+    name: str,
+    settings: Settings,
     deadline: float,
 ) -> Optional[yarax.Outcome]:
-    """Answer a file from its record. None when that did not work out
-    (no memory for the stand-in data, output YARA-X refused, ...): the
-    file is then read as usual."""
+    """Answer a file from its record. None when there is no record to
+    trust, or answering from it failed: the file is then read as usual."""
     try:
+        # Same file, same version, as far as fstat can tell. Records assume
+        # write-once samples: a write through a shared mapping keeps the
+        # stamp, and is not caught here.
+        if found.stamp != filerecord.current_stamp(handle):
+            return None
+        record = filerecord.unpack(found.sha256, found.size, found.record)
+        if settings.max_file_size and record.size > settings.max_file_size:
+            return None
         filerecord.reset()
         outputs = {m: record.outputs[m] for m in modules}
-        replica = filerecord.replica(record)
-        outcome = scanner.scan(replica, externals, deadline, outputs)
+        outcome = scanner.scan(
+            filerecord.replica(record),
+            yarax.externals_for(name, settings.options),
+            deadline,
+            outputs,
+        )
     except StepTimeout:
         raise
     except Exception:
-        logging.exception("Could not answer %s from its record", record.sha256)
+        logging.exception("Could not answer %s from its record", name)
         return None
     return None if outcome.kind == yarax.ERROR else outcome
 
 
-# Outcomes after which the engine's state in this process is suspect.
-RECYCLE_AFTER = ("engine_panic", "memory_limit")
+def scan(
+    state: ProcessState,
+    scanner: yarax.FileScanner,
+    handle: str,
+    name: str,
+    settings: Settings,
+    deadline: float,
+) -> yarax.Outcome:
+    """Read the open file `handle`, indexed as `name`, and scan it."""
+    state.slot.stage("read")
+    try:
+        data = yarax.read_file(handle, settings.max_file_size)
+    except yarax.ReadFailed as failed:
+        return failed.outcome
+    if time.monotonic() > deadline:
+        return yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data))
+    state.slot.stage("scan")
+    externals = yarax.externals_for(name, settings.options)
+    return scanner.scan(data, externals, deadline)
 
 
 def verify_file(
     state: ProcessState,
-    scanner: yarax.FileScanner,
+    job: ScanJob,
+    loaded: Tuple[yarax.FileScanner, Optional[frozenset]],
     name: str,
-    hard_timeout: int,
-    max_file_size: int,
-    records: Dict[str, Row],
-) -> Tuple[yarax.Outcome, Optional[bytes], Optional[str]]:
-    """Fetch, read and scan one file. Always comes back with an outcome.
+    settings: Settings,
+    records: Dict[str, Found],
+) -> Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]:
+    """Fetch, read and scan one file: its outcome (None when a filter
+    plugin left it out), with the metadata of a match. Raises
+    CandidateChanged when the file is not the one the search was pinned
+    to."""
+    from .tasks import candidate, match_metadata
 
-    The bytes are returned with the outcome, so that whatever else needs
-    them (a digest, match context) uses the very buffer that was scanned.
-    A file answered from its record is not read: its digest comes with
-    the outcome instead.
-    """
-    deadline = time.monotonic() + hard_timeout
+    scanner, modules = loaded
+    deadline = time.monotonic() + settings.hard_timeout
     state.slot.begin(name, deadline)
     try:
-        try:
-            path = state.plugins.filter(name)
-        except StepTimeout:
-            raise
-        except Exception as exc:
-            logging.exception("Could not fetch %s", name)
-            return (
-                yarax.Outcome(
-                    yarax.ERROR, f"fetch_failed:{type(exc).__name__}"
-                ),
-                None,
-                None,
-            )
-        if not path:
-            # A filter plugin said to skip it. Fine as a policy, but it is
-            # not a scan, so it is not a "no match" either.
-            return (
-                yarax.Outcome(yarax.INCOMPLETE, "excluded_by_filter"),
-                None,
-                None,
-            )
-        if time.monotonic() > deadline:
-            return yarax.Outcome(yarax.TIMEOUT, "deadline:fetch"), None, None
-
-        externals = yarax.externals_for(name, scanner.options)
-        modules = scanner.record_modules
-        record = (
-            load_record(found, name, path, max_file_size)
-            if modules is not None and (found := records.get(name)) is not None
-            else None
-        )
-        if record is not None and modules is not None:
-            state.slot.stage("scan")
-            outcome = replay(scanner, record, modules, externals, deadline)
-            if outcome is not None:
-                return outcome, None, record.sha256
-            if time.monotonic() > deadline:
-                return (
-                    yarax.Outcome(yarax.TIMEOUT, "deadline:record"),
-                    None,
-                    None,
+        with candidate(state.plugins, job.pin, name) as opened:
+            if opened is None:
+                return None, None
+            path, handle, _ = opened
+            outcome = None
+            found = records.get(name)
+            if modules is not None and found is not None:
+                state.slot.stage("scan")
+                outcome = replay(
+                    scanner, found, modules, handle, name, settings, deadline
                 )
-
-        state.slot.stage("read")
-        try:
-            data = yarax.read_file(path, max_file_size)
-        except yarax.ReadFailed as failed:
-            return failed.outcome, None, None
-        if time.monotonic() > deadline:
-            return (
-                yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data)),
-                None,
-                None,
-            )
-
-        state.slot.stage("scan")
-        return scanner.scan(data, externals, deadline), data, None
+                if outcome is None and time.monotonic() > deadline:
+                    outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
+            if outcome is None:
+                outcome = scan(
+                    state, scanner, handle, name, settings, deadline
+                )
+            meta = None
+            if outcome.kind == yarax.MATCH:
+                meta = match_metadata(
+                    state.plugins, job.id, name, path, handle
+                )
+        return outcome, meta
+    except (CandidateChanged, StepTimeout):
+        raise
+    except OSError as exc:
+        reason = f"open_failed:{exc.strerror or exc.errno}"
+        return yarax.Outcome(yarax.ERROR, reason), None
+    except Exception as exc:
+        logging.exception("Could not fetch %s", name)
+        reason = f"fetch_failed:{type(exc).__name__}"
+        return yarax.Outcome(yarax.ERROR, reason), None
     finally:
         state.slot.end()
 
 
+Reply = Tuple[List[Result], Optional[Tuple[str, str]]]
+
+
 def scan_batch(
-    batch_id: int,
-    group_id: str,
+    state: ProcessState,
+    job: ScanJob,
     files: List[str],
-    verdicts: shadow.LibyaraVerdicts,
-) -> None:
-    """Verify one batch and commit one outcome per file."""
-    state = process_state()
-    with state.db.session() as session:
-        found = session.exec(
-            select(YaraxBatch, Job.id, Job.raw_yara)
-            .join(Job, Job.internal_id == YaraxBatch.job_id)
-            .where(YaraxBatch.id == batch_id)
-        ).first()
-    if found is None or found[0].state != shadow.QUEUED:
-        # The job is gone, or this is a second delivery of a batch that
-        # already has its outcomes. Either way there is nothing to do.
-        return
-    batch, job_id, raw_yara = found
-    result = shadow.BatchResult(batch.files)
-    started = time.process_time()
-
-    def close(state_name: str, reason: Optional[str] = None) -> None:
-        shadow.commit(
-            state.db,
-            batch_id,
-            result,
-            state_name,
-            reason,
-            time.process_time() - started,
-        )
-        state.journal.finish()
-
-    state.slot.batch_begin(batch_id)
+    records: Dict[str, Found],
+) -> Reply:
+    """Scan a batch: an outcome for each file, or a reason the batch
+    can't have any ("rejected", the rules don't compile; "changed", a
+    file is not the one the search was pinned to)."""
+    settings = Settings.now()
+    results: List[Result] = []
+    state.slot.batch(True)
     try:
-        if shadow.manifest_digest(files) != batch.manifest_sha256:
-            close(shadow.ABORTED, "manifest_mismatch")
-            return
         try:
-            scanner = state.cache.get(
-                batch.ruleset_id,
-                lambda: load_scanner(state, batch.ruleset_id, raw_yara),
+            loaded = state.cache.get(
+                (yarax.source_sha256(job.raw_yara), settings.options.key()),
+                lambda: load_scanner(state, job.raw_yara, settings),
             )
-        except Exception as exc:
-            logging.exception("No usable ruleset for batch %s", batch_id)
-            close(shadow.ABORTED, f"ruleset_unavailable:{type(exc).__name__}")
-            return
-
-        state.journal.start(batch_id, group_id, files, verdicts)
-        recycle = False
+        except yarax.RuleRejected as exc:
+            return results, ("rejected", str(exc)[:500])
+        state.journal.start(files)
+        state.plugins.pin(job.pin)
         try:
-            config = app_config.yarax
-            hard_timeout = config.hard_timeout
-            max_file_size = config.max_file_size
-            records = {}
-            if scanner.record_modules is not None and files:
-                try:
-                    records = state.db.file_records(
-                        files, yarax.engine_version()
-                    )
-                except StepTimeout:
-                    raise
-                except Exception:
-                    logging.exception(
-                        "Could not load YARA-X records for batch %s", batch_id
-                    )
             for name in files:
-                outcome, data, sha256 = verify_file(
-                    state, scanner, name, hard_timeout, max_file_size, records
-                )
-                libyara, libyara_rules = shadow.libyara_side(name, verdicts)
-                keep = not (
-                    outcome.kind == yarax.NO_MATCH
-                    and libyara == yarax.NO_MATCH
-                )
-                if not keep:
-                    sha256 = None
-                elif data is not None:
-                    sha256 = hashlib.sha256(data).hexdigest()
-                disagreement = result.add(
-                    name, outcome, libyara, libyara_rules, sha256
-                )
-                state.journal.add(name, outcome, sha256)
-                recycle = recycle or outcome.reason in RECYCLE_AFTER
-                if disagreement:
-                    logging.warning(
-                        "YARA-X disagrees with libyara (%s) on %s in job "
-                        "%s: libyara %s %s, YARA-X %s %s",
-                        disagreement,
-                        name,
-                        job_id,
-                        libyara,
-                        libyara_rules,
-                        outcome.kind,
-                        list(outcome.rules),
+                try:
+                    outcome, meta = verify_file(
+                        state, job, loaded, name, settings, records
                     )
-        except BaseException as exc:
-            # The batch was cut short (queue timeout, shutdown, a bug).
-            # Keep the outcomes we have; the rest count as incomplete.
-            close(shadow.ABORTED, f"batch_cut_short:{type(exc).__name__}")
-            raise
+                except CandidateChanged as exc:
+                    return results, ("changed", str(exc))
+                results.append((name, outcome, meta))
+                state.journal.add(results[-1])
         finally:
             state.plugins.cleanup()
-        close(shadow.COMMITTED)
-        if recycle:
-            # Don't carry an engine that panicked or ran out of memory
-            # into the next batch. Leaving after this job gets us replaced.
-            logging.warning("Scan process is leaving after an engine fault")
-            os.kill(os.getpid(), signal.SIGTERM)
+            state.journal.finish()
+        return results, None
     finally:
-        state.slot.batch_end()
+        state.slot.batch(False)
 
 
-def run_worker(
-    group_id: str, index: int, slot: Slot, journal_path: str
-) -> None:
-    """Body of one scan process: serve the queue until told to stop."""
+def settle(reply: Reply) -> List[Result]:
+    """The results of a batch, or the error that ends the attempt."""
+    results, error = reply
+    if error is None:
+        return results
+    kind, message = error
+    if kind == "changed":
+        raise CandidateChanged(message)
+    raise PermanentSearchError(f"YARA-X rejected the rule: {message}")
+
+
+def _main(conn: Any, slot: Slot, journal_path: str) -> None:
+    """Body of the scan process: scan the batches it is sent until the
+    pipe closes."""
     setup_logging()
-    # If memory gets tight, this process is the one to go, not a libyara
-    # worker or the database.
+    # If memory gets tight, this process is the one to go, not the worker
+    # or the database.
     try:
         with open("/proc/self/oom_score_adj", "w") as handle:
             handle.write("1000")
@@ -564,260 +500,181 @@ def run_worker(
         pass
     limit = app_config.yarax.worker_memory
     if limit:
-        import resource
-
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    logging.info("YARA-X worker [%s] %s running", group_id, index)
-    stopping = []
-    # Asked to leave (by the supervisor, or by itself after an engine
-    # fault): finish the batch at hand first, then exit cleanly.
-    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.append(1))
-    state = process_state()
-    state.slot, state.journal = slot, Journal(journal_path)
-    jobqueue.serve(
-        state.db.engine,
-        lambda: scan_next(group_id),
-        lambda: bool(stopping),
-    )
+    state = ProcessState(Database(), slot=slot, journal=Journal(journal_path))
+    while True:
+        try:
+            request = conn.recv()
+        except EOFError:
+            return
+        conn.send(scan_batch(state, *request))
 
 
-def scan_next(group_id: str) -> bool:
-    """Take one of the group's batches from the queue and scan it. False
-    when there was none."""
-    leased = shadow.lease_batch(process_state().db, group_id)
-    if leased is None:
-        return False
-    batch_id, files, verdicts = leased
-    try:
-        with jobqueue.time_limit(app_config.queue.job_timeout):
-            scan_batch(batch_id, group_id, files, verdicts)
-    except Exception:
-        logging.exception("YARA-X batch %s failed", batch_id)
-    return True
+class ScanProcess:
+    """The worker's side of its scan process: hand it a batch, watch it,
+    and settle what a process that died or overran leaves behind."""
 
-
-def record_lost(
-    db: Database,
-    flight: InFlight,
-    kind: str,
-    reason: str,
-    journal_path: Optional[str] = None,
-) -> None:
-    """Settle the batch of a process that died or was killed.
-
-    Outcomes the process had already earned are committed. The file it
-    was on, if any, gets `kind`. Files it never reached go back on the
-    queue as a batch of their own, as long as this delivery got at least
-    one file done, so a batch can't go round forever.
-    """
-    with db.session() as session:
-        batch = session.exec(
-            select(YaraxBatch).where(YaraxBatch.id == flight.batch_id)
-        ).first()
-    if batch is None or batch.state != shadow.QUEUED:
-        return
-    saved = Journal.read(journal_path) if journal_path else None
-    if saved is not None and saved[0].get("batch_id") != flight.batch_id:
-        saved = None
-    files: List[str] = saved[0]["files"] if saved else []
-    verdicts: shadow.LibyaraVerdicts = saved[0]["verdicts"] if saved else {}
-    done = saved[1] if saved else []
-    if [name for name, _, _ in done] != files[: len(done)]:
-        done, files = [], []
-
-    lost: List[str] = []
-    if flight.name is not None:
-        if files[len(done) : len(done) + 1] == [flight.name]:
-            lost = [flight.name]
-        else:
-            # The journal doesn't line up with the file in flight, so
-            # the only thing we can vouch for is that file.
-            done, files, lost = [], [], [flight.name]
-    settled = len(done) + len(lost)
-    rest = files[settled:]
-    requeue = bool(rest) and settled > 0
-
-    result = shadow.BatchResult(settled if requeue else batch.files)
-    for name, outcome, sha256 in done:
-        libyara, libyara_rules = shadow.libyara_side(name, verdicts)
-        result.add(name, outcome, libyara, libyara_rules, sha256)
-    for name in lost:
-        libyara, libyara_rules = (
-            shadow.libyara_side(name, verdicts) if saved else ("unknown", [])
-        )
-        result.add(name, yarax.Outcome(kind, reason), libyara, libyara_rules)
-    clean = requeue and not lost
-    if not shadow.commit(
-        db,
-        flight.batch_id,
-        result,
-        shadow.COMMITTED if clean else shadow.ABORTED,
-        None if clean else reason,
-    ):
-        return
-    if requeue:
-        shadow.queue_batch(
-            db,
-            saved[0]["group_id"],  # type: ignore
-            batch.job_id,
-            batch.ruleset_id,
-            f"{batch.batch_key}+{settled}",
-            rest,
-            {name: verdicts[name] for name in rest if name in verdicts},
-            batch.attempt,
-        )
-
-
-class Supervisor:
-    """Keeps N scan processes alive and enforces the hard deadline."""
-
+    POLL = 0.5
     KILL_WAIT = 10.0
-    SETTLED_AFTER = 30.0
-    MAX_BACKOFF = 60.0
 
-    def __init__(self, group_id: str, workers: int, db: Database) -> None:
-        self.group_id = group_id
-        self.db = db
-        self.slots = [Slot() for _ in range(workers)]
-        self.spool = tempfile.mkdtemp(prefix="mquery-yarax-")
-        self.processes: Dict[int, Any] = {}
-        self.started: Dict[int, float] = {}
-        self.failures = [0] * workers
-        self.respawn_at: Dict[int, float] = {}
-        self.unkillable: List[Any] = []
-        self.restarts = 0
+    def __init__(self) -> None:
+        self.process: Optional[multiprocessing.process.BaseProcess] = None
+        self.conn: Optional[Any] = None
+        self.slot = Slot()
+        self.journal = ""
 
-    def journal_path(self, index: int) -> str:
-        return os.path.join(self.spool, f"{index}.journal")
+    def stop(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+            self.process.join(self.KILL_WAIT)
+        self.process = self.conn = None
+        if self.journal:
+            try:
+                os.unlink(self.journal)
+            except OSError:
+                pass
+            self.journal = ""
 
-    def spawn(self, index: int) -> None:
-        process = Process(
-            target=run_worker,
-            args=(
-                self.group_id,
-                index,
-                self.slots[index],
-                self.journal_path(index),
-            ),
+    def _start(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        self.conn, child = context.Pipe()
+        # A fresh slot: the old one may still be written to by a process
+        # that refused to die.
+        self.slot = Slot()
+        fd, self.journal = tempfile.mkstemp(prefix="mquery-scan-")
+        os.close(fd)
+        self.process = context.Process(
+            target=_main, args=(child, self.slot, self.journal), daemon=True
         )
-        process.start()
-        self.processes[index] = process
+        self.process.start()
+        child.close()
 
-    def start(self) -> None:
-        for index in range(len(self.slots)):
-            self.spawn(index)
-            self.started[index] = time.monotonic()
-
-    def replace(
+    def run(
         self,
-        index: int,
+        job: ScanJob,
+        files: List[str],
+        records: Dict[str, Found],
+        next_file: Callable[[], None],
+    ) -> List[Result]:
+        """An outcome for each of `files`. `next_file` is called each
+        time the process starts on a file, to keep the step alive: each
+        file has hard_timeout, whatever the files before it took."""
+        results: List[Result] = []
+        rest = list(files)
+        while rest:
+            if self.process is None or not self.process.is_alive():
+                self.stop()
+                self._start()
+            try:
+                reply, lost = self._wait(job, rest, records, next_file)
+            except BaseException:
+                self.stop()
+                raise
+            if reply is not None:
+                if any(
+                    o and o.reason in RECYCLE_AFTER for _, o, _ in reply[0]
+                ):
+                    # Not trusted with the next batch.
+                    logging.warning(
+                        "Scan process replaced after an engine fault"
+                    )
+                    self.stop()
+                return results + settle(reply)
+            self.stop()
+            results += lost
+            rest = rest[len(lost) :]
+        return results
+
+    def _wait(
+        self,
+        job: ScanJob,
+        files: List[str],
+        records: Dict[str, Found],
+        next_file: Callable[[], None],
+    ) -> Tuple[Optional[Reply], List[Result]]:
+        """The reply of the process, or what it settled before it was
+        lost."""
+        assert self.conn is not None and self.process is not None
+        mine = {name: records[name] for name in files if name in records}
+        self.conn.send((job, files, mine))
+        next_file()  # Starting the process and compiling count as one.
+        on = None
+        while True:
+            try:
+                if self.conn.poll(self.POLL):
+                    return self.conn.recv(), []
+            except (EOFError, OSError):
+                pass
+            flight = self.slot.read()
+            if not self.process.is_alive():
+                return None, self._lost(
+                    files, flight, yarax.ERROR, "worker_exit"
+                )
+            if flight is None or flight.name is None:
+                continue
+            if flight.seq != on:
+                on = flight.seq
+                next_file()
+            if time.monotonic() <= flight.deadline:
+                continue
+            # Read again: only kill if it is still on the same file.
+            again = self.slot.read()
+            if again is None or again.seq != flight.seq:
+                continue
+            self.process.kill()
+            self.process.join(self.KILL_WAIT)
+            reason = f"watchdog:{flight.stage}"
+            return None, self._lost(files, flight, yarax.TIMEOUT, reason)
+
+    def _lost(
+        self,
+        files: List[str],
         flight: Optional[InFlight],
         kind: str,
         reason: str,
-        now: float,
-        failed: bool,
-    ) -> None:
-        if flight is not None:
-            logging.error(
-                "YARA-X worker %s lost on %s: %s",
-                index,
-                flight.name or f"batch {flight.batch_id}",
-                reason,
-            )
-            try:
-                record_lost(
-                    self.db, flight, kind, reason, self.journal_path(index)
-                )
-            except Exception:
-                logging.exception("Could not record the lost batch")
-        try:
-            # A process still stuck in the kernel may have this mapped.
-            os.unlink(self.journal_path(index))
-        except OSError:
-            pass
-        # A fresh slot: the old one may still be written to by a process
-        # that refused to die.
-        self.slots[index] = Slot()
-        self.restarts += 1
-        # A process that keeps dying right after it starts (database down,
-        # a broken plugin) is restarted more and more slowly.
-        if failed and now - self.started.get(index, now) < self.SETTLED_AFTER:
-            self.failures[index] += 1
-        else:
-            self.failures[index] = 0
-        delay = 0.0
-        if self.failures[index]:
-            delay = min(self.MAX_BACKOFF, 0.5 * 2 ** self.failures[index])
-        self.processes[index] = None
-        self.respawn_at[index] = now + delay
-
-    def check(self, now: Optional[float] = None) -> None:
-        """One round: restart the dead, kill the overdue."""
-        now = time.monotonic() if now is None else now
-        for index in range(len(self.slots)):
-            process = self.processes[index]
-            if process is None:
-                if now >= self.respawn_at[index]:
-                    self.spawn(index)
-                    self.started[index] = now
-                continue
-            flight = self.slots[index].read()
-            if not process.is_alive():
-                process.join(self.KILL_WAIT)
-                failed = process.exitcode != 0
-                self.replace(
-                    index, flight, yarax.ERROR, "worker_exit", now, failed
-                )
-            elif flight is not None and flight.name is not None:
-                if now <= flight.deadline:
-                    continue
-                # Read again: only kill if it is still the same file.
-                again = self.slots[index].read()
-                if again is None or again.seq != flight.seq:
-                    continue
-                process.kill()
-                process.join(self.KILL_WAIT)
-                if process.is_alive():
-                    # Stuck in the kernel (a dead NFS mount, say). Don't
-                    # wait for it, the other workers need watching too.
-                    logging.error("YARA-X worker %s did not die", index)
-                    self.unkillable.append(process)
-                self.replace(
-                    index,
-                    flight,
-                    yarax.TIMEOUT,
-                    f"watchdog:{flight.stage}",
-                    now,
-                    False,
-                )
-
-    def stop(self) -> None:
-        running = [p for p in self.processes.values() if p is not None]
-        for process in running:
-            if process.is_alive():
-                process.terminate()
-        for process in running:
-            process.join(self.KILL_WAIT)
-        shutil.rmtree(self.spool, ignore_errors=True)
+    ) -> List[Result]:
+        """What a lost process settled: the files it finished, and the
+        one it was on with `kind`. Raises ScanError when that is nothing,
+        so that a batch can't go round forever."""
+        logging.error(
+            "Scan process lost on %s: %s",
+            (flight and flight.name) or "its batch",
+            reason,
+        )
+        saved = Journal.read(self.journal)
+        done: List[Result] = []
+        if saved is not None and saved[0] == files:
+            done = saved[1]
+        if [name for name, _, _ in done] != files[: len(done)]:
+            done = []
+        lost: List[Result] = []
+        if flight is not None and files[len(done) : len(done) + 1] == [
+            flight.name
+        ]:
+            lost = [(files[len(done)], yarax.Outcome(kind, reason), None)]
+        if not done and not lost:
+            raise ScanError(f"The scan process was lost: {reason}")
+        return done + lost
 
 
-def supervise(group_id: str, workers: int) -> None:
-    """Entry point of the supervisor process started by the daemon."""
-    setup_logging()
-    if app_config.yarax.hard_timeout <= app_config.yarax.scan_timeout:
+_process = ScanProcess()
+
+
+def run(
+    job: ScanJob,
+    files: List[str],
+    records: Dict[str, Found],
+    next_file: Callable[[], None],
+) -> List[Result]:
+    """Scan a batch of a search in the worker's scan process."""
+    return _process.run(job, files, records, next_file)
+
+
+def check_config() -> None:
+    """Refuse to start with settings that make the watchdog kill a scan
+    before YARA-X's own timeout had its chance."""
+    config = app_config.yarax
+    if config.hard_timeout <= config.scan_timeout:
         raise SystemExit(
             "yarax.hard_timeout must be larger than yarax.scan_timeout"
         )
-
-    def leave(signum: int, frame: Any) -> None:
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGTERM, leave)
-    supervisor = Supervisor(group_id, workers, Database())
-    supervisor.start()
-    try:
-        while True:
-            time.sleep(0.5)
-            supervisor.check()
-    finally:
-        supervisor.stop()

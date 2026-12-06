@@ -216,12 +216,13 @@ class QueryPageInner extends Component {
 
     get parsedError() {
         if (this.state.queryError) {
-            // Dirty hack to parse error lines from the error message
-            // Error format: "Error at 4.2-7:" or  "Error at 5.1:"
-            const parsedError = this.state.queryError.match(
-                /Error at (\d+).(\d+)-?(\d+)?: (.*)/
+            // Where YARA-X says the error is, from its message:
+            // "error[E009]: unknown identifier `x`\n --> line:4:2"
+            const found = this.state.queryError.match(
+                /error\[\w+\]: (.*)\n\s*--> line:(\d+):(\d+)/
             );
-            if (parsedError) return parsedError;
+            if (found)
+                return [found[0], found[2], found[3], undefined, found[1]];
         }
         return [];
     }

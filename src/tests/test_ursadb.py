@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .. import tasks, util
+from .. import scanworker, tasks, util
 from ..lib import filerecord, yarax
 from ..lib.ursadb import (
     QuarantinedDatasetsError,
@@ -18,8 +18,7 @@ from ..lib.ursadb import (
     encode_path,
     escape,
 )
-from ..models.job import Job
-from ..models.match import FsPath
+from ..models.match import FsPath, Match
 from ..utils import mquery as mquery_cli
 
 
@@ -327,24 +326,25 @@ def test_non_utf8_wire_to_scan(tmp_path, monkeypatch):
     popped = ursa.pop("it", 1)
     assert encode_path(popped.files[0]) == raw_path
 
-    agent = tasks.Agent.__new__(tasks.Agent)
-    agent.plugins = SimpleNamespace(
-        filter=lambda p: p,
-        cleanup=lambda: None,
-        active_plugins=[],
-    )
-    job = Job(
-        id="job1",
-        raw_yara='rule hit { strings: $a = "unique_marker_0xff" condition: $a }',
-        submitted=int(time.time()) + 10,
-        pinned_ns=time.time_ns() + 10**10,
-    )
-    matches, filtered, scanned_bytes = agent.execute_yara(
-        job, popped.files, {}
-    )
-    assert filtered == 0
-    assert scanned_bytes == len(payload)
-    assert len(matches) == 1
+    # Through the real scan process: the name crosses its pipe and its
+    # journal.
+    try:
+        ((name, outcome, meta),) = scanworker.run(
+            scanworker.ScanJob(
+                "job1",
+                'rule hit { strings: $a = "unique_marker_0xff" condition: $a }',
+                time.time_ns() + 10**10,
+            ),
+            popped.files,
+            {},
+            lambda: None,
+        )
+    finally:
+        scanworker._process.stop()
+    assert encode_path(name) == raw_path
+    assert outcome.kind == yarax.MATCH and outcome.size == len(payload)
+    assert meta["sha256"]
+    matches = [Match(file=name, meta=meta, matches=["hit"], context={})]
 
     fspath = FsPath()
     stored_bytes = fspath.process_bind_param(matches[0].file, None)

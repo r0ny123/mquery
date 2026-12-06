@@ -143,6 +143,8 @@ def unfinished():
     )
 
 
+# How a file a filter plugin left out shows among a batch's exceptions.
+FILTERED = "filtered"
 MAX_SEARCH_ATTEMPTS = 3
 SEARCH_RETRY_DELAY = 5
 BATCH_SIZE = 50
@@ -479,7 +481,6 @@ class Database:
         if (
             job.status != JobStatus.processing
             or job.datasets_left
-            or job.files_errored
             or job.error
             or job.files_processed + job.files_filtered != job.total_files
             or session.exec(self._undrained(job).limit(1)).first() is not None
@@ -494,11 +495,33 @@ class Database:
                 self._datasets(job).subquery()
             )
         ).scalar_one()
-        if dataset_count == job.total_datasets:
+        if dataset_count != job.total_datasets:
+            return
+        if job.files_errored:
+            if not job.shared_sweep:
+                self._end_incomplete(
+                    job,
+                    f"{job.files_errored} files have no verdict from YARA-X, "
+                    f"for one {self._no_verdict(session, job)}"[:1000],
+                    int(time()),
+                )
+        else:
             job.status = JobStatus.done
             job.finished = int(time())
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
+
+    def _no_verdict(self, session: Session, job: Job) -> str:
+        """A file of the search without a verdict, and why."""
+        for exceptions in session.exec(
+            select(JobDelivery.exceptions)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(col(JobDelivery.exceptions).is_not(None))
+        ):
+            for name, reason, *_ in exceptions or []:
+                if reason != FILTERED:
+                    return f"{display_path(name)} ({reason})"
+        return "file"
 
     def _update_open_steps(self, session: Session, job: Job, **values) -> None:
         """Change every unfinished step of the search."""
@@ -942,6 +965,7 @@ class Database:
             UPDATE job SET
                 files_processed = files_processed + :scanned,
                 files_filtered = files_filtered + :filtered,
+                files_errored = files_errored + :errored,
                 files_matched = files_matched + (SELECT count(*) FROM added),
                 bytes_scanned = bytes_scanned + :bytes,
                 last_progress = :now
@@ -964,6 +988,7 @@ class Database:
         exceptions: Optional[List[Any]] = None,
         scanned_bytes: int = 0,
         fan_out: Optional[Dict[int, Tuple[List[Match], int, int]]] = None,
+        errored: int = 0,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
@@ -973,7 +998,10 @@ class Database:
         A batch of a shared sweep has no matches of its own. `fan_out`
         has the outcome for each member search instead (by its internal
         id): its matches, how many files got no verdict for it, and how
-        many of those its own scan timed out on."""
+        many of those its own scan timed out on.
+
+        `errored` of the scanned files got no verdict: the search goes on,
+        and ends incomplete."""
         with self.session() as session:
             claimed = self._claimed(session, job_id, token, on_time=True)
             if claimed is None:
@@ -1017,6 +1045,7 @@ class Database:
                     matches=match_rows(matches),
                     exceptions=json.dumps(exceptions) if exceptions else None,
                     bytes=scanned_bytes,
+                    errored=errored,
                 ),
             ).one()
             if drained or complete or over:
@@ -1072,7 +1101,7 @@ class Database:
         )
         estimate = job.estimate or {}
         if lane == lanes.SWEEP and not estimate.get("sweepable"):
-            # The sweep scans with YARA-X, which doesn't take this rule.
+            # The sweep reads every file, past the search's file limit.
             job.byte_budget = 0
             job.lane_reason = f"{spent}. It stays, as the sweep cannot take it"
             return
@@ -1600,7 +1629,6 @@ class Database:
         ursadb_query: str,
         required_plugins: List[str],
         yarax_ruleset: Optional[int] = None,
-        yarax_unavailable: Optional[str] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
         lane: str = lanes.BATCH,
         lane_reason: Optional[str] = None,
@@ -1691,20 +1719,14 @@ class Database:
                 .with_for_update()
             ).all():
                 self._reset_member(session, obj, member, now)
-            if (
-                yarax_ruleset is not None
-                or yarax_unavailable
-                or yarax_translator
-            ):
+            if yarax_ruleset is not None or yarax_translator:
                 # Tie the job to the exact YARA-X compile it was admitted
-                # with (or note that there is none) and to the query the
-                # translator made for it, in the same commit that
-                # creates it.
+                # with and to the query the translator made for it, in the
+                # same commit that creates it.
                 session.add(
                     YaraxJob(
                         job_id=obj.internal_id,
                         ruleset_id=yarax_ruleset,
-                        unavailable=yarax_unavailable,
                         **(yarax_translator or {}),
                     )
                 )

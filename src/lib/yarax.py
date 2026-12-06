@@ -13,7 +13,6 @@ and is never folded into "nothing matched".
 
 import base64
 import hashlib
-import hmac
 import importlib
 import io
 import json
@@ -23,7 +22,6 @@ import stat
 import subprocess
 import sys
 import time
-from collections import OrderedDict
 from importlib import metadata
 from typing import (
     Any,
@@ -33,7 +31,6 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
-    Set,
     Tuple,
     Union,
 )
@@ -130,8 +127,9 @@ class CompileUnavailable(Exception):
     a verdict on it."""
 
 
-class ArtifactError(Exception):
-    """A serialised ruleset cannot be trusted or loaded."""
+class CompileTimeout(CompileUnavailable):
+    """The rule did not compile within the time allowed. Trying again
+    with the same settings ends the same way."""
 
 
 class TranslationUnavailable(Exception):
@@ -158,7 +156,7 @@ class Translation(NamedTuple):
 
 
 class Compiled(NamedTuple):
-    rules: Any  # None when the caller only wanted the artifact
+    rules: Any  # None from compile_isolated
     blob: bytes
     sha256: str
     warnings: int
@@ -240,13 +238,25 @@ def translator_build() -> Optional[str]:
 
 def _load_translator() -> Any:
     # Optional at import time on purpose: mquery runs without the wheel,
-    # the translator setting is simply off then.
+    # every search is then a full scan.
     try:
         return importlib.import_module("yx2ursa")
     except ImportError as exc:
         raise TranslationUnavailable(
             f"yx2ursa is not installed ({exc})"
         ) from None
+
+
+def parser_mismatch(module: Any) -> Optional[str]:
+    """Why the translator's queries can't be trusted with this YARA-X:
+    they were proven against the release its parser comes from."""
+    parser = getattr(module, "PARSER_VERSION", None)
+    if parser == engine_version():
+        return None
+    return (
+        f"yx2ursa is built on the YARA-X {parser} parser, "
+        f"the scanner is YARA-X {engine_version()}"
+    )
 
 
 def _slim_rule(rule: Dict[str, Any], patterns: bool) -> Dict[str, Any]:
@@ -320,12 +330,9 @@ def translate_rules(
     """
     if module is None:
         module = _load_translator()
-    parser = getattr(module, "PARSER_VERSION", None)
-    if parser != engine_version():
-        raise TranslationUnavailable(
-            f"yx2ursa is built on the YARA-X {parser} parser, "
-            f"the scanner is YARA-X {engine_version()}"
-        )
+    mismatch = parser_mismatch(module)
+    if mismatch:
+        raise TranslationUnavailable(mismatch)
     build = getattr(module, "BUILD_ID", None)
     if request.build is not None and build != request.build:
         # The package was replaced under a running server. What comes
@@ -422,7 +429,6 @@ def compile_isolated(
     options: Options = Options(),
     timeout: float = 30,
     memory: int = 0,
-    load: bool = False,
     translate: Optional[TranslateRequest] = None,
 ) -> Compiled:
     """compile_rules, but in a child process with a deadline.
@@ -432,8 +438,7 @@ def compile_isolated(
     a child that can be killed. A rule that doesn't compile within the
     budget, or that crashes the compiler, raises CompileUnavailable: that
     is not a verdict on the rule. Only the compiler's own errors raise
-    RuleRejected. With `load` the artifact (which we just made ourselves) is
-    loaded and returned as rules.
+    RuleRejected.
 
     With `translate` the same child also translates the rule for ursadb,
     after the artifact is written out. Whatever goes wrong from there on
@@ -442,9 +447,7 @@ def compile_isolated(
     """
     request = _child_request(source, options, timeout, memory, translate)
     stdout, code = _run_child(request, timeout)
-    late = CompileUnavailable(
-        f"rule did not compile within {timeout:g} seconds"
-    )
+    late = CompileTimeout(f"rule did not compile within {timeout:g} seconds")
     head, _, rest = stdout.partition(b"\n")
     try:
         reply = json.loads(head)
@@ -475,10 +478,13 @@ def compile_isolated(
         # The whole artifact is here, and the child only writes it once
         # the compile is done. What happened after is the translator's.
         translation = _read_translation(tail, code, timeout)
-    sha256 = hashlib.sha256(blob).hexdigest()
-    rules = load_rules(blob, sha256, engine_version()) if load else None
     return Compiled(
-        rules, blob, sha256, reply["warnings"], reply["seconds"], translation
+        None,
+        blob,
+        hashlib.sha256(blob).hexdigest(),
+        reply["warnings"],
+        reply["seconds"],
+        translation,
     )
 
 
@@ -549,46 +555,6 @@ def _compile_child() -> None:
         # that it survives a translator that takes the process down.
         out.flush()
         out.write(_translate_child(request["source"], request["translate"]))
-
-
-def artifact_mac(
-    key: str,
-    source_digest: str,
-    built_with: str,
-    options_key: str,
-    blob: bytes,
-) -> str:
-    """Signature that ties a stored artifact to what it was compiled from.
-
-    The key lives in the configuration, not in the database, so somebody
-    who can only write to the database can't swap the artifact.
-    """
-    mac = hmac.new(key.encode("utf-8"), digestmod=hashlib.sha256)
-    for part in (source_digest, built_with, options_key):
-        mac.update(part.encode("utf-8") + b"\0")
-    mac.update(blob)
-    return mac.hexdigest()
-
-
-def load_rules(blob: bytes, sha256: str, built_with: str) -> Any:
-    """Load an artifact written by compile_rules.
-
-    Serialised rules are native data that the engine trusts, so only load
-    what this exact build wrote. The digest catches damage, not tampering:
-    a caller that got the artifact from somewhere it doesn't control has
-    to check artifact_mac first.
-    """
-    if built_with != engine_version():
-        raise ArtifactError(
-            f"artifact built with yara-x {built_with}, "
-            f"this worker runs {engine_version()}"
-        )
-    if hashlib.sha256(blob).hexdigest() != sha256:
-        raise ArtifactError("artifact digest does not match")
-    try:
-        return yara_x.Rules.deserialize_from(io.BytesIO(blob))
-    except Exception as exc:
-        raise ArtifactError(f"artifact does not load: {exc}") from exc
 
 
 class Outcome(NamedTuple):
@@ -748,13 +714,9 @@ class FileScanner:
         cap_limit: int = 0,
         scanner_factory: Callable[[Any], Any] = yara_x.Scanner,
         clock: Callable[[], float] = time.monotonic,
-        passthrough: Tuple[type, ...] = (),
         namespaced: bool = False,
     ) -> None:
-        # `passthrough` lists exceptions that are aimed at the caller and
-        # not at the file, like a queue's job timeout. They are re-raised.
         # `namespaced` reports rules as "namespace:identifier".
-        self._passthrough = passthrough
         self._namespaced = namespaced
         self.rules = rules
         self.options = options
@@ -764,9 +726,6 @@ class FileScanner:
         self._clock = clock
         self._scanner: Optional[Any] = None
         self.scanners_built = 0
-        # Set when every rule can be answered from file records: the
-        # modules whose stored output the rules need.
-        self.record_modules: Optional[Set[str]] = None
 
     def _take_scanner(self) -> Any:
         scanner, self._scanner = self._scanner, None
@@ -836,8 +795,6 @@ class FileScanner:
         except MemoryError:
             return Outcome(ERROR, "memory_limit", size=size)
         except Exception as exc:
-            if isinstance(exc, self._passthrough):
-                raise
             return Outcome(
                 ERROR, f"unexpected:{type(exc).__name__}", size=size
             )
@@ -858,35 +815,10 @@ class FileScanner:
             context = match_context(
                 data, results.matching_rules, self._namespaced
             )
-        except Exception as exc:
-            if isinstance(exc, self._passthrough):
-                raise
+        except Exception:
             # The verdict stands even if the nice-to-have part fails.
             context = {}
         return Outcome(MATCH, rules=names, context=context, size=size)
-
-
-class ScannerCache:
-    """Small per-process LRU of FileScanner objects, keyed by ruleset."""
-
-    def __init__(self, size: int = 8) -> None:
-        self.size = max(1, size)
-        self.loads = 0
-        self._items: "OrderedDict[Any, FileScanner]" = OrderedDict()
-
-    def get(self, key: Any, load: Callable[[], FileScanner]) -> FileScanner:
-        if key in self._items:
-            self._items.move_to_end(key)
-            return self._items[key]
-        scanner = load()
-        self.loads += 1
-        self._items[key] = scanner
-        while len(self._items) > self.size:
-            self._items.popitem(last=False)
-        return scanner
-
-    def __len__(self) -> int:
-        return len(self._items)
 
 
 if __name__ == "__main__":

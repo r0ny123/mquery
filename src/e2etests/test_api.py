@@ -172,10 +172,8 @@ def test_query_with_taints(add_files_to_index):
 
 @pytest.mark.timeout(30)
 def test_translator_query_is_the_one_sent(add_files_to_index):
-    """With yarax.translator = on the search runs on the query the
-    YARA-X based translator made, and finds what it should."""
-    if os.environ.get("MQUERY_E2E_TRANSLATOR") != "on":
-        pytest.skip("the server under test does not run the translator")
+    """The search runs on the query the YARA-X based translator made, and
+    finds what it should."""
     log = logging.getLogger()
     word = add_files_to_index["clue_words"][0]
     test_yara = """
@@ -196,9 +194,9 @@ def test_translator_query_is_the_one_sent(add_files_to_index):
     res.raise_for_status()
     translation = res.json()
     log.info("Translation: %s", translation)
-    assert translation["mode"] == "on"
-    assert translation["used"] == "yx2ursa", translation["note"]
-    assert translation["yx2ursa_query"] == "{" + word.encode().hex() + "}"
+    assert translation["query"] == "{" + word.encode().hex() + "}", (
+        translation["note"]
+    )
     assert translation["rules"][0]["rule"] == "nymaim"
 
 

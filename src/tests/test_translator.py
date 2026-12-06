@@ -1,56 +1,38 @@
-"""The yx2ursa translator in the submission path: what each mode stores
-and sends, and that nothing the translator does can fail a submission
-or narrow a search."""
+"""The yx2ursa translator in the submission path: what is stored and
+sent, and that a rule it can't plan is a full scan, never a narrower
+search."""
 
 import importlib
 import json
-import logging
-import os
 import time
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
-from .. import shadow, tasks, translator
-from ..config import app_config
+from .. import tasks, translator
 from ..lib import yarax
 from ..lib.ursadb import UrsaDb
-from ..lib.yaraparse import prefilter_yara
 from ..models.job import JobStatus
 from ..models.yarax import YaraxJob, YaraxRuleset
 from ..plugins import PluginManager
-from . import test_shadow as base
-from .test_shadow import ONLY_LIBYARA, RULE, configure, submit
+from . import test_admission
+from .test_admission import RULE, SLOW_PATTERN, configure, submit
 
-if os.environ.get("MQUERY_REQUIRE_YX2URSA"):
-    # In the test image the wheel is built in: missing means broken.
-    importlib.import_module("yx2ursa")
-else:
-    pytest.importorskip("yx2ursa")
-
-env = base.env
+env = test_admission.env
 
 MARKER = "{4d41524b45525f414243}"
 SIZED = (
     'rule r { strings: $a = "MARKER_ABC" condition: $a and filesize < 1MB }'
 )
-# What the old parser sends for either rule. Not the same text as the
-# translator's, so the tests can tell which one went out.
-OLD = prefilter_yara(SIZED).query
-assert OLD == prefilter_yara(RULE).query and OLD != MARKER
 TWO_RULES = """
 rule first { strings: $a = "MARKER_ABC" condition: $a }
 rule second { strings: $b = "OTHER_DEF" condition: $b }
 """
 
 
-@pytest.fixture(autouse=True)
-def fresh_warnings(monkeypatch):
-    monkeypatch.setattr(translator, "_warned", set())
-
-
 def link(env):
-    return env.rows_of(YaraxJob)[-1]
+    return max(env.rows(YaraxJob), key=lambda row: row.job_id)
 
 
 def fake_translator(tmp_path, monkeypatch, body, version=None):
@@ -80,7 +62,7 @@ def count_children(monkeypatch):
     return calls
 
 
-def sent_to_ursadb(env, monkeypatch, job_id):
+def sent_to_ursadb(env, job_id):
     """The query stored with the search, which is what its selects send."""
     return env.db.get_job(job_id).ursadb_query
 
@@ -239,7 +221,7 @@ def test_compile_and_translation_come_from_one_child(monkeypatch):
     assert len(calls) == 1 and calls[0]["translate"]["filesize"] is False
     assert done.translation.result["combined"] == MARKER
     assert done.translation.error is None
-    assert yarax.load_rules(done.blob, done.sha256, yarax.engine_version())
+    assert done.sha256 == yarax.compile_rules(RULE).sha256
     # Nobody asked: no translation, and the old reply format.
     assert yarax.compile_isolated(RULE).translation is None
 
@@ -247,7 +229,7 @@ def test_compile_and_translation_come_from_one_child(monkeypatch):
 def test_rejected_rule_is_not_translated():
     with pytest.raises(yarax.RuleRejected):
         yarax.compile_isolated(
-            ONLY_LIBYARA, translate=yarax.TranslateRequest()
+            SLOW_PATTERN, translate=yarax.TranslateRequest()
         )
 
 
@@ -263,7 +245,7 @@ def test_translator_that_kills_the_child_leaves_the_compile_standing(
 ):
     fake_translator(tmp_path, monkeypatch, "import os; os.abort()")
     done = yarax.compile_isolated(RULE, translate=yarax.TranslateRequest())
-    assert yarax.load_rules(done.blob, done.sha256, yarax.engine_version())
+    assert done.sha256 == yarax.compile_rules(RULE).sha256
     assert done.translation.result is None
     assert "crashed" in done.translation.error
     alone = yarax.translate_isolated(RULE, yarax.TranslateRequest())
@@ -279,7 +261,7 @@ def test_translator_that_never_returns_leaves_the_compile_standing(
         RULE, timeout=3, translate=yarax.TranslateRequest()
     )
     assert time.monotonic() - started < 15
-    assert yarax.load_rules(done.blob, done.sha256, yarax.engine_version())
+    assert done.sha256 == yarax.compile_rules(RULE).sha256
     assert done.translation.result is None
     assert "did not translate within 3 seconds" in done.translation.error
     alone = yarax.translate_isolated(RULE, yarax.TranslateRequest(), timeout=1)
@@ -326,211 +308,113 @@ def test_panic_in_the_child_is_no_translation(tmp_path, monkeypatch):
     assert "panicked" in done.translation.error
 
 
-# The setting
+# Submission
 
 
-def test_off_by_default(env, monkeypatch):
-    assert translator.mode() == translator.OFF
-    calls = count_children(monkeypatch)
-    job = submit(env, monkeypatch, RULE).query_hash
-    assert len(calls) == 1 and "translate" not in calls[0]
-    row = link(env)
-    assert row.translator_mode is None and row.translation is None
-    assert row.translator_query is None and row.yaraparse_query is None
-    assert translator.report(env.db, job) == {"mode": "off"}
-    assert sent_to_ursadb(env, monkeypatch, job) == OLD
-
-
-def test_mode_with_a_typo_is_refused(monkeypatch):
-    monkeypatch.setenv("YARAX_TRANSLATOR", "onn")
-    app_config.yarax.clear_cache()
-    with pytest.raises(ValueError):
-        app_config.yarax.read()
-    monkeypatch.undo()
-    app_config.yarax.clear_cache()
-
-
-def test_translator_needs_the_yarax_compile(env, monkeypatch, caplog):
-    configure(monkeypatch, mode="off", translator="on")
-    with caplog.at_level(logging.WARNING):
-        assert translator.mode() == translator.OFF
-        assert translator.mode() == translator.OFF
-    warnings = [r for r in caplog.records if "stays off" in r.message]
-    assert len(warnings) == 1 and "yarax.mode = shadow" in warnings[0].message
-    assert submit(env, monkeypatch, RULE).query_hash
-    assert env.rows_of(YaraxJob) == []
-
-
-def test_without_the_package_the_setting_falls_back_to_off(
-    env, monkeypatch, caplog
+def test_submission_stores_the_translation_and_sends_its_query(
+    env, monkeypatch
 ):
-    configure(monkeypatch, translator="on")
-    monkeypatch.setattr(yarax, "translator_build", lambda: None)
-    calls = count_children(monkeypatch)
-    with caplog.at_level(logging.WARNING):
-        job = submit(env, monkeypatch, RULE).query_hash
-    assert any("not installed" in r.message for r in caplog.records)
-    assert link(env).translator_mode is None
-    assert len(calls) == 1
-    assert sent_to_ursadb(env, monkeypatch, job) == OLD
-
-
-# Shadow mode
-
-
-def test_shadow_stores_both_queries_and_sends_the_old_one(env, monkeypatch):
-    configure(monkeypatch, translator="shadow")
+    configure(monkeypatch, translator_filesize="true")
     calls = count_children(monkeypatch)
     job = submit(env, monkeypatch, SIZED).query_hash
     assert len(calls) == 1
-    row = link(env)
-    assert row.translator_mode == "shadow"
-    assert row.yaraparse_query == OLD
-    assert row.translation["combined"] == MARKER
-    assert row.translation["rules"][0]["patterns"][0]["id"] == "$a"
-    assert row.translator_query is None and row.translator_note is None
-    assert '"filesize": false' in row.translator_key
-    assert sent_to_ursadb(env, monkeypatch, job) == OLD
-
-    report = translator.report(env.db, job)
-    assert report["mode"] == "shadow" and report["used"] == "yaraparse"
-    assert report["yx2ursa_query"] == MARKER
-    assert report["yaraparse_query"] == OLD
-    assert report["rules"][0]["rule"] == "r"
-    assert report["options"]["build"] == yarax.translator_build()
-
-
-def test_shadow_never_sends_the_translators_query(env, monkeypatch):
-    configure(monkeypatch, translator="shadow", translator_filesize="true")
-    job = submit(env, monkeypatch, SIZED).query_hash
-    assert "filesize" in link(env).translation["combined"]
-    assert sent_to_ursadb(env, monkeypatch, job) == OLD
-
-
-# On mode
-
-
-def test_on_sends_the_translators_query(env, monkeypatch):
-    configure(monkeypatch, translator="on", translator_filesize="true")
-    job = submit(env, monkeypatch, SIZED).query_hash
     sized = f"({MARKER} & filesize < 1048576)"
     row = link(env)
-    assert row.translator_query == sized and row.yaraparse_query == OLD
-    assert sent_to_ursadb(env, monkeypatch, job) == sized
-    assert translator.report(env.db, job)["used"] == "yx2ursa"
+    assert row.translation["combined"] == sized
+    assert row.translation["rules"][0]["patterns"][0]["id"] == "$a"
+    assert row.translator_note is None
+    assert '"filesize": true' in row.translator_key
+    assert sent_to_ursadb(env, job) == sized
+
+    report = translator.report(env.db, job)
+    assert report["query"] == sized and report["note"] is None
+    assert report["rules"][0]["rule"] == "r"
+    assert report["options"]["build"] == yarax.translator_build()
     # The job keeps the query it was admitted with.
-    configure(monkeypatch, translator="off")
-    assert sent_to_ursadb(env, monkeypatch, job) == sized
+    configure(monkeypatch, translator_filesize="false")
+    assert sent_to_ursadb(env, job) == sized
 
 
-def test_on_without_filesize_by_default(env, monkeypatch):
-    configure(monkeypatch, translator="on")
+def test_without_filesize_by_default(env, monkeypatch):
     job = submit(env, monkeypatch, SIZED).query_hash
-    assert sent_to_ursadb(env, monkeypatch, job) == MARKER
-    assert link(env).translator_query == MARKER
+    assert sent_to_ursadb(env, job) == MARKER
+    assert '"filesize": false' in link(env).translator_key
 
 
-def on_but_unusable(env, monkeypatch, raw_yara=RULE):
-    job = submit(env, monkeypatch, raw_yara).query_hash
-    row = link(env)
-    assert row.translator_mode == "on" and row.translator_query is None
-    assert sent_to_ursadb(env, monkeypatch, job) == row.yaraparse_query
-    assert translator.report(env.db, job)["used"] == "yaraparse"
-    return row
+def unplanned(env, monkeypatch, raw_yara=RULE):
+    """Submit a rule the translator has no query for: it is a full scan,
+    and only goes ahead as one."""
+    env.db.set_config_key("Mquery", "query_allow_slow", "true")
+    job = submit(env, monkeypatch, raw_yara, force_slow_queries=True)
+    job = job.query_hash
+    assert sent_to_ursadb(env, job) == translator.EVERY_FILE
+    assert translator.report(env.db, job)["query"] == translator.EVERY_FILE
+    return link(env)
 
 
-def test_on_falls_back_when_yarax_rejects_the_rule(env, monkeypatch):
-    configure(monkeypatch, translator="on")
-    row = on_but_unusable(env, monkeypatch, ONLY_LIBYARA)
-    assert row.translation is None
-    assert row.translator_note == "YARA-X rejected the rule"
-
-
-def test_on_falls_back_when_yarax_gives_no_answer(env, monkeypatch):
-    configure(monkeypatch, translator="on")
-
-    def nothing(*args, **kwargs):
-        raise yarax.CompileUnavailable("no compiler today")
-
-    monkeypatch.setattr(yarax, "compile_isolated", nothing)
-    row = on_but_unusable(env, monkeypatch)
-    assert "no compiler today" in row.translator_note
-
-
-def test_on_falls_back_on_a_version_mismatch(env, tmp_path, monkeypatch):
-    configure(monkeypatch, translator="on")
+def test_version_mismatch_is_a_full_scan(env, tmp_path, monkeypatch):
     fake_translator(
         tmp_path,
         monkeypatch,
         "return {'combined': '{414141}', 'rules': []}",
         version="1.24.0",
     )
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert row.translation is None
     assert "1.24.0 parser" in row.translator_note
     # YARA-X's own verdict on the rule is not touched by any of this.
     assert env.rows(YaraxRuleset)[0].status == "compiled"
 
 
-def test_on_falls_back_when_the_translator_crashes(env, tmp_path, monkeypatch):
-    configure(monkeypatch, translator="on")
+def test_translator_crash_is_a_full_scan(env, tmp_path, monkeypatch):
     fake_translator(tmp_path, monkeypatch, "import os; os.abort()")
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert "crashed" in row.translator_note
     assert env.rows(YaraxRuleset)[0].status == "compiled"
 
 
-def test_on_falls_back_when_the_translator_times_out_and_does_not_retry(
+def test_translator_timeout_is_a_full_scan_and_is_not_retried(
     env, tmp_path, monkeypatch
 ):
-    configure(
-        monkeypatch,
-        translator="on",
-        compile_timeout=3,
-        compile_retry_after=600,
-    )
+    configure(monkeypatch, compile_timeout=3, compile_retry_after=600)
     fake_translator(tmp_path, monkeypatch, "import time; time.sleep(60)")
     calls = count_children(monkeypatch)
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert "did not translate within 3 seconds" in row.translator_note
     assert env.rows(YaraxRuleset)[0].status == "compiled"
     # The next submission of the rule does not wait for it again.
     started = time.monotonic()
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert time.monotonic() - started < 2 and len(calls) == 1
     assert "did not translate" in row.translator_note
 
 
-def test_on_falls_back_when_the_query_is_over_the_limit(env, monkeypatch):
-    configure(monkeypatch, translator="on", translator_max_query=10)
-    row = on_but_unusable(env, monkeypatch)
+def test_query_over_the_limit_is_a_full_scan(env, monkeypatch):
+    configure(monkeypatch, translator_max_query=10)
+    row = unplanned(env, monkeypatch)
     assert row.translation["combined"] is None
     assert "over the limit of 10" in row.translator_note
     assert row.translation["rules"][0]["rule"] == "marker"
 
 
-def test_on_falls_back_when_the_translator_has_no_constraint(
-    env, tmp_path, monkeypatch
-):
-    configure(monkeypatch, translator="on")
+def test_no_constraint_is_a_full_scan(env, tmp_path, monkeypatch):
     fake_translator(
         tmp_path, monkeypatch, "return {'combined': '{}', 'rules': []}"
     )
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert row.translation["combined"] == "{}"
     assert "no constraint" in row.translator_note
 
 
-def test_on_never_sends_text_that_is_not_a_translator_query(
+def test_text_that_is_not_a_translator_query_is_never_sent(
     env, tmp_path, monkeypatch
 ):
-    configure(monkeypatch, translator="on")
     fake_translator(
         tmp_path,
         monkeypatch,
         """return {'combined': '{414243}; topology', 'rules': []}""",
     )
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     assert "not in the form expected" in row.translator_note
 
 
@@ -547,79 +431,41 @@ def test_real_translator_queries_are_in_the_form_expected(query):
     assert translator.usable_query(translation) == query
 
 
-def test_on_falls_back_when_compiles_are_all_busy(env, monkeypatch):
-    configure(monkeypatch, translator="on", compile_concurrency=1)
-    assert shadow.compile_slots().acquire(blocking=False)
-    try:
-        row = on_but_unusable(env, monkeypatch)
-    finally:
-        shadow.compile_slots().release()
-    assert "too many" in row.translator_note
-
-
-def test_broken_plan_never_fails_a_submission(env, monkeypatch):
-    configure(monkeypatch, translator="on")
-
-    def broken(*args, **kwargs):
-        raise RuntimeError("bug")
-
-    monkeypatch.setattr(translator, "usable_query", broken)
-    job = submit(env, monkeypatch, RULE).query_hash
-    assert link(env).translator_mode is None
-    assert sent_to_ursadb(env, monkeypatch, job) == OLD
-
-
-def test_unreadable_fallback_query_means_no_retry(env, monkeypatch):
-    configure(monkeypatch, translator="on")
-    job = env.db.get_job(submit(env, monkeypatch, RULE).query_hash)
-    assert job.ursadb_query == MARKER
-    assert translator.fallback_query(env.db, job, MARKER) == OLD
-    broken = SimpleNamespace(session=lambda: 1 / 0)
-    assert translator.fallback_query(broken, job, MARKER) is None
-
-
 # Rules YARA-X already knows
 
 
 def test_known_rule_reuses_the_translation_of_an_earlier_job(env, monkeypatch):
-    configure(monkeypatch, translator="on")
     calls = count_children(monkeypatch)
     submit(env, monkeypatch, RULE)
     job = submit(env, monkeypatch, RULE).query_hash
     assert len(calls) == 1 and len(env.rows(YaraxRuleset)) == 1
-    assert link(env).translator_query == MARKER
-    assert sent_to_ursadb(env, monkeypatch, job) == MARKER
+    assert sent_to_ursadb(env, job) == MARKER
 
 
 def test_known_rule_is_translated_again_when_the_options_change(
     env, monkeypatch
 ):
-    # Compiled while the translator was off: the ruleset is there, a
-    # translation is not.
     submit(env, monkeypatch, SIZED)
-    configure(monkeypatch, translator="on")
+    configure(monkeypatch, translator_filesize="true")
     calls = count_children(monkeypatch)
-    submit(env, monkeypatch, SIZED)
+    job = submit(env, monkeypatch, SIZED).query_hash
     assert len(calls) == 1 and calls[0]["compile"] is False
-    assert link(env).translator_query == MARKER
-    configure(monkeypatch, translator="on", translator_filesize="true")
-    submit(env, monkeypatch, SIZED)
-    assert len(calls) == 2 and len(env.rows(YaraxRuleset)) == 1
-    assert "filesize" in link(env).translator_query
+    assert len(env.rows(YaraxRuleset)) == 1
+    assert "filesize" in sent_to_ursadb(env, job)
 
 
 def test_known_rejected_rule_is_not_translated(env, monkeypatch):
-    configure(monkeypatch, translator="on")
-    submit(env, monkeypatch, ONLY_LIBYARA)
+    with pytest.raises(HTTPException):
+        submit(env, monkeypatch, SLOW_PATTERN)
     calls = count_children(monkeypatch)
-    on_but_unusable(env, monkeypatch, ONLY_LIBYARA)
+    with pytest.raises(HTTPException):
+        submit(env, monkeypatch, SLOW_PATTERN)
     assert calls == []
 
 
 def test_known_rule_is_translated_again_by_another_build(env, monkeypatch):
     # Same package version, different build: a fix to the translator
     # must not be hidden by what the build before it said.
-    configure(monkeypatch, translator="on")
     real = importlib.import_module("yx2ursa")
     assert real.BUILD_ID.startswith(real.__version__ + "-")
     assert yarax.translator_build() == real.BUILD_ID
@@ -631,7 +477,7 @@ def test_known_rule_is_translated_again_by_another_build(env, monkeypatch):
         yarax, "translator_build", lambda: "0.1.0-feedfacefeedface"
     )
     calls = count_children(monkeypatch)
-    row = on_but_unusable(env, monkeypatch)
+    row = unplanned(env, monkeypatch)
     # The earlier job's translation was not reused: the translator was
     # asked again. Here the build installed is not the one the server
     # thinks it runs, so its answer is not taken either.
@@ -696,28 +542,11 @@ def run_select(env, monkeypatch, job_id, refuse):
     return asked, env.db.get_job(job_id)
 
 
-def test_query_ursadb_refuses_is_retried_with_the_old_parsers(
-    env, monkeypatch
-):
-    configure(monkeypatch, translator="on", translator_filesize="true")
+def test_query_ursadb_refuses_fails_the_search(env, monkeypatch):
+    configure(monkeypatch, translator_filesize="true")
     job = submit(env, monkeypatch, SIZED).query_hash
-    sized = sent_to_ursadb(env, monkeypatch, job)
+    sized = sent_to_ursadb(env, job)
     assert "filesize" in sized
     asked, after = run_select(env, monkeypatch, job, lambda q: "filesize" in q)
-    assert asked == [sized, OLD]
-    assert after.status == JobStatus.done
-    # ursadb refusing everything still fails the search, after one retry.
-    job = submit(env, monkeypatch, SIZED).query_hash
-    asked, after = run_select(env, monkeypatch, job, lambda q: True)
-    assert asked == [sized, OLD]
-    assert after.status == JobStatus.incomplete
-
-
-def test_refused_query_that_is_not_the_translators_is_not_retried(
-    env, monkeypatch
-):
-    configure(monkeypatch, translator="shadow")
-    job = submit(env, monkeypatch, RULE).query_hash
-    asked, after = run_select(env, monkeypatch, job, lambda q: True)
-    assert asked == [OLD]
+    assert asked == [sized]
     assert after.status == JobStatus.incomplete

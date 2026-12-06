@@ -36,9 +36,9 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple, Union
 import yara_x
 from sqlmodel import col, select
 
-from . import lanes, shadow
+from . import admission, lanes
 from .config import app_config
-from .db import Claim
+from .db import FILTERED, Claim
 from .jobqueue import StepTimeout
 from .lib import yarax
 from .metadata import CandidateChanged
@@ -243,7 +243,7 @@ class Engine:
         config = app_config.yarax
         load = (
             self.searches,
-            shadow.options(),
+            admission.options(),
             config.scan_timeout,
             config.match_cap_limit,
         )
@@ -313,20 +313,20 @@ def scan_file(
     """Fetch, read and scan one file. Returns the outcome per member,
     the bytes scanned, and the path the file was scanned from. No
     outcomes means a filter plugin left the file out."""
-    from .tasks import candidate
+    from .tasks import candidate, job_pin
 
     def everyone(outcome: yarax.Outcome) -> Dict[int, yarax.Outcome]:
         return {m.internal_id: outcome for m in scanner.searches}
 
     path = None
     try:
-        with candidate(agent.plugins, sweep, name) as opened:
+        with candidate(agent.plugins, job_pin(sweep), name) as opened:
             if opened is None:
                 return None, 0, None
             path, handle, _ = opened
             data = yarax.read_file(handle, app_config.yarax.max_file_size)
             outcomes = scanner.scan(
-                data, yarax.externals_for(name, shadow.options())
+                data, yarax.externals_for(name, admission.options())
             )
     except (StepTimeout, EngineError):
         raise
@@ -378,7 +378,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             outcomes, size, path = scan_file(agent, sweep, scanner, name)
             if outcomes is None:
                 filtered += 1
-                exceptions.append([name, shadow.LIBYARA_FILTERED])
+                exceptions.append([name, FILTERED])
                 continue
             scanned_bytes += size
             for member_id, outcome in outcomes.items():

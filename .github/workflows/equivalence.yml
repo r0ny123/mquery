@@ -9,9 +9,7 @@ name: Query equivalence
 # The coverage job runs the same crafted cases through a real ursadb: index
 # the samples, send each rule's query, and require every YARA-X match among
 # the files that come back (tools/equiv/coverage.py). It then runs the fault
-# cases: whole searches with a worker killed, a file gone and so on. Last,
-# the crafted cases go through whole searches in shadow mode, where libyara
-# and YARA-X must give the same answer on every file (tools/equiv/agree.py).
+# cases: whole searches with a worker killed, a file gone and so on.
 
 on:
   push:
@@ -86,27 +84,6 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py mutation
           --yx2ursa yx2ursa/target/debug/yx2ursa
 
-  legacy:
-    name: legacy yaraparse vs YARA-X
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      - name: install YARA-X and yaramod
-        run: |
-          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv" \
-            "$(grep '^yara-x==' requirements.txt)" \
-            "$(grep '^yaramod==' requirements.txt)"
-      - name: "layer 1: crafted and regression cases"
-        run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py cases --legacy
-
   coverage:
     name: coverage on a real ursadb
     runs-on: ubuntu-latest
@@ -151,12 +128,11 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cargo build --release --locked -p yx2ursa
           cargo build --locked -p yx2ursa --features mutate
-      - name: install YARA-X, yaramod and pyzmq
+      - name: install YARA-X and pyzmq
         run: |
           uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
           uv pip install --python "$RUNNER_TEMP/venv" \
             "$(grep '^yara-x==' requirements.txt)" \
-            "$(grep '^yaramod==' requirements.txt)" \
             "$(grep '^pyzmq==' requirements.txt)"
       - name: write the crafted cases out as rules and samples
         run: >-
@@ -167,7 +143,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa yx2ursa/target/release/yx2ursa --legacy
+          --yx2ursa yx2ursa/target/release/yx2ursa
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov" --datasets 3
       # The same run with a bug planted in the translator has to come out
       # as misses, or the run above proves nothing. The bug lives in the
@@ -189,8 +165,11 @@ jobs:
           --yx2ursa yx2ursa/target/debug/yx2ursa --mutate size
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-mutate"
           --datasets 3
+      # with the translator binding: without it every rule is a full scan
       - name: install mquery
-        run: uv pip install --python "$RUNNER_TEMP/venv" -r requirements.txt
+        run: >-
+          uv pip install --python "$RUNNER_TEMP/venv"
+          -r requirements.txt ./yx2ursa/py
       # Whole searches through ursadb, the queue, the web server and the
       # daemon, with a fault each. Each must end incomplete or with every
       # YARA-X match.
@@ -198,13 +177,6 @@ jobs:
         run: >-
           "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py faults
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
-          --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
-      - name: libyara and YARA-X agree on every file
-        timeout-minutes: 10
-        run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py agree
-          --ursadb ursadb-src/build --rules "$RUNNER_TEMP/slice/rules"
-          --corpus "$RUNNER_TEMP/slice/corpus" --work "$RUNNER_TEMP/agree"
           --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
       - name: keep the logs of the whole searches
         if: failure()
@@ -215,7 +187,4 @@ jobs:
             ${{ runner.temp }}/faults/stack.log
             ${{ runner.temp }}/faults/ursadb.log
             ${{ runner.temp }}/faults/faults.json
-            ${{ runner.temp }}/agree/stack.log
-            ${{ runner.temp }}/agree/ursadb.log
-            ${{ runner.temp }}/agree/agree.json
           if-no-files-found: ignore
