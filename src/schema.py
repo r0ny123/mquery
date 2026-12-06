@@ -49,6 +49,7 @@ class QueryRequestSchema(BaseModel):
 
 class QueryResponseSchema(BaseModel):
     query_hash: str
+    warnings: List[str] = []
 
 
 class ParseResponseSchema(BaseModel):

@@ -598,8 +598,11 @@ def coverage(
     return out
 
 
-def report(db: Database, job_id: str, limit: int = 200) -> Dict[str, Any]:
-    """Everything the shadow run knows about one job."""
+def report(
+    db: Database, job_id: str, limit: int = 200, offset: int = 0
+) -> Dict[str, Any]:
+    """Everything the shadow run knows about one job, with review rows
+    from `offset` on, at most `limit` of them."""
     with db.session() as session:
         job = session.exec(select(Job).where(Job.id == job_id)).one()
         ruleset = session.exec(
@@ -649,6 +652,7 @@ def report(db: Database, job_id: str, limit: int = 200) -> Dict[str, Any]:
                 | col(YaraxOutcome.outcome).not_in(yarax.VERDICTS)
             )
             .order_by(col(YaraxOutcome.id))
+            .offset(offset)
             .limit(limit)
         ).all()
         out["review"] = [

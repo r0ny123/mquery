@@ -484,6 +484,9 @@ def get_match_contexts(
     for yara_match in matches:
         match_context = {}
         for string_match in yara_match.strings:
+            # A private string is listed without its instances.
+            if not string_match.instances:
+                continue
             first = string_match.instances[0]
 
             before, matching, after = read_bytes_with_context(
@@ -494,8 +497,7 @@ def get_match_contexts(
                 "matching": base64.b64encode(matching).decode("utf-8"),
                 "after": base64.b64encode(after).decode("utf-8"),
             }
-
-            context[yara_match.rule] = match_context
+        context[yara_match.rule] = match_context
     return context
 
 

@@ -2,7 +2,16 @@ import argparse
 import itertools
 import logging
 import re
-from typing import Any, Dict, Iterator, List, Optional, cast, Callable
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    cast,
+)
 
 from yaramod import (  # type: ignore
     AllExpression,
@@ -20,6 +29,7 @@ from yaramod import (  # type: ignore
     ParenthesesExpression,
     Regexp,
     RegexpConcat,
+    RegexpExpression,
     RegexpGroup,
     RegexpOr,
     RegexpText,
@@ -30,6 +40,7 @@ from yaramod import (  # type: ignore
     StringExpression,
     StringInRangeExpression,
     StringWildcardExpression,
+    ObservingVisitor,
     ThemExpression,
     Yaramod,
 )
@@ -132,6 +143,139 @@ class YaraRuleData:
     @property
     def is_private(self) -> bool:
         return self.rule.is_private
+
+
+# Escapes YARA-X reads as something else than the letter itself, which is
+# what libyara reads them as: vertical tab, start and end of the data, a
+# code point.
+_YARAX_ESCAPES = "vAzuU"
+# What can be the inside of a counted repetition for YARA-X, which skips
+# whitespace there: {1,2}, { 1 , 2 }.
+_REPEAT = re.compile(r"\{([\d\s,]*\d[\d\s,]*)\}")
+
+
+def _spaced_repeat(body: str) -> bool:
+    """Whether libyara reads a counted repetition as text, where YARA-X
+    skips the whitespace in it. libyara only skips spaces, and none right
+    after { before a number or right before }."""
+    return (
+        any(c.isspace() and c != " " for c in body)
+        or body[-1] == " "
+        or (body[0] == " " and body.lstrip(" ")[:1].isdigit())
+    )
+
+
+def _regex_difference(regex: str) -> Optional[str]:
+    """What in a regex libyara and YARA-X read differently, if anything.
+    `regex` holds one character per byte of the source.
+
+    YARA-X takes the regex syntax of Rust's regex crate, libyara takes the
+    same text as literal characters wherever it doesn't know a construct.
+    """
+    in_class = False
+    i = 0
+    while i < len(regex):
+        c, ahead = regex[i], regex[i + 1 : i + 2]
+        if c == "\\":
+            if ahead and ahead in _YARAX_ESCAPES:
+                return f"the escape \\{ahead}"
+            if ahead == "b" and regex[i + 2 : i + 3] == "{" and not in_class:
+                return "a word boundary \\b{...}"
+            i += 2
+            continue
+        if ord(c) > 127 and ahead in ("*", "+", "?", "{"):
+            # libyara repeats the last byte of the character, YARA-X all.
+            return "a repeated non-ASCII character"
+        if in_class:
+            if c == "[" or regex[i : i + 2] in ("&&", "--", "~~"):
+                return "a [, &&, -- or ~~ inside a character class"
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            i += 1
+            # A ] right at the start, or after ^, is a literal one.
+            i += regex[i : i + 1] == "^"
+            i += regex[i : i + 1] == "]"
+            continue
+        elif c == "{":
+            repeat = _REPEAT.match(regex, i)
+            if repeat and _spaced_repeat(repeat[1]):
+                return "a repetition with whitespace libyara doesn't skip"
+        i += 1
+    return None
+
+
+class _ConditionRegexps(ObservingVisitor):
+    """The regexes of a condition (`matches /.../`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: List[Any] = []
+
+    # yaramod takes None as "go on", which its stubs don't say.
+    def visit_RegexpExpression(  # ty: ignore[incompatible-method-override]
+        self, arg0: RegexpExpression
+    ) -> None:
+        self.found.append(arg0.regexp_string)
+
+
+def engine_differences(
+    rules: List[YaraRuleData],
+) -> Tuple[List[str], List[str]]:
+    """Strings and condition regexes that both libyara and YARA-X compile,
+    but where the two can disagree about a file. Returns (refused,
+    warned), one line each.
+
+    Refused, because each engine matches files the other doesn't, so the
+    rule means something else before and after the switch:
+    - `xor` with `fullword`: libyara checks that the bytes around a match
+      are not alphanumeric as they are in the file, YARA-X after XORing
+      them with the key. Without `fullword` both agree, and match a
+      superset of either.
+    - regexes, in strings and in conditions, using syntax only YARA-X
+      knows: POSIX and nested classes, class set operations, the escapes
+      in _YARAX_ESCAPES, \\b{start} and the like, a counted repetition
+      with whitespace libyara doesn't skip. libyara takes such text
+      literally. And a quantifier after a non-ASCII character, which
+      libyara applies to its last byte only.
+
+    Warned: `base64` and `base64wide`. libyara also matches some encodings
+    of other text that share the pattern's middle bytes, YARA-X doesn't.
+    So YARA-X finds a subset, and what it drops are libyara's false
+    positives.
+    """
+    refused, warned = [], []
+
+    def regex_refusal(where: str, regex: Any) -> None:
+        found = _regex_difference(regex.pure_text.decode("latin-1"))
+        if found:
+            refused.append(
+                f"{where} has {found} in a regex, which libyara and "
+                "YARA-X read differently (spell it the same for both, "
+                "like [0-9] or \\x0b)"
+            )
+
+    for rule in rules:
+        for string in rule.rule.strings:
+            where = f"{rule.name}: {string.identifier}"
+            if string.is_xor and string.is_fullword:
+                refused.append(
+                    f"{where} uses xor with fullword, which libyara and "
+                    "YARA-X read differently (drop fullword to match "
+                    "everything either of them matches)"
+                )
+            elif string.is_regexp:
+                regex_refusal(where, string)
+            if string.is_base64 or string.is_base64_wide:
+                warned.append(
+                    f"{where} uses base64, where libyara has false "
+                    "positives that YARA-X doesn't"
+                )
+        in_condition = _ConditionRegexps()
+        rule.rule.condition.accept(in_condition)
+        for regex in in_condition.found:
+            regex_refusal(f"{rule.name}: the condition", regex)
+    return refused, warned
 
 
 def ursify_hex(hex_str: str) -> UrsaExpression:

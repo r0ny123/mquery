@@ -36,7 +36,8 @@ set and a corpus, which is what CI runs. Files are read, never executed.
 
 `faults` runs whole searches with a fault injected in each (a missing
 object, a killed worker or daemon, the match caps, a timeout), see
-faults.py.
+faults.py. `agree` runs whole searches in shadow mode, where libyara and
+YARA-X must agree on every file, see agree.py.
 """
 
 import argparse
@@ -721,6 +722,14 @@ def cmd_faults(a):
     return 1 if failed else 0
 
 
+def cmd_agree(a):
+    import agree
+
+    out = agree.run(a.ursadb, a.rules, a.corpus, a.work, a.database_url)
+    print(json.dumps({k: v for k, v in out.items() if k != "detail"}))
+    return 1 if out["problems"] else 0
+
+
 # ---- one run --------------------------------------------------------------
 
 
@@ -1308,6 +1317,15 @@ def main(argv=None):
     sp.add_argument("--work", required=True)
     sp.add_argument("--database-url", required=True, help="wiped")
     sp.set_defaults(func=cmd_faults)
+    sp = sub.add_parser(
+        "agree", help="libyara and YARA-X agree on searches in shadow mode"
+    )
+    sp.add_argument("--ursadb", required=True)
+    sp.add_argument("--rules", required=True, help="directory of rule files")
+    sp.add_argument("--corpus", required=True)
+    sp.add_argument("--work", required=True)
+    sp.add_argument("--database-url", required=True, help="wiped")
+    sp.set_defaults(func=cmd_agree)
     sp = sub.add_parser("slice", help="write the crafted cases as a corpus")
     sp.add_argument("--out", required=True)
     sp.add_argument("--seed", type=int, default=20261205)

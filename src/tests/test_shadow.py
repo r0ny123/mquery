@@ -611,6 +611,33 @@ def test_strict_submit_fails_fast(env, monkeypatch):
     assert submit(env, monkeypatch, RULE).query_hash
 
 
+def test_rule_the_engines_read_differently_is_refused(env, monkeypatch):
+    with pytest.raises(HTTPException) as refused:
+        submit(
+            env,
+            monkeypatch,
+            RULE.replace(" condition", " xor fullword condition"),
+        )
+    assert refused.value.status_code == 400
+    assert "marker: $a uses xor with fullword" in refused.value.detail
+    assert env.rows(Job) == []
+    # Parse says the same as a search would.
+    parse = QueryRequestSchema(
+        raw_yara=RULE.replace(" condition", " xor fullword condition"),
+        taints=[],
+        method="parse",
+    )
+    with pytest.raises(HTTPException) as refused:
+        app.query(parse, app.User(None))
+    assert refused.value.status_code == 400
+    encoded = RULE.replace(" condition", ' $b = "MARKER_ABC" base64 condition')
+    assert submit(env, monkeypatch, encoded).warnings == [
+        "marker: $b uses base64, where libyara has false positives that "
+        "YARA-X doesn't"
+    ]
+    assert submit(env, monkeypatch, RULE).warnings == []
+
+
 # The libyara side
 
 
@@ -629,6 +656,24 @@ def test_libyara_worker_reports_its_verdict_for_every_file(env):
     # counted, and so never handed to YARA-X either.
     with pytest.raises(tasks.ScanError):
         libyara_agent(env).execute_yara(job, [hit, gone], {})
+
+
+def test_match_context_skips_private_strings():
+    import yara
+
+    rule = yara.compile(
+        source="""rule r {
+            strings:
+                $a = "abc" private
+                $b = "def"
+            condition:
+                $a and $b
+        }
+        rule p { strings: $p = "abc" private condition: $p }"""
+    )
+    data = b"..abc..def.."
+    context = tasks.get_match_contexts(data, rule.match(data=data))
+    assert context == {"r": {"$b": context["r"]["$b"]}, "p": {}}
 
 
 def test_hand_over_failure_never_reaches_the_libyara_path(env, monkeypatch):
@@ -758,6 +803,8 @@ def test_disagreement_is_logged_and_stored(env, caplog):
     # disagreements are there to be reviewed.
     assert (report["status"], report["disagreements"]) == ("complete", 2)
     assert len(report["review"]) == 2
+    pages = [shadow.report(env.db, job.id, 1, n)["review"] for n in (0, 1)]
+    assert [row["file"] for page in pages for row in page] == [hit, miss]
 
 
 @pytest.mark.parametrize(
