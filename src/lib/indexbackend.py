@@ -211,7 +211,6 @@ def open_verified_segment(spec: SegmentSpec) -> Any:
             _SEGMENT_CACHE.move_to_end(key)
             return cached
 
-    s2py = _load_s2py()
     try:
         actual = file_sha256(spec.path)
         if actual != spec.sha256:
@@ -219,7 +218,7 @@ def open_verified_segment(spec: SegmentSpec) -> Any:
                 f"Segment {spec.path!r} sha256 mismatch "
                 f"(expected {spec.sha256}, got {actual})"
             )
-        seg = s2py.open(spec.path)
+        seg = _load_s2py().open(spec.path)
         seg.verify()
         after_key = _stat_key(spec)
         if after_key != key:
