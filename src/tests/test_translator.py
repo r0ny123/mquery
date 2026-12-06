@@ -92,6 +92,16 @@ def test_filesize_is_only_used_when_asked_for():
     assert sized["combined"] == f"({MARKER} & filesize < 1048576)"
 
 
+def test_size_only_range_is_usable_by_ursadb():
+    result = yarax.translate_rules(
+        "rule r { condition: filesize > 1 and filesize <= 64 }",
+        yarax.TranslateRequest(filesize=True),
+    )
+    assert translator.usable_query(yarax.Translation(result=result)) == (
+        "(filesize > 1 & filesize <= 64)"
+    )
+
+
 def test_translator_built_for_another_engine_is_not_trusted(monkeypatch):
     real = importlib.import_module("yx2ursa")
     assert real.PARSER_VERSION == yarax.engine_version()

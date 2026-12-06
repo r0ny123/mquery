@@ -54,16 +54,20 @@ impl Pat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SizeOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 /// Query IR. `All` is "every file" (the conservative fallback).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Q {
     All,
     Lit(Vec<u8>),
-    /// File size bound, `filesize < n` or (inclusive) `filesize <= n`.
-    Size {
-        inclusive: bool,
-        n: u64,
-    },
+    Size { op: SizeOp, n: u64 },
     And(Vec<Q>),
     Or(Vec<Q>),
     Min(usize, Vec<Q>),
@@ -140,19 +144,6 @@ impl Q {
         *self == Q::All
     }
 
-    /// True when no empty file can satisfy the query. Empty files have no
-    /// grams, so a query that an empty file could match must not reach the
-    /// index as anything narrower than "every file".
-    pub fn needs_content(&self) -> bool {
-        match self {
-            Q::All | Q::Size { .. } => false,
-            Q::Lit(_) => true,
-            Q::And(v) => v.iter().any(Q::needs_content),
-            Q::Or(v) => v.iter().all(Q::needs_content),
-            Q::Min(k, v) => v.iter().filter(|q| !q.needs_content()).count() < *k,
-        }
-    }
-
     /// ursadb query text. Always fully parenthesised: the ursadb grammar is
     /// right-recursive with no operator precedence.
     pub fn render(&self) -> String {
@@ -170,8 +161,14 @@ impl Q {
             // ursadb operators have equal precedence and group to the right.
             // Every And/Or/Min below is bracketed, so the bound is always an
             // operand of a bracketed chain of one operator.
-            Q::Size { inclusive, n } => {
-                format!("filesize {} {n}", if *inclusive { "<=" } else { "<" })
+            Q::Size { op, n } => {
+                let op = match op {
+                    SizeOp::Lt => "<",
+                    SizeOp::Le => "<=",
+                    SizeOp::Gt => ">",
+                    SizeOp::Ge => ">=",
+                };
+                format!("filesize {op} {n}")
             }
             Q::And(v) => format!(
                 "({})",
@@ -194,11 +191,13 @@ impl Q {
         match self {
             Q::All => json!("all"),
             Q::Lit(b) => json!({"lit": b.iter().map(|x| format!("{:02x}", x)).collect::<String>()}),
-            Q::Size {
-                inclusive: false,
-                n,
-            } => json!({"filesize_lt": n}),
-            Q::Size { inclusive: true, n } => json!({"filesize_le": n}),
+            Q::Size { op, n } => match op {
+                SizeOp::Lt => json!({"filesize_lt": n}),
+                SizeOp::Le => json!({"filesize_le": n}),
+                // The range endpoints are inclusive. YARA literals are i64.
+                SizeOp::Gt => json!({"size": [[n + 1, u64::MAX]]}),
+                SizeOp::Ge => json!({"size": [[n, u64::MAX]]}),
+            },
             Q::And(v) => json!({"and": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()}),
             Q::Or(v) => json!({"or": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()}),
             Q::Min(k, v) => {

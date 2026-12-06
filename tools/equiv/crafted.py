@@ -759,6 +759,19 @@ def generate(seed=20261205, nfuzz=0):
     ]:
         for sm in (b"abcdef", b"zzz", b"MZ\x90\x00abcdef", b""):
             add(f"ruleset/{nm}", "ruleset", src, sm)
+    for condition in [
+        "filesize < 64",
+        "filesize > 3",
+        "filesize >= 1",
+        "filesize == 0",
+        "filesize == 64",
+        "filesize >= 1 and (filesize <= 3 and true)",
+        "filesize == 0 or filesize >= 64",
+        "not (filesize > 1 and filesize < 64)",
+    ]:
+        src = mk_rule("r", [], condition)
+        for size in (0, 1, 2, 3, 4, 63, 64, 65):
+            add(f"filesize/{condition}/{size}", "condition", src, bytes(size))
     # import/modules
     for cond in [
         "pe.is_dll() or $a",

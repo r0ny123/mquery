@@ -48,14 +48,12 @@ fn filesize_bound_only_from_a_top_level_conjunct() {
         q("$a and ($b and filesize < 0x10) and filesize <= 9"),
         "({616263} & {646566} & filesize < 16 & filesize <= 9)"
     );
-    // Not a top-level conjunct, not `<`/`<=`, or not a constant: no bound.
     for cond in [
         "$a or filesize < 100",
         "$a and (filesize < 100 or $b)",
         "$a and not filesize < 100",
-        "$a and filesize > 100",
-        "$a and filesize >= 100",
-        "$a and filesize == 100",
+        "$a and not (filesize >= 1 and filesize <= 3)",
+        "$a and ((filesize == 3 and $b) or filesize > 64)",
         "$a and filesize != 100",
         "$a and 100 > filesize",
         "$a and filesize < #b",
@@ -67,16 +65,6 @@ fn filesize_bound_only_from_a_top_level_conjunct() {
     ] {
         assert!(!q(cond).contains("filesize"), "{cond}: {}", q(cond));
     }
-    // No string requirement next to it: an empty file can match, so the
-    // bound alone must not be sent to the index.
-    for cond in [
-        "filesize < 100",
-        "filesize < 100 and not $a",
-        "filesize < 100 and #a == 0",
-        "filesize < 100 and ($a or true)",
-    ] {
-        assert_eq!(q(cond), "{}", "{cond}");
-    }
     let off = Options {
         filesize: false,
         ..Options::default()
@@ -87,6 +75,54 @@ fn filesize_bound_only_from_a_top_level_conjunct() {
         translate(src, &Options::default())["combined_ir"],
         json!({"and":[{"lit":"616263"},{"filesize_lt":100}]})
     );
+}
+
+#[test]
+fn size_only_bound_keeps_empty_files_and_works_without_a_literal() {
+    let src = r#"import "pe" rule r {
+        strings: $a = "abc"
+        condition: filesize < 64 and (pe.imphash() == "hash" or 1 of them)
+    }"#;
+    let result = run(src);
+    assert_eq!(result["combined"], "filesize < 64");
+    assert_eq!(result["rules"][0]["query"], "filesize < 64");
+    assert!(selects(&result["combined_ir"], b""));
+    assert!(!selects(&result["combined_ir"], &[0; 64]));
+
+    let off = Options {
+        filesize: false,
+        ..Options::default()
+    };
+    assert_eq!(translate(src.as_bytes(), &off)["combined"], "{}");
+}
+
+#[test]
+fn filesize_comparisons_keep_their_boundaries() {
+    for (condition, query, accepts) in [
+        ("filesize > 3", "filesize > 3", vec![4, 63, 64, 65]),
+        ("filesize >= 3", "filesize >= 3", vec![3, 4, 63, 64, 65]),
+        ("filesize == 0", "(filesize >= 0 & filesize <= 0)", vec![0]),
+        (
+            "filesize == 64",
+            "(filesize >= 64 & filesize <= 64)",
+            vec![64],
+        ),
+        (
+            "filesize >= 1 and (filesize <= 3 and true)",
+            "(filesize >= 1 & filesize <= 3)",
+            vec![1, 2, 3],
+        ),
+    ] {
+        let result = run(&format!("rule r {{ condition: {condition} }}"));
+        assert_eq!(result["combined"], query, "{condition}");
+        for size in [0, 1, 2, 3, 4, 63, 64, 65] {
+            assert_eq!(
+                selects(&result["combined_ir"], &vec![0; size]),
+                accepts.contains(&size),
+                "{condition} with {size} bytes"
+            );
+        }
+    }
 }
 
 #[test]
@@ -240,13 +276,7 @@ fn masked_hex_constrains_only_contiguous_known_bytes() {
 
 #[test]
 fn empty_files_and_absence_branches_need_no_string() {
-    for condition in [
-        "filesize == 0",
-        "filesize == 0 or $a",
-        "not $a",
-        "0 of them",
-        "#a == 0",
-    ] {
+    for condition in ["filesize == 0 or $a", "not $a", "0 of them", "#a == 0"] {
         let src =
             format!(r#"rule r {{ strings: $a="abc" condition: ({condition}) and (true or $a) }}"#);
         let result = run(&src);

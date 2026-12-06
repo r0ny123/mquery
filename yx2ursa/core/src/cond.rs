@@ -1,6 +1,10 @@
 //! Condition -> Q. `must(e)` returns a query that every file for which `e`
 //! is true satisfies. Anything not listed returns Q::All.
-use crate::{ir::Q, lower::Budget, mutate, Result};
+use crate::{
+    ir::{SizeOp, Q},
+    lower::Budget,
+    mutate, Result,
+};
 use std::{collections::HashMap, rc::Rc};
 use yara_x_parser::ast::{self, Expr};
 
@@ -289,25 +293,23 @@ impl RuleCtx<'_> {
     }
 }
 
-/// File size bounds the rule cannot match without: `filesize < c` and
-/// `filesize <= c` with a constant `c`, as conjuncts of the top-level `and`.
-/// Nothing under `or`, `not`, a loop or a quantifier is looked at.
+/// Collect required filesize comparisons by following only `and` operands.
 pub fn size_bounds(e: &Expr, out: &mut Vec<Q>) {
-    match e {
-        Expr::And(n) => n.operands().for_each(|o| size_bounds(o, out)),
+    let (cmp, ops): (_, &[SizeOp]) = match e {
+        Expr::And(n) => return n.operands().for_each(|o| size_bounds(o, out)),
         // Deliberate bug for mutation testing of the harness only.
-        Expr::Or(n) if mutate("size") => n.operands().for_each(|o| size_bounds(o, out)),
-        Expr::Lt(b) | Expr::Le(b) => {
-            if let (Expr::Filesize { .. }, Expr::LiteralInteger(l)) = (&b.lhs, &b.rhs) {
-                if let Ok(n) = u64::try_from(l.value) {
-                    out.push(Q::Size {
-                        inclusive: matches!(e, Expr::Le(_)),
-                        n,
-                    });
-                }
-            }
+        Expr::Or(n) if mutate("size") => return n.operands().for_each(|o| size_bounds(o, out)),
+        Expr::Lt(b) => (b, &[SizeOp::Lt]),
+        Expr::Le(b) => (b, &[SizeOp::Le]),
+        Expr::Gt(b) => (b, &[SizeOp::Gt]),
+        Expr::Ge(b) => (b, &[SizeOp::Ge]),
+        Expr::Eq(b) => (b, &[SizeOp::Ge, SizeOp::Le]),
+        _ => return,
+    };
+    if let (Expr::Filesize { .. }, Expr::LiteralInteger(l)) = (&cmp.lhs, &cmp.rhs) {
+        if let Ok(n) = u64::try_from(l.value) {
+            out.extend(ops.iter().map(|&op| Q::Size { op, n }));
         }
-        _ => {}
     }
 }
 
