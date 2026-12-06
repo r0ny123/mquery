@@ -1,10 +1,12 @@
+import base64
+import binascii
 import json
 import os
 import threading
 import time
 import zmq  # type: ignore
 import logging
-from typing import Dict, Any, Iterator, List, Optional
+from typing import Dict, Any, Iterator, List, Optional, Union
 
 
 Json = Dict[str, Any]
@@ -18,7 +20,7 @@ def escape(string: str) -> str:
     in as \\xHH, so any path or tag round-trips exactly.
     """
     out = []
-    for byte in os.fsencode(string):
+    for byte in encode_path(string):
         if byte in (0x22, 0x5C):  # " and \
             out.append("\\" + chr(byte))
         elif 0x20 <= byte <= 0x7E:
@@ -65,15 +67,75 @@ class UrsaDbError(RuntimeError):
     """An explicit error returned by ursadb."""
 
 
+def encode_path(path: str) -> bytes:
+    """Encode a surrogateescape path string to raw POSIX bytes."""
+    return path.encode("utf-8", "surrogateescape")
+
+
+def decode_path(raw: bytes) -> str:
+    """Decode raw POSIX bytes to a surrogateescape path string."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def encodable(path: str) -> bool:
+    """Whether a text column can hold the path (no surrogate escapes)."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def display_path(path: str) -> str:
+    """UTF-8 safe representation of a file path for API display and UI."""
+    return encode_path(path).decode("utf-8", "replace")
+
+
+def fs_path(path: Union[str, bytes]) -> Union[str, bytes]:
+    """Path safe for POSIX syscalls regardless of the process locale."""
+    if isinstance(path, bytes) or path.isascii():
+        return path
+    return encode_path(path)
+
+
+def _apply_raw_names(files: List[str], raw_names: Any) -> None:
+    """Replace lossy entries in `files` with decoded bytes from `raw_names`."""
+    if not isinstance(raw_names, dict):
+        raise RuntimeError("Invalid ursadb pop raw_names")
+    for idx_key, b64_val in raw_names.items():
+        if (
+            not isinstance(idx_key, str)
+            or not idx_key.isdigit()
+            or not isinstance(b64_val, str)
+        ):
+            raise RuntimeError("Invalid ursadb pop raw_names")
+        idx = int(idx_key)
+        if not 0 <= idx < len(files):
+            raise RuntimeError("Invalid ursadb pop raw_names")
+        try:
+            decoded = decode_path(base64.b64decode(b64_val, validate=True))
+        except (ValueError, binascii.Error):
+            raise RuntimeError("Invalid ursadb pop raw_names")
+        if not clean_name(decoded):
+            raise RuntimeError("Invalid ursadb pop raw_names")
+        files[idx] = decoded
+
+
 def clean_name(name: Any) -> bool:
     """Can this be a file name from a healthy index? ursadb keeps one
     name per line, so an empty one or one with a line break (or NUL) is a
     sign of a damaged name list, not a file."""
-    return (
-        isinstance(name, str)
-        and bool(name.strip())
-        and not any(char in name for char in "\0\n\r")
-    )
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or any(char in name for char in "\0\n\r")
+    ):
+        return False
+    try:
+        encode_path(name)
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 class PopResult:
@@ -236,6 +298,8 @@ class UrsaDb:
             or not count <= position <= total
         ):
             raise RuntimeError("Invalid ursadb pop files or cursor")
+        if "raw_names" in result:
+            _apply_raw_names(files, result["raw_names"])
         return PopResult(False, files, position, total)
 
     def drop_empty_iterator(self, iterator: str) -> None:

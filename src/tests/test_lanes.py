@@ -13,10 +13,10 @@ from .. import app, lanes, pilot, shadow, sweep, tasks
 from ..jobqueue import StepTimeout
 from ..config import app_config
 from ..lib import yarax
-from ..lib.ursadb import PILOT_TAINT, UrsaDb
+from ..lib.ursadb import PILOT_TAINT, UrsaDb, decode_path, encode_path
 from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
-from ..models.pilotfile import PilotFile
+from ..models.pilotfile import PilotFile, PilotName
 from ..schema import QueryRequestSchema
 from .test_completion import REAL_COMPILE, WORKER, hunt  # noqa: F401 (fixture)
 
@@ -1080,3 +1080,77 @@ def test_a_search_in_a_sweep_shows_its_progress(tmp):
         60,
         50,
     )
+
+
+def test_pilot_name_key_is_reversible_and_utf8_safe():
+    import psycopg2.extensions
+
+    col_type = PilotName()
+    samples = [
+        "/tmp/plain",
+        "/tmp/bad\udcffname",
+        "/tmp/bad\\xffname",
+        "b64:literal",
+    ]
+    bound = [col_type.process_bind_param(s, None) for s in samples]
+    assert len(set(bound)) == len(samples)
+    for key in bound:
+        adapted = psycopg2.extensions.adapt(key)
+        adapted.encoding = "utf-8"
+        adapted.getquoted()
+    assert [col_type.process_result_value(k, None) for k in bound] == samples
+
+
+def test_pilot_build_and_estimate_with_non_utf8_name(
+    lane_hunt, tmp_path, monkeypatch
+):
+    raw_path = encode_path(str(tmp_path)) + b"/bad\xff.bin"
+    payload = b"p" * 1234
+    with open(raw_path, "wb") as fh:
+        fh.write(payload)
+    decoded = decode_path(raw_path)
+
+    indexed = []
+    lane_hunt.datasets.clear()
+    lane_hunt.datasets["a"] = [raw_path]
+    lane_hunt.taints.clear()
+    lane_hunt.taints["a"] = []
+
+    def topology(ursa):
+        datasets = {
+            "a": {
+                "taints": [],
+                "indexes": [{"type": "gram3"}],
+                "file_count": 1,
+            }
+        }
+        if indexed:
+            datasets["pilot"] = {"taints": [PILOT_TAINT], "file_count": 1}
+        return {"datasets": datasets}
+
+    monkeypatch.setattr(UrsaDb, "topology", topology)
+
+    def fake_index(ursa, paths, **kwargs):
+        indexed.extend(paths)
+        lane_hunt.datasets["pilot"] = [encode_path(p) for p in paths]
+        return {"result": "ok"}
+
+    monkeypatch.setattr(UrsaDb, "index", fake_index)
+    lane_hunt.on_select = lambda cmd: (
+        {
+            "result": {
+                "mode": "iterator",
+                "iterator": "pilot-1",
+                "file_count": 1,
+            }
+        }
+        if f'"{PILOT_TAINT}"' in cmd
+        else None
+    )
+
+    chosen = pilot.build(lane_hunt.db, "fake://ursa", size=10, seed=1)
+    assert chosen == {decoded: 1.0}
+    found = lanes.estimate_one(lane_hunt.db, "fake://ursa", "{a}", [])
+    assert found is not None
+    assert found.pilot_candidates == 1
+    assert found.candidate_bytes == len(payload)

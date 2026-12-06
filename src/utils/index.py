@@ -4,7 +4,7 @@ import argparse
 import json
 from typing import Set, Iterator, Tuple, List, Optional
 from pathlib import Path
-from lib.ursadb import UrsaDb, escape
+from lib.ursadb import UrsaDb, decode_path, encode_path, escape
 from multiprocessing import Pool
 
 
@@ -46,7 +46,7 @@ def find_new_files(
         relpath = os.path.relpath(abspath, files_root)
         mounted_path = os.path.join(mounted_as, relpath)
         if mounted_path not in existing:
-            yield str(mounted_path)
+            yield decode_path(os.fsencode(mounted_path))
 
 
 def index_files(
@@ -65,10 +65,11 @@ def index_files(
     mounted_names = []
     wipbatch = batch.with_suffix(".wip")
     batch.rename(wipbatch)
-    with wipbatch.open() as batchfile:
-        for fname in batchfile:
-            fname = fname[:-1]  # remove the trailing newline
-            mounted_names.append(escape(fname))
+    with wipbatch.open("rb") as batchfile:
+        for line in batchfile:
+            # Names are UTF-8 bytes whatever the locale, undecodable ones
+            # kept as surrogate escapes.
+            mounted_names.append(escape(decode_path(line[:-1])))
     mounted_list = " ".join(mounted_names)
     tag_mod = ""
     if tags:
@@ -120,11 +121,11 @@ def prepare(
                 tmpfile.close()
             current_batch = 0
             tmppath = workdir / f"batch_{batch_id:010}.txt"
-            tmpfile = tmppath.open(mode="w")
+            tmpfile = tmppath.open(mode="wb")
             batch_id += 1
 
         assert tmpfile is not None  # Let mypy know the obvious.
-        tmpfile.write(f"{f}\n")
+        tmpfile.write(encode_path(f) + b"\n")
         current_batch += 1
         new_files += 1
 

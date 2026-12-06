@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -320,3 +321,40 @@ def test_name_the_index_cannot_hold_is_skipped():
     files, done = run_batch(plugins, ursa, ("a", "b\nc"))
     assert done == files
     assert ursa.index.call_args[0][0] == ["a.out"]
+
+
+def test_batch_manifest_keeps_native_bytes_under_a_non_utf8_locale(tmp_path):
+    root = tmp_path / "files"
+    root.mkdir()
+    raw = os.fsencode(root) + b"/caf\xc3\xa9"
+    for name in (raw, os.fsencode(root) + b"/caf\xe9"):
+        with open(name, "wb") as fh:
+            fh.write(b"x" * 100)
+    script = """
+import sys
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+from utils import index
+sent = []
+ursa = mock.Mock()
+ursa.iter_files.return_value = []
+ursa.execute_command.side_effect = lambda c: sent.append(c) or {
+    "result": {"datasets": []}
+}
+index.UrsaDb = lambda url: ursa
+work = Path(sys.argv[3])
+index.prepare("x", work, Path(sys.argv[2]), 10, 0, 1000, "/mnt")
+index.index_files(("x", [], [], next(work.glob("batch_*.txt")), 100))
+print(sent[-1])
+"""
+    work = tmp_path / "work"
+    out = subprocess.run(
+        [sys.executable, "-c", script, str(_src), str(root), str(work)],
+        env={"LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert out.count("caf\\xc3\\xa9") == 1
+    assert out.count("caf\\xe9") == 1

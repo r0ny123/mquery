@@ -25,9 +25,25 @@ import sys
 import time
 from collections import OrderedDict
 from importlib import metadata
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import yara_x
+
+try:
+    from .ursadb import encode_path, fs_path
+except ImportError:
+    from ursadb import encode_path, fs_path  # type: ignore
 
 # Outcomes. `match` and `no_match` are verdicts, the other three mean the
 # file still has to be looked at by somebody.
@@ -92,9 +108,12 @@ def parse_externals(spec: str) -> Tuple[str, ...]:
     return names
 
 
-def externals_for(name: str, options: Options) -> Dict[str, str]:
+def externals_for(name: str, options: Options) -> Dict[str, bytes]:
     """Values of every declared external for one file."""
-    return {key: SUPPORTED_EXTERNALS[key](name) for key in options.externals}
+    return {
+        key: encode_path(SUPPORTED_EXTERNALS[key](name))
+        for key in options.externals
+    }
 
 
 class RuleRejected(Exception):
@@ -625,7 +644,10 @@ def read_file_stat(
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
         # makes no difference for a regular file.
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd = os.open(
+            fs_path(path),
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
     except FileNotFoundError:
         raise ReadFailed(Outcome(ERROR, "missing_file")) from None
     except OSError as exc:
@@ -756,7 +778,7 @@ class FileScanner:
     def scan(
         self,
         data: bytes,
-        externals: Optional[Dict[str, str]] = None,
+        externals: Optional[Mapping[str, Union[str, bytes]]] = None,
         deadline: Optional[float] = None,
         outputs: Optional[Dict[str, bytes]] = None,
     ) -> Outcome:
@@ -786,7 +808,12 @@ class FileScanner:
             scanner.set_timeout(self.timeout)
             scanner.max_matches_per_pattern(cap)
             for name in self.options.externals:
-                scanner.set_global(name, externals[name])
+                value = externals[name]
+                if isinstance(value, str) and any(
+                    0xD800 <= ord(ch) <= 0xDFFF for ch in value
+                ):
+                    value = encode_path(value)
+                scanner.set_global(name, value)
             for module, output in (outputs or {}).items():
                 scanner.set_module_output(module, output)
         except (ValueError, TypeError, OverflowError, yara_x.ScanError) as exc:

@@ -23,3 +23,28 @@ def test_cleanup_removes_extracted_files(tmp_path):
     plugin.cleanup()  # this is what PluginManager calls
     assert not os.path.exists(out)
     assert plugin.tmpfiles == []
+
+
+def test_gzip_plugin_opens_undecodable_names_as_bytes(tmp_path, monkeypatch):
+    raw_path = os.fsencode(str(tmp_path)) + b"/za\xc5\xbc\xff.gz"
+    with open(raw_path, "wb") as fh:
+        fh.write(gzip.compress(b"hello_nonutf8"))
+    decoded = raw_path.decode("utf-8", "surrogateescape")
+    opened = []
+    real_open = gzip.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(gzip, "open", spy)
+
+    plugin = archive.GzipPlugin(mock.MagicMock(), {})
+    out = plugin.filter(decoded, decoded)
+    try:
+        assert opened == [raw_path]
+        assert out is not None
+        with open(out, "rb") as fh:
+            assert fh.read() == b"hello_nonutf8"
+    finally:
+        plugin.cleanup()

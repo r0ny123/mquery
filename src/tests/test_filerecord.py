@@ -282,6 +282,29 @@ def test_scan_batch_looks_up_records_in_one_query(
     assert [row["rules"] for row in result.rows] == [["big_pe"]] * 3
 
 
+def test_name_that_is_not_utf8_does_not_stop_the_lookup(tmp_path):
+    db = Database()
+    db.engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(
+        db.engine, tables=[YaraxFileRecord.__table__, YaraxFilePath.__table__]
+    )
+    data = FILES["kernel32_big"]
+    digest = hashlib.sha256(data).hexdigest()
+    with db.session() as session:
+        session.add(YaraxFilePath(path="/ok", sha256=digest, stamp="s"))
+        session.add(
+            YaraxFileRecord(
+                sha256=digest,
+                build=yarax.engine_version(),
+                size=len(data),
+                record=filerecord.extract(data),
+            )
+        )
+        session.commit()
+    found = db.file_records(["/ok", "/caf\udce9"], yarax.engine_version())
+    assert list(found) == ["/ok"]
+
+
 def test_indexed_file_is_answered_from_its_record(records):
     big = records.sample("big", FILES["kernel32_big"])
     small = records.sample("small", FILES["kernel32_small"])

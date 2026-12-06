@@ -31,7 +31,7 @@ on, and the next file gets a new one.
 import logging
 import multiprocessing
 import time
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple, Union
 
 import yara_x
 from sqlmodel import col, select
@@ -151,7 +151,7 @@ class SharedScanner:
         return self.alone[member.internal_id]
 
     def scan(
-        self, data: bytes, externals: Dict[str, str]
+        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
     ) -> Dict[int, yarax.Outcome]:
         """The outcome of the scan of `data` for each member."""
         outcomes = {
@@ -269,7 +269,7 @@ class Engine:
         return app_config.yarax.scan_timeout * (len(self.searches) + 1) + 60
 
     def scan(
-        self, data: bytes, externals: Dict[str, str]
+        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
     ) -> Dict[int, yarax.Outcome]:
         """The outcome per member. A scan that outlasts every timeout it
         could have, or a child that dies, is a timeout or an error for

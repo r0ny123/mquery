@@ -69,7 +69,8 @@ def hunt(database_url, monkeypatch, tmp_path):
             return {
                 "result": {
                     "datasets": {
-                        key: {"taints": taints[key]} for key in datasets
+                        key: {"taints": state.taints.get(key, [])}
+                        for key in state.datasets
                     },
                     "quarantined_datasets": state.quarantined,
                 }
@@ -82,7 +83,7 @@ def hunt(database_url, monkeypatch, tmp_path):
                 reply = state.on_select(command)
                 if reply is not None:
                     return reply
-            if dataset not in datasets:
+            if dataset not in state.datasets:
                 return {
                     "error": {"message": "Invalid dataset specified in query"}
                 }
@@ -91,7 +92,7 @@ def hunt(database_url, monkeypatch, tmp_path):
                 "result": {
                     "mode": "iterator",
                     "iterator": iterator,
-                    "file_count": len(datasets[dataset]),
+                    "file_count": len(state.datasets[dataset]),
                 }
             }
         iterator = command.split('"')[1]
@@ -101,11 +102,34 @@ def hunt(database_url, monkeypatch, tmp_path):
         start = positions[iterator]
         end = start + count
         positions[iterator] = end
+        import base64
+
+        batch = state.datasets[dataset][start:end]
+        safe_files = []
+        raw_names = {}
+        for idx, item in enumerate(batch):
+            raw = (
+                item
+                if isinstance(item, bytes)
+                else item.encode("utf-8", "surrogateescape")
+            )
+            try:
+                safe_files.append(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                safe_files.append(
+                    "".join(
+                        chr(b) if 0x20 <= b <= 0x7E else f"\\x{b:02x}"
+                        for b in raw
+                    )
+                )
+                raw_names[str(idx)] = base64.b64encode(raw).decode("ascii")
         result = {
-            "files": datasets[dataset][start:end],
+            "files": safe_files,
             "iterator_position": end,
-            "total_files": len(datasets[dataset]),
+            "total_files": len(state.datasets[dataset]),
         }
+        if raw_names:
+            result["raw_names"] = raw_names
         if state.fault:
             return state.fault(pops[iterator], result)
         return {"result": result}
@@ -175,7 +199,7 @@ def hunt(database_url, monkeypatch, tmp_path):
         for index in range(count):
             path = tmp_path / f"{dataset}-{index}"
             path.write_bytes(b"candidate")
-            datasets.setdefault(dataset, []).append(str(path))
+            state.datasets.setdefault(dataset, []).append(str(path))
 
     def steps(job_id, state_name=None):
         """The job's steps, in the order they were queued."""
@@ -1905,3 +1929,56 @@ def test_search_waiting_for_its_retry_still_holds_off_compaction(hunt):
     assert hunt.db.searches_running("worker")
     hunt.db.cancel_job(job_id)
     assert not hunt.db.searches_running("worker")
+
+
+def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
+    import asyncio
+    import zipfile
+    from io import BytesIO
+
+    raw_dir = str(tmp_path).encode("utf-8", "surrogateescape")
+    raw_path = raw_dir + b"/bad\xff\x80name"
+    payload = b"marker_lossless_roundtrip"
+    with open(raw_path, "wb") as fh:
+        fh.write(payload)
+
+    hunt.datasets["a"] = [raw_path]
+    monkeypatch.setattr(tasks.yara, "compile", REAL_COMPILE)
+    job_id = hunt.submit()
+    hunt.drain()
+
+    job = hunt.db.get_job(job_id)
+    assert job.status == JobStatus.done
+    assert job.files_matched == 1
+
+    page = app.matches(job_id, offset=0, limit=10, after=None)
+    assert len(page.matches) == 1
+    match = page.matches[0]
+    assert "\ufffd" in match["file"]
+    assert "file_b64" not in match
+
+    plugins = SimpleNamespace(filter=lambda p: p, cleanup=lambda: None)
+    monkeypatch.setattr(app, "PluginManager", lambda *args: plugins)
+    resp = app.download(job_id, match_id=match["id"], plugins=plugins)
+    got_path = (
+        resp.path.encode("utf-8", "surrogateescape")
+        if isinstance(resp.path, str)
+        else resp.path
+    )
+    assert got_path == raw_path
+    with open(resp.path, "rb") as fh:
+        assert fh.read() == payload
+
+    ambiguous = app.download(job_id, file_path=match["file"], plugins=plugins)
+    assert ambiguous.status_code == 400
+    assert app.download(job_id, plugins=plugins).status_code == 400
+
+    stream = app.download_files(job_id, plugins=plugins)
+
+    async def read_stream():
+        return b"".join([chunk async for chunk in stream.body_iterator])
+
+    zip_bytes = asyncio.run(read_stream())
+    with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        sha = match["meta"]["sha256"]["display_text"]
+        assert zf.read(sha) == payload
