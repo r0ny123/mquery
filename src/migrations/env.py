@@ -7,6 +7,7 @@ from mquery.config import app_config  # type: ignore
 from mquery.models.agentgroup import AgentGroup  # type: ignore # noqa
 from mquery.models.configentry import ConfigEntry  # type: ignore # noqa
 from mquery.models.job import Job  # type: ignore # noqa
+from mquery.models.jobdataset import JobDelivery, JobDataset  # type: ignore # noqa
 from mquery.models.match import Match  # type: ignore # noqa
 from mquery.models.queuedfile import QueuedFile  # type: ignore # noqa
 from mquery.models import yarax as _yarax  # type: ignore # noqa

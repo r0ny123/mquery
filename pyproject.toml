@@ -36,6 +36,8 @@ include = [
     "src/tests/test_shadow.py",
     "src/tests/test_yarax.py",
     "src/tests/test_translator.py",
+    "src/tests/test_completion.py",
+    "src/tests/test_ursadb.py",
 ]
 [tool.ty.overrides.rules]
 import-not-found = "ignore"

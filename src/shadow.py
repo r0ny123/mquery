@@ -594,12 +594,17 @@ def report(db: Database, job_id: str, limit: int = 200) -> Dict[str, Any]:
             .join(YaraxJob, YaraxJob.ruleset_id == YaraxRuleset.id)
             .where(YaraxJob.job_id == job.internal_id)
         ).first()
+        # Batches of an attempt that was given up are not part of the
+        # search's result. Searches from before attempts existed have 0.
         batches = session.exec(
-            select(YaraxBatch).where(YaraxBatch.job_id == job.internal_id)
+            select(YaraxBatch)
+            .where(YaraxBatch.job_id == job.internal_id)
+            .where(YaraxBatch.attempt == max(job.attempt_no, 1))
         ).all()
         out = coverage(
             job.total_files,
-            job.status in (JobStatus.new, JobStatus.processing),
+            job.status in (JobStatus.new, JobStatus.processing)
+            or job.retry_at is not None,
             batches,
         )
         pin = session.exec(

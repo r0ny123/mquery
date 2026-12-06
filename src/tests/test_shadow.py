@@ -18,7 +18,7 @@ from .. import app, scanworker, shadow, tasks
 from ..config import app_config
 from ..db import Database
 from ..lib import yarax
-from ..lib.ursadb import QuarantinedDatasetsError, UrsaDb
+from ..lib.ursadb import UrsaDb
 from ..models.job import Job, JobStatus
 from ..models.yarax import YaraxBatch, YaraxJob, YaraxOutcome, YaraxRuleset
 from ..plugins import PluginManager
@@ -141,13 +141,7 @@ def env(monkeypatch, tmp_path):
 
 def libyara_agent(env):
     agent = object.__new__(tasks.Agent)
-    # The job counters use RETURNING, which this SQLite can't do. They
-    # are not what is being tested.
-    agent.db = SimpleNamespace(
-        job_start_work=lambda *args: None,
-        job_update_work=lambda *args: 0,
-        add_match=lambda *args: None,
-    )
+    agent.db = env.db
     agent.plugins = PluginManager("", env.db)
     agent.group_id = "default"
     return agent
@@ -464,9 +458,11 @@ def test_strict_submit_false_does_not_reject(env, monkeypatch):
 
 def submit(env, monkeypatch, raw_yara):
     monkeypatch.setattr(app, "db", env.db)
+    # One pinned dataset, so the search waits for a worker, and no Redis.
     monkeypatch.setattr(
-        Database, "_Database__schedule", lambda *args: None, raising=False
+        UrsaDb, "searchable_datasets", lambda self, taints=None: ["dataset"]
     )
+    monkeypatch.setattr(Database, "_publish", lambda self, steps: None)
     env.db.register_active_agent("default", "fake://ursa", {}, [])
     request = QueryRequestSchema(raw_yara=raw_yara, taints=[], method="query")
     user = app.User(None)
@@ -509,12 +505,16 @@ def test_libyara_worker_reports_its_verdict_for_every_file(env):
     miss = env.sample("miss", b"nothing")
     gone = str(env.sample("gone", b"x")) + ".deleted"
     job = env.job()
+    job.submitted = int(time.time()) + 5
     verdicts = {}
-    libyara_agent(env).execute_yara(job, [hit, miss, gone], verdicts)
-    assert verdicts == {hit: ["marker"], gone: shadow.LIBYARA_ERROR}
+    libyara_agent(env).execute_yara(job, [hit, miss], verdicts)
+    assert verdicts == {hit: ["marker"]}
     assert shadow.libyara_side(hit, verdicts) == ("match", ["marker"])
     assert shadow.libyara_side(miss, verdicts) == ("no_match", [])
-    assert shadow.libyara_side(gone, verdicts) == ("error", [])
+    # A file libyara could not scan fails its batch: such a batch is not
+    # counted, and so never handed to YARA-X either.
+    with pytest.raises(tasks.ScanError):
+        libyara_agent(env).execute_yara(job, [hit, gone], {})
 
 
 def test_hand_over_failure_never_reaches_the_libyara_path(env, monkeypatch):
@@ -1276,48 +1276,3 @@ def test_watchdog_kills_a_real_process(env, monkeypatch):
         supervisor.stop()
     (row,) = env.rows(YaraxOutcome)
     assert (row.outcome, row.reason) == ("timeout", "watchdog:scan")
-
-
-# Quarantined datasets: their files were never searched, so the search
-# must fail rather than finish.
-
-QUARANTINED = "set.0badbad0.db.ursa"
-
-
-def run_failing_task(env, monkeypatch, reply, task, *args):
-    agent = object.__new__(tasks.Agent)
-    agent.db = env.db
-    agent.ursa = UrsaDb("fake://ursa")
-    monkeypatch.setattr(agent.ursa, "_UrsaDb__execute", lambda *a, **kw: reply)
-    monkeypatch.setattr(tasks, "make_agent", lambda: agent)
-    with pytest.raises(QuarantinedDatasetsError):
-        task(*args)
-    return env.db.get_job(args[0])
-
-
-def test_search_fails_when_every_dataset_is_quarantined(env, monkeypatch):
-    # topology lists only healthy datasets, here none of them.
-    reply = {"result": {"datasets": {}, "quarantined_datasets": [QUARANTINED]}}
-    job = run_failing_task(
-        env, monkeypatch, reply, tasks.start_search, env.job().id
-    )
-    assert job.status == JobStatus.cancelled
-    assert job.error is not None and QUARANTINED in job.error
-    assert job.total_datasets == 0
-
-
-def test_dataset_query_fails_on_a_quarantine_flag(env, monkeypatch):
-    reply = {
-        "result": {
-            "mode": "iterator",
-            "iterator": "it",
-            "file_count": 1,
-            "quarantined_datasets": [QUARANTINED],
-        }
-    }
-    job_id = env.job().id
-    job = run_failing_task(
-        env, monkeypatch, reply, tasks.query_ursadb, job_id, "ds", '"abc"'
-    )
-    assert job.status == JobStatus.cancelled
-    assert job.error is not None and QUARANTINED in job.error

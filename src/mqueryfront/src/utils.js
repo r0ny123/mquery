@@ -1,11 +1,13 @@
-export const isStatusFinished = (status) =>
-    ["done", "cancelled"].includes(status);
+export const isStatusFinished = (status, retryAt) =>
+    ["done", "cancelled"].includes(status) ||
+    (status === "incomplete" && !retryAt);
 
 const statusClassMap = {
     done: "success",
     new: "info",
     processing: "info",
     cancelled: "danger",
+    incomplete: "warning",
 };
 
 export const isAuthEnabled = (config) =>

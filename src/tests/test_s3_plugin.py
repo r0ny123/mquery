@@ -230,3 +230,91 @@ def test_sweep_threshold_is_configurable(tmp_path):
     config = dict(plugin_config(tmp_path), s3_stale_staging_hours="1")
     s3_plugin.S3Plugin(mock.MagicMock(), config)
     assert not young.exists()
+
+
+STAMP = "Wed, 21 Oct 2026 07:28:00 GMT"
+STAMP_NS = 1792567680 * 10**9
+
+
+@pytest.mark.parametrize("pinned_before", [1, 0])
+def test_object_replaced_after_submission_is_refused(
+    plugin, monkeypatch, pinned_before
+):
+    # The index describes the object that was under this key when it was
+    # indexed. One uploaded after the search began is another file, and
+    # so is one with the very same (whole second) timestamp as the pin.
+    monkeypatch.setattr(s3_plugin, "changed_since", metadata_changed_since(0))
+    body = Body(b"new bytes")
+    body.headers["Last-Modified"] = STAMP
+    plugin.minio.get_object.return_value = body
+    plugin.pinned_ns = STAMP_NS - pinned_before * 10**9 + 100_000_000
+    path = "/s3/mwdb/replaced"
+    if pinned_before:
+        with pytest.raises(s3_plugin.CandidateChanged):
+            plugin.filter(path, path)
+        assert not list(Path(plugin.staging_dir.name).rglob("replaced"))
+    else:
+        # Pinned 0.1 s into the second the object is stamped with: only
+        # the slack for rounded timestamps can refuse it.
+        plugin.filter(path, path)
+        plugin.cleanup()
+        monkeypatch.undo()
+        body = Body(b"new bytes")
+        body.headers["Last-Modified"] = STAMP
+        plugin.minio.get_object.return_value = body
+        with pytest.raises(s3_plugin.CandidateChanged):
+            plugin.filter(path, path)
+    plugin.cleanup()
+
+
+def metadata_changed_since(slack_ns):
+    return lambda stamp_ns, pinned_ns: stamp_ns > pinned_ns - slack_ns
+
+
+def test_object_older_than_the_search_is_used(plugin):
+    body = Body(b"same bytes")
+    body.headers["Last-Modified"] = STAMP
+    plugin.minio.get_object.return_value = body
+    plugin.pinned_ns = STAMP_NS + 3 * 10**9
+    path = "/s3/mwdb/kept"
+    assert Path(plugin.filter(path, path)).read_bytes() == b"same bytes"
+    plugin.cleanup()
+
+
+def test_indexed_entry_names_the_version_and_only_that_one_is_scanned(plugin):
+    """What is indexed carries the object's ETag in its name. A scan
+    fetches by key again, and refuses anything but that version, also
+    when it was replaced long before the search was submitted."""
+    body = Body(b"version one")
+    body.headers["ETag"] = '"0123abcd"'
+    plugin.minio.get_object.return_value = body
+    indexed = plugin.filter("/s3/mwdb/dir/sample", "/s3/mwdb/dir/sample")
+    assert indexed.endswith("/.etag-0123abcd/dir/sample")
+    plugin.cleanup()
+
+    # Scanning that entry later, the object unchanged.
+    body = Body(b"version one")
+    body.headers["ETag"] = '"0123abcd"'
+    plugin.minio.get_object.return_value = body
+    staged = plugin.filter(indexed, indexed)
+    assert Path(staged).read_bytes() == b"version one"
+    plugin.minio.get_object.assert_called_with("mwdb", "dir/sample")
+    plugin.cleanup()
+
+    # Replaced since it was indexed. No pin is needed to tell.
+    body = Body(b"version two")
+    body.headers["ETag"] = '"ffff0000"'
+    plugin.minio.get_object.return_value = body
+    plugin.pinned_ns = None
+    with pytest.raises(s3_plugin.CandidateChanged):
+        plugin.filter(indexed, indexed)
+    plugin.cleanup()
+
+
+def test_etag_that_is_no_file_name_is_left_out(plugin):
+    body = Body(b"abc")
+    body.headers["ETag"] = '"../../x"'
+    plugin.minio.get_object.return_value = body
+    out = plugin.filter("/s3/mwdb/sample", "/s3/mwdb/sample")
+    assert ".etag-" not in out and out.endswith("/sample")
+    plugin.cleanup()

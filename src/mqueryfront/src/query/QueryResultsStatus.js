@@ -7,13 +7,7 @@ const QueryResultsStatus = (props) => {
     const { status, files_matched } = job;
     let results = null;
 
-    if (job.error) {
-        results = (
-            <div className="alert alert-danger">
-                <b>Job error occured</b>: {job.error}
-            </div>
-        );
-    } else if (files_matched > 0) {
+    if (files_matched > 0) {
         results = (
             <QueryMatches
                 matches={matches}
@@ -28,6 +22,14 @@ const QueryResultsStatus = (props) => {
     return (
         <div>
             <QueryProgressBar job={job} onCancel={onCancel} compact={false} />
+            {job.error && (
+                <div className="alert alert-danger">
+                    {status === "incomplete"
+                        ? "Query incomplete. Results may be partial."
+                        : "Job error."}{" "}
+                    {job.error}
+                </div>
+            )}
             {results}
         </div>
     );

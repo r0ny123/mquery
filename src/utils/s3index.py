@@ -4,21 +4,13 @@ import argparse
 import shutil
 from typing import Set, List
 from pathlib import Path
-from lib.ursadb import UrsaDb
+from lib.ursadb import UrsaDb, escape
 from minio import Minio  # type: ignore
 
 
 def all_indexed_names(ursa: UrsaDb) -> Set[str]:
     """Gets all unique filenames of indexed files."""
-    iterator = ursa.query("{}")["iterator"]
-    result: Set[str] = set()
-    while True:
-        pop_result = ursa.pop(iterator, 10000)
-        if pop_result.iterator_empty:
-            break
-        for fpath in pop_result.files:
-            result.add(os.path.basename(fpath))
-    return result
+    return {os.path.basename(path) for path in ursa.iter_files("{}", 10000)}
 
 
 def process_and_delete_batch(
@@ -37,10 +29,10 @@ def process_and_delete_batch(
         ursa.execute_command("compact smart;")
 
     type_list = ", ".join(types)
-    batch_list = " ".join(f'"{bfile}"' for bfile in batch)
+    batch_list = " ".join(map(escape, batch))
     tag_mod = ""
     if tags:
-        tag_list = ",".join(f'"{tag}"' for tag in tags)
+        tag_list = ",".join(map(escape, tags))
         tag_mod = f" with taints [{tag_list}]"
     result = ursa.execute_command(
         f"index {batch_list} with [{type_list}]{tag_mod} nocheck;"

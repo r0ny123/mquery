@@ -4,7 +4,7 @@ import threading
 import time
 import zmq  # type: ignore
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Iterator, List, Optional
 
 
 Json = Dict[str, Any]
@@ -47,6 +47,27 @@ def get_context() -> zmq.Context:
             _context = zmq.Context()
             _context_pid = os.getpid()
         return _context
+
+
+# What ursadb answers when a command's locks are taken. It says so before
+# it runs any of the command, which is the only reason asking again is
+# safe: no other error is retried, whatever its "retry" field says.
+LOCK_REFUSAL = "Can't acquire lock"
+
+
+class UrsaDbError(RuntimeError):
+    """An explicit error returned by ursadb."""
+
+
+def clean_name(name: Any) -> bool:
+    """Can this be a file name from a healthy index? ursadb keeps one
+    name per line, so an empty one or one with a line break (or NUL) is a
+    sign of a damaged name list, not a file."""
+    return (
+        isinstance(name, str)
+        and bool(name.strip())
+        and not any(char in name for char in "\0\n\r")
+    )
 
 
 class PopResult:
@@ -96,13 +117,21 @@ class UrsaDb:
         self.backend = backend
 
     def __execute(self, command: str, recv_timeout: int = 2000) -> Json:
+        """Send a command and wait for its reply, `recv_timeout` ms at
+        most for the two together (negative: as long as it takes)."""
         logging.debug("Ursadb command: %s", command)
         socket = get_context().socket(zmq.REQ)
         try:
             socket.setsockopt(zmq.LINGER, 0)
-            socket.setsockopt(zmq.RCVTIMEO, recv_timeout)
+            if recv_timeout >= 0:
+                deadline = time.monotonic() + recv_timeout / 1000
+                socket.setsockopt(zmq.SNDTIMEO, min(recv_timeout, 2000))
             socket.connect(self.backend)
             socket.send_string(command)
+            if recv_timeout >= 0:
+                left = int((deadline - time.monotonic()) * 1000)
+                recv_timeout = max(left, 0)
+            socket.setsockopt(zmq.RCVTIMEO, recv_timeout)
             return json.loads(socket.recv_string())
         finally:
             socket.close()
@@ -122,37 +151,108 @@ class UrsaDb:
         command += f"into iterator {query};"
 
         start = time.perf_counter()
-        res = self.__execute(command, recv_timeout=-1)
+        res = self.__execute(command, recv_timeout=300_000)
         end = time.perf_counter()
 
+        if not isinstance(res, dict):
+            raise RuntimeError("Invalid ursadb select reply")
         if "error" in res:
-            error = res.get("error", {}).get("message", "(no message)")
-            return {"error": f"ursadb failed: {error}"}
+            error = res["error"]
+            if "result" in res or not isinstance(error, dict):
+                raise RuntimeError("Invalid ursadb select error reply")
+            return {
+                "error": f"ursadb failed: {error.get('message', '(no message)')}"
+            }
 
-        quarantined = res["result"].get("quarantined_datasets")
+        result = res.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid ursadb iterator select reply")
+        # Before anything else: a count of zero from a search that skipped
+        # damaged datasets is not "no candidates".
+        quarantined = result.get("quarantined_datasets")
         if quarantined:
             raise QuarantinedDatasetsError(quarantined)
-
+        if result.get("mode") != "iterator":
+            raise RuntimeError("Invalid ursadb iterator select reply")
+        iterator = result.get("iterator")
+        count = result.get("file_count")
+        if (
+            not isinstance(iterator, str)
+            or not iterator.strip()
+            or type(count) is not int
+            or not 0 <= count <= 2**63 - 1
+        ):
+            raise RuntimeError("Invalid ursadb iterator or candidate count")
         return {
             "time": (end - start),
-            "iterator": res["result"]["iterator"],
-            "file_count": res["result"]["file_count"],
+            "iterator": iterator,
+            "file_count": count,
         }
 
-    def pop(self, iterator: str, count: int) -> PopResult:
-        res = self.__execute(f'iterator "{iterator}" pop {count};', -1)
-
-        if "error" in res:
-            if res["error"].get("retry", False):
-                # iterator locked, try again in a sec
+    def pop(
+        self, iterator: str, count: int, timeout_ms: int = 300_000
+    ) -> PopResult:
+        """Pop exactly `count` names. Anything but a well-formed reply
+        raises: after that nobody knows whether the iterator moved."""
+        if count <= 0:
+            raise ValueError("Iterator pop count must be positive")
+        response = self.__execute(
+            f"iterator {escape(iterator)} pop {count};",
+            recv_timeout=max(1, timeout_ms),
+        )
+        if not isinstance(response, dict):
+            raise RuntimeError("Invalid ursadb pop reply")
+        if "error" in response:
+            error = response["error"]
+            if "result" in response or not isinstance(error, dict):
+                raise RuntimeError("Invalid ursadb pop error reply")
+            if error.get("retry") is True and str(
+                error.get("message", "")
+            ).startswith(LOCK_REFUSAL):
+                # ursadb refused the lock before it touched the iterator.
                 return PopResult(True, [], 0, 0)
-            # return empty file set - this will clear the job from the db!
-            return PopResult(False, [], 0, 0)
+            raise UrsaDbError(
+                f"ursadb pop failed: {error.get('message', error)}"
+            )
 
-        res = res["result"]
-        iterator_pos = res["iterator_position"]
-        total_files = res["total_files"]
-        return PopResult(False, res["files"], iterator_pos, total_files)
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid ursadb pop reply")
+        files = result.get("files")
+        position = result.get("iterator_position")
+        total = result.get("total_files")
+        if (
+            not isinstance(files, list)
+            or len(files) != count
+            or not all(clean_name(name) for name in files)
+            or type(position) is not int
+            or type(total) is not int
+            or not count <= position <= total
+        ):
+            raise RuntimeError("Invalid ursadb pop files or cursor")
+        return PopResult(False, files, position, total)
+
+    def iter_files(self, query: str, batch_size: int) -> Iterator[str]:
+        """Read a query iterator serially, for the indexing utilities."""
+        result = self.query(query)
+        if "error" in result:
+            raise UrsaDbError(result["error"])
+        iterator, total = result["iterator"], result["file_count"]
+        offset = 0
+        while offset < total:
+            count = min(batch_size, total - offset)
+            batch = self.pop(iterator, count)
+            if batch.was_locked:
+                raise UrsaDbError(
+                    "Unexpected lock on a private ursadb iterator"
+                )
+            if (
+                batch.total_files != total
+                or batch.iterator_pos != offset + count
+            ):
+                raise RuntimeError("Inconsistent ursadb pop cursor")
+            yield from batch.files
+            offset += count
 
     def status(self) -> Json:
         return self.__execute("status;")
@@ -168,17 +268,43 @@ class UrsaDb:
     def datasets(self) -> Json:
         return self.topology()["datasets"]
 
-    def searchable_datasets(self) -> List[str]:
+    def searchable_datasets(
+        self, taints: Optional[List[str]] = None
+    ) -> List[str]:
         """Ids of the datasets to search, all of them or none.
 
         topology lists only the healthy datasets, so a search over that
-        list alone would quietly skip the quarantined ones.
+        list alone would quietly skip the quarantined ones. With `taints`,
+        only the datasets that carry all of them (ursadb's own rule).
         """
         topology = self.topology()
+        if not isinstance(topology, dict):
+            raise RuntimeError("Invalid ursadb topology reply")
         quarantined = topology.get("quarantined_datasets")
         if quarantined:
             raise QuarantinedDatasetsError(quarantined)
-        return list(topology["datasets"].keys())
+        datasets = topology.get("datasets")
+        if not isinstance(datasets, dict):
+            raise RuntimeError("Invalid ursadb dataset list")
+        requested = set(taints or [])
+        eligible = []
+        for dataset_id, metadata in datasets.items():
+            if (
+                not isinstance(dataset_id, str)
+                or not dataset_id.strip()
+                or not isinstance(metadata, dict)
+            ):
+                raise RuntimeError("Invalid ursadb dataset entry")
+            dataset_taints = metadata.get("taints")
+            if not isinstance(dataset_taints, list) or any(
+                not isinstance(taint, str) for taint in dataset_taints
+            ):
+                raise RuntimeError(
+                    f"Invalid ursadb taints for dataset {dataset_id}"
+                )
+            if requested.issubset(dataset_taints):
+                eligible.append(dataset_id)
+        return eligible
 
     def execute_command(self, command: str) -> Json:
         return self.__execute(command, -1)

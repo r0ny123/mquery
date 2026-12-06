@@ -9,7 +9,31 @@ Metadata = Dict[str, Any]
 MetadataPluginConfig = Dict[str, str]
 
 
+class CandidateChanged(RuntimeError):
+    """A candidate is no longer the file that was indexed, so a scan of
+    it says nothing about the file the search was promised."""
+
+
+# Timestamps are rounded down: by the kernel to its clock tick, by some
+# file systems and by S3 to a second or two. So a change stamped shortly
+# before the pin could have happened after it, and is treated as if it
+# had. How shortly depends on the stamp: one with no fraction of a second
+# comes from somewhere that rounds to seconds.
+FINE_SLACK_NS = 20 * 10**6
+COARSE_SLACK_NS = 2 * 10**9
+
+
+def changed_since(stamp_ns: int, pinned_ns: int) -> bool:
+    """Was something stamped `stamp_ns` (maybe) written after the pin?"""
+    slack = FINE_SLACK_NS if stamp_ns % 10**9 else COARSE_SLACK_NS
+    return stamp_ns > pinned_ns - slack
+
+
 class MetadataPlugin(ABC):
+    # Set by a search: when its datasets were pinned, in nanoseconds. A
+    # filter that fetches the file from somewhere else should refuse one
+    # changed after that (see changed_since).
+    pinned_ns: Optional[int] = None
     # Can extract() results be cached? Currently unused.
     cacheable: bool = False
     # Overrides default cache expire time

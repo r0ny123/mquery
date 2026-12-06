@@ -157,3 +157,142 @@ def test_translator_columns_come_and_go(tmp_path):
         assert c.execute(
             text("select unavailable from yaraxjob")
         ).scalar() == ("busy")
+
+
+def jobs(engine):
+    with engine.connect() as c:
+        rows = c.execute(
+            text(
+                "select id, status, finished, error, total_files "
+                "from job order by id"
+            )
+        )
+        return {row[0]: tuple(row[1:]) for row in rows.all()}
+
+
+def test_search_completion_both_ways_with_live_searches(tmp_path):
+    engine = create_engine(str(DB_URL))
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    insert = (
+        "insert into job (id, status, rule_name, rule_author, raw_yara, "
+        "submitted, files_limit, reference, files_processed, "
+        "files_matched, files_in_progress, total_files, files_errored, "
+        "taints, datasets_left, total_datasets, agents_left{more}) values "
+        "('{id}', '{status}', 'r', 'a', '', 1, 0, '', 4, 5, 6, {total}, 0, "
+        "'{{}}', 0, 0, 0{values})"
+    )
+
+    alembic(tmp_path, "upgrade", "5e2a9c4d7b18")
+    with engine.begin() as c:
+        for name, status, total in (
+            ("done", "done", 5_000_000_000),
+            ("running", "processing", 7),
+            ("new", "new", 0),
+        ):
+            c.execute(
+                text(
+                    insert.format(
+                        id=name, status=status, total=total, more="", values=""
+                    )
+                )
+            )
+
+    alembic(tmp_path, "upgrade", "head")
+    after = jobs(engine)
+    # A finished search is history: untouched, and marked as attempt 0.
+    assert after["done"] == ("done", None, None, 5_000_000_000)
+    # What was running had no pinned datasets, so it cannot be finished.
+    for name in ("running", "new"):
+        status, finished, error, _ = after[name]
+        assert status == "incomplete" and finished is not None
+        assert "before datasets could be pinned" in error
+    with engine.begin() as c:
+        assert c.execute(text("select max(attempt_no) from job")).scalar() == 0
+        # Searches of the new kind: one running with a step claimed, one
+        # waiting for its retry, one that ended incomplete.
+        for name, status, more in (
+            ("active", "processing", "NULL, NULL, NULL"),
+            ("retrying", "incomplete", "NULL, 99, 'pop failed'"),
+            ("gave-up", "incomplete", "50, NULL, 'pop failed'"),
+        ):
+            c.execute(
+                text(
+                    insert.format(
+                        id=name,
+                        status=status,
+                        total=6_000_000_000,
+                        more=", attempt_no, finished, retry_at, error",
+                        values=f", 2, {more}",
+                    )
+                )
+            )
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (task_in_progress, job_id, agent_id, "
+                "ursadb_url) select 0, internal_id, "
+                "(select id from agentgroup), 'tcp://u' from job "
+                "where id = 'active'"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, "
+                "iterator, expected, covered) select id, 'ds', 'it', "
+                "6000000000, 50 from jobagent"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdelivery (dataset_id, part, count, token, "
+                "timeout, state, queued_at, issued_at, deadline, filtered) "
+                "select id, 1, 50, 't', 300, 'claimed', 1, 1, 2, 0 "
+                "from jobdataset"
+            )
+        )
+        # The counts are checked by the database too.
+        for bad in (
+            "update jobdataset set covered = expected + 1",
+            "update jobdelivery set filtered = count + 1",
+            "update jobdelivery set start_offset = 0, end_offset = 49",
+        ):
+            with pytest.raises(Exception, match="violates check"):
+                with c.begin_nested():
+                    c.execute(text(bad))
+
+    alembic(tmp_path, "downgrade", "5e2a9c4d7b18")
+    after = jobs(engine)
+    # The older code can't carry these on: each one is closed, with a
+    # finish time and a reason, and big counters are left as they are.
+    for name in ("active", "retrying", "gave-up", "running"):
+        status, finished, error, total = after[name]
+        assert status == "cancelled" and finished is not None and error, name
+    assert after["active"][2] == "Search was stopped by a downgrade of mquery"
+    assert after["retrying"][2] == "pop failed"
+    assert after["gave-up"][1] == 50
+    assert after["active"][3] == 6_000_000_000
+    assert after["done"] == ("done", None, None, 5_000_000_000)
+    with engine.connect() as c:
+        tables = c.execute(
+            text(
+                "select table_name from information_schema.tables "
+                "where table_name in ('jobdataset', 'jobdelivery')"
+            )
+        ).all()
+    assert tables == []
+    assert "attempt_no" not in column_types(engine)
+    with engine.connect() as c:
+        assert not c.execute(
+            text(
+                "select 1 from information_schema.columns where "
+                "table_name = 'queuedfile' and column_name = 'held_until'"
+            )
+        ).all()
+
+    # And forward again, on the same database.
+    alembic(tmp_path, "upgrade", "head")
+    assert jobs(engine)["done"][0] == "done"

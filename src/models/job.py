@@ -1,6 +1,6 @@
 from enum import Enum
 
-from sqlalchemy import BigInteger
+from sqlalchemy import BigInteger, UniqueConstraint
 from sqlalchemy.dialects import postgresql
 
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, Relationship
@@ -21,6 +21,7 @@ class JobStatus(Enum):
     new = "new"
     cancelled = "cancelled"
     processing = "processing"
+    incomplete = "incomplete"
 
 
 class JobView(SQLModel):
@@ -36,7 +37,7 @@ class JobView(SQLModel):
     )  # type: ignore
 
     error: Optional[str]
-    """For cancelled jobs, this will contain the stop reason."""
+    """For incomplete or failed historical jobs, this contains the reason."""
 
     rule_name: str
     """Name of the queried yara (obtained by parsing the rule)."""
@@ -62,6 +63,12 @@ class JobView(SQLModel):
     files_in_progress: int = _bigint()
     total_files: int = _bigint()
     files_errored: int = _bigint()
+    files_filtered: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False)
+    )
+    retry_at: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
     taints: List[str] = Field(sa_column=Column(ARRAY(String)))
     datasets_left: int
     total_datasets: int
@@ -73,6 +80,25 @@ class JobView(SQLModel):
 
 class Job(JobView, table=True):
     """Job object in the database. Internal ID is an implementation detail."""
+
+    __table_args__ = (  # type: ignore[assignment]
+        UniqueConstraint("id", name="uq_job_id"),
+        {"extend_existing": True},
+    )
+
+    attempt_no: int = 0
+    last_progress: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    ursadb_query: Optional[str] = None
+    pinned_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """When the datasets were pinned, in nanoseconds: a candidate file
+    changed after that is not the file that was indexed."""
+    required_plugins: List[str] = Field(
+        default_factory=list, sa_column=Column(ARRAY(String), nullable=False)
+    )
 
     internal_id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique job database ID."""

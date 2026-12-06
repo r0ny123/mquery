@@ -2,12 +2,14 @@
 import argparse
 from multiprocessing import Process
 import logging
+from time import sleep
 from redis import Redis
 from rq import Connection, Worker  # type: ignore
 
 from .util import setup_logging
 from . import tasks, shadow, scanworker
 from .config import app_config
+from .db import Database
 
 
 def start_worker(args: argparse.Namespace, process_index: int) -> None:
@@ -61,8 +63,21 @@ def main() -> None:
 
     for child in children:
         child.start()
-    for child in children:
-        child.join()
+    try:
+        db = Database(app_config.redis.host, app_config.redis.port)
+        while all(child.is_alive() for child in children):
+            try:
+                db.watch_searches(db.now())
+            except Exception:
+                logging.exception("Search watchdog failed")
+            sleep(5)
+        # Let the service supervisor restart the daemon and workers together.
+        raise SystemExit("An mquery worker exited")
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+            child.join()
 
 
 if __name__ == "__main__":

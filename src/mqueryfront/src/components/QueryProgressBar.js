@@ -37,6 +37,7 @@ const QueryProgressBar = (props) => {
     const {
         status,
         files_processed,
+        files_filtered = 0,
         total_files,
         files_in_progress,
         files_errored,
@@ -47,22 +48,28 @@ const QueryProgressBar = (props) => {
     } = job;
 
     const getPercentage = (files) =>
-        total_files ? Math.round((files * datasetFrac * 100) / total_files) : 0;
+        total_files ? Math.round((files * 100) / total_files) : 0;
 
     const datasetsDone = total_datasets - datasets_left;
     const datasetFrac = total_datasets > 0 ? datasetsDone / total_datasets : 0;
     const datasetPct = Math.round(datasetFrac * 100);
 
-    const isFinished = isStatusFinished(status);
+    const isFinished = isStatusFinished(status, job.retry_at);
     const inProgeressPct = getPercentage(files_in_progress);
     const erroredPct = getPercentage(files_errored);
-    const filesSuccess = files_processed - files_errored;
+    const filesSuccess = files_processed + files_filtered;
     const processedPct =
-        total_files === 0 && isFinished ? 100 : getPercentage(filesSuccess);
+        total_files === 0 && status === "done"
+            ? 100
+            : getPercentage(filesSuccess);
 
     if (status == "cancelled") {
         const percent = processedPct;
         return finalProgressBar(job, "query cancelled", "bg-danger", percent);
+    }
+
+    if (status === "incomplete" && isFinished) {
+        return finalProgressBar(job, "query incomplete", "bg-danger");
     }
 
     let statusInfo = "";
@@ -77,7 +84,10 @@ const QueryProgressBar = (props) => {
     if (datasets_left > 0) {
         statusInfo += `Querying datasets: ${datasetsDone}/${total_datasets} (${datasetPct}%). `;
     }
-    if (status === "processing" && files_processed < total_files) {
+    if (status === "incomplete") {
+        statusInfo = "Query incomplete. Retry pending.";
+    }
+    if (status === "processing" && filesSuccess < total_files) {
         statusInfo += `Matching Yara: ${files_processed} / ${total_files} (${processedPct}%), ${matches}. `;
     }
     return (
@@ -88,7 +98,7 @@ const QueryProgressBar = (props) => {
                     role="progressbar"
                     style={{ width: processedPct + "%" }}
                     data-toggle="tooltip"
-                    title={`${filesSuccess} files checked`}
+                    title={`${files_processed} files scanned, ${files_filtered} excluded`}
                 >
                     {Math.round(processedPct)}%
                 </div>

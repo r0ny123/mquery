@@ -2,20 +2,63 @@
 import argparse
 import logging
 from multiprocessing import Pool
-from time import sleep
+from time import sleep, time
+import os
 from zmq.error import Again  # type: ignore
 from os import getpid
+from typing import Optional
 
 from .db import Database
 from .plugins import PluginManager
 from .util import setup_logging
 from .models.queuedfile import QueuedFile
-from .lib.ursadb import UrsaDb
+from .lib.ursadb import UrsaDb, clean_name
 from .config import app_config
 
 
 COMPACT_THRESHOLD = 0
 """Global variable dependeng on number of workers"""
+
+GROUP_ID = ""
+"""The ursadb ("agent group") this indexer feeds."""
+
+# A file that could not be indexed yet is looked at again after this long.
+HOLD_BACK_SECONDS = 30
+
+
+def file_snapshot(path: str) -> Optional[tuple[int, int, int]]:
+    """Size, modification time and change time of a local file, None for
+    anything else (a path that a plugin fetches, say)."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def still_being_written(path: str, min_age: int) -> bool:
+    """Is this a local file that was written to in the last `min_age`
+    seconds?
+
+    ursadb indexes a file as it is right now and the entry is never
+    refreshed. A file whose producer is still writing it has to wait in
+    the queue until it has been quiet for a while. Producers that can
+    pause for longer than that have to write somewhere else and rename
+    the finished file into place.
+
+    The time of the last write is taken from ctime, which the kernel
+    sets on every write. The mtime can be anything: a file unpacked with
+    a date in the future would wait in the queue until that date.
+    """
+    snapshot = file_snapshot(path)
+    if min_age <= 0 or snapshot is None:
+        return False
+    return time() - snapshot[2] / 10**9 < min_age
+
+
+def is_empty(path: str) -> bool:
+    snapshot = file_snapshot(path)
+    return snapshot is not None and snapshot[0] == 0
 
 
 def filter_paths(
@@ -43,6 +86,15 @@ def filter_paths(
         if final_path is None:
             logging.debug("%s: Filtering out file %s", pid, file_path)
             continue
+        if not clean_name(final_path):
+            # ursadb keeps one name per line. This one would come back
+            # from a search as something else.
+            logging.warning(
+                "%s: %r cannot be stored in the index, skipping it",
+                pid,
+                final_path,
+            )
+            continue
         result.append(final_path)
     return result
 
@@ -50,13 +102,31 @@ def filter_paths(
 def index_batch(
     job: tuple[list[QueuedFile], list[str], list[str]],
 ) -> list[QueuedFile]:
+    """Index a batch and return the files that are done with the queue.
+    Files that are still being written are not: they stay queued."""
     batch, index_types, tags = job
     pid = getpid()
     assert batch, (
         "This function shouldn't be called without files, likely a bug."
     )
 
-    paths = [f.path for f in batch]
+    min_age = app_config.mquery.index_min_file_age
+    index_empty = app_config.mquery.index_empty_files
+    seen = {}
+    ready = []
+    for row in batch:
+        if still_being_written(row.path, min_age):
+            continue
+        seen[row.path] = file_snapshot(row.path)
+        ready.append(row)
+    if len(ready) < len(batch):
+        logging.info(
+            "%s: %s files are still being written, leaving them queued",
+            pid,
+            len(batch) - len(ready),
+        )
+    if not ready:
+        return []
 
     db = Database(app_config.redis.host, app_config.redis.port)
     ursa = UrsaDb(app_config.mquery.backend)
@@ -65,9 +135,14 @@ def index_batch(
 
     while True:
         try:
-            while True:
-                current_datasets = len(ursa.datasets())
-                if current_datasets <= COMPACT_THRESHOLD:
+            while len(ursa.datasets()) > COMPACT_THRESHOLD:
+                if db.searches_running(GROUP_ID):
+                    # A search holds on to its datasets by id, and
+                    # compaction would take them away under it. It can
+                    # wait: more datasets only make ursadb a bit slower.
+                    logging.info(
+                        "%s: A search is running, compacting later", pid
+                    )
                     break
                 ursa.execute_command("compact smart;")
             break
@@ -76,11 +151,39 @@ def index_batch(
             sleep(15)
 
     try:
-        ursadb_batch = filter_paths(plugins, paths, pid)
+        prepared = [
+            (row, filter_paths(plugins, [row.path], pid)) for row in ready
+        ]
+
+        # Look again, now that the slow part is over and ursadb is next:
+        # a file written to since the first look goes back to the queue.
+        # So does an empty one, unless the ursadb in use is known to index
+        # empty files: older ones skip them without a word, and the file
+        # would be gone from the queue and missing from every search.
+        done = []
+        ursadb_batch = []
+        for row, final in prepared:
+            if file_snapshot(row.path) != seen[row.path] or (
+                still_being_written(row.path, min_age)
+            ):
+                logging.info(
+                    "%s: %s changed, leaving it queued", pid, row.path
+                )
+                continue
+            if not index_empty and any(is_empty(path) for path in final):
+                logging.warning(
+                    "%s: %s is empty and mquery.index_empty_files is off, "
+                    "leaving it queued",
+                    pid,
+                    row.path,
+                )
+                continue
+            done.append(row)
+            ursadb_batch.extend(final)
 
         if not ursadb_batch:
             logging.debug("%s: Nothing left to index in this batch.", pid)
-            return batch
+            return done
 
         logging.debug(
             "%s: Batch preprocessed, asking ursadb to index it.", pid
@@ -105,7 +208,17 @@ def index_batch(
         plugins.cleanup()
         logging.debug("%s Cleanup completed", pid)
 
-    return batch
+    return done
+
+
+def index_batch_job(
+    job: tuple[list[QueuedFile], list[str], list[str]],
+) -> tuple[list[QueuedFile], list[QueuedFile]]:
+    """index_batch for the pool: the files that are done with the queue,
+    and the ones that have to stay in it."""
+    done = index_batch(job)
+    done_ids = {row.id for row in done}
+    return done, [row for row in job[0] if row.id not in done_ids]
 
 
 def indexer_main(group_id: str, scale: int) -> None:
@@ -113,7 +226,8 @@ def indexer_main(group_id: str, scale: int) -> None:
     logging.info("Starting indexer for group %s", group_id)
     logging.info("Workers: %s", scale)
 
-    global COMPACT_THRESHOLD
+    global COMPACT_THRESHOLD, GROUP_ID
+    GROUP_ID = group_id
     COMPACT_THRESHOLD = scale * 20 + 40
     logging.info("Compact threshold: %s", COMPACT_THRESHOLD)
 
@@ -159,15 +273,25 @@ def indexer_main(group_id: str, scale: int) -> None:
         jobs = [(batch, index_types, tags) for batch in batches]
 
         done = 0
+        removed = 0
         pool = Pool(processes=scale)
-        for completed_batch in pool.imap_unordered(
-            index_batch, jobs, chunksize=1
+        for completed_batch, left in pool.imap_unordered(
+            index_batch_job, jobs, chunksize=1
         ):
             done += 1
-            db.remove_from_pending(completed_batch)
+            if completed_batch:
+                db.remove_from_pending(completed_batch)
+                removed += len(completed_batch)
+            if left:
+                # Out of the way for a while, or they would be all this
+                # loop ever sees.
+                db.hold_back_pending(left, HOLD_BACK_SECONDS)
             logging.info("[%s/%s] Batch completed.", done, len(batches))
 
         logging.info("[%s/%s] Indexing completed", done, len(batches))
+        if not removed:
+            # Only files that are still being written: give them time.
+            sleep(15)
 
 
 def main() -> None:

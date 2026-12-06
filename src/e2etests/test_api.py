@@ -211,6 +211,88 @@ def test_api_server_runs():
     assert "version" in res.json()
 
 
+@pytest.mark.timeout(120)
+def test_second_pop_error_leaves_job_incomplete(monkeypatch):
+    """An ursadb error on the second pop must not let the search finish.
+
+    The search runs against the real Postgres, Redis and ursadb, in a worker
+    group of its own that an in-process rq worker serves. That worker's
+    second pop asks ursadb for an iterator that does not exist, so ursadb
+    replies with a real error.
+    """
+    # Point mquery's config at the compose services before it is read.
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("MQUERY_BACKEND", "tcp://ursadb:9281")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
+    )
+    from redis import Redis
+    from rq import Queue, SimpleWorker  # type: ignore
+    from sqlmodel import delete
+
+    from .. import db as dbmodule
+    from ..config import app_config
+    from ..db import Database
+    from ..models.agentgroup import AgentGroup
+
+    group = "e2e-pop-fault"
+    db = Database(app_config.redis.host, app_config.redis.port)
+    redis = Redis(app_config.redis.host, app_config.redis.port)
+    queue = Queue(group, connection=redis)
+
+    pops = []
+    real_pop = UrsaDb.pop
+
+    def second_pop_fails(ursa, iterator, count, **kwargs):
+        pops.append(iterator)
+        if len(pops) == 2:
+            iterator = "0000000000000000"  # Not a live iterator.
+        return real_pop(ursa, iterator, count, **kwargs)
+
+    monkeypatch.setattr(UrsaDb, "pop", second_pop_fails)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 4)
+
+    db.register_active_agent(group, app_config.mquery.backend, {}, [])
+    job_id = None
+    try:
+        agent = db.get_active_agents()[group]
+        job_id = db.create_search_task(
+            "pop_fault",
+            "e2e",
+            "rule pop_fault { condition: true }",
+            0,
+            "",
+            [],
+            {group: agent},
+            "{}",
+            [],
+        )
+        SimpleWorker([queue], connection=redis).work(burst=True)
+
+        job = db.get_job(job_id)
+        assert len(pops) >= 2
+        assert job.total_files > 4
+        assert job.status.value == "incomplete"
+        assert job.error is not None
+        assert "ursadb pop failed" in job.error
+        assert job.files_processed == 4
+
+        res = requests.get(
+            f"http://web:5000/api/matches/{job_id}?offset=0&limit=50"
+        )
+        res.raise_for_status()
+        assert res.json()["job"]["status"] == "incomplete"
+    finally:
+        # Leave no group behind that later searches would wait for.
+        if job_id is not None:
+            db.cancel_job(job_id)
+            db.remove_query(job_id)
+        with db.session() as session:
+            session.execute(delete(AgentGroup).where(AgentGroup.name == group))
+            session.commit()
+        queue.empty()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def add_files_to_index(check_operational):
     num_files = 100
@@ -295,7 +377,10 @@ def request_query(log, i, taints=[]):
             f"http://web:5000/api/matches/{query_hash}?offset=0&limit=50"
         )
         log.info("API response: %s", res.json())
-        if res.json()["job"]["status"] == "done":
+        job = res.json()["job"]
+        if job["status"] in ("done", "cancelled") or (
+            job["status"] == "incomplete" and job["retry_at"] is None
+        ):
             break
         time.sleep(1)
 

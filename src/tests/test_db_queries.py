@@ -31,7 +31,10 @@ def sql(query) -> str:
 
 def test_group_query_is_scoped_to_ursadb():
     # M3: the biggest group used to be picked across all ursadbs.
-    assert "queuedfile.ursadb_id" in sql(db.pending_group_query("a"))
+    query = sql(db.pending_group_query("a", 0))
+    assert "queuedfile.ursadb_id" in query
+    # and files the indexer has put off don't make a group the biggest
+    assert "queuedfile.held_until" in query
 
 
 def test_matches_query_is_ordered_and_keyset():
@@ -96,6 +99,32 @@ def test_pending_files_ignore_other_ursadbs(database):
     queue(database, "mine", 3, "small")
     files = database.get_pending_files("mine", 100)
     assert [f.path for f in files] == [f"/mine/small/{i}" for i in range(3)]
+
+
+@needs_pg
+def test_files_the_indexer_put_off_do_not_block_the_queue(
+    database, monkeypatch
+):
+    # The indexer takes the biggest group. Files it cannot index yet
+    # stay queued, so a big enough group of them was all it ever saw.
+    queue(database, "mine", 3, "empty")
+    queue(database, "mine", 2, "fine")
+    held = database.get_pending_files("mine", 100)
+    assert [f.path for f in held] == [f"/mine/empty/{i}" for i in range(3)]
+
+    database.hold_back_pending(held, 30)
+    fine = database.get_pending_files("mine", 100)
+    assert [f.path for f in fine] == [f"/mine/fine/{i}" for i in range(2)]
+    database.remove_from_pending(fine)
+    assert database.get_pending_files("mine", 100) == []
+
+    # and when the time is up they get another look
+    clock = db.Database._clock
+    monkeypatch.setattr(
+        db.Database, "_clock", lambda self, session: clock(self, session) + 31
+    )
+    again = database.get_pending_files("mine", 100)
+    assert [f.path for f in again] == [f"/mine/empty/{i}" for i in range(3)]
 
 
 @needs_pg
