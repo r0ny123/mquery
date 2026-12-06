@@ -1,4 +1,5 @@
-"""Add stage-2 catalog, generation table and job generation pins
+"""Add stage-2 catalog, generation table, job generation pins and the
+index a job was pinned on
 
 Revision ID: 8a3c9e1f4d20
 Revises: f4a1c8e2b9d0
@@ -25,9 +26,6 @@ def upgrade() -> None:
             nullable=False,
             server_default="{}",
         ),
-        sa.Column("sha256", sa.String(), nullable=True),
-        sa.Column("size", sa.BigInteger(), nullable=True),
-        sa.Column("created_at", sa.BigInteger(), nullable=False),
     )
     op.create_index(
         "ix_catalogfile_group_id", "catalogfile", ["agent_group", "id"]
@@ -45,13 +43,9 @@ def upgrade() -> None:
         sa.Column(
             "current", sa.Boolean(), nullable=False, server_default="false"
         ),
-        sa.Column("published_at", sa.BigInteger(), nullable=False),
         sa.UniqueConstraint(
             "agent_group", "generation", name="uq_indexgeneration_group_gen"
         ),
-    )
-    op.create_index(
-        "ix_indexgeneration_agent_group", "indexgeneration", ["agent_group"]
     )
     op.create_index(
         "uq_indexgeneration_current",
@@ -75,17 +69,18 @@ def upgrade() -> None:
         sa.Column("tail_watermark", sa.BigInteger(), nullable=True),
     )
     op.create_index("ix_jobagent_generation_id", "jobagent", ["generation_id"])
+    op.add_column(
+        "job", sa.Column("index_backend", sa.String(), nullable=True)
+    )
 
 
 def downgrade() -> None:
+    op.drop_column("job", "index_backend")
     op.drop_index("ix_jobagent_generation_id", table_name="jobagent")
     op.drop_column("jobagent", "tail_watermark")
     op.drop_column("jobagent", "generation_id")
 
     op.drop_index("uq_indexgeneration_current", table_name="indexgeneration")
-    op.drop_index(
-        "ix_indexgeneration_agent_group", table_name="indexgeneration"
-    )
     op.drop_table("indexgeneration")
 
     op.drop_index("ix_catalogfile_group_id", table_name="catalogfile")

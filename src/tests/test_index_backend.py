@@ -1,15 +1,15 @@
-"""Tests for IndexBackend (`ursadb_v6` and `s2`), generations, pins,
-delta segments, tail scan, and soundness rules.
-
-Unit tests in the first half run without Postgres. The Postgres-backed
-tests in the second half use the throwaway Postgres fixture in
-conftest.py (or MQUERY_TEST_DATABASE_URL).
+"""Tests for the s2 index: generations, pins, delta segments, the tail
+scan, and the soundness rules. Most run on a fake s2py whose segments are
+JSON lists of catalog ids; the rest use the real binding when it is
+installed, on a golden segment. The database tests use the throwaway
+Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 """
 
 import base64
 import importlib
 import json
 import sys
+import threading
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,17 +30,16 @@ indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
-yarax = importlib.import_module(f"{_pkg}.lib.yarax")
 
+Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 YaraxJob = importlib.import_module(f"{_pkg}.models.yarax").YaraxJob
 CatalogFile = importlib.import_module(f"{_pkg}.models.generation").CatalogFile
-IndexGeneration = importlib.import_module(
-    f"{_pkg}.models.generation"
-).IndexGeneration
 QueryRequestSchema = importlib.import_module(
     f"{_pkg}.schema"
 ).QueryRequestSchema
+BackendError = indexbackend.BackendError
+SegmentSpec = indexbackend.SegmentSpec
 
 # Golden stage-2 v1 segment from s2core: catalog ids 1000..1003 hold
 # "hello stage two", UTF-16LE "wide text", "abc", and an empty file.
@@ -72,6 +71,7 @@ GOLDEN_FILES = {
     1002: b"abc",
     1003: b"",
 }
+RULE = 'rule r { strings: $a = "HIT" condition: $a }'
 
 
 def write_golden_segment(path: Path) -> Path:
@@ -79,103 +79,58 @@ def write_golden_segment(path: Path) -> Path:
     return path
 
 
-def _reset_pg(engine) -> None:
-    with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE"))
-        conn.execute(text("CREATE SCHEMA public"))
-        conn.execute(
-            text(
-                "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
-                "'cancelled', 'processing', 'incomplete')"
-            )
-        )
+class FakeSegment:
+    """A fake s2py segment: a JSON list of the catalog ids it holds."""
+
+    def __init__(self, path):
+        self.ids = json.loads(Path(path).read_text())
+        self.file_count = len(self.ids)
+
+    def verify(self):
+        pass
 
 
-# ---- Non-Postgres unit tests ------------------------------------------------
+class PanicException(BaseException):
+    """Named like the exception a Rust panic raises through pyo3."""
 
 
-def test_index_backend_config_selector(monkeypatch):
-    config.app_config.mquery.clear_cache()
-    try:
-        monkeypatch.delenv("MQUERY_INDEX_BACKEND", raising=False)
-        assert config.app_config.mquery.index_backend == "ursadb_v6"
+@pytest.fixture
+def fake_s2py(monkeypatch):
+    """A fake s2py. `select` returns every id its segments hold, unless
+    a test sets `fake.select` to something else; `seen` records the
+    segment ids and IR of each call."""
+    fake = SimpleNamespace(open=FakeSegment, seen=[])
 
-        config.app_config.mquery.clear_cache()
-        monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s2")
-        assert config.app_config.mquery.index_backend == "s2"
+    def select_all(segments, ir, deadline_ms=None):
+        fake.seen.append(([s.ids for s in segments], json.loads(ir)))
+        return sorted({i for s in segments for i in s.ids}), True
 
-        config.app_config.mquery.clear_cache()
-        monkeypatch.setenv("MQUERY_INDEX_BACKEND", "invalid_backend")
-        with pytest.raises(ValueError, match="Unknown index backend"):
-            _ = config.app_config.mquery.index_backend
-    finally:
-        config.app_config.mquery.clear_cache()
+    fake.select = select_all
+    monkeypatch.setitem(sys.modules, "s2py", fake)
+    return fake
 
 
-def test_get_backend_dispatch(monkeypatch):
-    config.app_config.mquery.clear_cache()
-    try:
-        monkeypatch.delenv("MQUERY_INDEX_BACKEND", raising=False)
-        assert isinstance(
-            indexbackend.get_backend(), indexbackend.UrsaDbV6Backend
-        )
-
-        config.app_config.mquery.clear_cache()
-        monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s2")
-        assert isinstance(indexbackend.get_backend(), indexbackend.S2Backend)
-    finally:
-        config.app_config.mquery.clear_cache()
-
-
-def test_manifest_v1_roundtrip_and_validation():
-    base = [indexbackend.SegmentSpec("/tmp/base.s2seg", "a" * 64)]
-    delta = [indexbackend.SegmentSpec("/tmp/delta.s2seg", "b" * 64)]
-    raw = indexbackend.make_manifest(42, base, delta)
-    parsed = indexbackend.parse_manifest(raw, expected_watermark=42)
-    assert parsed.version == 1
-    assert parsed.watermark == 42
-    assert parsed.base_segments == tuple(base)
-    assert parsed.delta_segments == tuple(delta)
-    assert parsed.all_segments == tuple(base + delta)
-
-    alias = indexbackend.parse_manifest(
-        {
-            "version": 1,
-            "watermark": 5,
-            "segments": [{"path": "/tmp/s.s2seg", "sha256": "c" * 64}],
-        }
-    )
-    assert alias.base_segments[0].path == "/tmp/s.s2seg"
-    assert alias.delta_segments == ()
-
-    bad_manifests = [
+def test_parse_manifest():
+    base, delta = SegmentSpec("/b", "a" * 64), SegmentSpec("/d", "b" * 64)
+    good = {
+        "version": 1,
+        "base_segments": [base._asdict()],
+        "delta_segments": [delta._asdict()],
+    }
+    assert indexbackend.parse_manifest(good) == [base, delta]
+    for bad in [
         "not-a-dict",
-        {"version": 2, "watermark": 0, "base_segments": []},
-        {"version": True, "watermark": 0, "base_segments": []},
-        {"version": 1, "watermark": -1, "base_segments": []},
-        {"version": 1, "watermark": True, "base_segments": []},
-        {"version": 1, "watermark": 0},
-        {
-            "version": 1,
-            "watermark": 0,
-            "base_segments": [{"path": "", "sha256": "a" * 64}],
-        },
-        {
-            "version": 1,
-            "watermark": 0,
-            "base_segments": [{"path": "/x", "sha256": "bad"}],
-        },
-    ]
-    for bad in bad_manifests:
-        with pytest.raises(indexbackend.BackendError):
+        {**good, "version": 2},
+        {"version": 1, "base_segments": []},
+        {**good, "base_segments": [{"path": "", "sha256": "a" * 64}]},
+        {**good, "base_segments": [{"path": "/x", "sha256": "bad"}]},
+        {**good, "delta_segments": ["/x"]},
+    ]:
+        with pytest.raises(BackendError):
             indexbackend.parse_manifest(bad)
-
-    with pytest.raises(indexbackend.BackendError, match="disagrees"):
-        indexbackend.parse_manifest(raw, expected_watermark=99)
 
 
 def test_resolve_s2_ir():
-    Job = importlib.import_module(f"{_pkg}.models.job").Job
     job = Job(
         id="j1",
         status=JobStatus.processing,
@@ -198,71 +153,64 @@ def test_resolve_s2_ir():
     )
     yx = YaraxJob(job_id=1, translation={"combined_ir": {"lit": "616263"}})
     assert json.loads(indexbackend.resolve_s2_ir(job, yx)) == {"lit": "616263"}
-
-    # Missing or None IR falls back to full scan ("all"), never short.
+    # Without a stored IR it is a full scan, never a narrower one.
     assert indexbackend.resolve_s2_ir(job, None) == '"all"'
-    assert (
-        indexbackend.resolve_s2_ir(job, YaraxJob(job_id=1, translation={}))
-        == '"all"'
-    )
-
-    job_all = Job(
-        **{
-            **job.dict(),
-            "ursadb_query": "{}",
-        }
-    )
-    assert indexbackend.resolve_s2_ir(job_all, yx) == '"all"'
+    empty = YaraxJob(job_id=1, translation={})
+    assert indexbackend.resolve_s2_ir(job, empty) == '"all"'
+    every = Job(**{**job.dict(), "ursadb_query": "{}"})
+    assert indexbackend.resolve_s2_ir(every, yx) == '"all"'
 
 
-def test_open_verified_segment_errors(tmp_path):
-    missing = indexbackend.SegmentSpec(
-        str(tmp_path / "missing.s2seg"), "0" * 64
-    )
-    with pytest.raises(indexbackend.BackendError, match="Cannot stat segment"):
-        indexbackend.open_verified_segment(missing)
-
-    bad = tmp_path / "bad.s2seg"
-    bad.write_bytes(b"not a segment")
-    with pytest.raises(indexbackend.BackendError, match="sha256 mismatch"):
-        indexbackend.open_verified_segment(
-            indexbackend.SegmentSpec(str(bad), "f" * 64)
+def test_open_segments_checks_sha256_and_forgets_deleted(fake_s2py, tmp_path):
+    with pytest.raises(BackendError, match="Cannot read segment"):
+        indexbackend.open_segments(
+            [SegmentSpec(str(tmp_path / "missing"), "0" * 64)]
         )
+    path = tmp_path / "seg"
+    path.write_text("[1, 2]")
+    with pytest.raises(BackendError, match="sha256 mismatch"):
+        indexbackend.open_segments([SegmentSpec(str(path), "f" * 64)])
+
+    spec = SegmentSpec(str(path), indexbackend.file_sha256(path))
+    (segment,) = indexbackend.open_segments([spec])
+    assert indexbackend.open_segments([spec]) == [segment]
+    assert str(path) in indexbackend._OPEN
+    path.unlink()
+    indexbackend.open_segments([])
+    assert str(path) not in indexbackend._OPEN
 
 
-def test_open_verified_segment_real_s2py(tmp_path):
+def test_real_s2py_segment(tmp_path):
     s2py = pytest.importorskip("s2py")
-    seg_path = write_golden_segment(tmp_path / "v1.s2seg")
-    digest = indexbackend.file_sha256(seg_path)
-    spec = indexbackend.SegmentSpec(str(seg_path), digest)
+    path = write_golden_segment(tmp_path / "v1.s2seg")
+    entry, files = indexbackend.verify_segment(path)
+    assert files == 4
+    (segment,) = indexbackend.open_segments([SegmentSpec(**entry)])
+    assert s2py.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
 
-    seg = indexbackend.open_verified_segment(spec)
-    assert seg.file_count == 4
-    assert s2py.select([seg], '{"lit":"68656c6c"}') == ([1000], True)
-
-    # Corrupting a byte on disk invalidates the stat cache & fails sha256.
-    data = bytearray(seg_path.read_bytes())
+    data = bytearray(path.read_bytes())
     data[64] ^= 0xFF
-    seg_path.write_bytes(bytes(data))
-    with pytest.raises(indexbackend.BackendError, match="sha256 mismatch"):
-        indexbackend.open_verified_segment(spec)
-
-    # Even if manifest sha256 matches the corrupted file, s2py verification fails.
-    corrupt_spec = indexbackend.SegmentSpec(
-        str(seg_path), indexbackend.file_sha256(seg_path)
-    )
-    with pytest.raises(indexbackend.BackendError, match="failed verification"):
-        indexbackend.open_verified_segment(corrupt_spec)
-
-
-# ---- Postgres-backed tests --------------------------------------------------
+    path.write_bytes(bytes(data))
+    with pytest.raises(BackendError, match="sha256 mismatch"):
+        indexbackend.open_segments([SegmentSpec(**entry)])
+    # A publish verifies the contents, whatever their sha256.
+    with pytest.raises(BackendError, match="verify"):
+        indexbackend.verify_segment(path)
 
 
 @pytest.fixture
 def s2_hunt(database_url, monkeypatch, tmp_path):
     db = dbmodule.Database()
     db.engine = create_engine(database_url, pool_size=20)
-    _reset_pg(db.engine)
+    with db.engine.begin() as conn:
+        conn.execute(text("DROP SCHEMA public CASCADE"))
+        conn.execute(text("CREATE SCHEMA public"))
+        conn.execute(
+            text(
+                "CREATE TYPE jobstatus AS ENUM ('done', 'new', "
+                "'cancelled', 'processing', 'incomplete')"
+            )
+        )
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
@@ -284,358 +232,261 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(scanworker, "run", inline)
-
     db.register_active_agent("default", "s2://local", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
-    state = SimpleNamespace(db=db, tmp_path=tmp_path)
-
     def add_files(specs):
+        """Write and register (name, content[, taints]) files."""
         entries = []
-        for name, content, taints in specs:
-            p = tmp_path / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(content)
-            entries.append((str(p), taints, None, len(content)))
-        return db.register_catalog_files("default", entries), [
-            e[0] for e in entries
-        ]
+        for name, content, *taints in specs:
+            (tmp_path / name).write_bytes(content)
+            entries.append((str(tmp_path / name), taints[0] if taints else []))
+        ids = db.register_catalog_files("default", entries)
+        return ids, [path for path, _ in entries]
 
-    def submit(raw_yara, taints=None, force_slow=True):
+    def segment(name, ids):
+        (tmp_path / name).write_text(json.dumps(list(ids)))
+        return tmp_path / name
+
+    def submit(raw_yara=RULE, taints=None):
         data = QueryRequestSchema(
             method="query",
             raw_yara=raw_yara,
             taints=taints,
-            force_slow_queries=force_slow,
+            force_slow_queries=True,
         )
         return app.query(data, app.User(None)).query_hash
 
     def drain():
-        while True:
-            claim = db.lease("default")
-            if claim is None:
-                break
+        while (claim := db.lease("default")) is not None:
             try:
                 tasks.run_claim(db, "default", claim)
             except (RuntimeError, OSError):
                 pass
 
-    def matched_files(job_id):
-        return {
-            m["file"] for m in db.get_job_matches(job_id, limit=1000).matches
-        }
+    def matched(job_id):
+        found = db.get_job_matches(job_id, limit=1000).matches
+        return {m["file"] for m in found}
 
-    state.add_files = add_files
-    state.submit = submit
-    state.drain = drain
-    state.matched_files = matched_files
-    yield state
+    yield SimpleNamespace(
+        db=db,
+        add_files=add_files,
+        segment=segment,
+        submit=submit,
+        drain=drain,
+        matched=matched,
+    )
     config.app_config.mquery.clear_cache()
     db.engine.dispose()
 
 
-def _install_fake_s2py(monkeypatch, selector):
-    fake = SimpleNamespace(
-        open=lambda path: SimpleNamespace(path=str(path), verify=lambda: None),
-        select=selector,
-    )
-    monkeypatch.setattr(indexbackend, "_load_s2py", lambda: fake)
-    monkeypatch.setattr(
-        indexbackend,
-        "open_verified_segment",
-        lambda spec: SimpleNamespace(
-            path=spec.path, sha256=spec.sha256, verify=lambda: None
-        ),
-    )
-
-
-def test_s2_job_pinned_to_N_finishes_on_N_after_N_plus_1_published(
-    s2_hunt, monkeypatch, tmp_path
-):
-    ids_n, paths_n = s2_hunt.add_files(
-        [
-            ("n_base_hit.bin", b"MARKER_ONE base", []),
-            ("n_delta_hit.bin", b"MARKER_ONE delta", []),
-            ("n_tail_hit.bin", b"MARKER_ONE tail", []),
-            ("n_decoy.bin", b"nothing here", []),
-        ]
-    )
-    seg_base = tmp_path / "gen1_base.s2seg"
-    seg_delta = tmp_path / "gen1_delta.s2seg"
-    seg_base.write_bytes(b"seg-base")
-    seg_delta.write_bytes(b"seg-delta")
-    gen1 = s2_hunt.db.publish_generation(
-        "default", ids_n[1], [seg_base], [seg_delta]
-    )
-
-    seen_segments = []
-
-    def fake_select(segments, ir, deadline_ms=None):
-        seen_segments.append(([s.path for s in segments], json.loads(ir)))
-        if str(seg_base) in [s.path for s in segments]:
-            if len(segments) == 2:
-                return ([ids_n[0], ids_n[1]], True)
-        # Generation 2 includes the new base/delta segments.
-        return ([ids_n[0], ids_n[1], ids_n[2], ids_n2[0]], True)
-
-    _install_fake_s2py(monkeypatch, fake_select)
-
-    rule = 'rule r { strings: $a = "MARKER_ONE" condition: $a }'
-    job_n = s2_hunt.submit(rule)
-
-    # Publish generation N+1 with new files AFTER job_n was submitted/pinned.
-    ids_n2, paths_n2 = s2_hunt.add_files(
-        [("n2_hit.bin", b"MARKER_ONE gen2", [])]
-    )
-    seg_n2 = tmp_path / "gen2.s2seg"
-    seg_n2.write_bytes(b"seg-gen2")
-    gen2 = s2_hunt.db.publish_generation(
-        "default", ids_n2[0], [seg_base, seg_delta, seg_n2]
-    )
-    assert gen2.generation == gen1.generation + 1
-
-    job_n2 = s2_hunt.submit(rule)
-
-    s2_hunt.drain()
-
-    j1 = s2_hunt.db.get_job(job_n)
-    j2 = s2_hunt.db.get_job(job_n2)
-    assert j1.status == JobStatus.done
-    assert j2.status == JobStatus.done
-    # Pinned job N scanned N's base + delta + tail (<= ids_n[3]), never gen2!
-    assert s2_hunt.matched_files(job_n) == set(paths_n[:3])
-    assert s2_hunt.matched_files(job_n2) == set(paths_n[:3] + paths_n2)
-    assert seen_segments[0][0] == [str(seg_base), str(seg_delta)]
-    assert seen_segments[1][0] == [str(seg_base), str(seg_delta), str(seg_n2)]
-
-
-def test_s2_pinned_job_retry_stays_on_N_after_N_plus_1(
-    s2_hunt, monkeypatch, tmp_path
-):
-    ids_1, paths_1 = s2_hunt.add_files([("a.bin", b"RETRY_HIT", [])])
-    seg1 = tmp_path / "g1.s2seg"
-    seg1.write_bytes(b"g1")
-    s2_hunt.db.publish_generation("default", ids_1[0], [seg1])
-
-    calls = [0]
-
-    def flaky_select(segments, ir, deadline_ms=None):
-        calls[0] += 1
-        if calls[0] == 1:
-            return ([], False)  # Attempt 1 fails with deadline incomplete.
-        assert [s.path for s in segments] == [str(seg1)]
-        return ([ids_1[0]], True)
-
-    _install_fake_s2py(monkeypatch, flaky_select)
-    job_id = s2_hunt.submit(
-        'rule r { strings: $a = "RETRY_HIT" condition: $a }'
-    )
-    s2_hunt.drain()
-
-    mid = s2_hunt.db.get_job(job_id)
-    assert mid.status == JobStatus.incomplete
-    assert mid.retry_at is not None
-
-    # Publish N+1 with an additional matching file before the retry fires.
-    ids_2, _ = s2_hunt.add_files([("b.bin", b"RETRY_HIT", [])])
-    seg2 = tmp_path / "g2.s2seg"
-    seg2.write_bytes(b"g2")
-    s2_hunt.db.publish_generation("default", ids_2[0], [seg1, seg2])
-
-    s2_hunt.db.watch_searches(mid.retry_at)
-    s2_hunt.drain()
-
-    done = s2_hunt.db.get_job(job_id)
-    assert done.status == JobStatus.done
-    assert done.attempt_no == 2
-    assert s2_hunt.matched_files(job_id) == {paths_1[0]}
-
-
-def test_s2_delta_segments_and_tail_scan_direct(
-    s2_hunt, monkeypatch, tmp_path
-):
+def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
+    """A search pinned on generation N, base and delta segments plus its
+    tail, stays on N after N+1 is published, on a retry too."""
     ids, paths = s2_hunt.add_files(
         [
-            ("base.bin", b"ALPHA_HIT 1", []),
-            ("delta.bin", b"ALPHA_HIT 2", []),
-            ("tail_hit.bin", b"ALPHA_HIT 3", []),
-            ("tail_miss.bin", b"decoy", []),
+            ("base", b"HIT base"),
+            ("delta", b"HIT delta"),
+            ("tail", b"HIT tail"),
+            ("decoy", b"nothing"),
         ]
     )
-    seg_base = tmp_path / "base.s2seg"
-    seg_delta = tmp_path / "delta.s2seg"
-    seg_base.write_bytes(b"b")
-    seg_delta.write_bytes(b"d")
-    # Watermark covers ids[0] (base) and ids[1] (delta). ids[2..] are tail.
-    s2_hunt.db.publish_generation("default", ids[1], [seg_base], [seg_delta])
+    base = s2_hunt.segment("base.seg", ids[:1])
+    delta = s2_hunt.segment("delta.seg", ids[1:2])
+    s2_hunt.db.publish_generation("default", ids[1], [base], [delta])
 
-    _install_fake_s2py(
-        monkeypatch,
-        lambda segments, ir, deadline_ms=None: ([ids[0], ids[1]], True),
-    )
-    job_id = s2_hunt.submit(
-        'rule r { strings: $a = "ALPHA_HIT" condition: $a }'
-    )
+    select_all, calls = fake_s2py.select, []
+
+    def incomplete_once(segments, ir, deadline_ms=None):
+        assert deadline_ms is not None and deadline_ms > 0
+        calls.append([s.ids for s in segments])
+        if len(calls) == 1:
+            return [], False
+        return select_all(segments, ir)
+
+    fake_s2py.select = incomplete_once
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(first)
+    assert job.status == JobStatus.incomplete and job.retry_at is not None
+
+    more, new_paths = s2_hunt.add_files([("new", b"HIT gen2")])
+    gen2 = s2_hunt.segment("gen2.seg", [ids[2], ids[3], more[0]])
+    s2_hunt.db.publish_generation("default", more[0], [base, delta, gen2])
+    second = s2_hunt.submit()
+    s2_hunt.db.watch_searches(job.retry_at)
     s2_hunt.drain()
 
-    job = s2_hunt.db.get_job(job_id)
-    assert job.status == JobStatus.done
-    # Tail files (ids[2], ids[3]) were scanned directly: tail_hit matched,
-    # tail_miss did not match, total_files == 4.
+    job = s2_hunt.db.get_job(first)
+    assert job.status == JobStatus.done and job.attempt_no == 2
     assert job.total_files == 4
-    assert s2_hunt.matched_files(job_id) == set(paths[:3])
+    assert s2_hunt.matched(first) == set(paths[:3])
+    assert s2_hunt.db.get_job(second).status == JobStatus.done
+    assert s2_hunt.matched(second) == set(paths[:3] + new_paths)
+    assert len(calls) == 3 and calls.count([ids[:1], ids[1:2]]) == 2
 
 
 @pytest.mark.parametrize(
-    "mode",
-    ["deadline", "error", "missing_catalog", "bad_sha256"],
+    "fault",
+    ["deadline", "error", "panic", "missing_catalog", "sha256", "unpinned"],
 )
-def test_s2_soundness_failures_mark_incomplete(
-    s2_hunt, monkeypatch, tmp_path, mode
-):
-    ids, _ = s2_hunt.add_files([("sample.bin", b"SOUND_HIT", [])])
-    seg = tmp_path / "seg.s2seg"
-    seg.write_bytes(b"valid")
+def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
+    ids, _ = s2_hunt.add_files([("sample", b"HIT")])
+    seg = s2_hunt.segment("seg", ids)
     s2_hunt.db.publish_generation("default", ids[0], [seg])
 
-    if mode == "bad_sha256":
-        seg.write_bytes(b"tampered")
-    elif mode == "deadline":
-        _install_fake_s2py(monkeypatch, lambda *a: ([], False))
-    elif mode == "error":
-
-        def boom(*a):
+    def fail(*args):
+        if fault == "error":
             raise ValueError("unsupported IR")
+        if fault == "panic":
+            raise PanicException("boom")
+        return ([999999], True) if fault == "missing_catalog" else ([], False)
 
-        _install_fake_s2py(monkeypatch, boom)
-    elif mode == "missing_catalog":
-        _install_fake_s2py(monkeypatch, lambda *a: ([999999], True))
-
-    job_id = s2_hunt.submit(
-        'rule r { strings: $a = "SOUND_HIT" condition: $a }'
-    )
+    if fault == "sha256":
+        seg.write_text(json.dumps(ids + [5]))
+    elif fault != "unpinned":
+        fake_s2py.select = fail
+    job_id = s2_hunt.submit()
+    if fault == "unpinned":
+        # A search the s2 path takes without an s2 pin must not pass for
+        # one that found nothing.
+        with s2_hunt.db.session() as session:
+            session.execute(text("UPDATE jobagent SET tail_watermark = NULL"))
+            session.commit()
     s2_hunt.drain()
     job = s2_hunt.db.get_job(job_id)
     assert job.status == JobStatus.incomplete
-    assert job.finished is None or job.error
+    assert job.error
 
 
-def test_s2_soundness_missing_ir_falls_back_to_full_scan(
-    s2_hunt, monkeypatch, tmp_path
+def test_search_keeps_the_backend_it_was_pinned_on(
+    s2_hunt, fake_s2py, monkeypatch
 ):
-    ids, paths = s2_hunt.add_files(
-        [("a.bin", b"FALLBACK_HIT", []), ("b.bin", b"nope", [])]
+    """A worker configured for ursadb still runs an s2 search on s2, and
+    one without a stored IR selects every file."""
+    ids, paths = s2_hunt.add_files([("a", b"HIT"), ("b", b"nope")])
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("seg", ids)]
     )
-    seg = tmp_path / "seg.s2seg"
-    seg.write_bytes(b"s")
-    s2_hunt.db.publish_generation("default", ids[-1], [seg])
-
-    seen_ir = []
-
-    def check_ir(segments, ir, deadline_ms=None):
-        seen_ir.append(json.loads(ir))
-        return (ids, True)
-
-    _install_fake_s2py(monkeypatch, check_ir)
-    job_id = s2_hunt.submit(
-        'rule r { strings: $a = "FALLBACK_HIT" condition: $a }'
-    )
+    job_id = s2_hunt.submit()
     with s2_hunt.db.session() as session:
         job = s2_hunt.db.get_job(job_id)
         yx = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).one()
-        yx.translation = {"combined": "{46414c4c}", "rules": []}
+        yx.translation = {"combined": "{484954}", "rules": []}
         session.add(yx)
         session.commit()
-
+    config.app_config.mquery.clear_cache()
+    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
     s2_hunt.drain()
-    assert seen_ir == ["all"]
+    assert [ir for _, ir in fake_s2py.seen] == ["all"]
     assert s2_hunt.db.get_job(job_id).status == JobStatus.done
-    assert s2_hunt.matched_files(job_id) == {paths[0]}
+    assert s2_hunt.matched(job_id) == {paths[0]}
 
 
-def test_s2_taints_filtering(s2_hunt, monkeypatch, tmp_path):
+def test_s2_taints(s2_hunt, fake_s2py):
     ids, paths = s2_hunt.add_files(
         [
-            ("t1.bin", b"TAINT_HIT", ["t1"]),
-            ("t2.bin", b"TAINT_HIT", ["t2"]),
-            ("t12.bin", b"TAINT_HIT", ["t1", "t2"]),
-            ("pilot.bin", b"TAINT_HIT", ["t1", "mquery-pilot"]),
-            ("tail_t1.bin", b"TAINT_HIT", ["t1"]),
-            ("tail_t2.bin", b"TAINT_HIT", ["t2"]),
+            ("t1", b"HIT", ["t1"]),
+            ("t2", b"HIT", ["t2"]),
+            ("t12", b"HIT", ["t1", "t2"]),
+            ("pilot", b"HIT", ["t1", "mquery-pilot"]),
+            ("tail_t1", b"HIT", ["t1"]),
+            ("tail_t2", b"HIT", ["t2"]),
         ]
     )
-    seg = tmp_path / "seg.s2seg"
-    seg.write_bytes(b"t")
+    seg = s2_hunt.segment("seg", ids[:4])
     s2_hunt.db.publish_generation("default", ids[3], [seg])
-    _install_fake_s2py(monkeypatch, lambda *a: (ids[:4], True))
-
-    job_id = s2_hunt.submit(
-        'rule r { strings: $a = "TAINT_HIT" condition: $a }',
-        taints=["t1"],
-    )
+    job_id = s2_hunt.submit(taints=["t1"])
     s2_hunt.drain()
     assert s2_hunt.db.get_job(job_id).status == JobStatus.done
-    assert s2_hunt.matched_files(job_id) == {paths[0], paths[2], paths[4]}
+    assert s2_hunt.matched(job_id) == {paths[0], paths[2], paths[4]}
 
 
-def test_s2_real_s2py_end_to_end(s2_hunt, tmp_path):
+def test_s2_without_an_index_refuses_searches(s2_hunt):
+    with pytest.raises(Exception, match="no s2 index"):
+        s2_hunt.submit()
+
+
+@pytest.mark.parametrize("fault", ["count", "past", "back", "corrupt"])
+def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
+    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y"), ("c", b"z")])
+    s2_hunt.db.publish_generation(
+        "default", ids[1], [s2_hunt.segment("ab", ids[:2])]
+    )
+    watermark, held = {
+        "count": (ids[2], ids[1:]),
+        "past": (ids[2] + 1, ids),
+        "back": (ids[0], ids[:1]),
+        "corrupt": (ids[2], ids),
+    }[fault]
+    seg = s2_hunt.segment("new", held)
+    if fault == "corrupt":
+        seg.write_text("not json")
+    with pytest.raises(BackendError):
+        s2_hunt.db.publish_generation("default", watermark, [seg])
+    assert s2_hunt.db.current_generations()["default"].watermark == ids[1]
+
+
+def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
+    """Ids come from a sequence: without the lock a later id could commit
+    first, a generation could be published up to it, and the earlier id
+    would then be below the watermark and in no segment."""
+    db = s2_hunt.db
+    later = []
+    with db.engine.connect() as first:
+        tx = first.begin()
+        first.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CATALOG_LOCK},
+        )
+        (early,) = first.execute(
+            text(
+                "INSERT INTO catalogfile (agent_group, path) "
+                "VALUES ('default', 'early') RETURNING id"
+            )
+        ).one()
+        writer = threading.Thread(
+            target=lambda: later.extend(
+                db.register_catalog_files("default", [("later", [])])
+            )
+        )
+        writer.start()
+        writer.join(1)
+        assert writer.is_alive() and not later
+        tx.commit()
+    writer.join(10)
+    assert later[0] > early
+    with pytest.raises(BackendError, match="hold 1 files"):
+        db.publish_generation(
+            "default", later[0], [s2_hunt.segment("later", later)]
+        )
+    db.publish_generation(
+        "default", later[0], [s2_hunt.segment("both", [early, *later])]
+    )
+
+
+def test_real_s2py_end_to_end(s2_hunt, tmp_path):
     pytest.importorskip("s2py")
-    seg_path = write_golden_segment(tmp_path / "golden.s2seg")
-    # Insert catalog rows matching golden catalog ids 1000..1003, plus tail 1004.
-    now = 1
+    files = {**GOLDEN_FILES, 1004: b"hello from tail"}
     with s2_hunt.db.session() as session:
-        for cid, data in GOLDEN_FILES.items():
-            p = tmp_path / f"f{cid}.bin"
-            p.write_bytes(data)
+        for cid, data in files.items():
+            (tmp_path / f"f{cid}").write_bytes(data)
             session.add(
                 CatalogFile(
                     id=cid,
                     agent_group="default",
-                    path=str(p),
-                    taints=[],
-                    created_at=now,
+                    path=str(tmp_path / f"f{cid}"),
                 )
             )
-        tail = tmp_path / "f1004.bin"
-        tail.write_bytes(b"hello from tail")
-        session.add(
-            CatalogFile(
-                id=1004,
-                agent_group="default",
-                path=str(tail),
-                taints=[],
-                created_at=now,
-            )
-        )
         session.commit()
-    s2_hunt.db.publish_generation("default", 1003, [seg_path])
-
-    job_n = s2_hunt.submit('rule r { strings: $a = "hello" condition: $a }')
-
-    # Publish generation N+1 before running the pinned job.
-    with s2_hunt.db.session() as session:
-        after = tmp_path / "f1005.bin"
-        after.write_bytes(b"hello from gen2")
-        session.add(
-            CatalogFile(
-                id=1005,
-                agent_group="default",
-                path=str(after),
-                taints=[],
-                created_at=now,
-            )
-        )
-        session.commit()
-    s2_hunt.db.publish_generation("default", 1005, [seg_path])
-
+    seg = write_golden_segment(tmp_path / "golden.s2seg")
+    s2_hunt.db.publish_generation("default", 1003, [seg])
+    job_id = s2_hunt.submit('rule r { strings: $a = "hello" condition: $a }')
     s2_hunt.drain()
-    job = s2_hunt.db.get_job(job_n)
-    assert job.status == JobStatus.done
-    # Golden id 1000 ("hello stage two") from segment + tail id 1004
-    # ("hello from tail"), excluding id 1005 from N+1.
-    assert s2_hunt.matched_files(job_n) == {
-        str(tmp_path / "f1000.bin"),
-        str(tail),
+    assert s2_hunt.db.get_job(job_id).status == JobStatus.done
+    assert s2_hunt.matched(job_id) == {
+        str(tmp_path / "f1000"),
+        str(tmp_path / "f1004"),
     }

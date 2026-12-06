@@ -3,15 +3,7 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import (
-    List,
-    NamedTuple,
-    Optional,
-    Dict,
-    Any,
-    Sequence,
-    Tuple,
-)
+from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
 from time import time, time_ns
 import base64
 import hashlib
@@ -61,16 +53,11 @@ from .schema import (
     QueueStatusDatabaseSchema,
 )
 from .config import app_config
-from .lib.indexbackend import (
-    IndexBackend,
-    PinnedScope,
-    SegmentSpec,
-    file_sha256,
-    get_backend,
-    make_manifest,
-)
+from .lib import indexbackend
+from .lib.indexbackend import PinnedScope
 from .lib.ursadb import (
     QuarantinedDatasetsError,
+    UrsaDb,
     display_path,
     encode_path,
     encodable,
@@ -267,27 +254,6 @@ class Claim(NamedTuple):
     manifest_sha256: Optional[str] = None
     generation_id: Optional[int] = None
     tail_watermark: Optional[int] = None
-
-
-def _pin_agents(
-    backend: IndexBackend,
-    session: Optional[Session],
-    agents: Dict[str, AgentGroup],
-    taints: List[str],
-    waits: bool,
-) -> Dict[str, PinnedScope]:
-    pinned: Dict[str, PinnedScope] = {}
-    for group, agent in agents.items():
-        if waits:
-            pinned[group] = PinnedScope(datasets=[])
-            continue
-        try:
-            pinned[group] = backend.pin(session, group, agent, taints)
-        except Exception as exc:
-            raise SearchTopologyError(
-                f"Cannot pin index for worker group {group}: {exc}"
-            ) from exc
-    return pinned
 
 
 class UserModelConfig:
@@ -697,15 +663,8 @@ class Database:
             )
             if taken is None:
                 return None
-            row = session.execute(
-                sa_select(
-                    JobDelivery,
-                    Job,
-                    JobDataset,
-                    JobAgent.ursadb_url,
-                    JobAgent.generation_id,
-                    JobAgent.tail_watermark,
-                )
+            row = session.exec(
+                select(JobDelivery, Job, JobDataset, JobAgent)
                 .select_from(JobDelivery)
                 .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
                 .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
@@ -713,18 +672,11 @@ class Database:
                 .where(JobDelivery.id == taken.id)
                 .execution_options(populate_existing=True)
             ).one()
-            (
-                step,
-                job,
-                dataset,
-                endpoint,
-                generation_id,
-                tail_watermark,
-            ) = row
+            step, job, dataset, binding = row
             claim = Claim(
                 job=job,
                 token=step.token,
-                endpoint=endpoint,
+                endpoint=binding.ursadb_url,
                 dataset_pk=dataset.id,  # type: ignore
                 dataset_id=dataset.dataset_id,
                 part=step.part,
@@ -732,8 +684,8 @@ class Database:
                 files=step.files,
                 manifest_sha256=step.manifest_sha256,
                 timeout=step.timeout,
-                generation_id=generation_id,
-                tail_watermark=tail_watermark,
+                generation_id=binding.generation_id,
+                tail_watermark=binding.tail_watermark,
             )
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
@@ -1412,10 +1364,11 @@ class Database:
     def _pins(
         self, job: Job
     ) -> Optional[Tuple[Dict[int, List[str]], List[str]]]:
-        """The datasets/generation the search was pinned to, group by group,
-        and any of them that no longer exist. A retry searches the same
-        pinned scope; if it is gone, the search cannot be complete. None when
-        a group cannot answer now."""
+        """The datasets the search was pinned to, group by group, and the
+        ones of them ursadb no longer has. A retry searches the same
+        datasets: one that is gone (dropped, or merged by compaction)
+        means the search cannot be complete, and a new submission picks
+        up what ursadb has now. None when a group cannot say now."""
         with self.session() as session:
             pins: Dict[int, List[str]] = {}
             for binding_id, dataset_id in session.exec(
@@ -1428,12 +1381,27 @@ class Database:
             bindings = session.exec(
                 select(JobAgent).where(JobAgent.job_id == job.internal_id)
             ).all()
+        gone = []
         for binding in bindings:
             assert binding.id is not None
-            pins.setdefault(binding.id, [])
-        gone = get_backend().verify_pins(self, bindings, pins)
-        if gone is None:
-            return None
+            pinned = pins.setdefault(binding.id, [])
+            if job.index_backend == indexbackend.S2:
+                # Its generation cannot be deleted while a search pins it.
+                continue
+            try:
+                existing = set(
+                    UrsaDb(
+                        binding.ursadb_url or app_config.mquery.backend
+                    ).searchable_datasets()
+                )
+            except QuarantinedDatasetsError:
+                raise
+            except Exception:
+                logging.exception(
+                    "Cannot list the datasets for a retry of %s", job.id
+                )
+                return None
+            gone += [dataset for dataset in pinned if dataset not in existing]
         return pins, gone
 
     def _restart(
@@ -1694,26 +1662,38 @@ class Database:
         shared_sweep = sweep_members is not None
         waits = lane == lanes.SWEEP and not shared_sweep
 
-        # Before the datasets/generation are pinned: whatever is written to
-        # a file from here on is not what that index snapshot describes.
+        # Before the datasets are listed: whatever is written to a file
+        # from here on is not what those datasets describe.
         pinned_ns = time_ns()
-        backend = get_backend()
-        pinned = (
-            _pin_agents(backend, None, agents, taints, waits)
-            if backend.name == "ursadb_v6"
-            else {}
-        )
+        index_backend = app_config.mquery.index_backend
+        pinned: Dict[str, PinnedScope] = {}
+        for group, agent in agents.items():
+            if waits:
+                pinned[group] = PinnedScope([])
+                continue
+            try:
+                if index_backend == indexbackend.S2:
+                    with self.session() as session:
+                        pinned[group] = indexbackend.pin(session, group)
+                    continue
+                # Raises when ursadb has quarantined datasets: a search
+                # that cannot cover them must not be admitted as complete.
+                pinned[group] = PinnedScope(
+                    UrsaDb(agent.ursadb_url).searchable_datasets(taints)
+                )
+            except Exception as exc:
+                raise SearchTopologyError(
+                    f"Cannot pin datasets for worker group {group}: {exc}"
+                ) from exc
 
         job = "".join(
             secrets.choice(string.ascii_uppercase + string.digits)
             for _ in range(12)
         )
         now = pinned_ns // 10**9
+        total = sum(len(scope.datasets) for scope in pinned.values())
         with self.session() as session:
             self._synchronous(session)
-            if not pinned:
-                pinned = _pin_agents(backend, session, agents, taints, waits)
-            total = sum(len(scope.datasets) for scope in pinned.values())
             obj = Job(
                 id=job,
                 status=JobStatus.processing,
@@ -1744,6 +1724,7 @@ class Database:
                 byte_budget=byte_budget,
                 estimate=estimate,
                 shared_sweep=shared_sweep,
+                index_backend=index_backend,
             )
             session.add(obj)
             session.flush()
@@ -1768,17 +1749,16 @@ class Database:
                     )
                 )
             for group, agent in agents.items():
-                scope = pinned[group]
                 binding = JobAgent(
                     job_id=obj.internal_id,
                     agent_id=agent.id,
                     ursadb_url=agent.ursadb_url,
-                    generation_id=scope.generation_id,
-                    tail_watermark=scope.tail_watermark,
+                    generation_id=pinned[group].generation_id,
+                    tail_watermark=pinned[group].tail_watermark,
                 )
                 session.add(binding)
                 session.flush()
-                for dataset_id in scope.datasets:
+                for dataset_id in pinned[group].datasets:
                     session.add(
                         JobDataset(
                             job_agent_id=binding.id, dataset_id=dataset_id
@@ -2108,76 +2088,103 @@ class Database:
             )
             return {row.path: row for row in rows}
 
+    def current_generations(self) -> Dict[str, IndexGeneration]:
+        """The current s2 generation of each worker group that has one."""
+        with self.session() as session:
+            return {
+                gen.agent_group: gen
+                for gen in session.exec(
+                    select(IndexGeneration).where(IndexGeneration.current)
+                ).all()
+            }
+
     def register_catalog_files(
-        self,
-        agent_group: str,
-        entries: Sequence[
-            Tuple[str, Sequence[str], Optional[str], Optional[int]]
-        ],
+        self, agent_group: str, entries: List[Tuple[str, List[str]]]
     ) -> List[int]:
-        """Insert catalog file rows for `agent_group` and return their IDs."""
-        if not entries:
-            return []
-        now = int(time())
+        """Add (path, taints) files to the group's s2 catalog. Gives their
+        catalog ids, which commit in the order they are handed out."""
         rows = [
-            CatalogFile(
-                agent_group=agent_group,
-                path=path,
-                taints=list(taints),
-                sha256=sha256,
-                size=size,
-                created_at=now,
-            )
-            for path, taints, sha256, size in entries
+            CatalogFile(agent_group=agent_group, path=path, taints=taints)
+            for path, taints in entries
         ]
         with self.session() as session:
             self._synchronous(session)
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": indexbackend.CATALOG_LOCK},
+            )
             session.add_all(rows)
+            session.flush()
+            ids = [int(row.id) for row in rows if row.id is not None]
             session.commit()
-            return [int(row.id) for row in rows if row.id is not None]
+        return ids
 
     def publish_generation(
         self,
         agent_group: str,
         watermark: int,
-        base_segments: Sequence[str | Path | SegmentSpec],
-        delta_segments: Sequence[str | Path | SegmentSpec] = (),
+        base_segments: Sequence[str | Path],
+        delta_segments: Sequence[str | Path] = (),
     ) -> IndexGeneration:
-        """Publish generation N+1 for `agent_group` in one transaction."""
-
-        def to_spec(item: str | Path | SegmentSpec) -> SegmentSpec:
-            if isinstance(item, SegmentSpec):
-                return item
-            path = str(item)
-            return SegmentSpec(path=path, sha256=file_sha256(path))
-
-        base = [to_spec(s) for s in base_segments]
-        delta = [to_spec(s) for s in delta_segments]
-        manifest = make_manifest(watermark, base, delta)
-        now = int(time())
+        """Make the given segments the group's current generation. Each
+        segment is verified here, once; workers only check its sha256.
+        Refuses segments that do not hold as many files as the catalog has
+        up to `watermark`, and a watermark that goes back or past the
+        catalog, since a later catalog id could then fall below it."""
+        manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
+        held = 0
+        for field, paths in (
+            ("base_segments", base_segments),
+            ("delta_segments", delta_segments),
+        ):
+            manifest[field] = []
+            for path in paths:
+                entry, files = indexbackend.verify_segment(path)
+                manifest[field].append(entry)
+                held += files
         with self.session() as session:
             self._synchronous(session)
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": indexbackend.CATALOG_LOCK},
+            )
             current = session.exec(
                 select(IndexGeneration)
                 .where(IndexGeneration.agent_group == agent_group)
                 .where(IndexGeneration.current)
-                .with_for_update()
             ).one_or_none()
-            max_gen = session.execute(
-                sa_select(
-                    func.coalesce(func.max(IndexGeneration.generation), 0)
-                ).where(IndexGeneration.agent_group == agent_group)
-            ).scalar_one()
+            last, top, below = session.execute(
+                text(
+                    "SELECT (SELECT max(generation) FROM indexgeneration"
+                    " WHERE agent_group = :group),"
+                    " coalesce(max(id), 0),"
+                    " count(*) FILTER (WHERE id <= :watermark)"
+                    " FROM catalogfile WHERE agent_group = :group"
+                ),
+                {"group": agent_group, "watermark": watermark},
+            ).one()
+            if current is not None and watermark < current.watermark:
+                raise indexbackend.BackendError(
+                    f"Watermark {watermark} goes back from {current.watermark}"
+                )
+            if watermark > top:
+                raise indexbackend.BackendError(
+                    f"Watermark {watermark} is past the last catalog id {top}"
+                )
+            if held != below:
+                raise indexbackend.BackendError(
+                    f"The segments hold {held} files, the catalog has "
+                    f"{below} up to watermark {watermark}"
+                )
             if current is not None:
                 current.current = False
                 session.flush()
             gen = IndexGeneration(
                 agent_group=agent_group,
-                generation=int(max_gen) + 1,
+                generation=(last or 0) + 1,
                 watermark=watermark,
                 manifest=manifest,
                 current=True,
-                published_at=now,
             )
             session.add(gen)
             session.commit()

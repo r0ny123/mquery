@@ -36,16 +36,6 @@ def positive_int(value: str) -> int:
     return number
 
 
-def index_backend_name(value: str) -> str:
-    """Parse the index backend selector ('ursadb_v6' or 's2')."""
-    text = str(value).strip().lower()
-    if text in ("ursadb_v6", "s2"):
-        return text
-    raise ValueError(
-        f"Unknown index backend: {value!r} (expected 'ursadb_v6' or 's2')"
-    )
-
-
 @section("database")
 class DatabaseConfig(Config):
     # URL of a configured sql database.
@@ -68,10 +58,9 @@ class QueueConfig(Config):
 
 @section("mquery")
 class MqueryConfig(Config):
-    # Index backend implementation: "ursadb_v6" or "s2".
-    index_backend = key(
-        cast=index_backend_name, required=False, default="ursadb_v6"
-    )
+    # Index new searches are pinned on: "ursadb_v6" or "s2". A search
+    # keeps the one it was pinned on.
+    index_backend = key(cast=str, required=False, default="ursadb_v6")
     # URL to a UrsaDB instance.
     backend = key(cast=str, required=False, default="tcp://127.0.0.1:9281")
     # List of plugin specifications separated by comma, for example

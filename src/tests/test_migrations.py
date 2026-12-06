@@ -719,11 +719,9 @@ def test_index_generations_up_and_down(tmp_path):
         c.execute(
             text(
                 "insert into indexgeneration "
-                "(agent_group, generation, watermark, manifest, current, "
-                "published_at) values "
-                "('default', 1, 10, :m, true, 1)"
+                "(agent_group, generation, watermark, manifest, current) "
+                "values ('default', 1, 10, '{}', true)"
             ),
-            {"m": '{"version":1,"watermark":10,"base_segments":[]}'},
         )
         with pytest.raises(IntegrityError):
             with c.begin_nested():
@@ -731,10 +729,8 @@ def test_index_generations_up_and_down(tmp_path):
                     text(
                         "insert into indexgeneration "
                         "(agent_group, generation, watermark, manifest, "
-                        "current, published_at) values "
-                        "('default', 2, 20, :m, true, 2)"
+                        "current) values ('default', 2, 20, '{}', true)"
                     ),
-                    {"m": '{"version":1,"watermark":20,"base_segments":[]}'},
                 )
 
     alembic(tmp_path, "downgrade", MATCH_BYTEA)

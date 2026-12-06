@@ -40,7 +40,6 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb, display_path, fs_path
 from . import admission, lanes, translator
-from .models.generation import IndexGeneration
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -296,10 +295,14 @@ def backend_status() -> BackendStatusSchema:
         "mquery": mquery_version(),
     }
     if app_config.mquery.index_backend == "s2":
+        # A group can serve s2 searches once it has a current generation.
+        live = db.current_generations()
         components["index_backend"] = "s2"
         for name, agent_spec in db.get_active_agents().items():
             agents.append(
-                AgentSchema(name=name, alive=True, tasks=[], spec=agent_spec)
+                AgentSchema(
+                    name=name, alive=name in live, tasks=[], spec=agent_spec
+                )
             )
         return BackendStatusSchema(agents=agents, components=components)
     for name, agent_spec in db.get_active_agents().items():
@@ -343,17 +346,8 @@ def backend_status_datasets() -> BackendStatusDatasetsSchema:
     """
     datasets: Dict[str, int] = {}
     if app_config.mquery.index_backend == "s2":
-        from sqlmodel import select
-
-        with db.session() as session:
-            for name in db.get_active_agents():
-                gen = session.exec(
-                    select(IndexGeneration)
-                    .where(IndexGeneration.agent_group == name)
-                    .where(IndexGeneration.current)
-                ).first()
-                if gen is not None:
-                    datasets[f"gen:{gen.generation}"] = gen.watermark
+        for name, gen in db.current_generations().items():
+            datasets[f"{name}:gen:{gen.generation}"] = gen.watermark
         return BackendStatusDatasetsSchema(datasets=datasets)
     for agent_spec in db.get_active_agents().values():
         try:
