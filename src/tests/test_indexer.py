@@ -8,12 +8,15 @@ from pathlib import Path
 from unittest import mock
 
 import pytest  # type: ignore
+from typedconfig.source import DictConfigSource
+from zmq.error import Again
 
 _src = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_src.parent))
 _pkg = _src.name
 indexer = importlib.import_module(f"{_pkg}.indexer")
 ursadb = importlib.import_module(f"{_pkg}.lib.ursadb")
+AppConfig = importlib.import_module(f"{_pkg}.config").AppConfig
 
 
 class FakePlugins:
@@ -45,7 +48,7 @@ def run_batch(
     ursa,
     paths=("a", "b"),
     min_age=0,
-    index_empty=False,
+    index_empty=None,
     searching=False,
     clock_ahead=3600,
 ):
@@ -53,23 +56,26 @@ def run_batch(
     its ctime, which a test cannot set back. So every file made before
     the call has settled, and one written during it has not."""
     files = [mock.Mock(path=p, id=n) for n, p in enumerate(paths)]
+    settings = {"index_min_file_age": str(min_age)}
+    if index_empty is not None:
+        settings["index_empty_files"] = index_empty
+    config = AppConfig(sources=[DictConfigSource({"mquery": settings})])
     real_time = time.time
     with (
         mock.patch.object(indexer, "Database") as database,
         mock.patch.object(indexer, "UrsaDb", return_value=ursa),
         mock.patch.object(indexer, "PluginManager", return_value=plugins),
-        mock.patch.object(indexer, "app_config") as config,
+        mock.patch.object(indexer, "app_config", config),
         mock.patch.object(indexer, "time", lambda: real_time() + clock_ahead),
     ):
         database.return_value.searches_running.return_value = searching
-        config.mquery.index_min_file_age = min_age
-        config.mquery.index_empty_files = index_empty
         return files, indexer.index_batch((files, ["gram3"], []))
 
 
 def make_ursa():
     ursa = mock.Mock()
     ursa.datasets.return_value = []
+    ursa.status.return_value = {"result": {}}
     return ursa
 
 
@@ -206,15 +212,73 @@ def test_empty_file_waits_for_an_ursadb_that_indexes_it(tmp_path):
     assert ursa.index.call_args[0][0] == [full]
 
 
-def test_finished_empty_file_is_indexed_when_ursadb_can(tmp_path):
-    empty = settled(tmp_path / "empty", b"")
+@pytest.mark.parametrize(
+    "status, supported",
+    [
+        ({"result": {}}, False),
+        ({"result": {"capabilities": ["filesize"]}}, False),
+        (
+            {
+                "result": {
+                    "capabilities": [
+                        "empty_files",
+                        "filesize",
+                        "quarantine_flag",
+                    ]
+                }
+            },
+            True,
+        ),
+    ],
+    ids=["legacy", "unsupported", "supported"],
+)
+@pytest.mark.parametrize("setting", [None, "true", "false"])
+def test_empty_file_indexing_uses_capability_unless_configured(
+    tmp_path, status, supported, setting
+):
+    paths = (
+        settled(tmp_path / "first", b""),
+        settled(tmp_path / "second", b""),
+    )
     plugins, ursa = FakePlugins(), make_ursa()
     plugins.filter = lambda path: path
-    files, done = run_batch(
-        plugins, ursa, (empty,), min_age=60, index_empty=True
+    ursa.status.return_value = status
+
+    files, done = run_batch(plugins, ursa, paths, index_empty=setting)
+
+    expect_indexed = supported if setting is None else setting == "true"
+    if expect_indexed:
+        assert done == files
+        assert ursa.index.call_args[0][0] == list(paths)
+    else:
+        assert done == []
+        ursa.index.assert_not_called()
+    if setting is None:
+        ursa.status.assert_called_once_with()
+    else:
+        ursa.status.assert_not_called()
+
+
+def test_empty_file_support_is_checked_again_after_a_timeout(tmp_path):
+    empty = settled(tmp_path / "empty", b"")
+    full = settled(tmp_path / "full", b"x")
+    plugins, ursa = FakePlugins(), make_ursa()
+    plugins.filter = lambda path: path
+    ursa.status.side_effect = [
+        Again(),
+        {"result": {"capabilities": ["empty_files"]}},
+    ]
+
+    files, done = run_batch(plugins, ursa, (empty, full))
+    assert done == [files[1]]
+    ursa.index.assert_called_once_with(
+        [full], index_types=["gram3"], tags=[], verify_duplicates=False
     )
+
+    files, done = run_batch(plugins, ursa, (empty,))
     assert done == files
     assert ursa.index.call_args[0][0] == [empty]
+    assert ursa.status.call_count == 2
 
 
 def test_file_written_after_the_age_check_goes_back_to_the_queue(tmp_path):

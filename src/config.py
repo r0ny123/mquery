@@ -85,11 +85,8 @@ class MqueryConfig(Config):
     # file must not be indexed while its producer is still writing it
     # (0: index at once, for producers that rename finished files in).
     index_min_file_age = key(cast=int, required=False, default=60)
-    # Set this once every ursadb this server indexes into is new enough to
-    # index empty files (r0ny123/ursadb after "Index empty files", #15).
-    # Older ones skip them silently, so until then the indexer keeps
-    # empty files in the queue instead of losing them.
-    index_empty_files = key(cast=strict_bool, required=False, default=False)
+    # Follow the backend's empty_files capability unless explicitly set.
+    index_empty_files = key(cast=strict_bool, required=False, default=None)
 
 
 @section("yarax")
