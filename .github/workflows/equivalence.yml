@@ -9,7 +9,9 @@ name: Query equivalence
 # The coverage job runs the same crafted cases through a real ursadb: index
 # the samples, send each rule's query, and require every YARA-X match among
 # the files that come back (tools/equiv/coverage.py). It then runs the fault
-# cases: whole searches with a worker killed, a file gone and so on.
+# cases: whole searches with a worker killed, a file gone and so on. Last,
+# the crafted cases go through whole searches in shadow mode, where libyara
+# and YARA-X must give the same answer on every file (tools/equiv/agree.py).
 
 on:
   push:
@@ -108,7 +110,7 @@ jobs:
   coverage:
     name: coverage on a real ursadb
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     services:
       # For the fault cases: their searches go through the Postgres queue.
       postgres:
@@ -197,13 +199,23 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py faults
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
           --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
-      - name: keep the fault case logs
+      - name: libyara and YARA-X agree on every file
+        timeout-minutes: 10
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py agree
+          --ursadb ursadb-src/build --rules "$RUNNER_TEMP/slice/rules"
+          --corpus "$RUNNER_TEMP/slice/corpus" --work "$RUNNER_TEMP/agree"
+          --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
+      - name: keep the logs of the whole searches
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fault-cases
+          name: searches
           path: |
             ${{ runner.temp }}/faults/stack.log
             ${{ runner.temp }}/faults/ursadb.log
             ${{ runner.temp }}/faults/faults.json
+            ${{ runner.temp }}/agree/stack.log
+            ${{ runner.temp }}/agree/ursadb.log
+            ${{ runner.temp }}/agree/agree.json
           if-no-files-found: ignore

@@ -191,8 +191,8 @@ class Stack:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.load(resp)
 
-    def submit(self, rule):
-        body = dict(raw_yara=rule, method="query", taints=None)
+    def submit(self, rule, **extra):
+        body = dict(raw_yara=rule, method="query", taints=None, **extra)
         deadline = time.time() + 60
         while True:
             try:

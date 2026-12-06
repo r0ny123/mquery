@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from .config import app_config
 from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
-from .lib.yaraparse import parse_yara, prefilter_yara
+from .lib.yaraparse import engine_differences, parse_yara, prefilter_yara
 from .plugins import PluginManager
 from .lib.ursadb import UrsaDb
 from . import lanes, shadow, translator
@@ -434,6 +434,13 @@ def query(
     if not rules:
         raise HTTPException(status_code=400, detail="No rule was specified.")
 
+    # Rules whose matches depend on the engine are refused, at parse time
+    # too, while mquery moves from libyara to YARA-X, or come back with a
+    # warning when only libyara's false positives are at stake.
+    refused, warnings = engine_differences(rules)
+    if refused:
+        raise HTTPException(status_code=400, detail="; ".join(refused))
+
     if data.method == RequestQueryMethod.parse:
         return [
             ParseResponseSchema(
@@ -551,7 +558,7 @@ def query(
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return QueryResponseSchema(query_hash=job)
+    return QueryResponseSchema(query_hash=job, warnings=warnings)
 
 
 @app.get(
@@ -593,11 +600,16 @@ def job_info(job_id: str) -> Job:
     "/api/job/{job_id}/yarax",
     dependencies=[Depends(can_view_queries)],
 )
-def job_yarax(job_id: str) -> Dict[str, Any]:
+def job_yarax(
+    job_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=1000),
+) -> Dict[str, Any]:
     """What the YARA-X shadow run made of this job: coverage by outcome,
-    and every file where it disagreed with libyara or could not finish.
+    and the files where it disagreed with libyara or could not finish,
+    a page of them at a time.
     """
-    return shadow.report(db, job_id)
+    return shadow.report(db, job_id, limit, offset)
 
 
 @app.get(

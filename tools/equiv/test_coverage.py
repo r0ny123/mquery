@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+import agree
 import coverage
 import faults
 import plant
@@ -651,3 +652,30 @@ def test_file_names_that_are_not_utf8_can_be_sampled(tmp_path):
     for i in range(4):
         (tmp_path / os.fsdecode(b"f\xff%d" % i)).write_bytes(b"x")
     assert len(coverage._corpus_files("c", str(tmp_path), 2, 1)) == 2
+
+
+def test_rules_are_renamed_apart_with_their_references():
+    source = (
+        'private rule p { strings: $p = "p" condition: $p and #p > 0 }\n'
+        "rule r { strings: $a = /p\\rr/ condition: p and $a }"
+    )
+    renamed = agree.rename(source, 7)
+    assert agree.rule_names(renamed) == ["p_7", "r_7"]
+    assert "$p and #p > 0" in renamed and "/p\\rr/" in renamed
+    assert "condition: p_7 and $a" in renamed
+    compile_yx(renamed + "\n" + agree.rename(source, 8))
+
+
+def test_renaming_leaves_comments_strings_and_regexes_alone():
+    source = (
+        "// rule p is private\n"
+        'private rule p { meta: d = "rule q \\" p" strings: $a = "p"\n'
+        'condition: $a or "p" matches /p\\/rule p/ } /* p */\n'
+        "rule r { condition: p }"
+    )
+    renamed = agree.rename(source, 7)
+    assert agree.rule_names(renamed) == ["p_7", "r_7"]
+    assert renamed == source.replace("rule p {", "rule p_7 {").replace(
+        "rule r { condition: p }", "rule r_7 { condition: p_7 }"
+    )
+    compile_yx(renamed)
