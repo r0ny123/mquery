@@ -665,8 +665,16 @@ def _is_binding_panic(exc: BaseException) -> bool:
     return type(exc).__name__ == "PanicException"
 
 
+def rule_name(rule: Any, namespaced: bool = False) -> str:
+    """A rule's name, with its namespace for a ruleset that puts the
+    rules of several sources side by side."""
+    if namespaced:
+        return f"{rule.namespace}:{rule.identifier}"
+    return rule.identifier
+
+
 def match_context(
-    data: bytes, matching_rules: Any
+    data: bytes, matching_rules: Any, namespaced: bool = False
 ) -> Dict[str, Dict[str, Dict[str, str]]]:
     """Bytes around the first hit of each pattern, as the UI expects."""
     context: Dict[str, Dict[str, Dict[str, str]]] = {}
@@ -686,7 +694,7 @@ def match_context(
                 key: base64.b64encode(value).decode("utf-8")
                 for key, value in parts.items()
             }
-        context[rule.identifier] = patterns
+        context[rule_name(rule, namespaced)] = patterns
     return context
 
 
@@ -708,10 +716,13 @@ class FileScanner:
         scanner_factory: Callable[[Any], Any] = yara_x.Scanner,
         clock: Callable[[], float] = time.monotonic,
         passthrough: Tuple[type, ...] = (),
+        namespaced: bool = False,
     ) -> None:
         # `passthrough` lists exceptions that are aimed at the caller and
         # not at the file, like a queue's job timeout. They are re-raised.
+        # `namespaced` reports rules as "namespace:identifier".
         self._passthrough = passthrough
+        self._namespaced = namespaced
         self.rules = rules
         self.options = options
         self.timeout = max(1, int(timeout))
@@ -765,7 +776,10 @@ class FileScanner:
         try:
             results = scanner.scan(data)
             names = tuple(
-                sorted(rule.identifier for rule in results.matching_rules)
+                sorted(
+                    rule_name(rule, self._namespaced)
+                    for rule in results.matching_rules
+                )
             )
         except yara_x.TimeoutError:
             return Outcome(TIMEOUT, "engine", size=size)
@@ -793,7 +807,9 @@ class FileScanner:
         if not names:
             return Outcome(NO_MATCH, size=size)
         try:
-            context = match_context(data, results.matching_rules)
+            context = match_context(
+                data, results.matching_rules, self._namespaced
+            )
         except Exception as exc:
             if isinstance(exc, self._passthrough):
                 raise

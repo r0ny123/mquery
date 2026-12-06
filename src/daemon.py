@@ -5,17 +5,24 @@ import logging
 from time import sleep
 
 from .util import setup_logging
-from . import tasks, shadow, scanworker
+from . import tasks, shadow, scanworker, lanes
 from .config import app_config
 from .db import Database, lease_seconds
 
 
 def start_worker(args: argparse.Namespace, process_index: int) -> None:
     setup_logging()
-    logging.info(
-        "Agent [%s] running (process %s)...", args.group_id, process_index
+    reserved = process_index < lanes.reserved_workers(args.scale)
+    last_lane = (
+        lanes.PRIORITY[lanes.INTERACTIVE] if reserved else lanes.LAST_LANE
     )
-    tasks.serve(args.group_id)
+    logging.info(
+        "Agent [%s] running (process %s%s)...",
+        args.group_id,
+        process_index,
+        ", interactive only" if reserved else "",
+    )
+    tasks.serve(args.group_id, last_lane=last_lane)
 
 
 def main() -> None:

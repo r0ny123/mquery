@@ -23,26 +23,27 @@ class StepTimeout(Exception):
 
 
 @contextmanager
-def time_limit(seconds: int) -> Generator[Callable[[], None], None, None]:
+def time_limit(seconds: int) -> Generator[Callable[..., None], None, None]:
     """Raise StepTimeout in this thread after `seconds`. Like the death
     penalty of a queue worker, it lands between two Python instructions,
     so code that blocks in C is stopped when it comes back. The lease
     deadline covers a step that never comes back at all.
 
-    Yields a function that starts the `seconds` over, for a step that
-    renews its deadline as it makes progress."""
+    Yields a function that starts the `seconds` (or as many as it is
+    given, if more) over, for a step that renews its deadline as it makes
+    progress."""
     if (
         seconds <= 0
         or threading.current_thread() is not threading.main_thread()
     ):
-        yield lambda: None
+        yield lambda at_least=0: None
         return
 
     def expire(signum, frame):
         raise StepTimeout(f"Search step ran past its timeout of {seconds} s")
 
-    def renew() -> None:
-        signal.setitimer(signal.ITIMER_REAL, seconds)
+    def renew(at_least: float = 0) -> None:
+        signal.setitimer(signal.ITIMER_REAL, max(seconds, at_least))
 
     previous = signal.signal(signal.SIGALRM, expire)
     renew()

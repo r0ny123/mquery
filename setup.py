@@ -20,6 +20,7 @@ setup(
     scripts=[
         "src/scripts/mquery-daemon",
         "src/scripts/mquery-indexer",
+        "src/scripts/mquery-pilot",
     ],
     classifiers=[
         "Programming Language :: Python",
