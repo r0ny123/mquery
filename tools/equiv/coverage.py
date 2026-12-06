@@ -34,8 +34,9 @@ canary, or a canary that does not come back.
 `slice` writes the crafted and regression cases of equiv.py out as a rule
 set and a corpus, which is what CI runs. Files are read, never executed.
 
-Not here yet: the fault cases (a missing object, a killed worker, the match
-cap, a timeout). They go through the job pipeline, see fault_cases().
+`faults` runs whole searches with a fault injected in each (a missing
+object, a killed worker or daemon, the match caps, a timeout), see
+faults.py.
 """
 
 import argparse
@@ -86,10 +87,6 @@ MUTATION_MARKS = {
     "b64": "base64",
 }
 RULE_EXTENSIONS = (".yar", ".yara")
-
-# Faults a search has to survive. Each must end with the job
-# incomplete or with the right answer, never quietly short.
-FAULT_CASES = ("missing object", "worker killed", "match cap", "timeout")
 
 
 class Coverage(Report):
@@ -479,6 +476,14 @@ def load_client():
     return mod
 
 
+def free_port():
+    """A local TCP port that is free now. It may be taken by the time it is
+    bound, so whoever binds it has to be ready to try another."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Ursadb:
     """A scratch ursadb daemon on a free local port."""
 
@@ -497,16 +502,13 @@ class Ursadb:
         # The port is free when it is picked and may be taken by the time
         # ursadb binds it, so a daemon that dies gets another port.
         for _ in range(5):
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
-            address = f"tcp://127.0.0.1:{port}"
+            self.address = f"tcp://127.0.0.1:{free_port()}"
             self.proc = subprocess.Popen(
-                [os.path.join(build, "ursadb"), db, address],
+                [os.path.join(build, "ursadb"), db, self.address],
                 stdout=self.log,
                 stderr=subprocess.STDOUT,
             )
-            self.client = self.mod.UrsaDb(address)
+            self.client = self.mod.UrsaDb(self.address)
             for _ in range(60):
                 try:
                     status = self.client.status()
@@ -710,17 +712,13 @@ def check_rule(
     return checked
 
 
-def fault_cases():
-    """Where the fault cases plug in.
+def cmd_faults(a):
+    import faults
 
-    They need a job run end to end (web, queue, scan worker), on top of
-    the rules for how such a job ends that came with #5. A case would index the corpus as run() does, submit a rule, break one
-    thing (delete an indexed file, kill -9 the worker mid batch, set the
-    match cap or the timeout low) and require the job to end incomplete or
-    with exactly the positives of the ledger. Until then the report says
-    they were not run, so nobody reads a green run as covering them.
-    """
-    return [{"case": c, "status": "not run"} for c in FAULT_CASES]
+    results = faults.run(a.ursadb, a.work, a.database_url)
+    failed = [r["case"] for r in results if not r["ok"]]
+    print(f"{len(results) - len(failed)} fault cases passed, failed: {failed}")
+    return 1 if failed else 0
 
 
 # ---- one run --------------------------------------------------------------
@@ -1094,7 +1092,6 @@ def cmd_run(a):
         translator=backend.name + ("" if a.filesize else " --no-filesize"),
         index_types=INDEX_TYPES,
         datasets=len(datasets),
-        fault_cases=fault_cases(),
         seconds=round(time.time() - t0),
         phases=phases,
         failures=report.failures,
@@ -1306,6 +1303,11 @@ def main(argv=None):
         "run then passes only if it reports the misses",
     )
     sp.set_defaults(func=cmd_run)
+    sp = sub.add_parser("faults", help="only the fault cases")
+    sp.add_argument("--ursadb", required=True)
+    sp.add_argument("--work", required=True)
+    sp.add_argument("--database-url", required=True, help="wiped")
+    sp.set_defaults(func=cmd_faults)
     sp = sub.add_parser("slice", help="write the crafted cases as a corpus")
     sp.add_argument("--out", required=True)
     sp.add_argument("--seed", type=int, default=20261205)

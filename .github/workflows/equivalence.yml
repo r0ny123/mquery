@@ -8,7 +8,8 @@ name: Query equivalence
 #
 # The coverage job runs the same crafted cases through a real ursadb: index
 # the samples, send each rule's query, and require every YARA-X match among
-# the files that come back (tools/equiv/coverage.py).
+# the files that come back (tools/equiv/coverage.py). It then runs the fault
+# cases: whole searches with a worker killed, a file gone and so on.
 
 on:
   push:
@@ -108,6 +109,16 @@ jobs:
     name: coverage on a real ursadb
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      # For the fault cases: their searches go through the Postgres queue.
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a # 16.16
+        env:
+          POSTGRES_PASSWORD: faults
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-retries 30
     env:
       # extern/libzmq still says cmake_minimum_required(2.8), which CMake 4
       # refuses.
@@ -176,3 +187,23 @@ jobs:
           --yx2ursa yx2ursa/target/debug/yx2ursa --mutate size
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-mutate"
           --datasets 3
+      - name: install mquery
+        run: uv pip install --python "$RUNNER_TEMP/venv" -r requirements.txt
+      # Whole searches through ursadb, the queue, the web server and the
+      # daemon, with a fault each. Each must end incomplete or with every
+      # YARA-X match.
+      - name: faults end a search incomplete, never short
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/equiv/coverage.py faults
+          --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
+          --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
+      - name: keep the fault case logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fault-cases
+          path: |
+            ${{ runner.temp }}/faults/stack.log
+            ${{ runner.temp }}/faults/ursadb.log
+            ${{ runner.temp }}/faults/faults.json
+          if-no-files-found: ignore
