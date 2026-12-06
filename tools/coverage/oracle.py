@@ -29,6 +29,12 @@ class RuleResult(TypedDict):
     misses: list[int]
 
 
+class EngineResult(TypedDict):
+    rule: RuleKey
+    misses: list[int]
+    extras: list[int]
+
+
 def read_sources(specs: list[str]) -> dict[tuple[str, str], str]:
     sources = {}
     seen = set()
@@ -113,6 +119,46 @@ def file_ids(bits: int):
         bits ^= low
 
 
+def compare_engine(
+    path: Path, candidates: dict[RuleKey, int]
+) -> list[EngineResult]:
+    rows: list[EngineResult] = []
+    remaining = set(candidates)
+    with path.open(encoding="utf-8") as stream:
+        for lineno, line in enumerate(stream, 1):
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
+            match row:
+                case {
+                    "rule": [str(pack), str(source), str(rule)],
+                    "ids": list(ids),
+                }:
+                    key = (pack, source, rule)
+                case _:
+                    raise ValueError(f"{path}:{lineno}: invalid engine row")
+            if key not in remaining:
+                raise ValueError(
+                    f"{path}:{lineno}: duplicate or foreign rule {key!r}"
+                )
+            if any(type(fid) is not int or fid < 0 for fid in ids):
+                raise ValueError(f"{path}:{lineno}: invalid engine file ID")
+            remaining.remove(key)
+            model_ids = set(file_ids(candidates[key]))
+            engine_ids = set(ids)
+            rows.append(
+                {
+                    "rule": key,
+                    "misses": sorted(model_ids - engine_ids),
+                    "extras": sorted(engine_ids - model_ids),
+                }
+            )
+    if remaining:
+        raise ValueError(f"{path}: missing {len(remaining)} engine rules")
+    return rows
+
+
 def collect_truth(outcomes, nfiles: int, rule_keys):
     seen = set()
     truth = {}
@@ -147,7 +193,7 @@ def percentiles(values):
     }
 
 
-def make_report(model: Model, truth, dump_candidates: bool):
+def make_report(model: Model, truth, keep_candidates: bool):
     total = sum(model.sizes)
     all_files = model.all_files
 
@@ -157,7 +203,7 @@ def make_report(model: Model, truth, dump_candidates: bool):
         return sum(model.sizes[fid] for fid in file_ids(bits))
 
     rows: list[RuleResult] = []
-    dumps = []
+    dumps = {}
     seen = set()
     for key, candidates, gate in sorted(model.results()):
         if key in seen or key not in model.queries:
@@ -182,14 +228,15 @@ def make_report(model: Model, truth, dump_candidates: bool):
                 "misses": list(file_ids(hits & ~candidates)),
             }
         )
-        if dump_candidates:
-            dumps.append((key, candidates))
+        if keep_candidates:
+            dumps[key] = candidates
     if seen != model.queries.keys():
         raise ValueError(
             f"missing model results for {len(model.queries) - len(seen)} rules"
         )
     candidate_bytes = sum(row["candidate_bytes"] for row in rows)
     eligible_bytes = sum(row["size_eligible_bytes"] for row in rows)
+    zero_match_rules = [row["rule"] for row in rows if not row["true_pairs"]]
     metrics = (
         "candidate_count",
         "candidate_bytes",
@@ -216,6 +263,8 @@ def make_report(model: Model, truth, dump_candidates: bool):
         "brute_ratio": ratio(total * len(rows), candidate_bytes),
         "size_aware_ratio": ratio(eligible_bytes, candidate_bytes),
         "true_pairs": sum(row["true_pairs"] for row in rows),
+        "zero_match_count": len(zero_match_rules),
+        "zero_match_rules": zero_match_rules,
         "misses": sum(len(row["misses"]) for row in rows),
         "percentiles": {
             metric: percentiles(row[metric] for row in rows)
@@ -223,14 +272,7 @@ def make_report(model: Model, truth, dump_candidates: bool):
         },
         "worst_rules": worst,
     }
-    return (
-        summary,
-        rows,
-        (
-            {"rule": key, "file_ids": list(file_ids(bits))}
-            for key, bits in dumps
-        ),
-    )
+    return summary, rows, dumps
 
 
 def write_jsonl(path: Path, rows):
@@ -271,13 +313,30 @@ def run(args):
             }
         )
     truth = collect_truth(outcomes, len(files), queries)
-    summary, rows, dumps = make_report(model, truth, args.dump_candidates)
+    summary, rows, candidates = make_report(
+        model, truth, args.dump_candidates or args.compare_engine is not None
+    )
     summary.update(yara_x=version("yara-x"), translator=build_id)
+    engine_rows = None
+    if args.compare_engine is not None:
+        engine_rows = compare_engine(args.compare_engine, candidates)
+        summary.update(
+            engine_misses=sum(len(row["misses"]) for row in engine_rows),
+            engine_extras=sum(len(row["extras"]) for row in engine_rows),
+        )
     args.out.mkdir(parents=True)
     write_jsonl(args.out / "files.jsonl", file_rows)
     write_jsonl(args.out / "rules.jsonl", rows)
     if args.dump_candidates:
-        write_jsonl(args.out / "candidates.jsonl", dumps)
+        write_jsonl(
+            args.out / "candidates.jsonl",
+            (
+                {"rule": key, "file_ids": list(file_ids(bits))}
+                for key, bits in candidates.items()
+            ),
+        )
+    if engine_rows is not None:
+        write_jsonl(args.out / "engine-comparison.jsonl", engine_rows)
     (args.out / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
@@ -285,7 +344,17 @@ def run(args):
         f"{summary['rules']} rules, {summary['files']} files, "
         f"{summary['true_pairs']} true pairs, {summary['misses']} misses"
     )
-    return int(summary["misses"] != 0)
+    engine_misses = summary.get("engine_misses", 0)
+    engine_extras = summary.get("engine_extras", 0)
+    if engine_rows is not None:
+        print(
+            f"engine comparison: {engine_misses} misses, {engine_extras} extras"
+        )
+    return int(
+        summary["misses"] > 0
+        or engine_misses > 0
+        or (engine_extras > 0 and not args.allow_extras)
+    )
 
 
 def main(argv=None):
@@ -298,6 +367,17 @@ def main(argv=None):
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dump-candidates", action="store_true")
+    parser.add_argument(
+        "--compare-engine",
+        type=Path,
+        metavar="DUMP",
+        help="compare s2 dump-rules JSONL using the same rule keys and file IDs",
+    )
+    parser.add_argument(
+        "--allow-extras",
+        action="store_true",
+        help="allow extra engine candidates",
+    )
     parser.add_argument("--relaxed-re", action="store_true")
     parser.add_argument(
         "--timeout", type=int, default=300, help="scan timeout in seconds"
@@ -305,6 +385,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.timeout < 1:
         parser.error("--timeout must be positive")
+    if args.allow_extras and args.compare_engine is None:
+        parser.error("--allow-extras requires --compare-engine")
     if args.out.exists():
         parser.error("--out must name a new directory")
     try:

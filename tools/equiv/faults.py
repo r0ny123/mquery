@@ -6,7 +6,7 @@ YARA-X matches, or incomplete with an error that names the fault. So a
 fault that never fires fails its case, and so does a search that ends done
 short of the YARA-X matches, matches a file YARA-X does not, or never ends.
 
-  python tools/equiv/coverage.py faults --ursadb ~/ursadb/build \\
+  python tools/equiv/ursadb_coverage.py faults --ursadb ~/ursadb/build \\
       --work /tmp/faults --database-url postgresql://localhost/mquery_faults
 
 Everything in that database is dropped. The corpus is generated, and files
@@ -28,7 +28,7 @@ from typing import Callable, Dict, NamedTuple, Optional
 import yara_x
 
 from check import REPO
-from coverage import Ursadb, free_port
+from ursadb_coverage import Ursadb, free_port
 
 PROBE = b"mquery-fault-probe"
 # A regex with a one byte atom: YARA-X takes a few seconds on a batch of

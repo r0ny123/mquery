@@ -2,11 +2,19 @@ import importlib
 import json
 from typing import Any
 
+import numpy as np
 import pytest
 import yara_x
 
+from tools.coverage import model as gram_model
 from tools.coverage import oracle
-from tools.coverage.model import Model, literal_grams
+from tools.coverage.model import Lookup, Model, literal_grams
+
+
+def test_model_documents_gram_plan():
+    documentation = gram_model.__doc__ or ""
+    for term in ("4-byte", "UTF-16LE", "3-byte", "size column", "every file"):
+        assert term in documentation
 
 
 def test_wide_grams_use_printable_units_at_every_offset():
@@ -24,6 +32,27 @@ def test_wide_grams_use_printable_units_at_every_offset():
     for data in (decoy, b"x" + wide, wide, b""):
         model.add(data)
     assert list(model.results()) == [("r", 0b0110, 0b1111)]
+
+
+def test_wide_lookup_bounds_batches_and_keeps_boundary_grams(monkeypatch):
+    chunk_size = 32
+    monkeypatch.setattr(
+        "tools.coverage.model.WINDOW_BATCH_SIZE", chunk_size, raising=False
+    )
+    data = b"A\0" * 14 + b"B\0C\0D\0E\0" + b"A\0" * 40 + b"F\0G\0H\0I\0"
+    keys = {key for width, key in literal_grams(data) if width == 8}
+    keys.add(int.from_bytes(b"A\0A\0A\0Z\0", "little"))
+    expected = {key: 1 for key in keys if key.to_bytes(8, "little") in data}
+    unique = np.unique
+
+    def bounded_unique(windows):
+        assert windows.size <= chunk_size
+        return unique(windows)
+
+    monkeypatch.setattr(np, "unique", bounded_unique)
+    lookup = Lookup(8, keys)
+    lookup.add(data, 1)
+    assert lookup.postings == expected
 
 
 def test_short_literals_only_use_exact_three_byte_grams():
@@ -109,6 +138,78 @@ def test_rejects_inconsistent_truth(outcomes, message):
 def test_rejects_unknown_ir_in_every_branch():
     with pytest.raises(ValueError, match="invalid query IR"):
         Model({"r": {"or": ["all", {"future_operator": []}]}})
+
+
+def test_summary_lists_rules_with_zero_true_matches():
+    hit = ("pack", "r.yar", "hit")
+    absent = ("pack", "r.yar", "absent")
+    model = Model({hit: "all", absent: "all"})
+    model.add(b"sample")
+
+    summary, _, _ = oracle.make_report(model, {hit: 1}, False)
+
+    assert summary["zero_match_count"] == 1
+    assert summary["zero_match_rules"] == [absent]
+    assert summary["true_pairs"] == 1
+
+
+@pytest.mark.parametrize(
+    ("ids", "allow_extras", "misses", "extras", "status"),
+    [
+        ([0], False, [], [], 0),
+        ([], False, [0], [], 1),
+        ([0, 1], False, [], [1], 1),
+        ([0, 1], True, [], [1], 0),
+        ([1], True, [0], [1], 1),
+    ],
+)
+def test_compare_engine_dump(
+    tmp_path, ids, allow_extras, misses, extras, status
+):
+    (tmp_path / "r.yar").write_text(
+        'rule hit { strings: $a = "ABCD" condition: $a }\n'
+        'rule absent { strings: $a = "ZZZZ" condition: $a }'
+    )
+    (tmp_path / "hit").write_bytes(b"ABCD")
+    (tmp_path / "decoy").write_bytes(b"EFGH")
+    manifest = tmp_path / "files"
+    manifest.write_text("hit\ndecoy\n")
+    hit = ["pack", "r.yar", "hit"]
+    absent = ["pack", "r.yar", "absent"]
+    engine = tmp_path / "engine.jsonl"
+    oracle.write_jsonl(
+        engine, [{"rule": hit, "ids": ids}, {"rule": absent, "ids": []}]
+    )
+    out = tmp_path / "out"
+    args = [
+        "--rules",
+        f"pack={tmp_path}",
+        "--files",
+        str(manifest),
+        "--out",
+        str(out),
+        "--compare-engine",
+        str(engine),
+    ]
+    if allow_extras:
+        args.append("--allow-extras")
+
+    assert oracle.main(args) == status
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["engine_misses"] == len(misses)
+    assert summary["engine_extras"] == len(extras)
+    comparison = (out / "engine-comparison.jsonl").read_text().splitlines()
+    assert [json.loads(line) for line in comparison] == [
+        {"rule": hit, "misses": misses, "extras": extras},
+        {"rule": absent, "misses": [], "extras": []},
+    ]
+
+
+def test_compare_engine_rejects_missing_rule_with_no_candidates(tmp_path):
+    engine = tmp_path / "empty.jsonl"
+    engine.write_text("")
+    with pytest.raises(ValueError, match="missing 1 engine rules"):
+        oracle.compare_engine(engine, {("pack", "r.yar", "absent"): 0})
 
 
 @pytest.mark.parametrize("plant_drop", [False, True])
