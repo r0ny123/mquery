@@ -163,29 +163,32 @@ def test_oracle_reports_a_planted_candidate_drop(
     assert report["misses"] == int(plant_drop)
     assert report["rules"] == 2
     assert report["brute_bytes"] == 26
-    assert report["size_eligible_bytes"] == 18
-    assert report["candidate_bytes"] == (13 if plant_drop else 18)
+    assert report["size_eligible_bytes"] == 5
+    assert report["candidate_bytes"] == (0 if plant_drop else 5)
     assert report["percentiles"]["candidate_count"] == {
         "p50": 0 if plant_drop else 1,
-        "p90": 3,
-        "p99": 3,
+        "p90": 1,
+        "p99": 1,
     }
     rows = [
         json.loads(line)
         for line in (out / "rules.jsonl").read_text().splitlines()
     ]
     assert [row["misses"] for row in rows] == [[0] if plant_drop else [], []]
-    assert [row["rule"] for row in report["worst_rules"]] == [
-        ["pack", "b.yar", "same"],
+    expected_order = [
         ["pack", "a.yar", "same"],
+        ["pack", "b.yar", "same"],
     ]
+    if plant_drop:
+        expected_order.reverse()
+    assert [row["rule"] for row in report["worst_rules"]] == expected_order
     dump = [
         json.loads(line)
         for line in (out / "candidates.jsonl").read_text().splitlines()
     ]
     assert [row["file_ids"] for row in dump] == [
         [] if plant_drop else [0],
-        [0, 1, 2],
+        [2],
     ]
 
 

@@ -37,6 +37,12 @@ pub fn selects(q: &Value, bytes: &[u8]) -> bool {
     if let Some(n) = q["filesize_le"].as_u64() {
         return bytes.len() as u64 <= n;
     }
+    if let Some(ranges) = q["size"].as_array() {
+        return ranges.iter().any(|r| {
+            let range = r[0].as_u64().unwrap()..=r[1].as_u64().unwrap();
+            range.contains(&(bytes.len() as u64))
+        });
+    }
     let k = q["min"].as_u64().expect("unknown query IR");
     q["of"]
         .as_array()

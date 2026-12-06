@@ -2,10 +2,13 @@
 ev_ir(ir, data)     : the JSON IR (combined_ir / rules[].ir)
 ev_text(query, data): the ursadb query text, parsed the way ursadb parses it: `&` and `|` have equal
                       precedence and group to the right; `{hex}` literal, `{}` = every file,
-                      `filesize < N` / `filesize <= N`, `(min K of (a, b, ...))`, brackets.
+                      filesize bounds, `(min K of (a, b, ...))`, brackets.
 """
 
 import re
+from operator import ge, gt, le, lt
+
+_SIZE_OPS = {"<": lt, "<=": le, ">": gt, ">=": ge}
 
 
 def ev_ir(q, data: bytes) -> bool:
@@ -22,6 +25,8 @@ def ev_ir(q, data: bytes) -> bool:
         return len(data) < q["filesize_lt"]
     if "filesize_le" in q:
         return len(data) <= q["filesize_le"]
+    if "size" in q:
+        return any(lo <= len(data) <= hi for lo, hi in q["size"])
     if "and" in q:
         if not q["and"]:
             raise ValueError("empty and")
@@ -37,7 +42,7 @@ def ev_ir(q, data: bytes) -> bool:
     raise ValueError(f"unknown IR node {q!r}")
 
 
-_TOK = re.compile(r"\s*(\{[0-9a-f]*\}|filesize|<=|<|min|of|\d+|[()&|,])")
+_TOK = re.compile(r"\s*(\{[0-9a-f]*\}|filesize|[<>]=?|min|of|\d+|[()&|,])")
 
 
 def _tokens(s):
@@ -101,12 +106,12 @@ def ev_text(query: str, data: bytes) -> bool:
             return v
         if x == "filesize":
             op = take()
-            if op not in ("<", "<="):
+            if op not in _SIZE_OPS:
                 raise ValueError("bad filesize operator")
             n = int(take())
             if not 0 <= n < 2**64:
                 raise ValueError("filesize constant out of range")
-            return len(data) < n if op == "<" else len(data) <= n
+            return _SIZE_OPS[op](len(data), n)
         if x.startswith("{"):
             if x == "{}":
                 return True

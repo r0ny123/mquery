@@ -23,6 +23,8 @@ def selects(query, sample):
         return len(sample) < query["filesize_lt"]
     if "filesize_le" in query:
         return len(sample) <= query["filesize_le"]
+    if "size" in query:
+        return any(lo <= len(sample) <= hi for lo, hi in query["size"])
     return sum(selects(q, sample) for q in query["of"]) >= query["min"]
 
 
@@ -54,6 +56,7 @@ check(
 )
 check('rule r { strings: $a="abc" condition: not $a }', [b""])
 check("rule r { condition: filesize == 0 }", [b""])
+check("rule r { condition: filesize > 1 and filesize <= 64 }", [b"abc", b"-" * 64])
 check(
     "rule r { strings: $a={ ?a 11 22 33 a? } condition: $a }",
     [bytes.fromhex("fa112233a4")],

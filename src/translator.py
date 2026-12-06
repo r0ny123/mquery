@@ -29,10 +29,10 @@ from .models.yarax import YaraxJob
 EVERY_FILE = "{}"
 
 # Everything a translator query is made of: hex literals, brackets,
-# & and |, "min N of (a, b)" and "filesize < N". The query goes into an
+# & and |, "min N of (a, b)" and filesize bounds. The query goes into an
 # ursadb command as it is, so anything else (a quote, a semicolon) means
 # it is not one of ours and it is not sent.
-_QUERY_TEXT = re.compile(r"[0-9a-z{}()&|,<= ]+")
+_QUERY_TEXT = re.compile(r"[0-9a-z{}()&|,<>= ]+")
 
 
 def unavailable() -> Optional[str]:

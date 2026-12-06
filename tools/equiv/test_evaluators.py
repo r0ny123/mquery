@@ -23,6 +23,8 @@ def test_text_min_and_filesize():
     assert ev_text(f"({A} & filesize < 13)", D)
     assert not ev_text(f"({A} & filesize < 12)", D)
     assert ev_text(f"({A} & filesize <= 12)", D)
+    assert not ev_text(f"({A} & filesize > 12)", D)
+    assert ev_text(f"({A} & filesize >= 12)", D)
     # an unbracketed bound after an OR binds as a | (b & size)
     assert ev_text(f"{A} | {B} & filesize < 3", D)
     assert not ev_text(f"({A} | {B}) & filesize < 3", D)
@@ -31,7 +33,7 @@ def test_text_min_and_filesize():
 
 @pytest.mark.parametrize(
     "bad",
-    ["()", "{6162}", f"{A} &", "filesize > 3", "filesize == 3",
+    ["()", "{6162}", f"{A} &", "filesize == 3",
      f"(min 0 of ({A}))", f"{A} {B}", '"abc"'],
 )  # fmt: skip
 def test_text_rejects(bad):
@@ -52,6 +54,8 @@ def test_ir_rejects(bad):
 def test_ir():
     assert ev_ir({"and": [{"lit": "616263"}, {"filesize_le": 12}]}, D)
     assert not ev_ir({"and": [{"lit": "616263"}, {"filesize_lt": 12}]}, D)
+    assert ev_ir({"size": [[12, 2**64 - 1]]}, D)
+    assert not ev_ir({"size": [[13, 2**64 - 1]]}, D)
     assert ev_ir(
         {"min": 2, "of": [{"lit": "616263"}, "all", {"lit": "7a7a7a"}]}, D
     )

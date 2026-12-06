@@ -85,12 +85,7 @@ impl Namespace {
             size_bounds(&rule.condition, &mut parts);
             ctx.budget.charge(parts[1..].iter().map(Q::cost).sum())?;
         }
-        let mut q = Q::and(parts);
-        // A rule that an empty file can satisfy has no string requirement.
-        // A size bound alone must not stand in for one.
-        if !q.needs_content() {
-            q = Q::All;
-        }
+        let q = Q::and(parts);
         if q.depth() > 100 {
             return Err("query nesting limit exceeded");
         }
@@ -127,7 +122,7 @@ impl Namespace {
             .filter(|r| !r.private)
             .map(|r| r.query.as_ref())
             .collect();
-        let mut combined = if public.is_empty() || self.unknown_public || self.includes > 0 {
+        let combined = if public.is_empty() || self.unknown_public || self.includes > 0 {
             Q::All
         } else {
             Q::and(vec![
@@ -135,9 +130,6 @@ impl Namespace {
                 globals.clone(),
             ])
         };
-        if !combined.needs_content() {
-            combined = Q::All;
-        }
         let global_cost = globals.cost();
         let mut rules = Vec::new();
         for mut row in self.rows {
