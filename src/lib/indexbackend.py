@@ -19,7 +19,7 @@ import threading
 from time import monotonic
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import BigInteger, any_, literal, or_, text
+from sqlalchemy import BigInteger, any_, literal, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import Session, col, select
 
@@ -32,6 +32,10 @@ from .ursadb import PILOT_TAINT, fs_path
 S2 = "s2"
 EVERY_FILE = "{}"
 MANIFEST_VERSION = 1
+# s2core's capability bit of a segment built from only part of gram space.
+CAP_SLICE = 16
+# Catalog ids looked up per statement.
+ID_CHUNK = 100_000
 # Catalog inserts and generation publishes hold this transaction lock, so
 # catalog ids commit in the order they are handed out: a watermark never
 # passes an id that is not committed yet.
@@ -72,22 +76,29 @@ def s2py(what: str, call: Callable[[Any], Any]) -> Any:
         raise BackendError(f"s2py panicked in {what}") from None
 
 
-def file_sha256(path: str | Path) -> str:
+def file_sha256(
+    path: str | Path, progress: Optional[Callable[[], None]] = None
+) -> str:
+    """The sha256 of a file; `progress` is called after every GiB."""
     digest = hashlib.sha256()
     with open(fs_path(str(path)), "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
+        for n, chunk in enumerate(iter(lambda: handle.read(1 << 20), b"")):
             digest.update(chunk)
+            if progress is not None and n % 1024 == 1023:
+                progress()
     return digest.hexdigest()
 
 
-def verify_segment(path: str | Path) -> Tuple[Dict[str, str], int]:
+def verify_segment(path: str | Path) -> Tuple[Dict[str, str], Any]:
     """Check a segment's contents through. Gives its manifest entry and
-    the number of files it holds."""
+    the open segment. Refuses a slice, which cannot answer every query."""
 
-    def check(module: Any) -> int:
+    def check(module: Any) -> Any:
         segment = module.open(str(path))
         segment.verify()
-        return segment.file_count
+        if segment.capabilities & CAP_SLICE:
+            raise ValueError("it holds only a slice of gram space")
+        return segment
 
     entry = {"path": str(path), "sha256": file_sha256(path)}
     return entry, s2py(f"verify of {path}", check)
@@ -130,14 +141,14 @@ def _identity(path: str) -> Tuple[int, ...]:
     )
 
 
-def _open_segment(spec: SegmentSpec) -> Any:
+def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
     try:
         identity = _identity(spec.path)
         with _OPEN_LOCK:
             cached = _OPEN.get(spec.path)
         if cached is not None and cached[:2] == (spec.sha256, identity):
             return cached[2]
-        if file_sha256(spec.path) != spec.sha256:
+        if file_sha256(spec.path, progress) != spec.sha256:
             raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
         segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
         if _identity(spec.path) != identity:
@@ -151,7 +162,9 @@ def _open_segment(spec: SegmentSpec) -> Any:
     return segment
 
 
-def open_segments(specs: List[SegmentSpec]) -> List[Any]:
+def open_segments(
+    specs: List[SegmentSpec], progress: Callable[[], None] = lambda: None
+) -> List[Any]:
     """Open a generation's segments. publish_generation verified their
     contents; a worker checks each against its manifest sha256 the first
     time it opens it. Open segments whose file is gone or changed are
@@ -164,7 +177,7 @@ def open_segments(specs: List[SegmentSpec]) -> List[Any]:
             except (OSError, BackendError):
                 pass
             del _OPEN[path]
-    return [_open_segment(spec) for spec in specs]
+    return [_open_segment(spec, progress) for spec in specs]
 
 
 def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
@@ -190,7 +203,7 @@ def _taints_match(file_taints: List[str], requested: List[str]) -> bool:
 
 def pin(session: Session, group: str) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot."""
+    watermark, both from one snapshot. Nothing for a group with neither."""
     generation, top = session.execute(
         text(
             """
@@ -207,7 +220,7 @@ def pin(session: Session, group: str) -> PinnedScope:
         {"group": group},
     ).one()
     if generation is None and top == 0:
-        raise BackendError(f"Worker group {group} has no s2 index")
+        return PinnedScope([])
     label = f"s2:gen:{generation}" if generation is not None else "s2:tail"
     return PinnedScope([label], generation, int(top))
 
@@ -217,13 +230,22 @@ def select_dataset(
 ) -> None:
     """Select the candidates of the pinned generation and tail, and queue
     them in batches."""
-    started = monotonic()
     job = claim.job
     if claim.part != SELECT_PART:
         raise RuntimeError("Not a dataset select")
     if claim.tail_watermark is None:
         raise BackendError("The search was not pinned on an s2 index")
+    deadline = 0.0
 
+    def progress() -> None:
+        # Restart the step's timeout, here and in the database, and know
+        # when it runs out.
+        nonlocal deadline
+        deadline = monotonic() + claim.timeout
+        renew()
+        agent.db.renew_deadline(claim.token, claim.timeout)
+
+    progress()
     group = agent.group_id
     with agent.db.session() as session:
         yarax_job = session.exec(
@@ -237,41 +259,46 @@ def select_dataset(
                     f"Pinned generation {claim.generation_id} is gone"
                 )
             watermark = gen.watermark
-            segments = open_segments(parse_manifest(gen.manifest))
+            segments = open_segments(parse_manifest(gen.manifest), progress)
+            progress()
             # s2py blocks in Rust, past the step's alarm: give it only the
             # time the step has left.
             deadline_ms = None
             if claim.timeout > 0:
-                left = claim.timeout - (monotonic() - started)
-                if left <= 0:
+                deadline_ms = int((deadline - monotonic()) * 1000)
+                if deadline_ms <= 0:
                     raise BackendError("No time left for the s2 select")
-                deadline_ms = int(left * 1000)
             ir = resolve_s2_ir(job, yarax_job)
             ids, complete = s2py(
                 "select", lambda m: m.select(segments, ir, deadline_ms)
             )
             if not complete:
                 raise BackendError("s2 select ran out of time")
-        rows = session.exec(
+        files = (
             select(CatalogFile.id, CatalogFile.path, CatalogFile.taints)
             .where(CatalogFile.agent_group == group)
-            .where(
-                or_(
-                    col(CatalogFile.id)
-                    == any_(literal(list(ids), ARRAY(BigInteger))),
-                    col(CatalogFile.id).between(
-                        watermark + 1, claim.tail_watermark
-                    ),
+            .order_by(col(CatalogFile.id))
+        )
+        rows = []
+        for start in range(0, len(ids), ID_CHUNK):
+            wanted = literal(ids[start : start + ID_CHUNK], ARRAY(BigInteger))
+            rows += session.exec(
+                files.where(col(CatalogFile.id) == any_(wanted))
+            ).all()
+            progress()
+        missing = set(ids) - {row[0] for row in rows}
+        if missing:
+            raise BackendError(
+                f"s2 catalog is missing {len(missing)} file(s), "
+                f"first id {min(missing)}"
+            )
+        rows += session.exec(
+            files.where(
+                col(CatalogFile.id).between(
+                    watermark + 1, claim.tail_watermark
                 )
             )
-            .order_by(col(CatalogFile.id))
         ).all()
-    missing = set(ids) - {row[0] for row in rows}
-    if missing:
-        raise BackendError(
-            f"s2 catalog is missing {len(missing)} file(s), "
-            f"first id {min(missing)}"
-        )
     candidates = [
         path
         for _, path, taints in rows

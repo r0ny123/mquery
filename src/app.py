@@ -38,6 +38,7 @@ from .config import app_config
 from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
+from .lib import indexbackend
 from .lib.ursadb import UrsaDb, display_path, fs_path
 from . import admission, lanes, translator
 from .models.job import Job, JobView
@@ -294,16 +295,17 @@ def backend_status() -> BackendStatusSchema:
     components = {
         "mquery": mquery_version(),
     }
-    if app_config.mquery.index_backend == "s2":
-        # A group can serve s2 searches once it has a current generation.
-        live = db.current_generations()
-        components["index_backend"] = "s2"
-        for name, agent_spec in db.get_active_agents().items():
-            agents.append(
-                AgentSchema(
-                    name=name, alive=name in live, tasks=[], spec=agent_spec
+    if app_config.mquery.index_backend == indexbackend.S2:
+        # A group is alive when a search would pin something on it.
+        components["index_backend"] = indexbackend.S2
+        with db.session() as session:
+            for name, agent_spec in db.get_active_agents().items():
+                alive = bool(indexbackend.pin(session, name).datasets)
+                agents.append(
+                    AgentSchema(
+                        name=name, alive=alive, tasks=[], spec=agent_spec
+                    )
                 )
-            )
         return BackendStatusSchema(agents=agents, components=components)
     for name, agent_spec in db.get_active_agents().items():
         try:
@@ -345,10 +347,8 @@ def backend_status_datasets() -> BackendStatusDatasetsSchema:
     This endpoint is not stable and may be subject to change in the future.
     """
     datasets: Dict[str, int] = {}
-    if app_config.mquery.index_backend == "s2":
-        for name, gen in db.current_generations().items():
-            datasets[f"{name}:gen:{gen.generation}"] = gen.watermark
-        return BackendStatusDatasetsSchema(datasets=datasets)
+    if app_config.mquery.index_backend == indexbackend.S2:
+        return BackendStatusDatasetsSchema(datasets=db.generation_files())
     for agent_spec in db.get_active_agents().values():
         try:
             ursa = UrsaDb(agent_spec.ursadb_url)

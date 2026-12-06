@@ -85,6 +85,7 @@ class FakeSegment:
     def __init__(self, path):
         self.ids = json.loads(Path(path).read_text())
         self.file_count = len(self.ids)
+        self.capabilities = 0
 
     def verify(self):
         pass
@@ -183,8 +184,8 @@ def test_open_segments_checks_sha256_and_forgets_deleted(fake_s2py, tmp_path):
 def test_real_s2py_segment(tmp_path):
     s2py = pytest.importorskip("s2py")
     path = write_golden_segment(tmp_path / "v1.s2seg")
-    entry, files = indexbackend.verify_segment(path)
-    assert files == 4
+    entry, verified = indexbackend.verify_segment(path)
+    assert verified.file_count == 4 and verified.capabilities == 15
     (segment,) = indexbackend.open_segments([SegmentSpec(**entry)])
     assert s2py.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
 
@@ -298,7 +299,9 @@ def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
     select_all, calls = fake_s2py.select, []
 
     def incomplete_once(segments, ir, deadline_ms=None):
-        assert deadline_ms is not None and deadline_ms > 0
+        if deadline_ms is None:  # A publish.
+            return select_all(segments, ir)
+        assert deadline_ms > 0
         calls.append([s.ids for s in segments])
         if len(calls) == 1:
             return [], False
@@ -343,6 +346,7 @@ def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
         return ([999999], True) if fault == "missing_catalog" else ([], False)
 
     if fault == "sha256":
+        seg.chmod(0o644)
         seg.write_text(json.dumps(ids + [5]))
     elif fault != "unpinned":
         fake_s2py.select = fail
@@ -368,6 +372,7 @@ def test_search_keeps_the_backend_it_was_pinned_on(
     s2_hunt.db.publish_generation(
         "default", ids[-1], [s2_hunt.segment("seg", ids)]
     )
+    fake_s2py.seen.clear()
     job_id = s2_hunt.submit()
     with s2_hunt.db.session() as session:
         job = s2_hunt.db.get_job(job_id)
@@ -409,24 +414,42 @@ def test_s2_without_an_index_refuses_searches(s2_hunt):
         s2_hunt.submit()
 
 
-@pytest.mark.parametrize("fault", ["count", "past", "back", "corrupt"])
+@pytest.mark.parametrize(
+    "fault",
+    ["count", "past", "back", "corrupt", "overlap", "foreign", "slice"],
+)
 def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
     ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y"), ("c", b"z")])
+    (foreign,) = s2_hunt.db.register_catalog_files("other", [("x", [])])
+    ids += s2_hunt.add_files([("d", b"w")])[0]
     s2_hunt.db.publish_generation(
         "default", ids[1], [s2_hunt.segment("ab", ids[:2])]
     )
+    # Each case but corrupt and slice holds as many files as the catalog
+    # has up to the watermark.
     watermark, held = {
-        "count": (ids[2], ids[1:]),
-        "past": (ids[2] + 1, ids),
-        "back": (ids[0], ids[:1]),
-        "corrupt": (ids[2], ids),
+        "count": (ids[2], [ids[1:3]]),
+        "past": (ids[3] + 1, [ids]),
+        "back": (ids[0], [ids[:1]]),
+        "corrupt": (ids[2], [ids[:3]]),
+        "overlap": (ids[3], [ids[:2], [ids[1], ids[3]]]),
+        "foreign": (ids[3], [ids[:2], [foreign, ids[3]]]),
+        "slice": (ids[2], [ids[:3]]),
     }[fault]
-    seg = s2_hunt.segment("new", held)
+    segs = [s2_hunt.segment(f"new{n}", part) for n, part in enumerate(held)]
     if fault == "corrupt":
-        seg.write_text("not json")
+        segs[0].write_text("not json")
+    if fault == "slice":
+
+        def sliced(path):
+            segment = FakeSegment(path)
+            segment.capabilities = indexbackend.CAP_SLICE
+            return segment
+
+        fake_s2py.open = sliced
     with pytest.raises(BackendError):
-        s2_hunt.db.publish_generation("default", watermark, [seg])
-    assert s2_hunt.db.current_generations()["default"].watermark == ids[1]
+        s2_hunt.db.publish_generation("default", watermark, segs[:1], segs[1:])
+    assert s2_hunt.db.generation_files() == {"default:gen:1": 2}
 
 
 def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
@@ -490,3 +513,12 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path):
         str(tmp_path / "f1000"),
         str(tmp_path / "f1004"),
     }
+
+
+def test_index_backend_setting_is_checked(monkeypatch):
+    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s3")
+    config.app_config.mquery.clear_cache()
+    with pytest.raises(ValueError, match="Not an index backend"):
+        config.app_config.mquery.read()
+    monkeypatch.undo()
+    config.app_config.mquery.clear_cache()

@@ -20,7 +20,9 @@ class CatalogFile(SQLModel, table=True):
 
     `id` is the catalog id stored inside stage-2 segments. Files with
     `id > generation.watermark` are above the generation's watermark and
-    are scanned directly (the tail).
+    are scanned directly (the tail). Every insert must go through
+    `Database.register_catalog_files`, which holds the catalog lock so ids
+    commit in order; nothing in the database enforces that.
     """
 
     __table_args__ = (Index("ix_catalogfile_group_id", "agent_group", "id"),)
