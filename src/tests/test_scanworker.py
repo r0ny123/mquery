@@ -2,12 +2,15 @@
 outside, and what it settles when the process is lost. The process
 itself is exercised in test_completion."""
 
+import mmap
 import os
+from types import SimpleNamespace
 
 import pytest
 
 from .. import scanworker
 from ..lib import yarax
+from ..tasks import opened_once
 
 MATCH = yarax.Outcome(yarax.MATCH, rules=("marker",), context={}, size=3)
 NO_MATCH = yarax.Outcome(yarax.NO_MATCH, size=42)
@@ -170,3 +173,74 @@ def test_scan_process_reports_batch_cpu_time(tmp_path):
         assert batch.cpu_ns > 0
     finally:
         process.stop()
+
+
+@pytest.mark.parametrize(
+    "data", [b"xxneedlezz", b"haystack", b"", b"x" * 32, b"x" * 33]
+)
+def test_worker_scan_matches_buffered_read(tmp_path, data):
+    path = tmp_path / "sample"
+    path.write_bytes(data)
+    rules = yarax.compile_rules(
+        'rule marker { strings: $a = "needle" condition: $a } '
+        "rule empty { condition: filesize == 0 }"
+    ).rules
+    scanner = yarax.FileScanner(rules)
+    settings = scanworker.Settings(yarax.Options(), 60, 32)
+    try:
+        expected = scanner.scan(
+            yarax.read_file(str(path), settings.max_file_size)
+        )
+    except yarax.ReadFailed as failed:
+        expected = failed.outcome
+
+    with opened_once(str(path)) as (_, handle):
+        actual, _ = scanworker.scan(
+            SimpleNamespace(slot=scanworker.Slot()),
+            scanner,
+            handle,
+            str(path),
+            settings,
+            float("inf"),
+        )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("when", ["after_mapping", "after_scan"])
+def test_worker_reports_truncation(tmp_path, monkeypatch, when):
+    path = tmp_path / "sample"
+    original_size = 8192
+    path.write_bytes(b"x" * original_size)
+    scanner = yarax.FileScanner(
+        yarax.compile_rules("rule hit { condition: true }").rules
+    )
+    real_mmap = mmap.mmap
+
+    def truncate_and_map(*args, **kwargs):
+        mapping = real_mmap(*args, **kwargs)
+        if when == "after_mapping":
+            path.write_bytes(b"")
+        return mapping
+
+    scan_buffer = scanner.scan
+
+    def truncate_after_scan(*args):
+        outcome = scan_buffer(*args)
+        path.write_bytes(b"")
+        return outcome
+
+    monkeypatch.setattr(yarax, "mmap", truncate_and_map, raising=False)
+    if when == "after_scan":
+        monkeypatch.setattr(scanner, "scan", truncate_after_scan)
+    with opened_once(str(path)) as (_, handle):
+        outcome, _ = scanworker.scan(
+            SimpleNamespace(slot=scanworker.Slot()),
+            scanner,
+            handle,
+            str(path),
+            scanworker.Settings(yarax.Options(), 60, 0),
+            float("inf"),
+        )
+    assert outcome.kind == yarax.ERROR
+    assert outcome.reason in {"short_read", "changed_while_reading"}
+    assert outcome.size == original_size

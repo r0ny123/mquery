@@ -1,0 +1,503 @@
+From f92827320bf2eea2d58f1a29bacf89524971f14e Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:38:57 +0000
+Subject: [PATCH] perf(py): release the GIL during scans and accept zero-copy
+ buffers
+
+Accept any contiguous byte-compatible Python buffer via PyBuffer<u8> and release the GIL via Python::detach during Scanner and Rules scan calls. Read-only buffers (bytes, read-only memoryview and mmap) are scanned without copying, with the buffer export held for the whole scan. Writable buffers (bytearray, array, writable memoryview and mmap) are copied while the GIL is still held, because another thread could write to them in place during the scan. Requires abi3-py311 for limited-API buffer protocol support.
+---
+ py/Cargo.toml        |   2 +-
+ py/pyproject.toml    |   2 +-
+ py/src/lib.rs        | 162 +++++++++++++++++++++++++++++++++--------
+ py/tests/test_api.py | 166 ++++++++++++++++++++++++++++++++++++++++++-
+ py/yara_x.pyi        |  17 +++--
+ 5 files changed, 313 insertions(+), 36 deletions(-)
+
+diff --git a/py/Cargo.toml b/py/Cargo.toml
+index eeb88b2..800a544 100644
+--- a/py/Cargo.toml
++++ b/py/Cargo.toml
+@@ -59,7 +59,7 @@ base64 = { workspace = true }
+ protobuf = { workspace = true }
+ pyo3 = { version = "0.30.1", features = [
+     "abi3",
+-    "abi3-py39",
++    "abi3-py311",
+     "extension-module",
+ ] }
+ regex = { workspace = true }
+diff --git a/py/pyproject.toml b/py/pyproject.toml
+index 01d8994..eddf87a 100644
+--- a/py/pyproject.toml
++++ b/py/pyproject.toml
+@@ -6,7 +6,7 @@ build-backend = "maturin"
+ name = "yara-x"
+ description = "Python bindings for YARA-X"
+ dynamic = ["version"]
+-requires-python = ">=3.9"
++requires-python = ">=3.11"
+ readme = "README.md"
+ keywords = ["pattern-matching", "cybersecurity", "forensics", "malware", "yara"]
+ classifiers = [
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 1a2b289..3bee73e 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -28,8 +28,10 @@ use std::{io, mem};
+ use base64::Engine;
+ use base64::prelude::BASE64_STANDARD;
+ use protobuf::MessageDyn;
++use pyo3::buffer::PyBuffer;
+ use pyo3::exceptions::{
+-    PyException, PyIOError, PyOverflowError, PyTypeError, PyValueError,
++    PyBufferError, PyException, PyIOError, PyOverflowError, PyTypeError,
++    PyValueError,
+ };
+ use pyo3::prelude::*;
+ use pyo3::sync::PyOnceLock;
+@@ -1180,41 +1182,49 @@ impl Scanner {
+     }
+ 
+     /// Scans in-memory data.
+-    fn scan(&mut self, data: &[u8]) -> PyResult<Py<ScanResults>> {
+-        let results = self.inner.scan(data).map_err(map_scan_err)?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++    fn scan(
++        &mut self,
++        py: Python<'_>,
++        data: &Bound<'_, PyAny>,
++    ) -> PyResult<Py<ScanResults>> {
++        scan_buffer(py, &mut self.inner, data, map_scan_err, |s, data| {
++            s.scan(data)
++        })
+     }
+ 
+     /// Like [`Scanner::scan`], but allows to specify additional scan options.
+     fn scan_with_options(
+         &mut self,
+-        data: &[u8],
++        py: Python<'_>,
++        data: &Bound<'_, PyAny>,
+         options: &ScanOptions,
+     ) -> PyResult<Py<ScanResults>> {
+-        let results = self
+-            .inner
+-            .scan_with_options(data, yrx::ScanOptions::from(options))
+-            .map_err(map_scan_err)?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++        scan_buffer(py, &mut self.inner, data, map_scan_err, |s, data| {
++            s.scan_with_options(data, yrx::ScanOptions::from(options))
++        })
+     }
+ 
+     /// Scans a file.
+-    fn scan_file(&mut self, path: PathBuf) -> PyResult<Py<ScanResults>> {
+-        let results = self.inner.scan_file(path).map_err(map_scan_err)?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++    fn scan_file(
++        &mut self,
++        py: Python<'_>,
++        path: PathBuf,
++    ) -> PyResult<Py<ScanResults>> {
++        scan_detached(py, &mut self.inner, map_scan_err, move |s| {
++            s.scan_file(path)
++        })
+     }
+ 
+     /// Like [`Scanner::scan_file`], but allows to specify additional scan options.
+     fn scan_file_with_options(
+         &mut self,
++        py: Python<'_>,
+         path: PathBuf,
+         options: &ScanOptions,
+     ) -> PyResult<Py<ScanResults>> {
+-        let results = self
+-            .inner
+-            .scan_file_with_options(path, yrx::ScanOptions::from(options))
+-            .map_err(map_scan_err)?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++        scan_detached(py, &mut self.inner, map_scan_err, move |s| {
++            s.scan_file_with_options(path, yrx::ScanOptions::from(options))
++        })
+     }
+ }
+ 
+@@ -1392,25 +1402,28 @@ impl RulesIter {
+ #[pymethods]
+ impl Rules {
+     /// Scans in-memory data with these rules.
+-    fn scan(&self, data: &[u8]) -> PyResult<Py<ScanResults>> {
++    fn scan(
++        &self,
++        py: Python<'_>,
++        data: &Bound<'_, PyAny>,
++    ) -> PyResult<Py<ScanResults>> {
+         let mut scanner = yrx::Scanner::new(&self.inner.rules);
+-        let results = scanner
+-            .scan(data)
+-            .map_err(|err| ScanError::new_err(err.to_string()))?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++        scan_buffer(py, &mut scanner, data, map_rules_scan_err, |s, data| {
++            s.scan(data)
++        })
+     }
+ 
+     /// Scans in-memory data with these rules.
+     fn scan_with_options(
+         &self,
+-        data: &[u8],
++        py: Python<'_>,
++        data: &Bound<'_, PyAny>,
+         options: &ScanOptions,
+     ) -> PyResult<Py<ScanResults>> {
+         let mut scanner = yrx::Scanner::new(&self.inner.rules);
+-        let results = scanner
+-            .scan_with_options(data, yrx::ScanOptions::from(options))
+-            .map_err(|err| ScanError::new_err(err.to_string()))?;
+-        Python::attach(|py| scan_results_to_py(py, results))
++        scan_buffer(py, &mut scanner, data, map_rules_scan_err, |s, data| {
++            s.scan_with_options(data, yrx::ScanOptions::from(options))
++        })
+     }
+ 
+     /// Serializes the rules into a file-like object.
+@@ -1449,6 +1462,95 @@ impl Rules {
+     }
+ }
+ 
++struct SendMut<'a, T>(&'a mut T);
++
++// SAFETY: Used only inside `Python::detach`, which executes synchronously on the
++// calling thread while `Scanner` remains pinned to its creating thread.
++unsafe impl<T> Send for SendMut<'_, T> {}
++
++struct SendVal<T>(T);
++
++// SAFETY: Returned synchronously from `Python::detach` on the same thread.
++unsafe impl<T> Send for SendVal<T> {}
++
++fn get_contiguous_buffer(data: &Bound<'_, PyAny>) -> PyResult<PyBuffer<u8>> {
++    let buf = PyBuffer::<u8>::get(data)?;
++    if !buf.is_c_contiguous() {
++        return Err(PyBufferError::new_err("buffer is not C-contiguous"));
++    }
++    Ok(buf)
++}
++
++fn buffer_as_slice(buf: &PyBuffer<u8>) -> &[u8] {
++    let len = buf.item_count();
++    if len == 0 {
++        &[]
++    } else {
++        // SAFETY: `buf` is verified C-contiguous with 1-byte items (`u8`),
++        // non-empty, and kept alive for the lifetime of this borrow.
++        unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) }
++    }
++}
++
++fn scan_detached<'a, 'r, F>(
++    py: Python<'_>,
++    scanner: &'a mut yrx::Scanner<'r>,
++    map_err: fn(yrx::errors::ScanError) -> PyErr,
++    f: F,
++) -> PyResult<Py<ScanResults>>
++where
++    F: FnOnce(
++            &'a mut yrx::Scanner<'r>,
++        )
++            -> Result<yrx::ScanResults<'a, 'r>, yrx::errors::ScanError>
++        + Send,
++{
++    let scanner = SendMut(scanner);
++    let results = py
++        .detach(move || {
++            let scanner = { scanner }.0;
++            SendVal(f(scanner))
++        })
++        .0
++        .map_err(map_err)?;
++    scan_results_to_py(py, results)
++}
++
++fn scan_buffer<'r, F>(
++    py: Python<'_>,
++    scanner: &mut yrx::Scanner<'r>,
++    data: &Bound<'_, PyAny>,
++    map_err: fn(yrx::errors::ScanError) -> PyErr,
++    f: F,
++) -> PyResult<Py<ScanResults>>
++where
++    F: for<'a> FnOnce(
++            &'a mut yrx::Scanner<'r>,
++            &'a [u8],
++        ) -> Result<
++            yrx::ScanResults<'a, 'r>,
++            yrx::errors::ScanError,
++        > + Send,
++{
++    let buf = get_contiguous_buffer(data)?;
++    // A writable exporter (bytearray, array, writable mmap/memoryview) can be
++    // mutated in place by another thread once the GIL is released, which
++    // would be a data race on the `&[u8]` handed to the scanner. Snapshot
++    // those while the GIL is still held; only read-only buffers are borrowed.
++    if !buf.readonly() {
++        let copy = buf.to_vec(py)?;
++        drop(buf);
++        return scan_detached(py, scanner, map_err, |scanner| {
++            f(scanner, &copy)
++        });
++    }
++    // `buf` holds the export until the results are converted, so the
++    // exporter can't be resized or released while the scan is running.
++    scan_detached(py, scanner, map_err, |scanner| {
++        f(scanner, buffer_as_slice(&buf))
++    })
++}
++
+ fn scan_results_to_py(
+     py: Python,
+     scan_results: yrx::ScanResults,
+@@ -1699,6 +1801,10 @@ fn map_scan_err(err: yrx::errors::ScanError) -> PyErr {
+     }
+ }
+ 
++fn map_rules_scan_err(err: yrx::errors::ScanError) -> PyErr {
++    ScanError::new_err(err.to_string())
++}
++
+ /// Python module for compiling YARA rules and scanning data with them.
+ ///
+ /// Usage:
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index b84141b..20d87e5 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -663,4 +663,168 @@ def test_check_rule_name_regexp_error():
+   with pytest.raises(yara_x.CompileError,
+                      match=r"this rule name does not match regex `\^foo`"):
+     compiler.add_source(rule)
+-  assert len(compiler.errors()) == 2
+\ No newline at end of file
++  assert len(compiler.errors()) == 2
++
++
++def test_scan_buffer_protocol(tmp_path):
++  import array
++  import mmap
++
++  rules = yara_x.compile('rule hit {strings: $a = "payload" condition: $a}')
++  scanner = yara_x.Scanner(rules)
++  opts = yara_x.ScanOptions()
++
++  sample = b"xxpayloadyy"
++  backing = tmp_path / "sample.bin"
++  backing.write_bytes(sample)
++
++  with backing.open("rb") as f:
++    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
++    try:
++      buffers = [
++          sample,
++          bytearray(sample),
++          memoryview(sample),
++          memoryview(sample)[2:9],
++          memoryview(sample).cast("B", shape=(len(sample), 1)),
++          mm,
++          array.array("B", sample),
++      ]
++      for buf in buffers:
++        assert [r.identifier for r in rules.scan(buf).matching_rules] == ["hit"]
++        assert [r.identifier for r in rules.scan_with_options(buf, opts).matching_rules] == ["hit"]
++        assert [r.identifier for r in scanner.scan(buf).matching_rules] == ["hit"]
++        assert [r.identifier for r in scanner.scan_with_options(buf, opts).matching_rules] == ["hit"]
++    finally:
++      mm.close()
++
++  for empty in (b"", bytearray(), memoryview(b"")):
++    assert len(rules.scan(empty).matching_rules) == 0
++    assert len(scanner.scan(empty).matching_rules) == 0
++
++  # Non-contiguous or incompatible buffers are rejected.
++  non_contig = memoryview(b"abcdef")[::2]
++  with pytest.raises(BufferError):
++    rules.scan(non_contig)
++  with pytest.raises(BufferError):
++    scanner.scan(non_contig)
++
++  wrong_fmt = memoryview(b"abcd").cast("I")
++  with pytest.raises(BufferError):
++    rules.scan(wrong_fmt)
++
++  with pytest.raises(TypeError):
++    rules.scan(123)
++
++
++def test_scan_releases_gil_and_shares_rules(tmp_path):
++  import concurrent.futures
++  import threading
++  import time
++
++  # Use a slow loop condition so the scan holds CPU for ~50-200ms without
++  # blocking a pure-Python counter thread if the GIL is released.
++  rules = yara_x.compile(
++      'rule slow {condition: for any i in (0..5000000) : ( i == -1 )}'
++  )
++
++  sample_file = tmp_path / "slow.bin"
++  sample_file.write_bytes(b"abc")
++
++  def measure_ticks(fn):
++    stop = False
++    ticks = 0
++
++    def counter():
++      nonlocal ticks
++      while not stop:
++        ticks += 1
++        time.sleep(0.001)
++
++    t = threading.Thread(target=counter)
++    t.start()
++    try:
++      before = ticks
++      fn()
++      after = ticks
++    finally:
++      stop = True
++      t.join()
++    assert after > before
++
++  scanner = yara_x.Scanner(rules)
++  measure_ticks(lambda: scanner.scan(b"abc"))
++  measure_ticks(lambda: rules.scan(memoryview(b"abc")))
++  measure_ticks(lambda: scanner.scan_file(str(sample_file)))
++
++  # Share one compiled Rules across N threads, each with its own Scanner.
++  shared_rules = yara_x.compile(
++      'rule hit {strings: $a = "needle" condition: $a}'
++  )
++
++  def worker(idx):
++    sc = yara_x.Scanner(shared_rules)
++    data = bytearray(b"needle" if idx % 2 == 0 else b"haystack")
++    for _ in range(25):
++      res = sc.scan(memoryview(data))
++      assert len(res.matching_rules) == (1 if idx % 2 == 0 else 0)
++    return len(sc.scan(data).matching_rules)
++
++  with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
++    results = list(pool.map(worker, range(4)))
++
++  assert results == [1, 0, 1, 0]
++
++def test_scan_writable_buffers_are_copied(tmp_path):
++  import mmap
++
++  # The console callback runs in the middle of the scan, after the buffer has
++  # been acquired and before `uint8(0)` is evaluated.
++  rules = yara_x.compile(
++      'import "console" '
++      'rule hit {condition: console.log("mid-scan") and uint8(0) == 0x41}'
++  )
++  scanner = yara_x.Scanner(rules)
++  calls = []
++
++  # Writable buffers are snapshotted: writing to or resizing the bytearray
++  # while the scan is running is allowed and can't change the outcome.
++  data = bytearray(b"AAAA")
++
++  def mutate(_msg):
++    data[0] = 0x42
++    data.extend(b"B" * 4096)
++    calls.append("mutate")
++
++  scanner.console_log(mutate)
++  assert len(scanner.scan(data).matching_rules) == 1
++  assert calls == ["mutate"]
++  assert data[0] == 0x42
++  assert len(scanner.scan(bytes(data)).matching_rules) == 0
++
++  # Read-only buffers are borrowed, not copied: the export is held for the
++  # whole scan, so the exporter can't be released while it is running.
++  backing = tmp_path / "sample.bin"
++  backing.write_bytes(b"AAAA")
++  with backing.open("rb") as f:
++    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
++    view = memoryview(b"AAAA")
++    errors = []
++
++    def releaser(fn):
++      def release(_msg):
++        try:
++          fn()
++        except BufferError:
++          errors.append(fn.__name__)
++      return release
++
++    try:
++      scanner.console_log(releaser(mm.close))
++      assert len(scanner.scan(mm).matching_rules) == 1
++      scanner.console_log(releaser(view.release))
++      assert len(scanner.scan(view).matching_rules) == 1
++      assert errors == ["close", "release"]
++    finally:
++      view.release()
++      mm.close()
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index a614ad1..206f029 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -1,8 +1,15 @@
+ import collections
++import mmap
++import sys
+ 
+-from typing import Any, Dict, BinaryIO, TextIO, Optional, Tuple, final, List
++from typing import Any, Dict, BinaryIO, TextIO, Optional, Tuple, Union, final, List
+ from enum import Enum
+ 
++if sys.version_info >= (3, 12):
++    from collections.abc import Buffer as _Buffer
++else:
++    _Buffer = Union[bytes, bytearray, memoryview, mmap.mmap]
++
+ class CompileError(Exception):
+     r"""
+     Error occurred while compiling rules.
+@@ -276,7 +283,7 @@ class Scanner:
+         """
+         ...
+ 
+-    def scan(self, data: bytes) -> ScanResults:
++    def scan(self, data: _Buffer) -> ScanResults:
+         r"""
+         Scans in-memory data.
+         """
+@@ -288,7 +295,7 @@ class Scanner:
+         """
+         ...
+ 
+-    def scan_with_options(self, data: bytes, options: ScanOptions) -> ScanResults:
++    def scan_with_options(self, data: _Buffer, options: ScanOptions) -> ScanResults:
+         r"""
+         Like `scan`, but with options.
+         """
+@@ -539,13 +546,13 @@ class Rules:
+     def __iter__(self) -> collections.abc.Iterator[Rule]:
+         ...
+ 
+-    def scan(self, data: bytes) -> ScanResults:
++    def scan(self, data: _Buffer) -> ScanResults:
+         r"""
+         Scans in-memory data with these rules.
+         """
+         ...
+ 
+-    def scan_with_options(self, data: bytes, options: ScanOptions) -> ScanResults:
++    def scan_with_options(self, data: _Buffer, options: ScanOptions) -> ScanResults:
+         r"""
+         Like `scan`, but with options.
+         """
+-- 
+2.43.0
+

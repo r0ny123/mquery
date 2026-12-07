@@ -12,3 +12,5 @@ src/mqueryfront/dist
 src/mqueryfront/node_modules
 yx2ursa/target
 .venv
+third_party/yara-x/dist
+.ci-yara-x

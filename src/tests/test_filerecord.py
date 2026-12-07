@@ -205,14 +205,14 @@ SOURCE = 'import "pe"\nrule big_pe { condition: pe.is_pe and filesize > 8KB }'
 def records(env, monkeypatch):
     configure(monkeypatch, file_records="true")
     read_paths = []
-    read = yarax.read_file
+    read = yarax.scan_file
 
     def counting_read(path, *args, **kwargs):
         # The worker reads the file it has open, by its descriptor.
         read_paths.append(os.path.realpath(path))
         return read(path, *args, **kwargs)
 
-    monkeypatch.setattr(yarax, "read_file", counting_read)
+    monkeypatch.setattr(yarax, "scan_file", counting_read)
     env.read_paths = read_paths
     return env
 

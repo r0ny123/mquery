@@ -52,6 +52,7 @@ npm run build
 
 ### 4. Install python dependencies
 
+Use Python 3.12 or later and install uv before this step.
 We will install all dependencies in a so-called Python virtual environment.
 This means they will not be available globally, but to access them you will
 have to run `source /opt/mquery/venv/bin/activate`
@@ -60,7 +61,9 @@ have to run `source /opt/mquery/venv/bin/activate`
 cd /opt/mquery
 python3 -m venv venv  # create a new virtual env
 source /opt/mquery/venv/bin/activate  # activate the virtual env
-pip install /opt/mquery/  # this may take a few minutes
+# Build the patched binding with Git, Rustup and a C toolchain.
+uv run --no-config --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
+pip install --find-links third_party/yara-x/dist /opt/mquery/
 ```
 
 ### 5. Download (or build) Ursadb

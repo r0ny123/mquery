@@ -9,6 +9,20 @@ Since you're going to write new code, use the `docker-compose.dev.yml` method.
 
 If everything went right, the system should be accessible at `http://localhost:80`.
 
+## Native Python development
+
+Build the patched YARA-X wheel before syncing with uv. The build needs Git,
+Rustup and a C toolchain on Linux (x86-64 or AArch64).
+
+```sh
+uv run --no-config --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
+uv sync --locked
+```
+
+If uv reports a missing YARA-X wheel or find-links directory, run the build
+command again. The project requires the patched wheel from
+`third_party/yara-x/dist`.
+
 ## Development workflow
 
 We use a standard [github fork workflow](

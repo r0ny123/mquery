@@ -1,3 +1,7 @@
+FROM ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c AS yara_x
+COPY third_party/yara-x /yara-x
+RUN /yara-x/build-wheel.sh /wheels
+
 FROM node:22@sha256:452a97b71465cc1dfb61eddf8e5f3b6f156bab7de21f37d25d8a61eaccc24844 AS build
 COPY src/mqueryfront /app
 WORKDIR /app
@@ -17,6 +21,7 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 UV_PROJECT_ENVIRONMENT
     PATH=/opt/venv/bin:$PATH
 WORKDIR /usr/src/app
 COPY pyproject.toml uv.lock ./
+COPY --from=yara_x /wheels/ third_party/yara-x/dist/
 RUN uv sync --locked --no-dev --all-extras --no-install-project
 COPY LICENSE ./
 COPY src src/
