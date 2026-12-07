@@ -1,9 +1,10 @@
 """Livehunt chaos drill: 20 random SIGKILLs of workers and the ingester,
 one Postgres restart (when configured), and a rule edit mid-stream.
 
-Verifies that every committed catalog file receives exactly one final
-outcome, there are zero duplicates, and the contiguous cursor reaches
-the last committed catalog id.
+Verifies that every requested file is committed and receives exactly
+one final outcome, under a version it was leased with and with the
+verdict that version's rule gives, and that the contiguous cursor
+reaches the last catalog id.
 
 Run directly:
     MQUERY_TEST_DATABASE_URL=postgresql://... python tests/livehunt_chaos.py
@@ -41,6 +42,14 @@ CatalogFile = importlib.import_module(f"{_pkg}.models.generation").CatalogFile
 LivehuntOutcome = importlib.import_module(
     f"{_pkg}.models.livehunt"
 ).LivehuntOutcome
+
+
+def _wait(what: str, ready, seconds: float = 60.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"Timed out waiting for {what}")
+        time.sleep(0.05)
 
 
 def _v1_outcomes(db) -> int:
@@ -192,13 +201,13 @@ def run_chaos_drill(
         ingester = spawn_ingester(file_list)
 
         edited = False
+        killed = 0
         for step_idx in range(kills):
             time.sleep(0.15)
             # Mid-stream rule edit.
             if not edited and step_idx == kills // 2:
                 # Edit only once v1 has recorded outcomes, so both versions occur.
-                while not _v1_outcomes(db):
-                    time.sleep(0.05)
+                _wait("a v1 outcome", lambda: _v1_outcomes(db))
                 livehunt.save_rule(
                     db,
                     rule_id=rule["id"],
@@ -234,6 +243,7 @@ def run_chaos_drill(
                 ing_pid = ingester.pid
                 if ing_pid is not None:
                     os.kill(ing_pid, signal.SIGKILL)
+                    killed += 1
                 ingester.join(timeout=2)
                 ingester = spawn_ingester(file_list)
             else:
@@ -243,6 +253,7 @@ def run_chaos_drill(
                     w_pid = workers[idx].pid
                     if w_pid is not None:
                         os.kill(w_pid, signal.SIGKILL)
+                        killed += 1
                     workers[idx].join(timeout=2)
                     workers[idx] = spawn_worker()
 
@@ -256,36 +267,35 @@ def run_chaos_drill(
             )
 
         # Let ingester finish all files (re-spawning if needed).
+        assert killed == kills, (killed, kills)
         ingester.join(timeout=60)
-        if ingester.exitcode not in (0, None):
+        if ingester.exitcode != 0:
             ingester = spawn_ingester(file_list)
             ingester.join(timeout=60)
+        assert ingester.exitcode == 0, ingester.exitcode
+        with db.session() as session:
+            committed = session.exec(select(CatalogFile.path)).all()
+        assert sorted(committed) == file_list
 
         # Ensure all workers are alive and wait for livehunt cursor to drain.
         for i, w in enumerate(workers):
             if not w.is_alive():
                 workers[i] = spawn_worker()
 
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            try:
-                db.watch_searches(db.now())
-                with db.session() as session:
-                    max_id = session.execute(
-                        text("SELECT coalesce(max(id), 0) FROM catalogfile")
-                    ).scalar_one()
-                cursors = livehunt.list_rules(db)["cursors"]
-                if (
-                    cursors
-                    and cursors[0]["cursor"] >= int(max_id)
-                    and max_id > 0
-                ):
-                    break
-            except Exception:
-                pass
-            time.sleep(0.2)
+        with db.session() as session:
+            max_id = session.execute(
+                text("SELECT max(id) FROM catalogfile")
+            ).scalar_one()
 
-        inv = test_livehunt.check_livehunt_invariant(db)
+        def drained() -> bool:
+            db.watch_searches(db.now())
+            return livehunt.list_rules(db)["cursors"][0]["cursor"] >= max_id
+
+        _wait("the cursor to drain", drained)
+
+        inv = test_livehunt.check_livehunt_invariant(
+            db, expect=test_livehunt.has(b"LIVE_V%d_HIT")
+        )
         with db.session() as session:
             versions = {
                 r
@@ -293,14 +303,10 @@ def run_chaos_drill(
                     select(LivehuntOutcome.ruleset_version).distinct()
                 ).all()
             }
-            cat_count = session.execute(
-                text("SELECT count(*) FROM catalogfile")
-            ).scalar_one()
-        assert inv["missing_below_cursor"] == 0, inv
-        assert inv["duplicates"] == 0, inv
-        assert inv["total_files"] == int(cat_count), inv
+        test_livehunt.assert_sound(inv)
+        assert inv["total_files"] == len(file_list), inv
         assert inv["total_outcomes"] == inv["total_files"], inv
-        assert inv["cursor"] == inv["high_water"], inv
+        assert inv["cursor"] == inv["high_water"] == max_id, inv
         inv["versions_seen"] = sorted(versions)
         assert inv["versions_seen"] == [1, 2], inv
         return inv
@@ -342,10 +348,8 @@ def main() -> int:
     parser.add_argument("--pg-restart-cmd", default=None)
     args = parser.parse_args()
     if not args.db_url:
-        print(
-            f"SKIP: set {conftest.URL_VARIABLE} or --db-url to run chaos drill"
-        )
-        return 0
+        print(f"Set {conftest.URL_VARIABLE} or --db-url to run the drill")
+        return 2
     result = run_chaos_drill(
         args.db_url,
         num_files=args.files,
