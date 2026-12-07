@@ -864,3 +864,83 @@ def test_livehunt_up_and_down(tmp_path):
 
     alembic(tmp_path, "upgrade", "head")
     assert lh_tables.issubset(tables())
+
+
+def test_livehunt_lease_version_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", LIVEHUNT)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                "total_datasets, agents_left, attempt_no, livehunt) "
+                "values ('live', 'processing', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, '{}', 1, 1, 1, 1, true), "
+                "('search', 'processing', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, '{}', 1, 1, 1, 1, false)"
+            )
+        )
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (job_id, agent_id, ursadb_url) "
+                "select internal_id, (select id from agentgroup), 'u' from job"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, covered) "
+                "select id, 'ds', 0 from jobagent"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdelivery (dataset_id, job_id, agent_id, "
+                "part, count, timeout, state, queued_at, filtered, token, "
+                "lease_until, deadline, attempts) "
+                "select s.id, j.internal_id, a.agent_id, p.part, 0, 30, "
+                "p.state, 1, 0, j.id || p.part, 20, 30, 2 "
+                "from jobdataset s join jobagent a on a.id = s.job_agent_id "
+                "join job j on j.internal_id = a.job_id "
+                "cross join (values (1, 'claimed'), (2, 'queued')) p(part, state) "
+                "where j.livehunt or p.part = 1"
+            )
+        )
+
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        rows = c.execute(
+            text(
+                "select j.id, d.part, d.state, d.token, d.lease_until, "
+                "d.deadline, d.attempts, d.livehunt_version "
+                "from jobdelivery d join job j on j.internal_id = d.job_id "
+                "order by j.id, d.part"
+            )
+        ).all()
+    assert rows == [
+        ("live", 1, "queued", None, None, None, 2, None),
+        ("live", 2, "queued", "live2", 20, 30, 2, None),
+        ("search", 1, "claimed", "search1", 20, 30, 2, None),
+    ]
+
+    alembic(tmp_path, "downgrade", LIVEHUNT)
+    with engine.connect() as c:
+        assert (
+            c.execute(
+                text(
+                    "select count(*) from information_schema.columns "
+                    "where table_name = 'jobdelivery' "
+                    "and column_name = 'livehunt_version'"
+                )
+            ).scalar_one()
+            == 0
+        )
+    alembic(tmp_path, "upgrade", "head")

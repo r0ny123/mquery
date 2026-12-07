@@ -480,13 +480,16 @@ def record(
     session.delete(step)
 
 
-def give_up(session: Session, job: Job, step: JobDelivery, now: int) -> None:
+def give_up(
+    session: Session, step: JobDelivery, version: int, now: int
+) -> None:
     """The step lost its worker too often: each of its files gets an
-    error. Call under the job lock."""
+    error under `version`, the one it was leased with. Call under the job
+    lock."""
     outcomes = [
         (int(c), yarax.ERROR, "lease_lost") for c in step.livehunt_meta or []
     ]
-    record(session, step, version_of(session, job), outcomes, now)
+    record(session, step, version, outcomes, now)
 
 
 def _merge(
@@ -554,6 +557,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
                 agent, claim.job, _engine, name, stored.get(name)
             )
             if found is None:
+                # A filtered file has no scan verdict.
                 outcomes.append((cid, yarax.NO_MATCH, "filtered"))
                 continue
             out = _merge(found, names)
@@ -578,7 +582,14 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
         if claimed is None:
             logging.warning("Livehunt step %s: lease lost", claim.token)
             return
-        record(session, claimed[1], version, outcomes, db._clock(session))
+        step = claimed[1]
+        record(
+            session,
+            step,
+            step.livehunt_version or version,
+            outcomes,
+            db._clock(session),
+        )
         if matches:
             session.execute(
                 text(ADD_MATCHES_SQL),

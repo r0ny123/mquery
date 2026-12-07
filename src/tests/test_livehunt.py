@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,6 +106,121 @@ def test_merge_keeps_other_rule_sets_when_one_times_out():
     )
     assert livehunt._merge({2: slow, 3: miss}, names).kind == yarax.TIMEOUT
     assert livehunt._merge({3: miss}, names).kind == yarax.NO_MATCH
+
+
+def test_lease_loss_uses_the_leased_ruleset_version(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(livehunt, "version_of", lambda *args: 2)
+    monkeypatch.setattr(
+        livehunt, "record", lambda *args: recorded.append(args)
+    )
+    db = object.__new__(dbmodule.Database)
+    session = object()
+    job = SimpleNamespace(livehunt=True)
+    step = SimpleNamespace(
+        attempts=dbmodule.MAX_STEP_LEASES,
+        livehunt_meta=[11, 12],
+        livehunt_version=1,
+        lease_until=10,
+        deadline=20,
+    )
+
+    db._expire(session, job, step, 30)
+
+    assert recorded == [
+        (
+            session,
+            step,
+            1,
+            [(11, "error", "lease_lost"), (12, "error", "lease_lost")],
+            30,
+        )
+    ]
+
+
+def test_unknown_lease_version_falls_back_to_current(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(livehunt, "version_of", lambda *args: 2)
+    monkeypatch.setattr(
+        livehunt, "record", lambda *args: recorded.append(args[2:4])
+    )
+    db = object.__new__(dbmodule.Database)
+    job = SimpleNamespace(livehunt=True)
+    step = SimpleNamespace(
+        attempts=dbmodule.MAX_STEP_LEASES,
+        livehunt_meta=[11],
+        livehunt_version=None,
+        lease_until=10,
+        deadline=20,
+    )
+
+    db._expire(object(), job, step, 30)
+
+    assert recorded == [(2, [(11, "error", "lease_lost")])]
+
+
+def test_expired_lease_clears_its_version():
+    db = object.__new__(dbmodule.Database)
+    db._notify = lambda session: None
+    step = SimpleNamespace(
+        attempts=dbmodule.MAX_STEP_LEASES - 1,
+        livehunt_version=1,
+        lease_until=10,
+        deadline=20,
+    )
+
+    db._expire(object(), SimpleNamespace(livehunt=True), step, 30)
+
+    assert (step.state, step.livehunt_version) == ("queued", None)
+
+
+def test_filtered_file_records_no_match_reason(monkeypatch):
+    recorded, cleaned = [], []
+    manager = object.__new__(tasks.PluginManager)
+    manager.active_plugins = [
+        SimpleNamespace(
+            is_filter=True,
+            filter=lambda original, path: None,
+            cleanup=lambda: cleaned.append(True),
+        )
+    ]
+    version = SimpleNamespace(
+        rules={"1": {"id": 1, "namespace": "r1", "raw_yara": HIT}},
+        job_id=42,
+    )
+    session = SimpleNamespace(get=lambda *args: version, commit=lambda: None)
+    step = SimpleNamespace(livehunt_version=1)
+    db = SimpleNamespace(
+        session=lambda: nullcontext(session),
+        stored_sources=lambda *args: {},
+        renew_deadline=lambda *args: None,
+        _claimed=lambda *args, **kwargs: (None, step, None),
+        _clock=lambda session: 30,
+    )
+    engine = SimpleNamespace(
+        load=lambda *args: None,
+        limit=lambda: 0,
+        scan=lambda *args: pytest.fail("filtered file was scanned"),
+    )
+    monkeypatch.setattr(livehunt, "_engine", engine)
+    monkeypatch.setattr(
+        livehunt, "record", lambda *args: recorded.append(args)
+    )
+    job = SimpleNamespace(id="job", pinned_ns=None, submitted=0)
+    agent = SimpleNamespace(db=db, group_id="default", plugins=manager)
+    claim = SimpleNamespace(
+        job=job,
+        livehunt_version=1,
+        livehunt_ids=[11],
+        files=["file"],
+        timeout=10,
+        token="token",
+    )
+
+    livehunt.scan_batch(agent, claim, lambda *args: None)
+
+    assert recorded == [(session, step, 1, [(11, "no_match", "filtered")], 30)]
+    assert cleaned == [True]
 
 
 @pytest.fixture(scope="session")
@@ -332,6 +448,47 @@ def test_livehunt_stale_lease_is_fenced(lh_env):
         2,
     )
     assert [row[:2] for row in outcomes(db)] == [(1, "error"), (2, "match")]
+
+
+@pytest.mark.parametrize("publish_before_retry", [False, True])
+def test_lease_loss_records_the_last_leased_version(
+    lh_env, monkeypatch, publish_before_retry
+):
+    db = lh_env.db
+    monkeypatch.setattr(dbmodule, "MAX_STEP_LEASES", 2)
+    rule = create()
+    lh_env.add_files([("a.bin", b"HIT"), ("b.bin", b"HIT")])
+
+    first = db.lease("default")
+    assert first.livehunt_version == 1
+    lh_env.clock_ahead += config.app_config.queue.lease + 5
+    db.watch_searches(db.now())
+
+    if publish_before_retry:
+        assert (
+            update(rule["rule"]["id"], name="renamed")["ruleset_version"] == 2
+        )
+    last = db.lease("default")
+    expected = 2 if publish_before_retry else 1
+    assert last.livehunt_version == expected
+    if not publish_before_retry:
+        assert (
+            update(rule["rule"]["id"], name="renamed")["ruleset_version"] == 2
+        )
+    lh_env.clock_ahead += config.app_config.queue.lease + 5
+    db.watch_searches(db.now())
+
+    with db.session() as session:
+        result = session.execute(
+            text(
+                "SELECT catalog_file_id, ruleset_version, outcome, reason"
+                " FROM livehuntoutcome ORDER BY catalog_file_id"
+            )
+        ).all()
+    assert result == [
+        (1, expected, "error", "lease_lost"),
+        (2, expected, "error", "lease_lost"),
+    ]
 
 
 def test_livehunt_survives_failing_steps(lh_env, monkeypatch):
