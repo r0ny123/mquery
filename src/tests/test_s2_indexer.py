@@ -10,6 +10,7 @@ and skip cleanly otherwise. The Malpedia drill runs only when
 """
 
 import errno
+from collections import Counter
 import hashlib
 import fcntl
 import importlib
@@ -23,8 +24,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yara_x
 from sqlalchemy import create_engine, text
-from sqlmodel import Session, SQLModel, col, select
+from sqlmodel import Session, SQLModel, col, delete, select, update
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -40,6 +42,7 @@ metadata = importlib.import_module(f"{_pkg}.metadata")
 s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
+sweep = importlib.import_module(f"{_pkg}.sweep")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 
 generation = importlib.import_module(f"{_pkg}.models.generation")
@@ -1094,6 +1097,27 @@ def test_store_sample_is_written_once(tmp_path):
     )
 
 
+def test_sample_placement_uses_available_bytes(monkeypatch):
+    stats = {
+        "/many-blocks": (50, 512, 1_000),
+        "/more-bytes": (10, 4096, 10),
+    }
+
+    def statvfs(root):
+        available, fragment_size, free = stats[root]
+        return SimpleNamespace(
+            f_bavail=available, f_frsize=fragment_size, f_bfree=free
+        )
+
+    monkeypatch.setattr(s2indexer.os, "statvfs", statvfs)
+    assert (
+        s2indexer.pick_sample_group(
+            {"first": "/many-blocks", "second": "/more-bytes"}
+        )
+        == "second"
+    )
+
+
 def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
     db, store = s2_env.db, str(tmp_path / "store")
     raw = []
@@ -1172,3 +1196,186 @@ def _catalog_paths(db, ids):
         query = select(CatalogFile).where(col(CatalogFile.id).in_(ids))
         rows = session.exec(query.order_by(CatalogFile.id)).all()
     return [row.path for row in rows]
+
+
+def test_place_keeps_a_source_in_its_original_shard(s2_env, monkeypatch):
+    roots = {g: str(s2_env.data_dir / g) for g in ("default", "other")}
+    free = {"default": 1, "other": 2}
+    monkeypatch.setattr(
+        s2indexer.os,
+        "statvfs",
+        lambda root: SimpleNamespace(
+            f_bavail=free[Path(root).name], f_frsize=1
+        ),
+    )
+    db = s2_env.db
+    first, second = (s2_env.corpus_dir / name for name in ("first", "second"))
+    for path in (first, second):
+        path.write_bytes(b"ALPHA")
+    s2indexer.place_files(db, roots, [str(first)])
+    free["default"] = 3
+    s2indexer.place_files(db, roots, [str(first), str(second)])
+    with db.session() as session:
+        rows = session.exec(select(generation.CatalogFile)).all()
+    assert sorted((row.source, row.agent_group) for row in rows) == [
+        (str(first), "other"),
+        (str(second), "default"),
+    ]
+    assert all(
+        Path(row.path).is_relative_to(roots[row.agent_group]) for row in rows
+    )
+
+
+@pytest.fixture
+def shards(s2_env):
+    files = {}
+    for i, group in enumerate(("default", "east", "west", "south")):
+        (s2_env.corpus_dir / group).mkdir()
+        s2_env.db.register_active_agent(group, "s2://local", {}, [])
+        ids, paths = s2_env.add_files(
+            [
+                (f"{group}/a", b"ALPHA BETA" if i % 2 else b"ALPHA"),
+                (f"{group}/b", b"clean"),
+            ],
+            group,
+        )
+        s2indexer.drain(s2_env.db, group, s2_env.opts())
+        tail_ids, tail_paths = s2_env.add_files(
+            [(f"{group}/tail", b"ALPHA TAIL")], group
+        )
+        files[group] = dict(
+            zip(paths + tail_paths, ids + tail_ids, strict=True)
+        )
+    return files
+
+
+def _drain_group(db, group):
+    while (claim := db.lease(group)) is not None:
+        tasks.run_claim(db, group, claim)
+
+
+def test_four_shards_match_one_by_catalog_id(s2_env, shards):
+    db = s2_env.db
+    files = {
+        path: cid for shard in shards.values() for path, cid in shard.items()
+    }
+    rules = [
+        'rule a { strings: $a = "ALPHA" condition: $a }',
+        'rule b { strings: $a = "BETA" $b = "TAIL" condition: any of them }',
+        'rule c { strings: $a = "ALPHA" $b = "BETA" condition: all of them }',
+        "rule d { condition: filesize == 5 }",
+    ]
+
+    def run(rule, groups):
+        job_id = s2_env.submit(rule)
+        for group in groups:
+            _drain_group(db, group)
+        job = db.get_job(job_id)
+        assert job.status == JobStatus.done
+        assert job.total_datasets == len(groups)
+        matches = {files[path] for path in s2_env.matched(job_id)}
+        db.remove_query(job_id)
+        return matches
+
+    sharded = [run(rule, shards) for rule in rules]
+    # Rebuild the same catalog ids under one group.
+    with db.session() as session:
+        session.exec(delete(dbmodule.AgentGroup))
+        session.exec(
+            update(generation.CatalogFile).values(agent_group="single")
+        )
+        session.commit()
+    db.register_active_agent("single", "s2://local", {}, [])
+    s2indexer.drain(db, "single", s2_env.opts())
+    for rule, matches in zip(rules, sharded, strict=True):
+        scanner = yara_x.compile(rule)
+        expected = {
+            cid
+            for path, cid in files.items()
+            if scanner.scan(Path(path).read_bytes()).matching_rules
+        }
+        assert matches == run(rule, ["single"]) == expected
+
+
+def test_search_waits_for_a_shard_worker_to_return(
+    s2_env, shards, monkeypatch
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    db = s2_env.db
+    job_id = s2_env.submit('rule a { strings: $a = "ALPHA" condition: $a }')
+    group = "south"
+    assert tasks.work_once(db, group)  # select
+    assert tasks.work_once(db, group)  # commit the first match
+    dead = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import os, signal; from {_pkg}.db import Database; "
+            f"claim = Database().lease({group!r}); assert claim.files; "
+            "print(claim.token, flush=True); os.kill(os.getpid(), signal.SIGKILL)",
+        ],
+        cwd=_src.parent,
+        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert dead.returncode == -signal.SIGKILL, dead.stderr
+    for other in shards.keys() - {group}:
+        _drain_group(db, other)
+    db.watch_searches(db.now() + dbmodule.lease_seconds() + 1)
+    pending = db.get_job(job_id)
+    assert pending.status == JobStatus.processing and pending.agents_left == 1
+    assert pending.finished is None and pending.files_matched == 7
+
+    resumed = db.lease(group)
+    assert resumed is not None and resumed.token != dead.stdout.strip()
+    assert not db.acknowledge_batch(job_id, dead.stdout.strip(), [], 0)
+    tasks.run_claim(db, group, resumed)
+    _drain_group(db, group)
+    job = db.get_job(job_id)
+    assert job.status == JobStatus.done and job.attempt_no == 1
+    paths = [m["file"] for m in db.get_job_matches(job_id).matches]
+    expected = {
+        p for shard in shards.values() for p in shard if not p.endswith("/b")
+    }
+    assert len(paths) == job.files_matched == len(expected)
+    assert set(paths) == expected
+
+
+def test_shared_sweep_only_scans_each_workers_shard(
+    s2_env, shards, monkeypatch
+):
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    monkeypatch.setenv("LANES_SWEEP_INTERVAL", "0")
+    config.app_config.lanes.clear_cache()
+    db = s2_env.db
+    engine = sweep.Engine()
+    monkeypatch.setattr(sweep, "_engine", engine)
+    scans = Counter()
+    scan_file = sweep.scan_file
+
+    def record(agent, job, scanner, name, source):
+        scans[agent.group_id, name] += 1
+        return scan_file(agent, job, scanner, name, source)
+
+    monkeypatch.setattr(sweep, "scan_file", record)
+    try:
+        jobs = [
+            s2_env.submit(f"rule {name} {{ condition: true }}")
+            for name in ("a", "b")
+        ]
+        db.watch_searches(db.now())
+        for group in shards:
+            _drain_group(db, group)
+        assert scans == Counter(
+            (group, path) for group, files in shards.items() for path in files
+        )
+        first, second = (db.get_job(job_id) for job_id in jobs)
+        assert first.sweep_id == second.sweep_id and first.sweep_id is not None
+        for job in (first, second):
+            assert job.status == JobStatus.done
+            assert s2_env.matched(job.id) == {path for _, path in scans}
+    finally:
+        engine.stop()
+        config.app_config.lanes.clear_cache()
