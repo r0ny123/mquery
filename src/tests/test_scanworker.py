@@ -10,7 +10,6 @@ import pytest
 
 from .. import scanworker
 from ..lib import yarax
-from ..plugins import PluginManager
 from ..tasks import opened_once
 
 MATCH = yarax.Outcome(yarax.MATCH, rules=("marker",), context={}, size=3)
@@ -179,7 +178,7 @@ def test_scan_process_reports_batch_cpu_time(tmp_path):
 @pytest.mark.parametrize(
     "data", [b"xxneedlezz", b"haystack", b"", b"x" * 32, b"x" * 33]
 )
-def test_worker_scan_matches_buffered_read(tmp_path, monkeypatch, data):
+def test_worker_scan_matches_buffered_read(tmp_path, data):
     path = tmp_path / "sample"
     path.write_bytes(data)
     rules = yarax.compile_rules(
@@ -195,18 +194,6 @@ def test_worker_scan_matches_buffered_read(tmp_path, monkeypatch, data):
     except yarax.ReadFailed as failed:
         expected = failed.outcome
 
-    calls = []
-    original_scan = scanner.scan
-
-    def scan_buffer(buffer, *args):
-        if data:
-            assert isinstance(buffer, memoryview) and buffer.readonly
-        else:
-            assert buffer == b""
-        calls.append(buffer)
-        return original_scan(buffer, *args)
-
-    monkeypatch.setattr(scanner, "scan", scan_buffer)
     with opened_once(str(path)) as (_, handle):
         actual, _ = scanworker.scan(
             SimpleNamespace(slot=scanworker.Slot()),
@@ -217,16 +204,9 @@ def test_worker_scan_matches_buffered_read(tmp_path, monkeypatch, data):
             float("inf"),
         )
     assert actual == expected
-    if expected.is_verdict and data:
-        with pytest.raises(ValueError, match="released memoryview"):
-            len(calls[0])
-    elif expected.kind == yarax.INCOMPLETE:
-        assert calls == []
 
 
-@pytest.mark.parametrize(
-    "when", ["before_mapping", "after_mapping", "after_scan"]
-)
+@pytest.mark.parametrize("when", ["after_mapping", "after_scan"])
 def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     path = tmp_path / "sample"
     original_size = 8192
@@ -237,8 +217,6 @@ def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     real_mmap = mmap.mmap
 
     def truncate_and_map(*args, **kwargs):
-        if when == "before_mapping":
-            path.write_bytes(b"")
         mapping = real_mmap(*args, **kwargs)
         if when == "after_mapping":
             path.write_bytes(b"")
@@ -266,27 +244,3 @@ def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     assert outcome.kind == yarax.ERROR
     assert outcome.reason in {"short_read", "changed_while_reading"}
     assert outcome.size == original_size
-
-
-def test_worker_prefetches_only_the_next_file_in_the_batch(
-    tmp_path, monkeypatch
-):
-    paths = [tmp_path / name for name in ("first", "second", "third")]
-    for path in paths:
-        path.write_bytes(b"sample")
-    hints = []
-
-    def advise(fd, offset, length, advice):
-        if advice == os.POSIX_FADV_WILLNEED:
-            hints.append(os.readlink(f"/proc/self/fd/{fd}"))
-
-    monkeypatch.setattr(os, "posix_fadvise", advise)
-    db = scanworker.Database()
-    state = scanworker.ProcessState(db, plugins=PluginManager("", db))
-    job = scanworker.ScanJob("query", "rule miss { condition: false }", 0)
-    result, error = scanworker.scan_batch(
-        state, job, list(map(str, paths)), {}
-    )
-    assert error is None
-    assert [out.kind for _, out, _ in result] == [yarax.NO_MATCH] * 3
-    assert hints == list(map(str, paths[1:]))

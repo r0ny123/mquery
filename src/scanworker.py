@@ -403,7 +403,6 @@ def verify_file(
     name: str,
     settings: Settings,
     records: Dict[str, Found],
-    next_name: Optional[str] = None,
 ) -> Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]:
     """Fetch, read and scan one file: its outcome (None when a filter
     plugin left it out), with the metadata of a match. Raises
@@ -419,8 +418,6 @@ def verify_file(
             if opened is None:
                 return None, None
             path, handle, _ = opened
-            if next_name is not None:
-                yarax.prefetch_file(next_name, settings.max_file_size)
             outcome, digest = None, None
             source = job.stored.get(name)
             found = records.get(name)
@@ -487,13 +484,10 @@ def scan_batch(
         state.journal.start(files)
         state.plugins.pin(job.pin)
         try:
-            for index, name in enumerate(files):
-                next_name = (
-                    files[index + 1] if index + 1 < len(files) else None
-                )
+            for name in files:
                 try:
                     outcome, meta = verify_file(
-                        state, job, loaded, name, settings, records, next_name
+                        state, job, loaded, name, settings, records
                     )
                 except CandidateChanged as exc:
                     return results, ("changed", str(exc))
@@ -643,6 +637,9 @@ class ScanProcess:
                 pass
             flight = self.slot.read()
             if not self.process.is_alive():
+                # Also how a sample truncated during its scan ends: reading
+                # the mapping past the new end raises SIGBUS. The file gets an
+                # error, never "no match", and the rest go to a new process.
                 return None, self._lost(
                     files, flight, yarax.ERROR, "worker_exit"
                 )

@@ -62,7 +62,7 @@ cd /opt/mquery
 python3 -m venv venv  # create a new virtual env
 source /opt/mquery/venv/bin/activate  # activate the virtual env
 # Build the patched binding with Git, Rustup and a C toolchain.
-uv run --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
+uv run --no-config --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
 pip install --find-links third_party/yara-x/dist /opt/mquery/
 ```
 

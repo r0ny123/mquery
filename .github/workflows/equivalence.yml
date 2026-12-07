@@ -34,7 +34,7 @@ env:
 
 jobs:
   yara-x:
-    uses: ./.github/workflows/yara-x.yml
+    uses: $/.github/workflows/yara-x.yml
 
   # Both jobs below use the same two translator builds: the release one, and
   # the debug one with the mutate feature, which carries the planted bugs.

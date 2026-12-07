@@ -15,8 +15,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The wheel only changes with what is under third_party/yara-x: the
+      # patch, its hash, and the tag and toolchain the script pins.
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/yara-x/wheels
+          key: yara-x-${{ runner.os }}-${{ hashFiles('third_party/yara-x/**') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the binding
+        if: steps.cache.outputs.cache-hit != 'true'
         run: >-
           docker buildx build -f third_party/yara-x/Dockerfile
           --output "type=local,dest=$RUNNER_TEMP/yara-x" .

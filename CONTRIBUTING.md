@@ -15,7 +15,7 @@ Build the patched YARA-X wheel before syncing with uv. The build needs Git,
 Rustup and a C toolchain on Linux (x86-64 or AArch64).
 
 ```sh
-uv run --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
+uv run --no-config --no-project --with maturin==1.16.0 -- third_party/yara-x/build-wheel.sh
 uv sync --locked
 ```
 

@@ -721,7 +721,7 @@ def _open_read(
     max_size: int,
     expected_size: Optional[int] = None,
     stored: bool = False,
-) -> Generator[Tuple[int, os.stat_result]]:
+) -> Generator[Tuple[int, os.stat_result], None, None]:
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
         # makes no difference for a regular file.
@@ -788,7 +788,7 @@ def _check_read_stat(before: os.stat_result, after: os.stat_result) -> None:
 @contextmanager
 def scan_file(
     path: str, max_size: int = 0, stored: bool = False
-) -> Generator[Union[bytes, memoryview]]:
+) -> Generator[Union[bytes, memoryview], None, None]:
     """Borrow a read-only buffer for one scan in the supervised process."""
     if stored:
         yield read_file(path, max_size, stored=True)
@@ -804,24 +804,12 @@ def scan_file(
             else:
                 with mapping, memoryview(mapping) as view:
                     _check_read_stat(before, os.fstat(fd))
-                    # A truncate during access can still kill the subprocess.
-                    # The worker settles that file as an error and keeps going.
+                    # A truncate while the engine reads the mapping raises
+                    # SIGBUS and kills the scan process: see ScanProcess._wait.
                     yield view
                     _check_read_stat(before, os.fstat(fd))
                 return
         yield _read_checked(fd, before)[0]
-
-
-def prefetch_file(path: str, max_size: int) -> None:
-    """Ask the kernel for the start of the next local file in the batch."""
-    if not hasattr(os, "posix_fadvise"):
-        return
-    try:
-        with _open_read(path, max_size) as (fd, info):
-            if info.st_size:
-                os.posix_fadvise(fd, 0, 128 * 1024, os.POSIX_FADV_WILLNEED)
-    except (ReadFailed, OSError, ValueError):
-        pass
 
 
 def _is_binding_panic(exc: BaseException) -> bool:
