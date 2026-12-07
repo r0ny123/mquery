@@ -1,0 +1,620 @@
+From 687ecff818bfd60c14dd27423eb959d1df5aa87c Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 20:12:53 +0000
+Subject: [PATCH] perf(scanner): look up atoms in hashed tables when Teddy
+ can't be used
+
+Rule sets with more than 64 atoms fall back to the Aho-Corasick automaton,
+which takes one dependent state transition per input byte. Most positions in
+real files start no atom at all, so this adds an exact lookup filter that
+answers that question with one L1 bitmap test on the next two bytes, and only
+then probes per-length tables (1, 2, 3 and 4-byte keys; longer atoms are
+checked with a prefix compare).
+
+The filter reports exactly the (atom, position) pairs the automaton reports,
+duplicates included, so everything downstream is unchanged. It is rebuilt
+from the atoms like Teddy and is not serialized.
+
+YRX_ATOM_SEARCH=automaton turns it off; YRX_ATOM_SEARCH=check runs both and
+aborts on any difference, for differential testing.
+---
+ lib/src/atom_filter.rs     | 420 +++++++++++++++++++++++++++++++++++++
+ lib/src/compiler/rules.rs  |  20 +-
+ lib/src/lib.rs             |   1 +
+ lib/src/scanner/context.rs |  74 +++++++
+ 4 files changed, 510 insertions(+), 5 deletions(-)
+ create mode 100644 lib/src/atom_filter.rs
+
+diff --git a/lib/src/atom_filter.rs b/lib/src/atom_filter.rs
+new file mode 100644
+index 0000000..898d839
+--- /dev/null
++++ b/lib/src/atom_filter.rs
+@@ -0,0 +1,420 @@
++//! Finds every occurrence of every atom, like the Aho-Corasick automaton
++//! does, but looks at each position of the data on its own.
++//!
++//! The automaton follows one chain of state transitions, one byte at a
++//! time, and each step has to wait for the memory load of the previous one.
++//! For the large atom sets of big rule sets that loop is most of the scan
++//! time. This filter instead hashes the 4 bytes that start at each position
++//! and tests one bit in a small bitmap. Positions don't depend on each other,
++//! so the CPU can work on several at once. Only positions whose bit is set
++//! are looked up in a table and compared byte for byte, so the result is
++//! exactly the set of (atom, position) pairs the automaton reports.
++//!
++//! Atoms shorter than 4 bytes get their own exact tables (1 and 2 bytes) or
++//! hashed bitmap (3 bytes). Atoms longer than 4 bytes are found by their
++//! first 4 bytes and then compared in full.
++
++use std::ops::ControlFlow;
++
++/// Ids of the atoms that share a key, as a range in `AtomFilter::ids`.
++#[derive(Clone, Copy, Default)]
++struct Span {
++    start: u32,
++    end: u32,
++}
++
++/// Open-addressing table from a key (up to 4 bytes, little-endian) to the
++/// span of atom ids with that key.
++struct Table {
++    keys: Vec<u32>,
++    spans: Vec<Span>,
++    used: Vec<bool>,
++    mask: usize,
++}
++
++impl Table {
++    fn new(entries: usize) -> Self {
++        let size = (entries * 2).next_power_of_two().max(16);
++        Self {
++            keys: vec![0; size],
++            spans: vec![Span::default(); size],
++            used: vec![false; size],
++            mask: size - 1,
++        }
++    }
++
++    #[inline(always)]
++    fn slot(&self, key: u32) -> usize {
++        (key.wrapping_mul(0x9E37_79B1) as usize >> 7) & self.mask
++    }
++
++    fn insert(&mut self, key: u32, span: Span) {
++        let mut i = self.slot(key);
++        while self.used[i] {
++            i = (i + 1) & self.mask;
++        }
++        self.used[i] = true;
++        self.keys[i] = key;
++        self.spans[i] = span;
++    }
++
++    #[inline(always)]
++    fn get(&self, key: u32) -> Option<Span> {
++        let mut i = self.slot(key);
++        while self.used[i] {
++            if self.keys[i] == key {
++                return Some(self.spans[i]);
++            }
++            i = (i + 1) & self.mask;
++        }
++        None
++    }
++}
++
++/// A bitmap indexed by a multiplicative hash of a key.
++struct Bitmap {
++    words: Vec<u64>,
++    shift: u32,
++}
++
++impl Bitmap {
++    /// About 32 bits per key, so roughly 1 position in 32 that holds no
++    /// atom still needs a table lookup.
++    fn new(keys: usize) -> Self {
++        let bits = (keys * 32).next_power_of_two().clamp(1 << 12, 1 << 24);
++        Self { words: vec![0; bits / 64], shift: 32 - bits.trailing_zeros() }
++    }
++
++    #[inline(always)]
++    fn hash(&self, key: u32) -> usize {
++        (key.wrapping_mul(0x9E37_79B1) >> self.shift) as usize
++    }
++
++    fn set(&mut self, key: u32) {
++        let h = self.hash(key);
++        self.words[h >> 6] |= 1 << (h & 63);
++    }
++
++    #[inline(always)]
++    fn test(&self, key: u32) -> bool {
++        let h = self.hash(key);
++        // SAFETY: `hash` returns fewer than `words.len() * 64` values.
++        unsafe { self.words.get_unchecked(h >> 6) & (1 << (h & 63)) != 0 }
++    }
++}
++
++/// One class of atoms: those of length 3, or those of length 4 and more.
++struct Hashed {
++    bitmap: Bitmap,
++    table: Table,
++}
++
++pub(crate) struct AtomFilter {
++    /// Atom ids grouped by key. Atoms longer than 4 bytes sit with the
++    /// others that share their first 4 bytes and are compared in full.
++    ids: Vec<u32>,
++    /// The bytes of each atom longer than 4 bytes, by atom id; empty for
++    /// the rest.
++    long: Vec<Box<[u8]>>,
++    one: Option<Box<[Span; 256]>>,
++    two: Option<Table>,
++    two_bits: Option<Box<[u64; 1024]>>,
++    /// One bit per 2-byte prefix of every atom of 2 bytes or more. Most
++    /// positions fail this single L1 lookup and skip the other classes.
++    gate: Box<[u64; 1024]>,
++    three: Option<Hashed>,
++    four: Option<Hashed>,
++}
++
++impl AtomFilter {
++    /// Builds the filter, or returns `None` when it can't stand in for the
++    /// automaton exactly (an empty atom), so the caller keeps using it.
++    pub(crate) fn new<'a, I>(atoms: I) -> Option<Self>
++    where
++        I: Iterator<Item = &'a [u8]>,
++    {
++        let atoms: Vec<&[u8]> = atoms.collect();
++        if atoms.is_empty() || atoms.iter().any(|a| a.is_empty()) {
++            return None;
++        }
++
++        // Group ids by (class, key), keeping the atoms' order within a key.
++        let mut groups: Vec<(u8, u32, u32)> = atoms
++            .iter()
++            .enumerate()
++            .map(|(id, a)| {
++                let n = a.len().min(4);
++                let mut key = 0u32;
++                for (i, b) in a[..n].iter().enumerate() {
++                    key |= (*b as u32) << (8 * i);
++                }
++                (n as u8, key, id as u32)
++            })
++            .collect();
++        groups.sort_unstable();
++
++        let mut ids = Vec::with_capacity(groups.len());
++        let mut spans: [Vec<(u32, Span)>; 5] = Default::default();
++        let mut i = 0;
++        while i < groups.len() {
++            let (class, key, _) = groups[i];
++            let start = ids.len() as u32;
++            while i < groups.len()
++                && groups[i].0 == class
++                && groups[i].1 == key
++            {
++                ids.push(groups[i].2);
++                i += 1;
++            }
++            spans[class as usize]
++                .push((key, Span { start, end: ids.len() as u32 }));
++        }
++
++        let long =
++            atoms
++                .iter()
++                .map(|a| {
++                    if a.len() > 4 {
++                        Box::from(*a)
++                    } else {
++                        Box::from(&[][..])
++                    }
++                })
++                .collect();
++
++        let one = (!spans[1].is_empty()).then(|| {
++            let mut t = Box::new([Span::default(); 256]);
++            for (key, span) in &spans[1] {
++                t[*key as usize] = *span;
++            }
++            t
++        });
++
++        let (two, two_bits) = if spans[2].is_empty() {
++            (None, None)
++        } else {
++            let mut table = Table::new(spans[2].len());
++            let mut bits = Box::new([0u64; 1024]);
++            for (key, span) in &spans[2] {
++                table.insert(*key, *span);
++                bits[(*key >> 6) as usize] |= 1 << (key & 63);
++            }
++            (Some(table), Some(bits))
++        };
++
++        let hashed = |entries: &Vec<(u32, Span)>| {
++            (!entries.is_empty()).then(|| {
++                let mut bitmap = Bitmap::new(entries.len());
++                let mut table = Table::new(entries.len());
++                for (key, span) in entries {
++                    bitmap.set(*key);
++                    table.insert(*key, *span);
++                }
++                Hashed { bitmap, table }
++            })
++        };
++
++        let mut gate = Box::new([0u64; 1024]);
++        for a in atoms.iter().filter(|a| a.len() >= 2) {
++            let k = u16::from_le_bytes([a[0], a[1]]) as usize;
++            gate[k >> 6] |= 1 << (k & 63);
++        }
++
++        Some(Self {
++            gate,
++            three: hashed(&spans[3]),
++            four: hashed(&spans[4]),
++            ids,
++            long,
++            one,
++            two,
++            two_bits,
++        })
++    }
++
++    /// Calls `f(atom_id, position)` once for every occurrence of every atom
++    /// in `data`, the same pairs the automaton's overlapping search gives
++    /// (the order differs). Stops early when `f` breaks.
++    #[inline(always)]
++    pub(crate) fn find_overlapping<E, F>(
++        &self,
++        data: &[u8],
++        mut f: F,
++    ) -> ControlFlow<E>
++    where
++        F: FnMut(usize, usize) -> ControlFlow<E>,
++    {
++        let n = data.len();
++        let mut p = 0;
++        // Main loop: 4 bytes are available at every position.
++        while p + 4 <= n {
++            // SAFETY: p + 4 <= n.
++            let w = unsafe {
++                u32::from_le_bytes(
++                    data.get_unchecked(p..p + 4).try_into().unwrap(),
++                )
++            };
++            self.at(data, p, w, 4, &mut f)?;
++            p += 1;
++        }
++        // The last 3 positions: only atoms that still fit.
++        while p < n {
++            let left = n - p;
++            let mut w = 0u32;
++            for (i, b) in data[p..].iter().enumerate() {
++                w |= (*b as u32) << (8 * i);
++            }
++            self.at(data, p, w, left, &mut f)?;
++            p += 1;
++        }
++        ControlFlow::Continue(())
++    }
++
++    /// Reports the atoms that start at `p`. `w` holds the next `left`
++    /// bytes (at most 4), little-endian.
++    #[inline(always)]
++    fn at<E, F>(
++        &self,
++        data: &[u8],
++        p: usize,
++        w: u32,
++        left: usize,
++        f: &mut F,
++    ) -> ControlFlow<E>
++    where
++        F: FnMut(usize, usize) -> ControlFlow<E>,
++    {
++        if let Some(one) = &self.one {
++            self.emit(one[(w & 0xFF) as usize], data, p, f)?;
++        }
++        let k = w & 0xFFFF;
++        if left < 2 || self.gate[(k >> 6) as usize] & (1 << (k & 63)) == 0 {
++            return ControlFlow::Continue(());
++        }
++        if let (Some(table), Some(bits)) = (&self.two, &self.two_bits)
++            && bits[(k >> 6) as usize] & (1 << (k & 63)) != 0
++            && let Some(span) = table.get(k)
++        {
++            self.emit(span, data, p, f)?;
++        }
++        let k = w & 0xFF_FFFF;
++        if left >= 3
++            && let Some(three) = &self.three
++            && three.bitmap.test(k)
++            && let Some(span) = three.table.get(k)
++        {
++            self.emit(span, data, p, f)?;
++        }
++        if left >= 4
++            && let Some(four) = &self.four
++            && four.bitmap.test(w)
++            && let Some(span) = four.table.get(w)
++        {
++            self.emit(span, data, p, f)?;
++        }
++        ControlFlow::Continue(())
++    }
++
++    #[inline(always)]
++    fn emit<E, F>(
++        &self,
++        span: Span,
++        data: &[u8],
++        p: usize,
++        f: &mut F,
++    ) -> ControlFlow<E>
++    where
++        F: FnMut(usize, usize) -> ControlFlow<E>,
++    {
++        for &id in &self.ids[span.start as usize..span.end as usize] {
++            let long = &self.long[id as usize];
++            if long.is_empty() || data[p..].starts_with(long) {
++                f(id as usize, p)?;
++            }
++        }
++        ControlFlow::Continue(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::AtomFilter;
++    use daachorse::DoubleArrayAhoCorasick;
++    use std::ops::ControlFlow;
++
++    fn pairs_filter(atoms: &[&[u8]], data: &[u8]) -> Vec<(usize, usize)> {
++        let filter = AtomFilter::new(atoms.iter().copied()).unwrap();
++        let mut out = vec![];
++        let _: ControlFlow<()> = filter.find_overlapping(data, |id, p| {
++            out.push((id, p));
++            ControlFlow::Continue(())
++        });
++        out.sort();
++        out
++    }
++
++    fn pairs_ac(atoms: &[&[u8]], data: &[u8]) -> Vec<(usize, usize)> {
++        let ac =
++            DoubleArrayAhoCorasick::<u32>::new(atoms.iter().copied()).unwrap();
++        let mut out: Vec<(usize, usize)> = ac
++            .find_overlapping_iter(data)
++            .map(|m| (m.value() as usize, m.start()))
++            .collect();
++        out.sort();
++        out
++    }
++
++    #[test]
++    fn same_pairs_as_the_automaton() {
++        // A small deterministic generator, so the test needs no new crate.
++        let mut s = 0x2545_F491_4F6C_DD1Du64;
++        let mut next = move || {
++            s ^= s << 13;
++            s ^= s >> 7;
++            s ^= s << 17;
++            s
++        };
++        for round in 0..300 {
++            let alphabet = [2u64, 4, 16, 256][round % 4];
++            let mut atoms: Vec<Vec<u8>> = vec![];
++            for _ in 0..(1 + next() % 200) {
++                let len = 1 + (next() % 7) as usize;
++                atoms.push(
++                    (0..len).map(|_| (next() % alphabet) as u8).collect(),
++                );
++            }
++            // Real atom lists repeat atoms (one per sub-pattern), and the
++            // automaton reports every copy, so keep duplicates half the time.
++            if round % 2 == 0 {
++                atoms.sort();
++                atoms.dedup();
++            }
++            let refs: Vec<&[u8]> =
++                atoms.iter().map(|a| a.as_slice()).collect();
++            let len = (next() % 3000) as usize;
++            let data: Vec<u8> =
++                (0..len).map(|_| (next() % alphabet) as u8).collect();
++            assert_eq!(
++                pairs_filter(&refs, &data),
++                pairs_ac(&refs, &data),
++                "round {round}"
++            );
++        }
++    }
++
++    #[test]
++    fn short_data_and_edges() {
++        let atoms: Vec<&[u8]> =
++            vec![b"a", b"ab", b"abc", b"abcd", b"abcde", b"e", b"de", b"cde"];
++        for data in
++            [&b""[..], b"a", b"ab", b"abc", b"abcd", b"abcde", b"xxabcdexx"]
++        {
++            assert_eq!(pairs_filter(&atoms, data), pairs_ac(&atoms, data));
++        }
++    }
++
++    #[test]
++    fn empty_atom_is_refused() {
++        assert!(AtomFilter::new([&b""[..], b"ab"].into_iter()).is_none());
++    }
++}
+diff --git a/lib/src/compiler/rules.rs b/lib/src/compiler/rules.rs
+index d34afd1..28bb37b 100644
+--- a/lib/src/compiler/rules.rs
++++ b/lib/src/compiler/rules.rs
+@@ -46,6 +46,9 @@ const SERIALIZATION_VERSION: u32 = 14;
+ pub(crate) struct AhoCorasick {
+     pub(crate) daachorse: DoubleArrayAhoCorasick<u32>,
+     pub(crate) teddy: Option<teddy::Searcher>,
++    /// Stands in for `daachorse` when there are too many atoms for Teddy.
++    /// Not serialized: rebuilt from the atoms, like `teddy`.
++    pub(crate) filter: Option<crate::atom_filter::AtomFilter>,
+ }
+ 
+ impl Serialize for AhoCorasick {
+@@ -66,7 +69,7 @@ impl<'de> Deserialize<'de> for AhoCorasick {
+         let bytes = <&'de [u8]>::deserialize(deserializer)?;
+         let (daachorse, _) = DoubleArrayAhoCorasick::deserialize(bytes)
+             .map_err(|e| serde::de::Error::custom(format!("{}", e)))?;
+-        Ok(Self { daachorse, teddy: None })
++        Ok(Self { daachorse, teddy: None, filter: None })
+     }
+ }
+ 
+@@ -74,7 +77,7 @@ impl Default for AhoCorasick {
+     fn default() -> Self {
+         let daachorse =
+             DoubleArrayAhoCorasick::new(std::iter::empty::<&[u8]>()).unwrap();
+-        Self { daachorse, teddy: None }
++        Self { daachorse, teddy: None, filter: None }
+     }
+ }
+ 
+@@ -86,7 +89,7 @@ impl AhoCorasick {
+         let daachorse = DoubleArrayAhoCorasick::new(patterns.clone())
+             .expect("failed to build Aho-Corasick automaton");
+ 
+-        let mut ac = Self { daachorse, teddy: None };
++        let mut ac = Self { daachorse, teddy: None, filter: None };
+         ac.rebuild_teddy(patterns);
+         ac
+     }
+@@ -95,12 +98,19 @@ impl AhoCorasick {
+     where
+         I: Iterator<Item = &'a [u8]> + ExactSizeIterator,
+     {
+-        // Teddy only works from 1 to 64 patterns.
++        self.filter = None;
++        // Teddy only works from 1 to 64 patterns. Above that, the atom
++        // filter replaces the automaton during the scan.
+         let len = patterns.len();
+-        if len == 0 || len > 64 {
++        if len == 0 {
+             self.teddy = None;
+             return;
+         }
++        if len > 64 {
++            self.teddy = None;
++            self.filter = crate::atom_filter::AtomFilter::new(patterns);
++            return;
++        }
+ 
+         let mut teddy_builder = teddy::Builder::new();
+ 
+diff --git a/lib/src/lib.rs b/lib/src/lib.rs
+index 45ee7e7..2f111c5 100644
+--- a/lib/src/lib.rs
++++ b/lib/src/lib.rs
+@@ -78,6 +78,7 @@ pub use scanner::Scanner;
+ pub use scanner::blocks;
+ pub use variables::Variable;
+ 
++mod atom_filter;
+ mod compiler;
+ mod modules;
+ mod re;
+diff --git a/lib/src/scanner/context.rs b/lib/src/scanner/context.rs
+index b3a9734..eb11df7 100644
+--- a/lib/src/scanner/context.rs
++++ b/lib/src/scanner/context.rs
+@@ -844,6 +844,32 @@ impl ScanContext<'_, '_> {
+                     }
+                 }
+             }
++            // With many atoms, the atom filter finds the same (atom,
++            // position) pairs as the automaton, faster.
++            _ if ac.filter.is_some()
++                && atom_search_mode() != AtomSearchMode::Automaton =>
++            {
++                let filter = ac.filter.as_ref().unwrap();
++                if atom_search_mode() == AtomSearchMode::Check {
++                    check_atom_filter(filter, &ac.daachorse, data);
++                }
++                match filter.find_overlapping(data, |atom_idx, match_start| {
++                    if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
++                        >= self.deadline
++                    {
++                        return ControlFlow::Break(ScanError::Timeout);
++                    }
++                    #[cfg(feature = "logging")]
++                    {
++                        atom_matches += 1;
++                    }
++                    self.handle_atom_match(atom_idx, match_start, base, data);
++                    ControlFlow::Continue(())
++                }) {
++                    ControlFlow::Continue(_) => {}
++                    ControlFlow::Break(err) => return Err(err),
++                }
++            }
+             // Otherwise use the Aho-Corasick algorithm.
+             _ => {
+                 for ac_match in ac.daachorse.find_overlapping_iter(data) {
+@@ -2501,3 +2527,51 @@ mod tests {
+         ));
+     }
+ }
++
++/// Which atom search a scan uses when the atom filter exists. Set once per
++/// process from `YRX_ATOM_SEARCH`: `automaton` keeps the Aho-Corasick
++/// automaton, `check` runs both and aborts if they ever disagree (for
++/// differential testing), anything else uses the filter.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum AtomSearchMode {
++    Filter,
++    Automaton,
++    Check,
++}
++
++fn atom_search_mode() -> AtomSearchMode {
++    static MODE: std::sync::OnceLock<AtomSearchMode> =
++        std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("YRX_ATOM_SEARCH").as_deref() {
++        Ok("automaton") => AtomSearchMode::Automaton,
++        Ok("check") => AtomSearchMode::Check,
++        _ => AtomSearchMode::Filter,
++    })
++}
++
++#[cold]
++fn check_atom_filter(
++    filter: &crate::atom_filter::AtomFilter,
++    daachorse: &daachorse::DoubleArrayAhoCorasick<u32>,
++    data: &[u8],
++) {
++    let mut a: Vec<(usize, usize)> = daachorse
++        .find_overlapping_iter(data)
++        .map(|m| (m.value() as usize, m.start()))
++        .collect();
++    let mut b = Vec::with_capacity(a.len());
++    let _: ControlFlow<()> = filter.find_overlapping(data, |id, p| {
++        b.push((id, p));
++        ControlFlow::Continue(())
++    });
++    a.sort_unstable();
++    b.sort_unstable();
++    if a != b {
++        eprintln!(
++            "YRX_ATOM_SEARCH=check: atom filter disagrees with the automaton ({} vs {} pairs)",
++            b.len(),
++            a.len()
++        );
++        std::process::abort();
++    }
++}
+-- 
+2.43.0
+

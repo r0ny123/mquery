@@ -23,7 +23,7 @@ dependencies = [
     "uvicorn",
     # Moves only with yx2ursa, whose queries are proven against one YARA-X
     # release (a mismatch makes every search a full scan).
-    "yara-x==1.25.0+mquery.1",
+    "yara-x==1.25.0+mquery.2",
     "zstandard",
 ]
 

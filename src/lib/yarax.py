@@ -76,7 +76,7 @@ CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
-    return metadata.version("yara-x").removesuffix("+mquery.1")
+    return metadata.version("yara-x").removesuffix("+mquery.2")
 
 
 class Options(NamedTuple):

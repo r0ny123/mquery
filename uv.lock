@@ -534,7 +534,7 @@ requires-dist = [
     { name = "sqlmodel" },
     { name = "typed-config" },
     { name = "uvicorn" },
-    { name = "yara-x", specifier = "==1.25.0+mquery.1" },
+    { name = "yara-x", specifier = "==1.25.0+mquery.2" },
     { name = "zstandard" },
 ]
 provides-extras = ["s3", "mwdb"]
@@ -978,11 +978,11 @@ wheels = [
 
 [[package]]
 name = "yara-x"
-version = "1.25.0+mquery.1"
+version = "1.25.0+mquery.2"
 source = { registry = "third_party/yara-x/dist" }
 wheels = [
-    { path = "yara_x-1.25.0+mquery.1-cp311-abi3-linux_aarch64.whl" },
-    { path = "yara_x-1.25.0+mquery.1-cp311-abi3-linux_x86_64.whl" },
+    { path = "yara_x-1.25.0+mquery.2-cp311-abi3-linux_aarch64.whl" },
+    { path = "yara_x-1.25.0+mquery.2-cp311-abi3-linux_x86_64.whl" },
 ]
 
 [[package]]
