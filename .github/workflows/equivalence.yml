@@ -1,4 +1,4 @@
-name: Query equivalence
+name: Equivalence
 
 # A file YARA-X matches must never be dropped by the ursadb query mquery
 # builds for the same rules. Pull requests get the crafted, regression and
@@ -28,16 +28,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  PYTHON_VERSION: "3.11"
   # Pull requests and pushes run the short budget, the nightly and manual
   # runs the long one.
   DEEP: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
-  yx2ursa:
-    name: yx2ursa vs YARA-X
+  # Both jobs below use the same two translator builds: the release one, and
+  # the debug one with the mutate feature, which carries the planted bugs.
+  translator:
+    name: translator
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: yx2ursa
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,28 +50,54 @@ jobs:
         with:
           enable-cache: false
       # yx2ursa/rust-toolchain.toml pins the compiler; rustup fetches it.
-      # The debug build with the mutate feature carries the planted bugs
-      # for the mutation check.
-      - name: build the translator
-        working-directory: yx2ursa
+      - name: Build
         run: |
           rustup show active-toolchain || rustup toolchain install
           cargo build --release --locked -p yx2ursa
           cargo build --locked -p yx2ursa --features mutate
-      - name: install YARA-X
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/yx2ursa "$RUNNER_TEMP/bin/yx2ursa"
+          cp target/debug/yx2ursa "$RUNNER_TEMP/bin/yx2ursa-mutate"
+      # The Python binding, for the coverage job's whole searches.
+      - name: Build the binding
+        run: >-
+          uvx maturin@1.16.0 build --release --locked -m py/Cargo.toml
+          --out "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: translator
+          path: ${{ runner.temp }}/bin
+          retention-days: 1
+
+  equivalence:
+    name: equivalence
+    needs: translator
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: translator
+          path: bin
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install
         run: |
-          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv" \
-            "$(grep '^yara-x==' requirements.txt)" pytest
-      - name: evaluator tests
-        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -q tools/equiv'
-      - name: "layer 1: crafted and regression cases"
+          chmod +x bin/yx2ursa*
+          uv sync --locked --no-install-project --no-default-groups --group test
+      - name: Evaluator tests
+        run: .venv/bin/python -m pytest -q tools/equiv
+      - name: Crafted and regression cases
         run: |
           extra=0
           if [ "$DEEP" = true ]; then extra=1500; fi
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py cases \
-            --yx2ursa yx2ursa/target/release/yx2ursa --crafted-fuzz "$extra"
-      - name: "layer 2: fuzz with fixed seeds"
+          .venv/bin/python tools/equiv/equiv.py cases \
+            --yx2ursa bin/yx2ursa --crafted-fuzz "$extra"
+      - name: Fuzz
         run: |
           seeds=11,12 sources=3000
           if [ "$DEEP" = true ]; then
@@ -76,16 +106,15 @@ jobs:
             seeds="11,12,13,14,21,22,23,24,$(date +%Y%m%d),$(date +%Y%m%d)1"
             sources=5000
           fi
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py fuzz \
-            --yx2ursa yx2ursa/target/release/yx2ursa \
-            --seeds "$seeds" --sources "$sources"
-      - name: mutation check (every planted bug must be caught)
-        run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/equiv.py mutation
-          --yx2ursa yx2ursa/target/debug/yx2ursa
+          .venv/bin/python tools/equiv/equiv.py fuzz \
+            --yx2ursa bin/yx2ursa --seeds "$seeds" --sources "$sources"
+      # Every planted bug must be caught.
+      - name: Mutation check
+        run: .venv/bin/python tools/equiv/equiv.py mutation --yx2ursa bin/yx2ursa-mutate
 
   coverage:
-    name: coverage on a real ursadb
+    name: coverage
+    needs: translator
     runs-on: ubuntu-latest
     timeout-minutes: 40
     services:
@@ -111,74 +140,70 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: r0ny123/ursadb
-          ref: 39ffde94437bb67e76df3a89711a3bf6bd28118b
+          ref: e52a8c8b280a77f269a4a6cf716d9dce869dd0cc
           path: ursadb-src
           submodules: true
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - name: build ursadb
+      - name: Build ursadb
         run: |
           cmake -S ursadb-src -B ursadb-src/build -DCMAKE_BUILD_TYPE=Release
           cmake --build ursadb-src/build -j "$(nproc)" --target ursadb ursadb_new
-      - name: build the translator
-        working-directory: yx2ursa
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: translator
+          path: bin
+      # With the translator binding: without it every rule is a full scan.
+      - name: Install
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          cargo build --release --locked -p yx2ursa
-          cargo build --locked -p yx2ursa --features mutate
-      - name: install YARA-X and pyzmq
-        run: |
-          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv" \
-            "$(grep '^yara-x==' requirements.txt)" \
-            "$(grep '^pyzmq==' requirements.txt)"
-      - name: write the crafted cases out as rules and samples
+          chmod +x bin/yx2ursa*
+          uv sync --locked --no-install-project --no-default-groups
+          uv pip install --python .venv bin/*.whl
+      # The crafted cases written out as rules and samples.
+      - name: Slice
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py slice
+          .venv/bin/python tools/equiv/ursadb_coverage.py slice
           --out "$RUNNER_TEMP/slice" --every 10
-      - name: every YARA-X match is among the ursadb candidates
+      # Every YARA-X match must be among the ursadb candidates.
+      - name: Coverage
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
+          .venv/bin/python tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa yx2ursa/target/release/yx2ursa
+          --yx2ursa bin/yx2ursa
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov" --datasets 3
       # The same run with a bug planted in the translator has to come out
       # as misses, or the run above proves nothing. The bug lives in the
       # debug build, so that build goes first without it and has to pass:
       # the misses are then down to the planted bug and not to the build.
-      - name: the debug build without a planted bug passes
+      - name: Control run
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
+          .venv/bin/python tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa yx2ursa/target/debug/yx2ursa
+          --yx2ursa bin/yx2ursa-mutate
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-control"
           --datasets 3
-      - name: a planted bug shows up as misses, on the rules it can touch
+      - name: Planted bug
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py run
+          .venv/bin/python tools/equiv/ursadb_coverage.py run
           --rules "crafted=$RUNNER_TEMP/slice/rules"
           --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa yx2ursa/target/debug/yx2ursa --mutate size
+          --yx2ursa bin/yx2ursa-mutate --mutate size
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-mutate"
           --datasets 3
-      # with the translator binding: without it every rule is a full scan
-      - name: install mquery
-        run: >-
-          uv pip install --python "$RUNNER_TEMP/venv"
-          -r requirements.txt ./yx2ursa/py
       # Whole searches through ursadb, the queue, the web server and the
       # daemon, with a fault each. Each must end incomplete or with every
       # YARA-X match.
-      - name: faults end a search incomplete, never short
+      # Each fault must end a search incomplete, never short.
+      - name: Faults
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" tools/equiv/ursadb_coverage.py faults
+          .venv/bin/python tools/equiv/ursadb_coverage.py faults
           --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
           --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
-      - name: keep the logs of the whole searches
+      - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -20,7 +20,7 @@ updates:
     groups:
       frontend:
         patterns: ["*"]
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: /
     target-branch: dev
     schedule:
@@ -34,3 +34,27 @@ updates:
       # Moves only with yx2ursa, whose queries are proven against one
       # YARA-X release (a mismatch makes every search a full scan).
       - dependency-name: yara-x
+  - package-ecosystem: cargo
+    directory: /yx2ursa
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # The parser moves with mquery's yara-x pin, by hand.
+      - dependency-name: yara-x-parser
+      - dependency-name: regex-syntax
+  - package-ecosystem: docker
+    directories: [/deploy/docker, /src/tests, /src/e2etests]
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        patterns: ["*"]

@@ -13,3 +13,4 @@ build/
 postgres/
 node_modules/
 dist/
+.venv/

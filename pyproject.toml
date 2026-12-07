@@ -1,6 +1,69 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mquery"
+version = "1.6.0"
+description = "Blazingly fast Yara queries for malware analysts"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic",
+    "fastapi",
+    "protobuf",
+    "psycopg2-binary",
+    "pydantic<2",
+    "pyjwt[crypto]",
+    "pyzmq",
+    "requests",
+    "sqlalchemy",
+    "sqlmodel",
+    "typed-config",
+    "uvicorn",
+    # Moves only with yx2ursa, whose queries are proven against one YARA-X
+    # release (a mismatch makes every search a full scan).
+    "yara-x==1.25.0",
+    "zstandard",
+]
+
+[project.optional-dependencies]
+s3 = ["minio"]
+mwdb = ["mwdblib==3.2.1"]
+
+[dependency-groups]
+test = ["pytest", "pytest-timeout"]
+lint = ["ruff==0.17.6", "ty==1.2.0", "types-requests"]
+dev = [{ include-group = "test" }, { include-group = "lint" }]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.setuptools]
+package-dir = { mquery = "src" }
+packages = [
+    "mquery",
+    "mquery.lib",
+    "mquery.plugins",
+    "mquery.models",
+    "mquery.migrations",
+    "mquery.migrations.versions",
+]
+# Plain scripts, not entry points: the daemon's scan engine is a spawned
+# process that runs its script again.
+script-files = [
+    "src/scripts/mquery-daemon",
+    "src/scripts/mquery-indexer",
+    "src/scripts/mquery-pilot",
+    "src/scripts/mquery-s2-indexer",
+]
+
+[tool.setuptools.package-data]
+mquery = ["alembic.ini", "lib/yarax_modules.binpb", "mqueryfront/dist/**/*"]
+
 [tool.ruff]
 line-length = 79
-target-version = "py310"
+target-version = "py312"
 extend-exclude = ["src/mqueryfront"]
 
 [tool.ruff.lint]
@@ -15,7 +78,7 @@ ignore = [
 ]
 
 [tool.ty.environment]
-python-version = "3.10"
+python-version = "3.12"
 
 [[tool.ty.overrides]]
 include = ["src/models/**"]

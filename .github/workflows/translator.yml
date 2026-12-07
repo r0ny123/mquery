@@ -1,4 +1,4 @@
-name: YARA-X query translator
+name: Translator
 
 on:
   push:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test:
-    name: cargo test and clippy
+    name: cargo
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -27,25 +27,31 @@ jobs:
         with:
           persist-credentials: false
       # yx2ursa/rust-toolchain.toml pins the compiler; rustup fetches it.
-      - name: show toolchain
+      - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
       # The binding's own test starts an interpreter to prove a Rust panic
       # comes out as a Python exception.
-      - name: python headers
+      - name: Python headers
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-dev
-      - name: cargo test
+      - name: Tests
         run: cargo test --workspace --locked
       # The planted bugs behind YX2URSA_MUTATE must work when asked for,
       # and the default build above must ignore the switch.
-      - name: mutation switches
+      - name: Mutation switches
         run: cargo test --locked -p yx2ursa --features mutate --test mutation
-      - name: rustfmt
+      - name: Rustfmt
         run: cargo fmt --all -- --check
-      - name: clippy
+      - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3
+      # Advisories, licenses, yanked crates and unknown sources.
+      - name: Dependencies
+        run: cargo deny --locked check
 
   wheel:
-    name: wheel build and smoke test
+    name: wheel
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -61,7 +67,7 @@ jobs:
           manylinux: "2_28"
           sccache: false
           args: --release --locked --out dist
-      - name: no test switches in the wheel
+      - name: No test switches in the wheel
         run: |
           ls yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl
           if unzip -p yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl '*.so' | grep -a -q YX2URSA_MUTATE; then
@@ -71,13 +77,13 @@ jobs:
       # Translates a few rules with the wheel and checks them against a real
       # scan with the yara-x version mquery pins, which must equal the
       # parser version the translator is built on.
-      - name: install and test the abi3 wheel
+      - name: Install and test the abi3 wheel
         run: |
           python3 -m venv "$RUNNER_TEMP/wheel-test"
           py="$RUNNER_TEMP/wheel-test/bin/python"
-          "$py" -m pip install yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl "$(grep '^yara-x==' requirements.txt)"
+          "$py" -m pip install yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl "$(grep -o 'yara-x==[0-9.]*' pyproject.toml)"
           "$py" yx2ursa/py/tests/smoke.py
-      - name: test the stage-2 coverage oracle
+      - name: Stage-2 coverage oracle
         run: |
           py="$RUNNER_TEMP/wheel-test/bin/python"
           "$py" -m pip install numpy pytest
