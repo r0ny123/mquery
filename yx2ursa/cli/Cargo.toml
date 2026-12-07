@@ -2,6 +2,7 @@
 name = "yx2ursa"
 version = "0.1.0"
 edition = "2021"
+publish = false
 
 [features]
 mutate = ["yx2ursa-core/mutate"]

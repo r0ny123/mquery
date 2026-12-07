@@ -17,10 +17,7 @@ import random
 import re
 import warnings
 
-try:
-    import re._parser as sre  # ty: ignore[unresolved-import]
-except ImportError:  # Python 3.10
-    import sre_parse as sre
+import re._parser as sre  # ty: ignore[unresolved-import]
 
 from check import matching
 

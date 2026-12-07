@@ -53,6 +53,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 
 import yara_x
 
@@ -279,10 +280,11 @@ def yara_version():
 
 
 def pinned_yara_version():
-    with open(os.path.join(REPO, "requirements.txt")) as fh:
-        for line in fh:
-            if line.startswith("yara-x=="):
-                return line.strip().split("==")[1]
+    with open(os.path.join(REPO, "pyproject.toml"), "rb") as fh:
+        project = tomllib.load(fh)["project"]
+    for dep in project["dependencies"]:
+        if dep.startswith("yara-x=="):
+            return dep.split("==")[1]
     return None
 
 
@@ -935,7 +937,7 @@ def cmd_run(a):
     corpora = _pairs(a.corpus, "corpus")
     if yara_version() != pinned_yara_version() and not a.any_yara_x:
         raise SystemExit(
-            f"YARA-X {yara_version()} is installed, requirements.txt pins "
+            f"YARA-X {yara_version()} is installed, pyproject.toml pins "
             f"{pinned_yara_version()} (--any-yara-x to run anyway)"
         )
     args = [] if a.filesize else ["--no-filesize"]

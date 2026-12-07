@@ -112,7 +112,7 @@ def main() -> None:
         args.s3_host,
         args.s3_access_key,
         args.s3_secret_key,
-        secure=int(args.s3_secure),
+        secure=bool(int(args.s3_secure)),
     )
 
     workdir = Path(args.workdir)

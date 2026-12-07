@@ -1,3 +1,0 @@
-graft src/mqueryfront/dist
-include src/alembic.ini
-include src/lib/yarax_modules.binpb

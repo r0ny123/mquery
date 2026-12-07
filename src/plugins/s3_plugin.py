@@ -139,7 +139,10 @@ class S3Plugin(MetadataPlugin):
         if headers is not None:
             header = headers.get("Content-Length")
         if header is None:
-            return self.minio.stat_object(self.bucket, object_name).size
+            size = self.minio.stat_object(self.bucket, object_name).size
+            if size is None:
+                raise RuntimeError(f"S3 reports no size for {object_name}")
+            return size
         return int(header)
 
     @staticmethod
