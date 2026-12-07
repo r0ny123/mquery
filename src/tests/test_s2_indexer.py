@@ -536,6 +536,123 @@ def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
     assert matches_before.issubset(s2_env.matched(after_job))
 
 
+_WORKER = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "tasks = __import__(sys.argv[2] + '.tasks', fromlist=['work_once'])\n"
+    "db = tasks.Database()\n"
+    "while True:\n"
+    "    tasks.work_once(db, 'default') or time.sleep(0.05)\n"
+)
+
+
+def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
+    """A rerun after an ingest of 5% more files scans only those, finds
+    per file what a full run finds, and does so after its worker is
+    killed with SIGKILL in the middle of a batch. Prints the timings."""
+    root = os.environ.get("MQUERY_TEST_MALPEDIA")
+    if not root or not Path(root).is_dir():
+        pytest.skip("Set MQUERY_TEST_MALPEDIA to a Malpedia corpus to run")
+    count = int(os.environ.get("MQUERY_TEST_MALPEDIA_FILES", "1000"))
+    added = max(count // 20, 1)
+    files = sorted(p for p in Path(root).rglob("*") if p.is_file())
+    files = [str(p) for p in files[: count + 2 * added]]
+    if len(files) < count + 2 * added:
+        pytest.skip(f"Need at least {count + 2 * added} files in {root}")
+    db, opts = s2_env.db, s2_env.opts(batch_size=count)
+    rules = (
+        'rule mz { strings: $a = "MZ" condition: $a }\n'
+        'rule upx { strings: $a = "UPX!" condition: $a and filesize < 4MB }'
+    )
+
+    def ingest(paths):
+        db.register_catalog_files("default", [(p, []) for p in paths])
+        s2indexer.drain(db, "default", opts)
+
+    def run(full_run=False):
+        data = QueryRequestSchema(
+            method="query",
+            raw_yara=rules,
+            force_slow_queries=True,
+            full_run=full_run,
+        )
+        start = time.monotonic()
+        job_id = app.query(data, app.User(None)).query_hash
+        s2_env.drain_jobs()
+        job = db.get_job(job_id)
+        assert job.status == JobStatus.done
+        return job, time.monotonic() - start
+
+    def outcomes(job_id):
+        found = db.get_job_matches(job_id, limit=10**6).matches
+        return {m["file"]: sorted(m["matches"]) for m in found}
+
+    ingest(files[:count])
+    first, fresh = run()
+    ingest(files[count : count + added])
+    timings = {"reused": [], "full": []}
+    for _ in range(3):
+        rerun, took = run()
+        assert rerun.reused_from == first.id and rerun.total_files <= added
+        timings["reused"].append((took, rerun.total_files))
+        reused = outcomes(rerun.id)
+        db.remove_query(rerun.id)
+    for _ in range(3):
+        full, took = run(full_run=True)
+        timings["full"].append((took, full.total_files))
+        assert outcomes(full.id) == reused
+    print(
+        f"\nfirst run {fresh:.2f} s for {first.total_files} candidates;"
+        f" after {added} new files, median of 3:"
+        + "".join(
+            f" {kind} {sorted(t)[1][0]:.2f} s for {sorted(t)[1][1]} files;"
+            for kind, t in timings.items()
+        )
+    )
+
+    # Another ingest, and a rerun whose worker dies in a scan.
+    ingest(files[count + added :])
+    data = QueryRequestSchema(
+        method="query", raw_yara=rules, force_slow_queries=True
+    )
+    job_id = app.query(data, app.User(None)).query_hash
+    worker = subprocess.Popen(
+        [sys.executable, "-c", _WORKER, str(_src.parent), _pkg],
+        env=dict(
+            os.environ,
+            DATABASE_URL=s2_env.db_url,
+            MQUERY_INDEX_BACKEND="s2",
+            MQUERY_BACKEND="s2://local",
+        ),
+        start_new_session=True,
+    )
+    deadline, scanning = time.monotonic() + 120, 0
+    try:
+        while time.monotonic() < deadline and worker.poll() is None:
+            with db.session() as session:
+                scanning = session.execute(
+                    text(
+                        "SELECT count(*) FROM jobdelivery d JOIN job j"
+                        " ON j.internal_id = d.job_id WHERE j.id = :id"
+                        " AND d.state = 'claimed' AND d.part >= 0"
+                    ),
+                    {"id": job_id},
+                ).scalar_one()
+            if scanning:
+                break
+            time.sleep(0.01)
+        assert scanning, "the worker never started a batch"
+    finally:
+        os.killpg(worker.pid, signal.SIGKILL)
+        worker.wait()
+    db.watch_searches(db.now() + 3600)
+    s2_env.drain_jobs()
+    job = db.get_job(job_id)
+    assert job.status == JobStatus.done and job.reused_from == full.id
+    full, _ = run(full_run=True)
+    assert outcomes(job_id) == outcomes(full.id)
+
+
 _RUNNER = (
     "import os, signal, sys\n"
     "sys.path.insert(0, sys.argv[1])\n"

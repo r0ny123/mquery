@@ -955,3 +955,47 @@ def test_livehunt_lease_version_up_and_down(tmp_path):
             == 0
         )
     alembic(tmp_path, "upgrade", "head")
+
+
+BEFORE_REUSE = "2b19e43b8f76"
+
+
+def test_result_reuse_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", BEFORE_REUSE)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, taints, datasets_left, "
+                "total_datasets, agents_left, attempt_no) "
+                "values ('old', 'done', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, '{}', 0, 0, 0, 1)"
+            )
+        )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        row = c.execute(
+            text("select reused_from, candidates_reused, reuse_key from job")
+        ).one()
+        # A search from before has nothing to be reused by.
+        assert tuple(row) == (None, 0, None)
+    alembic(tmp_path, "downgrade", BEFORE_REUSE)
+    with engine.connect() as c:
+        assert "candidates_reused" not in column_types(engine)
+        assert (
+            c.execute(
+                text(
+                    "select count(*) from information_schema.columns "
+                    "where table_name = 'jobagent' "
+                    "and column_name = 'reuse_floor'"
+                )
+            ).scalar_one()
+            == 0
+        )
+    alembic(tmp_path, "upgrade", "head")

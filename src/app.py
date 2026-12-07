@@ -620,6 +620,7 @@ def query(
             yarax_ruleset=admitted.ruleset_id,
             yarax_translator=plan.columns,
             lane=None,
+            reuse_results=not data.full_run,
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

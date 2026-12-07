@@ -65,7 +65,7 @@ from .lib.ursadb import (
     encodable,
     fs_path,
 )
-from . import jobqueue, lanes
+from . import jobqueue, lanes, reuse
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
@@ -259,6 +259,7 @@ class Claim(NamedTuple):
     tail_watermark: Optional[int] = None
     livehunt_version: Optional[int] = None
     livehunt_ids: Optional[List[int]] = None
+    reuse_floor: Optional[int] = None
 
 
 class UserModelConfig:
@@ -709,6 +710,7 @@ class Database:
                 timeout=step.timeout,
                 generation_id=binding.generation_id,
                 tail_watermark=binding.tail_watermark,
+                reuse_floor=binding.reuse_floor,
             )
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
@@ -1157,6 +1159,8 @@ class Database:
         job.lane = lane
         job.lane_reason = spent
         if lane == lanes.SWEEP:
+            # The sweep scans it from the start, without reusing.
+            job.reused_from, job.candidates_reused = None, 0
             job.byte_budget = 0
             job.sweep_id = None
             job.last_progress = now
@@ -1495,6 +1499,10 @@ class Database:
         job.files_errored = job.total_files = 0
         job.datasets_left = job.total_datasets = total
         job.agents_left = sum(bool(ids) for ids in pins.values())
+        if job.reused_from:
+            # The matches it took over went with the others. Take them
+            # again, or scan every file if that search is gone.
+            reuse.take_over(session, job, list(bindings), job.reused_from)
         session.flush()
         if job.shared_sweep:
             for member in self._members(session, job):
@@ -1694,6 +1702,7 @@ class Database:
         byte_budget: int = 0,
         estimate: Optional[Dict[str, Any]] = None,
         sweep_members: Optional[List[JobId]] = None,
+        reuse_results: bool = True,
     ) -> JobId:
         """Pin submission-time coverage and queue the first selects, in one
         transaction.
@@ -1702,6 +1711,10 @@ class Database:
         waits for a shared sweep. With `sweep_members` this creates that
         shared sweep, which pins and selects every file, and takes those
         searches in.
+
+        A search on the s2 index takes over the outcomes of the last
+        finished search of the same rules (see reuse.py) and scans only
+        the files added since, unless `reuse_results` is False.
 
         Job ids double as the only handle to a job's results, so they come
         from the OS CSPRNG, not the seeded `random` module.
@@ -1807,6 +1820,15 @@ class Database:
                 shared_sweep=shared_sweep,
                 index_backend=index_backend,
             )
+            if index_backend == indexbackend.S2 and not (
+                waits or shared_sweep
+            ):
+                obj.reuse_key = reuse.key(
+                    session,
+                    obj,
+                    yarax_ruleset,
+                    (yarax_translator or {}).get("translator_key"),
+                )
             session.add(obj)
             session.flush()
             for member in session.exec(
@@ -1829,6 +1851,7 @@ class Database:
                         **(yarax_translator or {}),
                     )
                 )
+            bindings = []
             for group, agent in agents.items():
                 binding = JobAgent(
                     job_id=obj.internal_id,
@@ -1837,6 +1860,7 @@ class Database:
                     generation_id=pinned[group].generation_id,
                     tail_watermark=pinned[group].tail_watermark,
                 )
+                bindings.append(binding)
                 session.add(binding)
                 session.flush()
                 for dataset_id in pinned[group].datasets:
@@ -1846,6 +1870,8 @@ class Database:
                         )
                     )
                 self._reserve_next_select(session, obj, binding.id, now)
+            if reuse_results:
+                reuse.take_over(session, obj, bindings)
             session.flush()
             self._finalize(session, obj)
             session.commit()

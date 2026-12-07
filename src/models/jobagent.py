@@ -25,6 +25,12 @@ class JobAgent(SQLModel, table=True):
         default=None,
         sa_column=Column(BigInteger, nullable=True),
     )
+    reuse_floor: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    """Catalog ids up to this one have their outcome from the job's
+    reused_from search, and are not selected again."""
 
     job_id: int = Field(
         sa_column=Column(

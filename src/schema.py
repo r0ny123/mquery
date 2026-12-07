@@ -72,6 +72,9 @@ class QueryRequestSchema(BaseModel):
     reference: Optional[str]  # arbitrary data specified by the user
     required_plugins: List[str] = Field([])
     force_slow_queries: bool = False
+    # Scan every file, instead of taking over what the last finished
+    # search of the same rules found and scanning only newer files.
+    full_run: bool = False
 
 
 class QueryResponseSchema(BaseModel):

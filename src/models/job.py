@@ -88,6 +88,15 @@ class JobView(SQLModel):
     shared pass over every file). See lanes.py."""
     lane_reason: Optional[str] = None
     """Why the search is in its lane, in words."""
+    reused_from: Optional[str] = None
+    """The earlier search, of the same compiled rules, whose results this
+    one took over for the files that search covered."""
+    candidates_reused: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default="0"),
+    )
+    """Candidates the earlier searches verified, whose outcomes this one
+    took over from `reused_from` instead of scanning them."""
 
     class Config:
         arbitrary_types_allowed = True
@@ -159,6 +168,10 @@ class Job(JobView, table=True):
     )
     """For a search in the sweep lane: the shared sweep it is part of,
     or None while it waits for the next one."""
+
+    reuse_key: Optional[str] = Field(default=None, index=True)
+    """What a search's results depend on besides the files (see reuse.py).
+    A later search with the same key can take them over."""
 
     internal_id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique job database ID."""
