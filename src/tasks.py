@@ -25,11 +25,12 @@ from .models.match import Match
 from .lib import filerecord, indexbackend, yarax
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
-from . import jobqueue, lanes, scanworker, sweep
+from . import jobqueue, lanes, livehunt, scanworker, sweep
 
 
 def job_pin(job: Job) -> int:
-    """When the job's datasets were pinned, in nanoseconds."""
+    """When the job's datasets were pinned, in nanoseconds. 0 for
+    livehunt, which scans catalog files as they are."""
     if job.pinned_ns is not None:
         return job.pinned_ns
     return job.submitted * 10**9
@@ -84,12 +85,12 @@ def candidate(plugins: PluginManager, pin: int, name: str):
         yield None
         return
     raw_name = fs_path(name)
-    if path != name and os.path.exists(raw_name):
+    if pin and path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
         check_not_changed(os.stat(raw_name), pin, name)
     with opened_once(path) as (fd, handle):
         before = os.fstat(fd)
-        if path == name:
+        if pin and path == name:
             check_not_changed(before, pin, name)
         yield path, handle, before.st_size
         if file_state(os.fstat(fd)) != file_state(before):
@@ -240,7 +241,7 @@ def search_step(db: Database, group: str, claim: Claim):
             raise RuntimeError(
                 f"Worker plugins unavailable: {', '.join(sorted(missing))}"
             )
-        agent.plugins.pin(job_pin(claim.job))
+        agent.plugins.pin(job_pin(claim.job) or None)
         yield agent
     except Exception as exc:
         if isinstance(exc, DBAPIError):
@@ -354,6 +355,9 @@ def select_dataset(
 
 def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     """Scan and acknowledge one queued batch."""
+    if claim.livehunt_version is not None:
+        livehunt.scan_batch(agent, claim, renew)
+        return
     files = claim.files
     if claim.part == SELECT_PART or files is None:
         raise RuntimeError("Scan step has no queued candidates")

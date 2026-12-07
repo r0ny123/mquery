@@ -195,7 +195,8 @@ class SharedScanner:
 
 def _engine_main(conn, *load) -> None:
     """Body of the engine process: compile a sweep's rules, then scan
-    what it is sent, one file at a time, until the pipe closes."""
+    what it is sent, one file at a time, until the pipe closes. A
+    message without data brings other rules to compile instead."""
     scanner = SharedScanner(*load)
     conn.send(None)  # ready
     while True:
@@ -203,6 +204,10 @@ def _engine_main(conn, *load) -> None:
             data, externals = conn.recv()
         except EOFError:
             return
+        if data is None:
+            scanner = SharedScanner(*externals)
+            conn.send(None)
+            continue
         conn.send(scanner.scan(data, externals))
 
 
@@ -234,27 +239,46 @@ class Engine:
         self.process = self.conn = None
 
     def load(self, key: tuple, searches: List[Member]) -> None:
-        if self.key != key:
+        """Scan for `searches` from now on. A running child compiles
+        them in place, which is much quicker than starting a new one."""
+        if self.key == key:
+            return
+        self.key, self.searches = key, searches
+        if self.process is None or not self.process.is_alive():
             self.stop()
-            self.key, self.searches = key, searches
+            return
+        self._ready((None, self._load()))
 
-    def _start(self) -> None:
-        context = multiprocessing.get_context("spawn")
-        self.conn, child = context.Pipe()
+    def _load(self) -> tuple:
         config = app_config.yarax
-        load = (
+        return (
             self.searches,
             admission.options(),
             config.scan_timeout,
             config.match_cap_limit,
         )
-        self.process = context.Process(
-            target=_engine_main, args=(child, *load), daemon=True
+
+    def _start(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        self.conn, child = context.Pipe()
+        process = context.Process(
+            target=_engine_main, args=(child, *self._load()), daemon=True
         )
-        self.process.start()
+        process.start()  # only a started process is ours to stop
+        self.process = process
         child.close()
+        self._ready()
+
+    def _ready(self, request: Optional[tuple] = None) -> None:
+        """Send the child `request`, if any, and wait for it to compile its
+        rules. Anything in between stops the child, so a late "ready" is
+        never read as a scan's reply."""
+        assert self.conn is not None
+        config = app_config.yarax
         limit = config.compile_timeout * (len(self.searches) + 1) + 60
         try:
+            if request is not None:
+                self.conn.send(request)
             if not self.conn.poll(limit):
                 raise EngineError("The sweep's rules did not compile in time")
             self.conn.recv()

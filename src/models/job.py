@@ -143,6 +143,11 @@ class Job(JobView, table=True):
     )
     """This is not a user's search but a shared sweep: one pass over
     every file that scans for the rules of all its member searches."""
+    livehunt: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    """Standing livehunt job (not shown in user retrohunt job lists)."""
     sweep_id: Optional[int] = Field(
         default=None,
         sa_column=Column(

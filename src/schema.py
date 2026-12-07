@@ -125,3 +125,9 @@ class QueueStatusDatabaseSchema(BaseModel):
 
 class QueueStatusSchema(QueueStatusDatabaseSchema):
     ursadb_id: str
+
+
+class LivehuntRuleSchema(BaseModel):
+    name: Optional[str] = None
+    raw_yara: Optional[str] = None
+    enabled: Optional[bool] = None

@@ -824,3 +824,43 @@ def test_catalogfile_source_up_and_down(tmp_path):
     alembic(tmp_path, "downgrade", GENERATION_FILE_COUNT)
     assert "source" not in columns()
     alembic(tmp_path, "upgrade", "head")
+
+
+CATALOG_SOURCE = "4e7a2c9d1b63"
+LIVEHUNT = "d4a9e2b1c8f0"
+
+
+def test_livehunt_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", CATALOG_SOURCE)
+
+    def tables():
+        with engine.connect() as c:
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select table_name from information_schema.tables "
+                        "where table_schema = 'public'"
+                    )
+                ).all()
+            }
+
+    lh_tables = {
+        "livehuntversion",
+        "livehunt",
+        "livehuntoutcome",
+    }
+    assert not (lh_tables & tables())
+
+    alembic(tmp_path, "upgrade", LIVEHUNT)
+    assert lh_tables.issubset(tables())
+
+    alembic(tmp_path, "downgrade", CATALOG_SOURCE)
+    assert not (lh_tables & tables())
+
+    alembic(tmp_path, "upgrade", "head")
+    assert lh_tables.issubset(tables())
