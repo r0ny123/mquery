@@ -138,7 +138,13 @@ def report(db: Database, job_id: str) -> Dict[str, Any]:
         "note": row.translator_note if row else None,
         "rules": result.get("rules", []),
         "includes": result.get("includes", 0),
-        "unavailable": unavailable(),
+        # Only whether: the reason can hold server details, and the
+        # server logs it at startup.
+        "unavailable": (
+            "The translator can't be used here; the server log says why"
+            if unavailable()
+            else None
+        ),
         "options": json.loads(row.translator_key)
         if row and row.translator_key
         else None,
