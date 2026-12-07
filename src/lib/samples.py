@@ -9,7 +9,8 @@ decode it, YARA-X's `filesize` is the decoded length, and `s2 build`
 indexes the decoded bytes too.
 """
 
-from typing import List
+import os
+from typing import List, Optional
 
 import zstandard
 
@@ -31,6 +32,19 @@ class TooLarge(Exception):
 def encode(data: bytes) -> bytes:
     compressor = zstandard.ZstdCompressor(level=LEVEL, write_checksum=True)
     return compressor.compress(data)
+
+
+def scan_size(path: str | bytes, stored: bool) -> Optional[int]:
+    """The raw length YARA sees, when known at catalog registration."""
+    try:
+        if not stored:
+            return os.stat(path).st_size
+        # The store writes one frame with the original length in its header.
+        with open(path, "rb") as handle:
+            size = zstandard.frame_content_size(handle.read(18))
+        return size if size >= 0 else None
+    except (OSError, zstandard.ZstdError):
+        return None
 
 
 def decode(blob: bytes, limit: int = 0) -> bytes:

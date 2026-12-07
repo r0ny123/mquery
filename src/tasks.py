@@ -320,7 +320,10 @@ def select_dataset(
     deadline in the database), so a long candidate list needs each
     chunk, not the whole list, to come within the timeout."""
     job = claim.job
-    if job.index_backend == indexbackend.S2:
+    if (
+        claim.tail_watermark is not None
+        or job.index_backend == indexbackend.S2
+    ):
         indexbackend.select_dataset(agent, claim, renew, POP_SIZE)
         return
     if claim.part != SELECT_PART or job.ursadb_query is None:

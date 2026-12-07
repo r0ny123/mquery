@@ -42,7 +42,7 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.ursadb import UrsaDb, display_path, fs_path
-from . import admission, lanes, livehunt, translator
+from . import admission, livehunt, translator
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -606,15 +606,6 @@ def query(
     if not data.taints:
         data.taints = []
 
-    # The cost guard: which lane the search goes to, and its byte budget
-    # there.
-    lane = lanes.route(
-        db,
-        active_agents,
-        plan.query,
-        taints=data.taints or [],
-        files_limit=data.files_limit or 0,
-    )
     try:
         job = db.create_search_task(
             names[-1],
@@ -628,10 +619,7 @@ def query(
             data.required_plugins,
             yarax_ruleset=admitted.ruleset_id,
             yarax_translator=plan.columns,
-            lane=lane.lane,
-            lane_reason=lane.reason,
-            byte_budget=lane.byte_budget,
-            estimate=lane.estimate,
+            lane=None,
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

@@ -19,7 +19,8 @@ import threading
 from time import monotonic
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import BigInteger, any_, literal, text
+from sqlalchemy import BigInteger, String, and_, any_, func, literal, text
+from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import Session, col, select
 
@@ -36,14 +37,16 @@ MANIFEST_VERSION = 1
 CAP_SLICE = 16
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
+# Reads of the current generation an admission makes before giving up.
+PIN_ATTEMPTS = 3
 # Catalog inserts and generation publishes hold this transaction lock, so
 # catalog ids commit in the order they are handed out: a watermark never
 # passes an id that is not committed yet.
 CATALOG_LOCK = 0x5332CA7A
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPEN_LOCK = threading.Lock()
-# Segment path -> (sha256, stat identity, open segment).
-_OPEN: Dict[str, Tuple[str, Tuple[int, ...], Any]] = {}
+# Segment path -> (stat identity, open segment).
+_OPEN: Dict[str, Tuple[Tuple[int, ...], Any]] = {}
 
 
 class BackendError(RuntimeError):
@@ -77,20 +80,12 @@ def s2py(what: str, call: Callable[[Any], Any]) -> Any:
         raise BackendError(f"s2py panicked in {what}") from None
 
 
-def file_sha256(
-    path: str | Path,
-    progress: Optional[Callable[[], None]] = None,
-    limit: Optional[int] = None,
-) -> str:
-    """The sha256 of a file; `progress` is called after every GiB.
-
-    When `limit` is given, hashing stops at `limit` bytes so a growing
-    file cannot keep renewing a worker's lease forever.
-    """
+def file_sha256(path: str | Path, limit: Optional[int] = None) -> str:
+    """The sha256 of a file. When `limit` is given, hashing stops at
+    `limit` bytes, which the file must have."""
     digest = hashlib.sha256()
     total = 0
     with open(fs_path(os.fspath(path)), "rb") as handle:
-        chunk_no = 0
         while True:
             step = 1 << 20
             if limit is not None:
@@ -102,9 +97,6 @@ def file_sha256(
                 break
             digest.update(chunk)
             total += len(chunk)
-            if progress is not None and chunk_no % 1024 == 1023:
-                progress()
-            chunk_no += 1
     if limit is not None and total != limit:
         raise BackendError(
             f"Segment {str(path)!r} ended at {total} bytes, expected {limit}"
@@ -183,7 +175,10 @@ def _identity(path: str) -> Tuple[int, ...]:
     )
 
 
-def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
+def open_segment(spec: SegmentSpec) -> Any:
+    """Open a segment of a published generation, once per process while
+    its file stays the same. Publishing verified its contents, so a
+    search or an admission estimate never reads it through again."""
     try:
         identity = _identity(spec.path)
         if spec.size is not None and identity[2] != spec.size:
@@ -193,10 +188,8 @@ def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
             )
         with _OPEN_LOCK:
             cached = _OPEN.get(spec.path)
-        if cached is not None and cached[:2] == (spec.sha256, identity):
-            return cached[2]
-        if file_sha256(spec.path, progress, limit=spec.size) != spec.sha256:
-            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+        if cached is not None and cached[0] == identity:
+            return cached[1]
         segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
         if _identity(spec.path) != identity:
             raise BackendError(f"Segment {spec.path!r} changed while opened")
@@ -205,85 +198,220 @@ def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
             f"Cannot read segment {spec.path!r}: {exc}"
         ) from exc
     with _OPEN_LOCK:
-        _OPEN[spec.path] = (spec.sha256, identity, segment)
+        _OPEN[spec.path] = (identity, segment)
     return segment
 
 
-def open_segments(
-    specs: List[SegmentSpec], progress: Callable[[], None] = lambda: None
-) -> List[Any]:
-    """Open a generation's segments. publish_generation verified their
-    contents; a worker checks each against its manifest sha256 the first
-    time it opens it. Open segments whose file is gone or changed are
-    dropped first, so a deleted generation does not keep its disk."""
+def open_segments(specs: List[SegmentSpec]) -> List[Any]:
+    """Open a generation's segments. Open segments whose file is gone or
+    changed are dropped first, so a deleted generation does not keep its
+    disk."""
     with _OPEN_LOCK:
-        for path, (_, identity, _) in list(_OPEN.items()):
+        for path, (identity, _) in list(_OPEN.items()):
             try:
                 if _identity(path) == identity:
                     continue
             except (OSError, BackendError):
                 pass
             del _OPEN[path]
-    return [_open_segment(spec, progress) for spec in specs]
+    return [open_segment(spec) for spec in specs]
 
 
-def open_trusted(spec: SegmentSpec) -> Any:
-    """Open a segment of a published generation without hashing it
-    again, which publishing a generation that keeps it can skip."""
+def check_sha256(spec: SegmentSpec) -> None:
+    """Read a segment through and compare it with its manifest entry."""
     try:
-        size = os.stat(fs_path(spec.path)).st_size
+        digest = file_sha256(spec.path, limit=spec.size)
     except OSError as exc:
         raise BackendError(
             f"Cannot read segment {spec.path!r}: {exc}"
         ) from exc
-    if size != spec.size:
-        raise BackendError(f"Segment {spec.path!r} size mismatch")
-    return s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
+    if digest != spec.sha256:
+        raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+
+
+def query_ir(query: Optional[str], translation: Any) -> str:
+    """The translated query, or '"all"' for a full scan."""
+    if (
+        query is None
+        or query.strip() == EVERY_FILE
+        or not isinstance(translation, dict)
+        or translation.get("combined_ir") is None
+    ):
+        # Soundness: never narrow without a stored IR.
+        return json.dumps("all")
+    return json.dumps(translation["combined_ir"])
 
 
 def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     """The yx2ursa JSON IR for `job`, or '"all"' for a full scan."""
-    if (
-        job.shared_sweep
-        or job.ursadb_query is None
-        or job.ursadb_query.strip() == EVERY_FILE
-        or yarax_job is None
-        or not isinstance(yarax_job.translation, dict)
-        or yarax_job.translation.get("combined_ir") is None
-    ):
-        # Soundness: never narrow without a stored IR.
-        return json.dumps("all")
-    return json.dumps(yarax_job.translation["combined_ir"])
+    return query_ir(
+        None if job.shared_sweep else job.ursadb_query,
+        yarax_job.translation if yarax_job is not None else None,
+    )
 
 
-def _taints_match(file_taints: List[str], requested: List[str]) -> bool:
-    if PILOT_TAINT in file_taints and PILOT_TAINT not in requested:
-        return False
-    return set(requested).issubset(file_taints)
+def is_s2(default: str, url: str) -> bool:
+    return default == S2 or url.startswith("s2://")
 
 
-def pin(session: Session, group: str) -> PinnedScope:
+def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot. Nothing for a group with neither."""
-    generation, top = session.execute(
-        text(
-            """
-            SELECT
-                (SELECT id FROM indexgeneration
-                 WHERE agent_group = :group AND current = true),
-                COALESCE(
-                    (SELECT max(id) FROM catalogfile
-                     WHERE agent_group = :group),
-                    0
-                )
-            """
-        ),
-        {"group": group},
-    ).one()
+    watermark, both from one snapshot. Retain the row during admission
+    until the job can reference it. The row is locked by id after the
+    read: a lock in the read itself would wait out a rollback and then
+    find no current row at all."""
+    for _ in range(PIN_ATTEMPTS):
+        generation, top = session.execute(
+            text(
+                """
+                SELECT
+                    (SELECT id FROM indexgeneration
+                     WHERE agent_group = :group AND current = true),
+                    COALESCE(
+                        (SELECT max(id) FROM catalogfile
+                         WHERE agent_group = :group),
+                        0
+                    )
+                """
+            ),
+            {"group": group},
+        ).one()
+        if not retain or generation is None:
+            break
+        # A savepoint, so a lock on a row that is no longer current is
+        # let go before the next attempt.
+        attempt = session.begin_nested()
+        still_current = session.execute(
+            text(
+                "SELECT current FROM indexgeneration WHERE id = :id "
+                "FOR KEY SHARE"
+            ),
+            {"id": generation},
+        ).scalar()
+        if still_current:
+            attempt.commit()
+            break
+        attempt.rollback()
+    else:
+        raise BackendError(f"The current generation of {group} kept changing")
     if generation is None and top == 0:
         return PinnedScope([])
     label = f"s2:gen:{generation}" if generation is not None else "s2:tail"
     return PinnedScope([label], generation, int(top))
+
+
+def carries(taints: List[str]) -> Any:
+    """SQL condition: the catalog file carries every one of `taints`, and
+    the pilot taint only when it is asked for."""
+    has = col(CatalogFile.taints).op("@>")
+    found = has(literal(taints, ARRAY(String)))
+    if PILOT_TAINT in taints:
+        return found
+    return and_(found, ~has(literal([PILOT_TAINT], ARRAY(String))))
+
+
+def _selected(
+    session: Session,
+    group: str,
+    generation_id: Optional[int],
+    ir: str,
+    remaining_ms: Callable[[], Optional[int]],
+) -> Tuple[int, List[int]]:
+    """The pinned generation's watermark and the ids it selects."""
+    if generation_id is None:
+        return 0, []
+    gen = session.get(IndexGeneration, generation_id)
+    if gen is None or gen.agent_group != group:
+        raise BackendError(f"Pinned generation {generation_id} is gone")
+    segments = open_segments(parse_manifest(gen.manifest))
+    deadline_ms = remaining_ms()
+    ids, complete = s2py(
+        "select", lambda m: m.select(segments, ir, deadline_ms)
+    )
+    if not complete:
+        raise BackendError("s2 select ran out of time")
+    return gen.watermark, ids
+
+
+def candidate_rows(
+    session: Session,
+    group: str,
+    generation_id: Optional[int],
+    tail_watermark: int,
+    ir: str,
+    taints: List[str],
+    value: Any,
+    progress: Callable[[], None] = lambda: None,
+    remaining_ms: Callable[[], Optional[int]] = lambda: None,
+) -> List[Any]:
+    """Read one catalog column for each candidate in the pinned scope."""
+    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    files = (
+        select(CatalogFile.id, value, carries(taints))
+        .where(CatalogFile.agent_group == group)
+        .order_by(col(CatalogFile.id))
+    )
+    rows = []
+    for start in range(0, len(ids), ID_CHUNK):
+        wanted = literal(ids[start : start + ID_CHUNK], ARRAY(BigInteger))
+        rows += session.exec(
+            files.where(col(CatalogFile.id) == any_(wanted))
+        ).all()
+        progress()
+    missing = set(ids) - {row[0] for row in rows}
+    if missing:
+        raise BackendError(
+            f"s2 catalog is missing {len(missing)} file(s), "
+            f"first id {min(missing)}"
+        )
+    rows += session.exec(
+        files.where(col(CatalogFile.id).between(watermark + 1, tail_watermark))
+    ).all()
+    return [value for _, value, carried in rows if carried]
+
+
+def candidate_bytes(
+    session: Session,
+    group: str,
+    generation_id: Optional[int],
+    tail_watermark: int,
+    ir: str,
+    taints: List[str],
+    remaining_ms: Callable[[], Optional[int]],
+) -> Optional[int]:
+    """The total size of the files `candidate_rows` would list, summed in
+    the database. None when any of them has no recorded size."""
+    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    ids = sorted(set(ids))
+    carried = carries(taints)
+    totals = sa_select(
+        func.count(),
+        func.count().filter(carried),
+        func.count(CatalogFile.size).filter(carried),
+        func.sum(CatalogFile.size).filter(carried),
+    ).where(CatalogFile.agent_group == group)
+    scopes: List[Tuple[Any, Optional[List[int]]]] = [
+        (col(CatalogFile.id) == any_(literal(chunk, ARRAY(BigInteger))), chunk)
+        for chunk in (
+            ids[start : start + ID_CHUNK]
+            for start in range(0, len(ids), ID_CHUNK)
+        )
+    ]
+    scopes.append(
+        (col(CatalogFile.id).between(watermark + 1, tail_watermark), None)
+    )
+    total = 0
+    for scope, chunk in scopes:
+        remaining_ms()
+        found, wanted, sized, size = session.execute(totals.where(scope)).one()
+        if chunk is not None and found != len(chunk):
+            raise BackendError(
+                f"s2 catalog is missing {len(chunk) - found} file(s)"
+            )
+        if sized != wanted:
+            return None
+        total += int(size or 0)
+    return total
 
 
 def select_dataset(
@@ -306,65 +434,32 @@ def select_dataset(
         renew()
         agent.db.renew_deadline(claim.token, claim.timeout)
 
+    def remaining_ms() -> Optional[int]:
+        # s2py blocks in Rust, past the step's alarm.
+        if claim.timeout <= 0:
+            return None
+        ms = int((deadline - monotonic()) * 1000)
+        if ms <= 0:
+            raise BackendError("No time left for the s2 select")
+        return ms
+
     progress()
     group = agent.group_id
     with agent.db.session() as session:
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).first()
-        watermark, ids = 0, []
-        if claim.generation_id is not None:
-            gen = session.get(IndexGeneration, claim.generation_id)
-            if gen is None or gen.agent_group != group:
-                raise BackendError(
-                    f"Pinned generation {claim.generation_id} is gone"
-                )
-            watermark = gen.watermark
-            segments = open_segments(parse_manifest(gen.manifest), progress)
-            progress()
-            # s2py blocks in Rust, past the step's alarm: give it only the
-            # time the step has left.
-            deadline_ms = None
-            if claim.timeout > 0:
-                deadline_ms = int((deadline - monotonic()) * 1000)
-                if deadline_ms <= 0:
-                    raise BackendError("No time left for the s2 select")
-            ir = resolve_s2_ir(job, yarax_job)
-            ids, complete = s2py(
-                "select", lambda m: m.select(segments, ir, deadline_ms)
-            )
-            if not complete:
-                raise BackendError("s2 select ran out of time")
-        files = (
-            select(CatalogFile.id, CatalogFile.path, CatalogFile.taints)
-            .where(CatalogFile.agent_group == group)
-            .order_by(col(CatalogFile.id))
+        candidates = candidate_rows(
+            session,
+            group,
+            claim.generation_id,
+            claim.tail_watermark,
+            resolve_s2_ir(job, yarax_job),
+            job.taints,
+            CatalogFile.path,
+            progress,
+            remaining_ms,
         )
-        rows = []
-        for start in range(0, len(ids), ID_CHUNK):
-            wanted = literal(ids[start : start + ID_CHUNK], ARRAY(BigInteger))
-            rows += session.exec(
-                files.where(col(CatalogFile.id) == any_(wanted))
-            ).all()
-            progress()
-        missing = set(ids) - {row[0] for row in rows}
-        if missing:
-            raise BackendError(
-                f"s2 catalog is missing {len(missing)} file(s), "
-                f"first id {min(missing)}"
-            )
-        rows += session.exec(
-            files.where(
-                col(CatalogFile.id).between(
-                    watermark + 1, claim.tail_watermark
-                )
-            )
-        ).all()
-    candidates = [
-        path
-        for _, path, taints in rows
-        if _taints_match(list(taints or []), job.taints)
-    ]
     expected = len(candidates)
     for position in range(0, expected, pop_size):
         chunk = candidates[position : position + pop_size]

@@ -8,14 +8,19 @@ Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 import base64
 import importlib
 import json
+import os
 import sys
 import threading
+import time
 import zlib
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, update
+from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel, select
 
 _src = Path(__file__).resolve().parents[1]
@@ -27,6 +32,7 @@ app = importlib.import_module(f"{_pkg}.app")
 config = importlib.import_module(f"{_pkg}.config")
 dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
+lanes = importlib.import_module(f"{_pkg}.lanes")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
@@ -40,6 +46,10 @@ QueryRequestSchema = importlib.import_module(
 ).QueryRequestSchema
 BackendError = indexbackend.BackendError
 SegmentSpec = indexbackend.SegmentSpec
+IndexGeneration = importlib.import_module(
+    f"{_pkg}.models.generation"
+).IndexGeneration
+samples = importlib.import_module(f"{_pkg}.lib.samples")
 
 # Golden stage-2 v1 segment from s2core: catalog ids 1000..1003 hold
 # "hello stage two", UTF-16LE "wide text", "abc", and an empty file.
@@ -176,23 +186,95 @@ def test_resolve_s2_ir():
     assert indexbackend.resolve_s2_ir(every, yx) == '"all"'
 
 
-def test_open_segments_checks_sha256_and_forgets_deleted(fake_s2py, tmp_path):
+def _count_opens(fake_s2py, monkeypatch):
+    """Record each s2py open, and fail if anything hashes a segment."""
+    opened = []
+
+    def counting_open(path):
+        opened.append(path)
+        return FakeSegment(path)
+
+    def no_hash(*args, **kwargs):
+        raise AssertionError("a segment was read through on open")
+
+    fake_s2py.open = counting_open
+    monkeypatch.setattr(indexbackend, "file_sha256", no_hash)
+    return opened
+
+
+def test_open_segments_trusts_the_manifest_and_reopens_changes(
+    fake_s2py, tmp_path, monkeypatch
+):
+    opened = _count_opens(fake_s2py, monkeypatch)
     with pytest.raises(BackendError, match="Cannot read segment"):
         indexbackend.open_segments(
             [SegmentSpec(str(tmp_path / "missing"), "0" * 64)]
         )
     path = tmp_path / "seg"
     path.write_text("[1, 2]")
-    with pytest.raises(BackendError, match="sha256 mismatch"):
-        indexbackend.open_segments([SegmentSpec(str(path), "f" * 64)])
+    with pytest.raises(BackendError, match="size mismatch"):
+        indexbackend.open_segments([SegmentSpec(str(path), "f" * 64, 1)])
 
-    spec = SegmentSpec(str(path), indexbackend.file_sha256(path))
+    spec = SegmentSpec(str(path), "f" * 64)
     (segment,) = indexbackend.open_segments([spec])
     assert indexbackend.open_segments([spec]) == [segment]
-    assert str(path) in indexbackend._OPEN
+    assert opened == [str(path)]
+
+    # A new file at the same path, or a new mtime, is opened again.
+    new = tmp_path / "new"
+    new.write_text("[1, 2, 3]")
+    os.replace(new, path)
+    (segment,) = indexbackend.open_segments([spec])
+    assert segment.ids == [1, 2, 3] and len(opened) == 2
+    os.utime(path, ns=(1, 1))
+    indexbackend.open_segments([spec])
+    assert len(opened) == 3
+
     path.unlink()
     indexbackend.open_segments([])
     assert str(path) not in indexbackend._OPEN
+
+
+def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
+    path = tmp_path / "base"
+    path.write_text("[1]")
+    entry, _ = indexbackend.verify_segment(path)
+    opened = _count_opens(fake_s2py, monkeypatch)
+    session = MagicMock()
+    session.get.return_value = SimpleNamespace(
+        agent_group="default",
+        watermark=1,
+        manifest={
+            "version": 1,
+            "base_segments": [entry],
+            "delta_segments": [],
+        },
+    )
+    session.execute.return_value.one.side_effect = [
+        (1, 1, Decimal(10)),
+        (1, 1, 1, Decimal(10)),
+        (0, 0, 0, None),
+    ]
+    session.exec.return_value.all.side_effect = [[(1, "a", True)], []]
+    pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
+    estimate = lanes.estimate_s2(session, "default", pin, '"all"', [])
+    assert estimate.candidate_bytes == 10
+
+    agent = MagicMock(group_id="default")
+    agent.db.session.return_value.__enter__.return_value = session
+    claim = SimpleNamespace(
+        job=MagicMock(taints=[]),
+        part=indexbackend.SELECT_PART,
+        generation_id=1,
+        tail_watermark=1,
+        timeout=0,
+        token="t",
+    )
+    indexbackend.select_dataset(agent, claim, lambda: None, 10)
+    agent.db.stage_batches.assert_called_once_with(
+        claim.job.id, "t", 1, 0, ["a"]
+    )
+    assert opened == [str(path)]
 
 
 def test_real_s2py_segment(tmp_path):
@@ -207,7 +289,7 @@ def test_real_s2py_segment(tmp_path):
     data[64] ^= 0xFF
     path.write_bytes(bytes(data))
     with pytest.raises(BackendError, match="sha256 mismatch"):
-        indexbackend.open_segments([SegmentSpec(**entry)])
+        indexbackend.check_sha256(SegmentSpec(**entry))
     # A publish verifies the contents, whatever their sha256.
     with pytest.raises(BackendError, match="verify"):
         indexbackend.verify_segment(path)
@@ -363,7 +445,7 @@ def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
 
 @pytest.mark.parametrize(
     "fault",
-    ["deadline", "error", "panic", "missing_catalog", "sha256", "unpinned"],
+    ["deadline", "error", "panic", "missing_catalog", "rewritten", "unpinned"],
 )
 def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
     ids, _ = s2_hunt.add_files([("sample", b"HIT")])
@@ -377,7 +459,7 @@ def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
             raise PanicException("boom")
         return ([999999], True) if fault == "missing_catalog" else ([], False)
 
-    if fault == "sha256":
+    if fault == "rewritten":
         seg.chmod(0o644)
         seg.write_text(json.dumps(ids + [5]))
     elif fault != "unpinned":
@@ -545,6 +627,280 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path):
         str(tmp_path / "f1000"),
         str(tmp_path / "f1004"),
     }
+
+
+@pytest.mark.parametrize(
+    "tail_taints,unknown,expected",
+    [
+        (["a"], False, lanes.Estimate(1.0, 100, 100, 0, 0)),
+        (["b"], False, lanes.Estimate(1.0, 90, 90, 0, 0)),
+        (["a"], True, None),
+    ],
+)
+def test_s2_estimate_uses_the_pinned_catalog(
+    s2_hunt, fake_s2py, tail_taints, unknown, expected
+):
+    ids, _ = s2_hunt.add_files(
+        [("hit", b"H" * 90, ["a"]), ("miss", b"", ["a"])]
+    )
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("base", ids)]
+    )
+    tail, _ = s2_hunt.add_files(
+        [
+            ("tail", b"T" * 10, tail_taints),
+            ("pilot", b"P", ["a", "mquery-pilot"]),
+        ]
+    )
+    if unknown:
+        with s2_hunt.db.session() as session:
+            session.execute(
+                update(CatalogFile)
+                .where(CatalogFile.id == ids[0])
+                .values(size=None)
+            )
+            session.commit()
+    fake_s2py.select = lambda segments, ir, deadline_ms: ([ids[0]], True)
+    with s2_hunt.db.session() as session:
+        pin = indexbackend.pin(session, "default")
+        assert pin.tail_watermark == tail[-1]
+        assert (
+            lanes.estimate_s2(session, "default", pin, '"all"', ["a"])
+            == expected
+        )
+
+
+def test_route_combines_stage2_and_v6_groups(monkeypatch):
+    app_config = config.app_config
+    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    app_config.mquery.clear_cache()
+    app_config.lanes.clear_cache()
+    try:
+        stage2 = MagicMock(return_value=lanes.Estimate(0.04, 40, 1000, 0, 0))
+        pilot = MagicMock(return_value=lanes.Estimate(0.0, 0, 3000, 100, 0))
+        monkeypatch.setattr(lanes, "estimate_s2", stage2)
+        monkeypatch.setattr(lanes, "estimate_one", pilot)
+        agents = {
+            "s2": SimpleNamespace(ursadb_url="s2://local"),
+            "v6": SimpleNamespace(ursadb_url="tcp://index"),
+            "v6-copy": SimpleNamespace(ursadb_url="tcp://index"),
+        }
+        pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
+        scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
+        route = lanes.route(MagicMock(), agents, "{484954}", [], s2=scope)
+        assert route.lane == "batch"
+        assert route.byte_budget == 100
+        assert route.estimate["share"] == 0.01
+        stage2.assert_called_once_with(scope.session, "s2", pin, scope.ir, [])
+        assert pilot.call_count == 1
+    finally:
+        monkeypatch.undo()
+        app_config.mquery.clear_cache()
+        app_config.lanes.clear_cache()
+
+
+def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
+    s2_hunt, fake_s2py
+):
+    ids, _ = s2_hunt.add_files([("a", b"HIT")])
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("base", ids)]
+    )
+    deadlines = []
+
+    def out_of_time(segments, ir, deadline_ms):
+        deadlines.append(deadline_ms)
+        return [], False
+
+    fake_s2py.select = out_of_time
+    with s2_hunt.db.session() as session:
+        pin = indexbackend.pin(session, "default")
+        with pytest.raises(BackendError, match="ran out of time"):
+            lanes.estimate_s2(session, "default", pin, '"all"', [])
+        assert 0 < deadlines[0] <= lanes.S2_ESTIMATE_SECONDS * 1000
+        fake_s2py.select = lambda *args: ([ids[0], ids[0] + 1], True)
+        with pytest.raises(BackendError, match="missing 1 file"):
+            lanes.estimate_s2(session, "default", pin, '"all"', [])
+
+
+def test_retained_pin_waits_out_a_rollback(s2_hunt, fake_s2py):
+    """Admission pins the generation a rollback makes current, even when
+    it has to wait for the rollback's row locks."""
+    db = s2_hunt.db
+    ids, _ = s2_hunt.add_files([("a", b"A"), ("b", b"B")])
+    old = db.publish_generation(
+        "default", ids[0], [s2_hunt.segment("1", ids[:1])]
+    )
+    new = db.publish_generation("default", ids[1], [s2_hunt.segment("2", ids)])
+    pinned = []
+
+    def locked(gen):
+        with db.engine.connect() as other:
+            try:
+                other.execute(
+                    text(
+                        "SELECT id FROM indexgeneration WHERE id = :id "
+                        "FOR UPDATE NOWAIT"
+                    ),
+                    {"id": gen.id},
+                )
+            except OperationalError:
+                return True
+        return False
+
+    def admit():
+        with db.session() as session:
+            pinned.append(indexbackend.pin(session, "default", retain=True))
+            # Only the pinned row stays locked, not the one it retried past.
+            pinned.append((locked(old), locked(new)))
+
+    with db.engine.connect() as rollback:
+        held = rollback.begin()
+        rollback.execute(
+            text("SELECT id FROM indexgeneration ORDER BY id FOR UPDATE")
+        )
+        for gen, current in ((new, False), (old, True)):
+            rollback.execute(
+                text("UPDATE indexgeneration SET current = :c WHERE id = :id"),
+                {"c": current, "id": gen.id},
+            )
+        admission = threading.Thread(target=admit)
+        admission.start()
+        with db.engine.connect() as probe:
+            for _ in range(500):
+                waiting = probe.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE wait_event_type = 'Lock'"
+                    )
+                ).scalar()
+                if waiting:
+                    break
+                time.sleep(0.01)
+        assert waiting
+        held.commit()
+        admission.join(10)
+    assert new.id != old.id
+    assert pinned == [
+        indexbackend.PinnedScope([f"s2:gen:{old.id}"], old.id, ids[1]),
+        (True, False),
+    ]
+
+
+def test_scan_size_uses_the_decoded_length_for_stored_samples(tmp_path):
+    raw = tmp_path / "raw"
+    stored = tmp_path / "stored"
+    raw.write_bytes(b"x" * 1000)
+    stored.write_bytes(samples.encode(raw.read_bytes()))
+    assert samples.scan_size(str(raw), stored=False) == 1000
+    assert samples.scan_size(str(stored), stored=True) == 1000
+    assert (
+        samples.scan_size(str(stored), stored=False) == stored.stat().st_size
+    )
+    assert samples.scan_size(str(tmp_path / "missing"), stored=False) is None
+
+
+@pytest.fixture
+def s2_lanes(request, monkeypatch):
+    if not os.environ.get("MQUERY_TEST_DATABASE_URL"):
+        pytest.skip("Set MQUERY_TEST_DATABASE_URL for the s2 routing tests")
+    hunt = request.getfixturevalue("s2_hunt")
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    config.app_config.lanes.clear_cache()
+    yield hunt
+    config.app_config.lanes.clear_cache()
+
+
+@pytest.mark.parametrize(
+    "hits,unknown,expected",
+    [
+        ([], False, ("interactive", 0, 10_000)),
+        ([0, 1], False, ("sweep", 10_000, 10_000)),
+        ([0], True, ("batch", None, None)),
+    ],
+)
+def test_s2_routes_by_catalog_bytes(
+    s2_lanes, fake_s2py, hits, unknown, expected
+):
+    db = s2_lanes.db
+    ids, _ = s2_lanes.add_files([("a", b"HIT"), ("b", b"x" * 9997)])
+    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
+    if unknown:
+        with db.session() as session:
+            session.execute(update(CatalogFile).values(size=None))
+            session.commit()
+    fake_s2py.select = lambda *args: ([ids[i] for i in hits], True)
+    job = db.get_job(s2_lanes.submit())
+    assert (
+        job.lane,
+        job.estimate.get("candidate_bytes"),
+        job.estimate.get("corpus_bytes"),
+    ) == expected
+
+
+def test_s2_routing_keeps_admission_candidates_and_matches(
+    s2_lanes, fake_s2py, monkeypatch
+):
+    db = s2_lanes.db
+    ids, paths = s2_lanes.add_files(
+        [("hit", b"HIT", ["a"]), ("miss", b"x" * 10_000, ["a"])]
+    )
+    first = db.publish_generation(
+        "default", ids[-1], [s2_lanes.segment("base", ids)]
+    )
+    tail, tail_paths = s2_lanes.add_files(
+        [("tail", b"HIT", ["a"]), ("other", b"HIT", ["b"])]
+    )
+    later = s2_lanes.segment("later", [*ids, *tail])
+    select_all = fake_s2py.select
+    selected = []
+
+    def select_with_publish(segments, ir, deadline_ms=None):
+        if json.loads(ir) == "all":
+            return select_all(segments, ir, deadline_ms)
+        selected.append(([s.ids for s in segments], ir))
+        if len(selected) == 2:
+            db.publish_generation("default", tail[-1], [later])
+            s2_lanes.add_files([("after", b"HIT", ["a"])])
+        return [ids[0]], True
+
+    fake_s2py.select = select_with_publish
+    batches = []
+    stage = db.stage_batches
+
+    def record_batch(job_id, token, expected, position, files):
+        batches.append(list(files))
+        return stage(job_id, token, expected, position, files)
+
+    monkeypatch.setattr(db, "stage_batches", record_batch)
+    monkeypatch.setenv("LANES_ENABLED", "false")
+    config.app_config.lanes.clear_cache()
+    baseline = s2_lanes.submit(taints=["a"])
+    s2_lanes.drain()
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    config.app_config.lanes.clear_cache()
+    routed = s2_lanes.submit(taints=["a"])
+    claim = db.lease("default")
+    assert claim is not None
+    assert (claim.generation_id, claim.tail_watermark) == (first.id, tail[-1])
+    tasks.run_claim(db, "default", claim)
+    s2_lanes.drain()
+    job = db.get_job(routed)
+    assert job.lane == "interactive"
+    assert job.estimate["candidate_bytes"] == 6
+    assert job.estimate["corpus_bytes"] == 10_006
+    assert job.byte_budget == 10
+    assert len(selected) == 3 and selected[0] == selected[1] == selected[2]
+    assert batches == [[paths[0], tail_paths[0]]] * 2
+    assert (
+        s2_lanes.matched(baseline)
+        == s2_lanes.matched(routed)
+        == {
+            paths[0],
+            tail_paths[0],
+        }
+    )
 
 
 def test_index_backend_setting_is_checked(monkeypatch):

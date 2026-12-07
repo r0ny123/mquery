@@ -55,7 +55,7 @@ from .schema import (
     QueueStatusDatabaseSchema,
 )
 from .config import app_config
-from .lib import indexbackend
+from .lib import indexbackend, samples
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.ursadb import (
     QuarantinedDatasetsError,
@@ -1429,7 +1429,10 @@ class Database:
         for binding in bindings:
             assert binding.id is not None
             pinned = pins.setdefault(binding.id, [])
-            if job.index_backend == indexbackend.S2:
+            if (
+                binding.tail_watermark is not None
+                or job.index_backend == indexbackend.S2
+            ):
                 # The foreign key keeps the pinned generation's row; its
                 # segment files must be kept as long as a search pins it.
                 continue
@@ -1686,7 +1689,7 @@ class Database:
         required_plugins: List[str],
         yarax_ruleset: Optional[int] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
-        lane: str = lanes.BATCH,
+        lane: Optional[str] = lanes.BATCH,
         lane_reason: Optional[str] = None,
         byte_budget: int = 0,
         estimate: Optional[Dict[str, Any]] = None,
@@ -1706,7 +1709,6 @@ class Database:
         if not agents:
             raise SearchTopologyError("No worker groups are registered")
         shared_sweep = sweep_members is not None
-        waits = lane == lanes.SWEEP and not shared_sweep
 
         # Before the datasets are listed: whatever is written to a file
         # from here on is not what those datasets describe.
@@ -1714,14 +1716,45 @@ class Database:
         index_backend = app_config.mquery.index_backend
         pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
+            s2_pins = {}
+            if lane != lanes.SWEEP or shared_sweep:
+                for group in sorted(agents):
+                    if indexbackend.is_s2(
+                        index_backend, agents[group].ursadb_url
+                    ):
+                        try:
+                            s2_pins[group] = indexbackend.pin(
+                                session, group, retain=True
+                            )
+                        except Exception as exc:
+                            raise SearchTopologyError(
+                                f"Cannot pin datasets for worker group {group}: {exc}"
+                            ) from exc
+            if lane is None:
+                ir = indexbackend.query_ir(
+                    ursadb_query, (yarax_translator or {}).get("translation")
+                )
+                lane, lane_reason, byte_budget, estimate = lanes.route(
+                    self,
+                    agents,
+                    ursadb_query,
+                    taints,
+                    files_limit,
+                    s2=lanes.S2Scope(session, s2_pins, ir)
+                    if s2_pins
+                    else None,
+                )
+                if not s2_pins:
+                    pinned_ns = time_ns()
+            waits = lane == lanes.SWEEP and not shared_sweep
             for group, agent in agents.items():
                 if waits:
                     pinned[group] = PinnedScope([])
                     continue
+                if group in s2_pins:
+                    pinned[group] = s2_pins[group]
+                    continue
                 try:
-                    if index_backend == indexbackend.S2:
-                        pinned[group] = indexbackend.pin(session, group)
-                        continue
                     # Raises when ursadb has quarantined datasets: a search
                     # that cannot cover them must not be admitted as
                     # complete.
@@ -1739,7 +1772,7 @@ class Database:
             )
             now = pinned_ns // 10**9
             total = sum(len(scope.datasets) for scope in pinned.values())
-            if index_backend == indexbackend.S2 and not waits and not total:
+            if not waits and not total and len(s2_pins) == len(agents):
                 raise SearchTopologyError("The worker groups have no s2 index")
             self._synchronous(session)
             obj = Job(
@@ -2166,6 +2199,7 @@ class Database:
                 path=path,
                 taints=taints,
                 source=sources.get(path),
+                size=samples.scan_size(fs_path(path), path in sources),
             )
             for path, taints in entries
         ]
@@ -2231,7 +2265,7 @@ class Database:
         expected: Optional[int] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
-        segment is verified here, once; workers only check its sha256.
+        segment is verified here, once; searches trust it after that.
         Refuses segments that do not hold exactly the group's catalog ids
         up to `watermark`, each once, and a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
@@ -2256,7 +2290,7 @@ class Database:
             for item in items:
                 if isinstance(item, SegmentSpec) and item in trusted:
                     entry = item._asdict()
-                    segment = indexbackend.open_trusted(item)
+                    segment = indexbackend.open_segment(item)
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
