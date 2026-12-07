@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { faLightbulb } from "@fortawesome/free-solid-svg-icons";
 import Draggable from "react-draggable";
-import ReactHtmlParser from "react-html-parser";
+import { contextLines } from "./matchContext";
 
 const useClickOutsideModal = (ref, callback) => {
     const handleClick = (event) => {
@@ -49,35 +49,16 @@ function base64ToSanitizedString(str64) {
         .join("");
 }
 
-function insertEveryNChars(str, insert, n) {
-    return str
-        .split(new RegExp(`(.{${n}})`))
-        .filter((x) => x)
-        .join(insert);
-}
-
-function cellHTML(foundSample, lineLength, transformFunc) {
-    const hexBefore = transformFunc(foundSample["before"]);
-    const hexMatching = transformFunc(foundSample["matching"]);
-    const hexAfter = transformFunc(foundSample["after"]);
-    const basicStr = hexBefore + hexMatching + hexAfter;
-    const strWithBreakLines = insertEveryNChars(basicStr, "<br>", lineLength);
-    const breaksInBefore = Math.floor(hexBefore.length / lineLength);
-    const breaksInBeforeAndMatching = Math.floor(
-        (hexBefore.length + hexMatching.length) / lineLength
-    );
-    const BoldOpeningTagIndex = hexBefore.length + 4 * breaksInBefore;
-    const BoldClosingTagIndex =
-        hexBefore.length + hexMatching.length + 4 * breaksInBeforeAndMatching;
-    let boldedStr =
-        strWithBreakLines.slice(0, BoldClosingTagIndex) +
-        "</b>" +
-        strWithBreakLines.slice(BoldClosingTagIndex);
-    boldedStr =
-        boldedStr.slice(0, BoldOpeningTagIndex) +
-        "<b>" +
-        boldedStr.slice(BoldOpeningTagIndex);
-    return boldedStr;
+function ContextCell({ foundSample, lineLength, transformFunc }) {
+    const lines = contextLines(foundSample, lineLength, transformFunc);
+    return lines.map((pieces, line) => (
+        <React.Fragment key={line}>
+            {line > 0 && <br />}
+            {pieces.map((piece, i) =>
+                piece.bold ? <b key={i}>{piece.text}</b> : piece.text
+            )}
+        </React.Fragment>
+    ));
 }
 
 const ActionShowMatchContext = (props) => {
@@ -97,39 +78,39 @@ const ActionShowMatchContext = (props) => {
         </div>
     );
 
-    const tableRows = Object.keys(props.context).map((rulename, index) => {
+    const tableRows = Object.keys(props.context).map((rulename) => {
         const rulenameRows = Object.keys(props.context[rulename]).map(
             (identifier) => {
                 const foundSample = props.context[rulename][identifier];
                 return (
-                    <>
+                    <React.Fragment key={identifier}>
                         <td scope="row">
                             <span className="badge rounded-pill bg-info ms-1 mt-1">
                                 {identifier}
                             </span>
                         </td>
                         <td scope="row" className="text-monospace">
-                            {ReactHtmlParser(
-                                cellHTML(foundSample, 48, base64ToHex)
-                            )}
+                            <ContextCell
+                                foundSample={foundSample}
+                                lineLength={48}
+                                transformFunc={base64ToHex}
+                            />
                         </td>
                         <td scope="row" className="text-monospace">
-                            {ReactHtmlParser(
-                                cellHTML(
-                                    foundSample,
-                                    8,
-                                    base64ToSanitizedString
-                                )
-                            )}
+                            <ContextCell
+                                foundSample={foundSample}
+                                lineLength={8}
+                                transformFunc={base64ToSanitizedString}
+                            />
                         </td>
-                    </>
+                    </React.Fragment>
                 );
             }
         );
 
         return (
-            <>
-                <tr key={index}>
+            <React.Fragment key={rulename}>
+                <tr>
                     <td
                         scope="row fit-content"
                         rowSpan={Object.keys(props.context[rulename]).length}
@@ -140,10 +121,10 @@ const ActionShowMatchContext = (props) => {
                     </td>
                     {rulenameRows[0]}
                 </tr>
-                {rulenameRows.slice(1).map((row) => (
-                    <tr>{row}</tr>
+                {rulenameRows.slice(1).map((row, i) => (
+                    <tr key={i}>{row}</tr>
                 ))}
-            </>
+            </React.Fragment>
         );
     });
 
