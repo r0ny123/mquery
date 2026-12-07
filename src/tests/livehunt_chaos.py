@@ -78,6 +78,8 @@ def _ingester_proc(
     files: list[str],
     progress_file: str,
     interval_s: float,
+    gate_at: int,
+    gate_file: str,
 ) -> None:
     os.environ["DATABASE_URL"] = db_url
     config.app_config.database.clear_cache()
@@ -97,9 +99,18 @@ def _ingester_proc(
             break
         except Exception:
             time.sleep(0.2)
+    # Files below `gate_at` flow freely. The rest wait for the gate file,
+    # which the drill creates once ruleset v2 is published, so v2 is
+    # guaranteed to scan some files whatever the scheduling.
     idx = 0
     while idx < len(remaining):
         chunk = remaining[idx : idx + 5]
+        if not Path(gate_file).exists():
+            room = gate_at - len(seen) - idx
+            if room <= 0:
+                time.sleep(0.05)
+                continue
+            chunk = chunk[:room]
         entries = [(path, []) for path in chunk]
         try:
             db.register_catalog_files(group, entries)
@@ -147,6 +158,8 @@ def run_chaos_drill(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="lh-chaos-"))
     progress_file = str(tmp_dir / "ingested.txt")
+    gate_file = str(tmp_dir / "v2-published")
+    gate_at = num_files // 2
     ctx = multiprocessing.get_context("spawn")
     workers: list[multiprocessing.process.BaseProcess] = []
     ingester: multiprocessing.process.BaseProcess | None = None
@@ -163,7 +176,15 @@ def run_chaos_drill(
     def spawn_ingester(file_list: list[str]):
         p = ctx.Process(
             target=_ingester_proc,
-            args=(db_url, "default", file_list, progress_file, 0.03),
+            args=(
+                db_url,
+                "default",
+                file_list,
+                progress_file,
+                0.03,
+                gate_at,
+                gate_file,
+            ),
             daemon=False,
         )
         p.start()
@@ -216,6 +237,7 @@ def run_chaos_drill(
                         "condition: $a }"
                     ),
                 )
+                Path(gate_file).touch()
                 edited = True
 
             # Optional Postgres restart mid-stream.
@@ -265,6 +287,7 @@ def run_chaos_drill(
                     'rule hit_v2 { strings: $a = "LIVE_V2_HIT" condition: $a }'
                 ),
             )
+            Path(gate_file).touch()
 
         # Let ingester finish all files (re-spawning if needed).
         assert killed == kills, (killed, kills)
