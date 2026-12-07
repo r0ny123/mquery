@@ -5,7 +5,6 @@ import importlib
 import sys
 import threading
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -151,118 +150,79 @@ def test_merge_keeps_other_rule_sets_when_one_times_out():
     assert livehunt._merge({3: miss}, names).kind == yarax.NO_MATCH
 
 
-def test_lease_loss_uses_the_leased_ruleset_version(monkeypatch):
-    recorded = []
-    monkeypatch.setattr(livehunt, "version_of", lambda *args: 2)
-    monkeypatch.setattr(
-        livehunt, "record", lambda *args: recorded.append(args)
-    )
-    db = object.__new__(dbmodule.Database)
-    session = object()
-    job = SimpleNamespace(livehunt=True)
-    step = SimpleNamespace(
-        attempts=dbmodule.MAX_STEP_LEASES,
-        livehunt_meta=[11, 12],
-        livehunt_version=1,
-        lease_until=10,
-        deadline=20,
-    )
+def test_lease_loss_uses_the_leased_ruleset_version(lh_env, monkeypatch):
+    db = lh_env.db
+    monkeypatch.setattr(dbmodule, "MAX_STEP_LEASES", 1)
+    rule = create()
+    lh_env.add_files([("a.bin", b"HIT"), ("b.bin", b"HIT")])
+    assert db.lease("default").livehunt_version == 1
+    assert update(rule["rule"]["id"], name="renamed")["ruleset_version"] == 2
 
-    db._expire(session, job, step, 30)
+    lh_env.clock_ahead += config.app_config.queue.lease + 5
+    db.watch_searches(db.now())
 
-    assert recorded == [
-        (
-            session,
-            step,
-            1,
-            [(11, "error", "lease_lost"), (12, "error", "lease_lost")],
-            30,
-        )
+    assert outcomes(db) == [
+        (1, 1, "error", "lease_lost"),
+        (2, 1, "error", "lease_lost"),
     ]
 
 
-def test_unknown_lease_version_falls_back_to_current(monkeypatch):
-    recorded = []
-    monkeypatch.setattr(livehunt, "version_of", lambda *args: 2)
-    monkeypatch.setattr(
-        livehunt, "record", lambda *args: recorded.append(args[2:4])
-    )
-    db = object.__new__(dbmodule.Database)
-    job = SimpleNamespace(livehunt=True)
-    step = SimpleNamespace(
-        attempts=dbmodule.MAX_STEP_LEASES,
-        livehunt_meta=[11],
-        livehunt_version=None,
-        lease_until=10,
-        deadline=20,
-    )
+def test_unknown_lease_version_falls_back_to_current(lh_env):
+    db = lh_env.db
+    rule = create()
+    lh_env.add_files([("a.bin", b"HIT")])
+    claim = db.lease("default")
+    assert claim.livehunt_version == 1
+    assert update(rule["rule"]["id"], name="renamed")["ruleset_version"] == 2
+    with db.session() as session:
+        step = session.exec(
+            select(livehunt.JobDelivery).where(
+                livehunt.JobDelivery.token == claim.token
+            )
+        ).one()
+        step.livehunt_version = None
+        step.attempts = dbmodule.MAX_STEP_LEASES
+        session.commit()
 
-    db._expire(object(), job, step, 30)
+    db.fail_attempt(claim.job.id, claim.token, "worker lost")
 
-    assert recorded == [(2, [(11, "error", "lease_lost")])]
-
-
-def test_expired_lease_clears_its_version():
-    db = object.__new__(dbmodule.Database)
-    db._notify = lambda session: None
-    step = SimpleNamespace(
-        attempts=dbmodule.MAX_STEP_LEASES - 1,
-        livehunt_version=1,
-        lease_until=10,
-        deadline=20,
-    )
-
-    db._expire(object(), SimpleNamespace(livehunt=True), step, 30)
-
-    assert (step.state, step.livehunt_version) == ("queued", None)
+    assert outcomes(db) == [(1, 2, "error", "lease_lost")]
 
 
-def test_filtered_file_records_no_match_reason(monkeypatch):
-    recorded, cleaned = [], []
-    manager = object.__new__(tasks.PluginManager)
-    manager.active_plugins = [
+def test_expired_lease_clears_its_version(lh_env):
+    db = lh_env.db
+    create()
+    lh_env.add_files([("a.bin", b"HIT")])
+    claim = db.lease("default")
+    assert claim.livehunt_version == 1
+
+    db.fail_attempt(claim.job.id, claim.token, "worker lost")
+
+    with db.session() as session:
+        step = session.exec(select(livehunt.JobDelivery)).one()
+        assert (step.state, step.livehunt_version) == ("queued", None)
+        assert step.lease_until is None and step.deadline is None
+
+
+def test_filtered_file_records_no_match_reason(lh_env):
+    db = lh_env.db
+    create()
+    lh_env.add_files([("a.bin", b"HIT")])
+    claim = db.lease("default")
+    cleaned = []
+    agent = tasks.Agent("default", db)
+    agent.plugins.active_plugins = [
         SimpleNamespace(
             is_filter=True,
             filter=lambda original, path: None,
             cleanup=lambda: cleaned.append(True),
         )
     ]
-    version = SimpleNamespace(
-        rules={"1": {"id": 1, "namespace": "r1", "raw_yara": HIT}},
-        job_id=42,
-    )
-    session = SimpleNamespace(get=lambda *args: version, commit=lambda: None)
-    step = SimpleNamespace(livehunt_version=1)
-    db = SimpleNamespace(
-        session=lambda: nullcontext(session),
-        stored_sources=lambda *args: {},
-        renew_deadline=lambda *args: None,
-        _claimed=lambda *args, **kwargs: (None, step, None),
-        _clock=lambda session: 30,
-    )
-    engine = SimpleNamespace(
-        load=lambda *args: None,
-        limit=lambda: 0,
-        scan=lambda *args: pytest.fail("filtered file was scanned"),
-    )
-    monkeypatch.setattr(livehunt, "_engine", engine)
-    monkeypatch.setattr(
-        livehunt, "record", lambda *args: recorded.append(args)
-    )
-    job = SimpleNamespace(id="job", pinned_ns=None, submitted=0)
-    agent = SimpleNamespace(db=db, group_id="default", plugins=manager)
-    claim = SimpleNamespace(
-        job=job,
-        livehunt_version=1,
-        livehunt_ids=[11],
-        files=["file"],
-        timeout=10,
-        token="token",
-    )
 
     livehunt.scan_batch(agent, claim, lambda *args: None)
 
-    assert recorded == [(session, step, 1, [(11, "no_match", "filtered")], 30)]
+    assert outcomes(db) == [(1, 1, "no_match", "filtered")]
+    assert app.livehunt_matches(None, 10, None, ANON)["matches"] == []
     assert cleaned == [True]
 
 
@@ -640,12 +600,10 @@ def test_livehunt_survives_failing_steps(lh_env, monkeypatch):
 
 
 def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
-    """Full backlog batches go to the batch lane, behind a batch step
-    that waited longer; only the live edge is interactive."""
     db = lh_env.db
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     create()
-    lh_env.add_files([(f"f{i}.bin", b"x") for i in range(5)])
+    lh_env.add_files([(f"initial{i}.bin", b"x") for i in range(12)])
     with db.session() as session:
         other = livehunt._new_job(session, "other", "x", JobStatus.processing)
         other.livehunt = False
@@ -659,41 +617,71 @@ def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
             session,
             livehunt.JobDataset(job_agent_id=binding.id, dataset_id="d"),
         )
-        session.add(
-            livehunt.JobDelivery(
-                dataset_id=dataset.id,
-                job_id=other.internal_id,
-                agent_id=1,
-                part=0,
-                lane=lanes.PRIORITY[lanes.BATCH],
-                count=0,
-                timeout=60,
-                queued_at=db._clock(session) - 1000,
-                files=[],
-            )
-        )
+        other_id, job_id, dataset_id = other.id, other.internal_id, dataset.id
         session.commit()
-        other_id = other.id
-    first = db.lease("default")
-    assert first.livehunt_version is None and first.job.id == other_id
+
+    for i in range(4):
+        lh_env.add_files([(f"new{i}-{j}.bin", b"x") for j in range(2)])
+        with db.session() as session:
+            session.add(
+                livehunt.JobDelivery(
+                    dataset_id=dataset_id,
+                    job_id=job_id,
+                    agent_id=1,
+                    part=i,
+                    lane=lanes.PRIORITY[lanes.BATCH],
+                    count=0,
+                    timeout=60,
+                    queued_at=db._clock(session) - 1000,
+                    files=[],
+                )
+            )
+            session.commit()
+        first = db.lease("default")
+        assert first.livehunt_version is None and first.job.id == other_id
+        live = db.lease("default")
+        assert live.livehunt_ids == [2 * i + 1, 2 * i + 2]
+        tasks.run_claim(db, "default", live)
+
+    assert len(outcomes(db)) == 8
+    lh_env.add_files([("edge.bin", b"x")])
     while db.lease("default") is not None:
         pass
     with db.session() as session:
-        rows = session.execute(text("SELECT lane, count FROM jobdelivery"))
-        assert sorted(rows.all()) == [(0, 1), (1, 0), (1, 2), (1, 2)]
+        rows = session.execute(
+            text(
+                "SELECT lane, count FROM jobdelivery WHERE livehunt_meta IS NOT NULL"
+            )
+        ).all()
+        expected = [(lanes.PRIORITY[lanes.INTERACTIVE], 1)]
+        expected += [(lanes.PRIORITY[lanes.BATCH], 2)] * 6
+        assert sorted(rows) == expected
 
 
-def test_livehunt_follows_a_group_that_moved(lh_env):
+def test_livehunt_follows_a_group_that_moved(lh_env, monkeypatch):
     db = lh_env.db
     create()
     lh_env.add_files([("a.bin", b"HIT")])
     db.register_active_agent("default", "s2://moved", {}, [])
-    assert db.lease("default").endpoint == "s2://moved"
+    monkeypatch.setenv("MQUERY_BACKEND", "s2://moved")
+    config.app_config.mquery.clear_cache()
+    claim = db.lease("default")
+    assert claim.endpoint == "s2://moved"
+    tasks.run_claim(db, "default", claim)
+    assert outcomes(db) == [(1, 1, "match", None)]
+
     # A step queued before the move, with no newer file, follows too.
+    lh_env.add_files([("b.bin", b"HIT")])
+    assert db.lease("default").endpoint == "s2://moved"
     db.register_active_agent("default", "s2://again", {}, [])
-    lh_env.clock_ahead = 10**6  # the first lease expires
+    monkeypatch.setenv("MQUERY_BACKEND", "s2://again")
+    config.app_config.mquery.clear_cache()
+    lh_env.clock_ahead += config.app_config.queue.lease + 5
     db.watch_searches(db.now())
-    assert db.lease("default").endpoint == "s2://again"
+    claim = db.lease("default")
+    assert claim.endpoint == "s2://again"
+    tasks.run_claim(db, "default", claim)
+    assert outcomes(db) == [(1, 1, "match", None), (2, 1, "match", None)]
 
 
 def test_livehunt_stored_sample_is_scanned_decompressed(lh_env):
@@ -714,11 +702,32 @@ def test_livehunt_stored_sample_is_scanned_decompressed(lh_env):
     assert [row[2] for row in outcomes(db)] == ["match", "no_match", "match"]
 
 
-def test_livehunt_notify_wakes_waiter_and_edit_live_under_1s(lh_env):
+def test_livehunt_notify_wakes_waiter_and_edit_live_under_1s(
+    lh_env, monkeypatch
+):
     db = lh_env.db
     res = create(raw='rule v1 { strings: $a = "V1" condition: $a }')
+    lh_env.add_files([("pre.bin", b"V1 V2_HIT")])
+    lh_env.drain()
+    assert outcomes(db) == [(1, 1, "match", None)]
+    before = app.livehunt_matches(1, 10, None, ANON)["matches"]
+    assert [
+        (Path(m["file"]).name, m["matches"], m["ruleset_version"])
+        for m in before
+    ] == [("pre.bin", ["r1_r:v1"], 1)]
+
     stop = threading.Event()
+    waiting = threading.Event()
     errors = []
+    real_wait = jobqueue.Waiter.wait
+
+    def wait(self, timeout):
+        self._listen()
+        waiting.set()
+        real_wait(self, timeout)
+
+    monkeypatch.setattr(jobqueue.Waiter, "wait", wait)
+    monkeypatch.setattr(jobqueue, "POLL_SECONDS", 5.0)
 
     def worker_loop():
         try:
@@ -731,20 +740,21 @@ def test_livehunt_notify_wakes_waiter_and_edit_live_under_1s(lh_env):
     thread = threading.Thread(target=worker_loop, daemon=True)
     thread.start()
     try:
-        lh_env.add_files([("pre.bin", b"V1 V2_HIT")])
-        deadline = time.monotonic() + 10.0
-        while check_livehunt_invariant(db)["cursor"] < 1:
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        assert waiting.wait(5), "The worker did not start waiting"
+        # The edit must be the only notification that wakes the worker.
+        with monkeypatch.context() as quiet:
+            quiet.setattr(db, "_notify", lambda session: None)
+            lh_env.add_files([("post.bin", b"V2_HIT")])
 
         t0 = time.monotonic()
         raw = 'rule v2 { strings: $a = "V2_HIT" condition: $a }'
         version = update(res["rule"]["id"], raw_yara=raw)["ruleset_version"]
-        lh_env.add_files([("post.bin", b"V2_HIT")])
+        assert version == 2
         found = []
-        while not found and time.monotonic() < t0 + 5.0:
+        while not found and time.monotonic() < t0 + 1.0:
             found = app.livehunt_matches(version, 10, None, ANON)["matches"]
-            time.sleep(0.005)
+            if not found:
+                time.sleep(0.005)
         elapsed = time.monotonic() - t0
         assert found, "The new version did not scan the file added after it"
         assert [
@@ -754,7 +764,11 @@ def test_livehunt_notify_wakes_waiter_and_edit_live_under_1s(lh_env):
         assert elapsed <= 1.0, f"The edit took {elapsed:.3f}s to go live"
     finally:
         stop.set()
+        with db.session() as session:
+            db._notify(session)
+            session.commit()
         thread.join(timeout=3.0)
+    assert not thread.is_alive()
     assert not errors
 
 
