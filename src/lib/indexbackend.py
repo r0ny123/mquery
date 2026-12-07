@@ -316,13 +316,17 @@ def _selected(
     generation_id: Optional[int],
     ir: str,
     remaining_ms: Callable[[], Optional[int]],
+    floor: int = 0,
 ) -> Tuple[int, List[int]]:
-    """The pinned generation's watermark and the ids it selects."""
+    """The pinned generation's watermark and the ids above `floor` it
+    selects."""
     if generation_id is None:
         return 0, []
     gen = session.get(IndexGeneration, generation_id)
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
+    if gen.watermark <= floor:
+        return gen.watermark, []
     segments = open_segments(parse_manifest(gen.manifest))
     deadline_ms = remaining_ms()
     ids, complete = s2py(
@@ -330,7 +334,7 @@ def _selected(
     )
     if not complete:
         raise BackendError("s2 select ran out of time")
-    return gen.watermark, ids
+    return gen.watermark, [i for i in ids if i > floor]
 
 
 def candidate_rows(
@@ -343,9 +347,13 @@ def candidate_rows(
     value: Any,
     progress: Callable[[], None] = lambda: None,
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
+    floor: int = 0,
 ) -> List[Any]:
-    """Read one catalog column for each candidate in the pinned scope."""
-    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    """Read one catalog column for each candidate in the pinned scope
+    above catalog id `floor`."""
+    watermark, ids = _selected(
+        session, group, generation_id, ir, remaining_ms, floor
+    )
     files = (
         select(CatalogFile.id, value, carries(taints))
         .where(CatalogFile.agent_group == group)
@@ -365,7 +373,11 @@ def candidate_rows(
             f"first id {min(missing)}"
         )
     rows += session.exec(
-        files.where(col(CatalogFile.id).between(watermark + 1, tail_watermark))
+        files.where(
+            col(CatalogFile.id).between(
+                max(watermark, floor) + 1, tail_watermark
+            )
+        )
     ).all()
     return [value for _, value, carried in rows if carried]
 
@@ -418,7 +430,8 @@ def select_dataset(
     agent: Any, claim: Any, renew: Callable[[], None], pop_size: int
 ) -> None:
     """Select the candidates of the pinned generation and tail, and queue
-    them in batches."""
+    them in batches. Catalog ids up to the search's reuse floor have
+    their outcome already, from the search it reused, and are left out."""
     job = claim.job
     if claim.part != SELECT_PART:
         raise RuntimeError("Not a dataset select")
@@ -445,6 +458,7 @@ def select_dataset(
 
     progress()
     group = agent.group_id
+    floor = claim.reuse_floor or 0
     with agent.db.session() as session:
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
@@ -459,6 +473,7 @@ def select_dataset(
             CatalogFile.path,
             progress,
             remaining_ms,
+            floor,
         )
     expected = len(candidates)
     for position in range(0, expected, pop_size):
