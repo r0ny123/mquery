@@ -162,3 +162,20 @@ class LivehuntRuleSchema(BaseModel):
     raw_yara: Optional[str] = None
     _raw_yara = _rule_source()
     enabled: Optional[bool] = None
+
+
+class HuntAccounting(BaseModel):
+    candidates: int
+    files_scanned: int
+    """Files given to the scanner: with a verdict or without one."""
+    bytes_scanned: int
+    timeouts: int
+    scan_cpu_seconds: float
+    index_lookup_seconds: float
+    scan_seconds: float
+    translate_seconds: Optional[float]
+    admission_seconds: Optional[float]
+
+
+class JobDetail(JobView):
+    accounting: HuntAccounting

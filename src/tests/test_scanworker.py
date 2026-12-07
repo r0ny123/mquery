@@ -155,3 +155,18 @@ def test_process_is_replaced_after_an_engine_fault(
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
+
+
+def test_scan_process_reports_batch_cpu_time(tmp_path):
+    path = tmp_path / "sample"
+    path.write_bytes(b"needle!")
+    job = scanworker.ScanJob(
+        "query", 'rule marker { strings: $a = "needle" condition: $a }', 0
+    )
+    process = scanworker.ScanProcess()
+    try:
+        batch = process.run(job, [str(path)], {}, lambda: None)
+        assert [out.kind for _, out, _ in batch] == [yarax.MATCH]
+        assert batch.cpu_ns > 0
+    finally:
+        process.stop()

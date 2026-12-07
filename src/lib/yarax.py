@@ -203,6 +203,7 @@ class Translation(NamedTuple):
 
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+    elapsed_ns: int = 0
 
 
 class Compiled(NamedTuple):
@@ -480,8 +481,12 @@ def _read_translation(
         if reply["ok"]:
             if not isinstance(reply["result"], dict):
                 raise ValueError("not a translation")
-            return Translation(result=reply["result"])
-        return Translation(error=str(reply["reason"]))
+            return Translation(
+                result=reply["result"], elapsed_ns=reply.get("elapsed_ns", 0)
+            )
+        return Translation(
+            error=str(reply["reason"]), elapsed_ns=reply.get("elapsed_ns", 0)
+        )
     except (ValueError, KeyError, TypeError):
         return Translation(error="the translator gave a damaged result")
 
@@ -578,11 +583,13 @@ def translate_isolated(
 
 def _translate_child(source: str, raw: Dict[str, Any]) -> bytes:
     """The translation part of the child's output: one line of JSON."""
+    started = time.monotonic_ns()
     try:
         result = translate_rules(source, TranslateRequest(**raw))
-        reply = {"ok": True, "result": result}
+        reply: Dict[str, Any] = {"ok": True, "result": result}
     except TranslationUnavailable as exc:
         reply = {"ok": False, "reason": str(exc)}
+    reply["elapsed_ns"] = time.monotonic_ns() - started
     return json.dumps(reply).encode("utf-8") + b"\n"
 
 

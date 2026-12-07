@@ -64,6 +64,8 @@ class QueueConfig(Config):
 
 @section("mquery")
 class MqueryConfig(Config):
+    # Serve Prometheus metrics without API authentication.
+    metrics_public = key(cast=strict_bool, required=False, default=False)
     # Index new searches are pinned on: "ursadb_v6" or "s2". A search
     # keeps the one it was pinned on.
     index_backend = key(cast=backend_name, required=False, default="ursadb_v6")

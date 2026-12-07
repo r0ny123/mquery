@@ -1,5 +1,6 @@
 from sqlmodel import SQLModel, Field, Column, ARRAY, String, JSON, Relationship
 from typing import Union, List, Dict
+from sqlalchemy import BigInteger, ForeignKey
 from ..models.jobagent import JobAgent
 
 
@@ -17,3 +18,16 @@ class AgentGroup(AgentGroupView, table=True):
 
     id: Union[int, None] = Field(default=None, primary_key=True)
     jobs: List["JobAgent"] = Relationship(back_populates="agent")
+
+
+class WorkerPresence(SQLModel, table=True):
+    """A worker daemon's live workers, until `expires` (unix seconds)."""
+
+    id: str = Field(primary_key=True)
+    agent_id: int = Field(
+        sa_column=Column(
+            ForeignKey("agentgroup.id", ondelete="CASCADE"), nullable=False
+        )
+    )
+    workers: int
+    expires: int = Field(sa_column=Column(BigInteger, nullable=False))

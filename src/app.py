@@ -4,6 +4,7 @@ import re
 
 import uvicorn  # type: ignore
 from pathlib import Path
+from time import monotonic_ns
 from fastapi import (
     FastAPI,
     Body,
@@ -43,9 +44,9 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.ursadb import UrsaDb, display_path, fs_path
-from . import admission, livehunt, translator
-from .models.job import Job, JobView
+from . import admission, livehunt, metrics, translator
 from .schema import (
+    JobDetail,
     JobsSchema,
     RequestConfigEdit,
     RequestQueryMethod,
@@ -313,6 +314,18 @@ def config_edit(data: RequestConfigEdit = Body(...)) -> StatusSchema:
     return StatusSchema(status="ok")
 
 
+def metrics_access(authorization: Optional[str] = Header(None)) -> None:
+    if not app_config.mquery.metrics_public:
+        is_admin(current_user(authorization))
+
+
+@app.get(
+    "/metrics", dependencies=[Depends(metrics_access)], include_in_schema=False
+)
+def prometheus_metrics() -> Response:
+    return Response(metrics.cached(db), media_type="text/plain; version=0.0.4")
+
+
 @app.get(
     "/api/backend",
     response_model=BackendStatusSchema,
@@ -527,6 +540,7 @@ def query(
     """
     # YARA-X compiles the rule once, here, in a bounded child process, and
     # yx2ursa (on YARA-X's parser) plans its ursadb query.
+    started = monotonic_ns()
     admitted = admission.admit_quietly(db, data.raw_yara)
     if admitted.too_slow:
         raise HTTPException(
@@ -550,7 +564,11 @@ def query(
             status_code=400,
             detail=f"YARA-X rejected the rule: {admitted.error}",
         )
+    planning = monotonic_ns()
     plan = translator.plan(admitted)
+    translate_ns = monotonic_ns() - planning
+    if admitted.translation is not None:
+        translate_ns += admitted.translation.elapsed_ns
     names = [str(rule["rule"]) for rule in plan.rules] or RULE_NAME.findall(
         data.raw_yara
     )
@@ -622,6 +640,8 @@ def query(
             yarax_translator=plan.columns,
             lane=None,
             reuse_results=not data.full_run,
+            started_ns=started,
+            translate_ns=translate_ns,
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -680,15 +700,15 @@ def matches(
 
 @app.get(
     "/api/job/{job_id}",
-    response_model=JobView,
+    response_model=JobDetail,
     tags=["stable"],
     dependencies=[Depends(can_view_queries)],
 )
-def job_info(job_id: str) -> Job:
+def job_info(job_id: str) -> JobDetail:
     """Returns a metadata for a single job. May be useful for monitoring
     a job progress.
     """
-    return db.get_job(job_id)
+    return db.get_job_detail(job_id)
 
 
 @app.get(
