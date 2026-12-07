@@ -1,0 +1,1 @@
+rule t1 { strings: $a = { 41 42 [-3] 43 44 } condition: $a }

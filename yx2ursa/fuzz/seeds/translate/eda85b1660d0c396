@@ -1,0 +1,7 @@
+
+rule r {
+    strings:
+        $a = "hello"
+    condition:
+        #a in (0..10) > 0
+}

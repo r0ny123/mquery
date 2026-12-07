@@ -35,7 +35,7 @@ updates:
       # YARA-X release (a mismatch makes every search a full scan).
       - dependency-name: yara-x
   - package-ecosystem: cargo
-    directory: /yx2ursa
+    directories: [/yx2ursa, /yx2ursa/fuzz]
     target-branch: dev
     schedule:
       interval: monthly

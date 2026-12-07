@@ -1,0 +1,1 @@
+rule r { strings: $a = /q(abc+|xyz)w/ condition: $a }

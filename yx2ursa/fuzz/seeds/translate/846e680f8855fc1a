@@ -1,0 +1,1 @@
+rule t_base64wide { strings: $a = "abcdef" base64wide condition: $a }

@@ -1,0 +1,1 @@
+rule t_xor_u1 { strings: $a = "abc" xor(0x0_1-0x0_5) condition: $a }

@@ -1,0 +1,13 @@
+
+global rule g {
+    strings:
+        $a = "hello"
+    condition:
+        $a
+}
+rule r {
+    strings:
+        $b = "world"
+    condition:
+        $b
+}

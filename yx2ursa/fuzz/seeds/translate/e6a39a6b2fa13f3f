@@ -1,0 +1,1 @@
+rule r { strings: $a = /(ab\x00c|defg)hij/ condition: $a }
