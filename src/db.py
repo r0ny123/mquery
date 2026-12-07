@@ -2141,8 +2141,9 @@ class Database:
             session.commit()
         return ids
 
+    @staticmethod
     def catalog_mismatch(
-        self, session: Session, agent_group: str, watermark: int, ids: Any
+        session: Session, agent_group: str, watermark: int, ids: Any
     ) -> Optional[int]:
         """The first id where sorted `ids` and the group's catalog ids up
         to `watermark` differ, or None when they are equal. Streams the

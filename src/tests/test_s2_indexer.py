@@ -17,7 +17,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -223,8 +222,9 @@ def test_group_dirs_and_resolve_s2_bin(tmp_path, monkeypatch):
     assert seg_dir.is_dir() and stg_dir.is_dir()
     assert seg_dir.parent == stg_dir.parent
     assert "grp%2F1" in str(seg_dir)
-    with pytest.raises(ValueError):
-        s2indexer.group_dirs(tmp_path, "")
+    for bad in ("", ".", ".."):
+        with pytest.raises(ValueError):
+            s2indexer.group_dirs(tmp_path, bad)
     # Any spelling of the data dir gives the same absolute paths.
     real = tmp_path / "real"
     real.mkdir()
@@ -380,7 +380,7 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
 
     def step(db, group, opts):
         calls.append(group)
-        if len(calls) <= 2:
+        if len(calls) in (1, 2, 4):
             raise BackendError("boom")
         if len(calls) == 3:
             return True
@@ -391,7 +391,7 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
     monkeypatch.setattr(s2indexer, "sleep", sleeps.append)
     with pytest.raises(KeyboardInterrupt):
         s2indexer.indexer_main("g", Options(), 5.0, once=False)
-    assert sleeps == [10.0, 20.0]
+    assert sleeps == [10.0, 20.0, 10.0]
 
 
 # --- Postgres + real s2/s2py tests and drills ---
@@ -725,9 +725,7 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
         assert gen_pin == gens[2]
 
     t0 = time.monotonic()
-    rolled = s2indexer.rollback_generation(
-        s2_env.db, "default", s2_env.data_dir
-    )
+    rolled = s2indexer.rollback_generation(s2_env.db, "default")
     assert time.monotonic() - t0 < 15.0
     assert rolled.generation == 1 and rolled.current
 
@@ -751,9 +749,7 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
     assert s2_env.matched(on_n) == {p1[0]}
 
     # Roll forward back to N+1.
-    forward = s2indexer.rollback_generation(
-        s2_env.db, "default", s2_env.data_dir, 2
-    )
+    forward = s2indexer.rollback_generation(s2_env.db, "default", 2)
     assert forward.generation == 2 and forward.current
     check_inventory(s2_env.db)
 
@@ -769,54 +765,55 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
 
 
 def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
-    opts = s2_env.opts(batch_size=1, min_merge=100, keep_generations=10)
+    opts = s2_env.opts(batch_size=1, min_merge=100)
     s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
     s2indexer.drain(s2_env.db, "default", opts)
-    with s2_env.db.session() as session:
-        gen1_id, gen2_id = [
-            g.id
-            for g in session.exec(
-                select(IndexGeneration).order_by(IndexGeneration.generation)
-            )
-        ]
+    gen2 = _current(s2_env.db)
+    bad = indexbackend.parse_manifest(gen2.manifest)[-1].path
     s2_env.add_files([("c", b"THREE")])
 
-    rollback = threading.Thread(
-        target=s2indexer.rollback_generation,
-        args=(s2_env.db, "default", s2_env.data_dir, 1),
-    )
+    rolled = []
 
     def checkpoint(stage):
-        if stage == "before_publish" and not rollback.is_alive():
-            rollback.start()
-            time.sleep(0.5)
-            assert rollback.is_alive()  # Waits for the group lock.
+        if stage == "before_publish" and not rolled:
+            # Takes effect at once, without waiting for the step.
+            rolled.append(s2indexer.rollback_generation(s2_env.db, "default"))
+            assert _current(s2_env.db).generation == 1
 
     monkeypatch.setattr(s2indexer, "checkpoint", checkpoint)
-    assert s2indexer.step(s2_env.db, "default", opts)
-    rollback.join(30)
-    assert not rollback.is_alive()
+    with pytest.raises(BackendError, match="changed"):
+        s2indexer.step(s2_env.db, "default", opts)
+    assert rolled[0].generation == 1
     assert _current(s2_env.db).generation == 1
     monkeypatch.setattr(s2indexer, "checkpoint", lambda stage: None)
 
-    # Publishing on a generation that is no longer current is refused.
-    with s2_env.db.session() as session:
-        gen3 = session.exec(
-            select(IndexGeneration).where(IndexGeneration.generation == 3)
-        ).one()
-    assert gen3.previous == 2
-    specs = indexbackend.parse_manifest(gen3.manifest)
+    # The next step starts over on generation 1 and does not adopt the
+    # rolled-back generation's segment for the same files.
+    assert s2indexer.step(s2_env.db, "default", opts)
+    gen3 = _current(s2_env.db)
+    assert gen3.generation == 3 and gen3.previous == 1
+    assert bad not in {
+        s.path for s in indexbackend.parse_manifest(gen3.manifest)
+    }
     with pytest.raises(BackendError, match="changed"):
         s2_env.db.publish_generation(
-            "default", gen3.watermark, specs, expected=gen2_id
+            "default",
+            gen3.watermark,
+            indexbackend.parse_manifest(gen3.manifest),
+            expected=gen2.id,
         )
 
     # The default target is the generation current before the latest
     # publish, not the one numbered just below it.
-    assert s2indexer.step(s2_env.db, "default", opts)
-    assert _current(s2_env.db).previous == 1
-    back = s2indexer.rollback_generation(s2_env.db, "default", s2_env.data_dir)
-    assert back.generation == 1 and back.id == gen1_id
+    back = s2indexer.rollback_generation(s2_env.db, "default")
+    assert back.generation == 1
+
+
+def test_gc_without_generations_sweeps_nothing(s2_env):
+    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
+    (segments / "delta-0-1-abc.s2seg").write_bytes(b"x")
+    assert s2indexer.gc_generations(s2_env.db, "default", segments, 1) == []
+    assert (segments / "delta-0-1-abc.s2seg").exists()
 
 
 def test_pin_does_not_wait_for_a_publish(s2_env):

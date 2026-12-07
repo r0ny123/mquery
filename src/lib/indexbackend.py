@@ -233,7 +233,9 @@ def open_trusted(spec: SegmentSpec) -> Any:
     try:
         size = os.stat(fs_path(spec.path)).st_size
     except OSError as exc:
-        raise BackendError(f"Cannot read segment {spec.path!r}: {exc}")
+        raise BackendError(
+            f"Cannot read segment {spec.path!r}: {exc}"
+        ) from exc
     if size != spec.size:
         raise BackendError(f"Segment {spec.path!r} size mismatch")
     return s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
