@@ -326,7 +326,7 @@ def rollback_generation(
         ).one_or_none()
         if tgt is None:
             raise BackendError(f"{agent_group} has no generation {target}")
-        cur_id, tgt_id, manifest = cur and cur.id, tgt.id, tgt.manifest
+        tgt_id, manifest = tgt.id, tgt.manifest
     # Verify before taking row locks, which would stall searches.
     indexbackend.open_segments(indexbackend.parse_manifest(manifest))
     with db.session() as session:
@@ -339,8 +339,10 @@ def rollback_generation(
         ).all()
         cur = next((g for g in gens if g.current), None)
         tgt = next((g for g in gens if g.id == tgt_id), None)
-        if tgt is None or (cur and cur.id) != cur_id:
-            raise BackendError(f"{agent_group} changed meanwhile, retry")
+        # A generation published meanwhile does not matter: the target
+        # is what was asked for.
+        if tgt is None:
+            raise BackendError(f"Generation {target} was deleted meanwhile")
         if cur is not None and cur.id != tgt.id:
             cur.current = False
             session.flush()

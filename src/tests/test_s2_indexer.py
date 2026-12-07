@@ -809,6 +809,35 @@ def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
     assert back.generation == 1
 
 
+def test_rollback_while_a_publish_lands_during_its_check(s2_env, monkeypatch):
+    opts = s2_env.opts(batch_size=1, min_merge=100)
+    s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    s2indexer.drain(s2_env.db, "default", opts)
+    real_open = indexbackend.open_segments
+    armed = []
+
+    def open_while_publishing(specs, *args, **kwargs):
+        opened = real_open(specs, *args, **kwargs)
+        if armed:
+            # The indexer publishes the next generation during the check.
+            s2_env.add_files([(f"n{len(armed)}", b"NEW")])
+            assert s2indexer.step(s2_env.db, "default", armed.pop())
+        return opened
+
+    monkeypatch.setattr(indexbackend, "open_segments", open_while_publishing)
+    armed.append(opts)
+    back = s2indexer.rollback_generation(s2_env.db, "default", 1)
+    assert not armed
+    assert back.generation == 1 and _current(s2_env.db).generation == 1
+    check_inventory(s2_env.db)
+
+    # If that step's GC deleted the target, rollback says so.
+    armed.append(s2_env.opts(batch_size=1, min_merge=100, keep_generations=1))
+    with pytest.raises(BackendError, match="deleted meanwhile"):
+        s2indexer.rollback_generation(s2_env.db, "default", 2)
+    assert not armed
+
+
 def test_gc_without_generations_sweeps_nothing(s2_env):
     segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
     (segments / "delta-0-1-abc.s2seg").write_bytes(b"x")
