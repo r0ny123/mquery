@@ -51,7 +51,7 @@ from . import admission
 from .config import app_config
 from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
-from .lib import filerecord, yarax
+from .lib import filerecord, samples, yarax
 from .lib.ursadb import decode_path, encode_path
 from .metadata import CandidateChanged
 from .plugins import PluginManager
@@ -365,11 +365,13 @@ def scan(
     name: str,
     settings: Settings,
     deadline: float,
+    stored: bool = False,
 ) -> yarax.Outcome:
-    """Read the open file `handle`, indexed as `name`, and scan it."""
+    """Read the open file `handle`, indexed as `name`, and scan it; the
+    bytes it holds when it is a `stored` sample."""
     state.slot.stage("read")
     try:
-        data = yarax.read_file(handle, settings.max_file_size)
+        data = yarax.read_file(handle, settings.max_file_size, stored=stored)
     except yarax.ReadFailed as failed:
         return failed.outcome
     if time.monotonic() > deadline:
@@ -411,8 +413,9 @@ def verify_file(
                 if outcome is None and time.monotonic() > deadline:
                     outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
             if outcome is None:
+                stored = samples.is_stored(path)
                 outcome = scan(
-                    state, scanner, handle, name, settings, deadline
+                    state, scanner, handle, name, settings, deadline, stored
                 )
             meta = None
             if outcome.kind == yarax.MATCH:

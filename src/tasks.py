@@ -22,7 +22,7 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib import filerecord, indexbackend, yarax
+from .lib import filerecord, indexbackend, samples, yarax
 from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, scanworker, sweep
@@ -190,7 +190,7 @@ def match_metadata(
     metadata: Metadata = {
         "job": job,
         "path": path,
-        "sha256": make_sha256_tag(handle or path),
+        "sha256": make_sha256_tag(handle or path, samples.is_stored(path)),
     }
     # Run all the plugins in configured order.
     for plugin in plugins.active_plugins:

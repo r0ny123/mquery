@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, text
-from sqlmodel import Session, SQLModel, select
+from sqlmodel import Session, SQLModel, col, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -949,3 +949,40 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
     job = s2_env.db.get_job(job_id)
     assert job.status == JobStatus.done
     assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
+
+
+def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
+    db, store = s2_env.db, str(tmp_path / "store")
+    raw = []
+    for name, content in [("a", b"MATCH_ME 1"), ("b", b"no"), ("c", b"x")]:
+        raw.append(s2_env.corpus_dir / name)
+        raw[-1].write_bytes(content)
+    ids = s2indexer.add_files(db, "default", raw[:2], store)
+    stored = _catalog_paths(db, ids)
+    assert all(path.endswith(".zst") for path in stored)
+    s2indexer.drain(db, "default", s2_env.opts(batch_size=10))
+    # The segment is the one the raw files make under the same ids.
+    manifest = tmp_path / "raw.manifest"
+    manifest.write_text(f"{ids[0]}\t{raw[0]}\n{ids[1]}\t{raw[1]}\n")
+    _build(s2_env.s2_bin, tmp_path / "raw.s2seg", manifest)
+    (segment,) = indexbackend.parse_manifest(_current(db).manifest)
+    expected = (tmp_path / "raw.s2seg").read_bytes()
+    assert Path(segment.path).read_bytes() == expected
+    # A damaged sample in the tail is an error, never "no match".
+    (bad,) = _catalog_paths(
+        db, s2indexer.add_files(db, "default", raw[2:], store)
+    )
+    Path(bad).write_bytes(Path(bad).read_bytes()[:-3])
+    job_id = s2_env.submit("rule every { condition: true }")
+    s2_env.drain_jobs()
+    job = db.get_job(job_id)
+    assert s2_env.matched(job_id) == set(stored)
+    assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
+
+
+def _catalog_paths(db, ids):
+    CatalogFile = generation.CatalogFile
+    with Session(db.engine) as session:
+        query = select(CatalogFile).where(col(CatalogFile.id).in_(ids))
+        rows = session.exec(query.order_by(CatalogFile.id)).all()
+    return [row.path for row in rows]

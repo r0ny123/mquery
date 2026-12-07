@@ -32,7 +32,7 @@ import urllib.parse
 from sqlmodel import col, delete, select, update
 
 from .db import Database, unfinished
-from .lib import indexbackend
+from .lib import indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.ursadb import fs_path
 from .models.generation import CatalogFile, IndexGeneration
@@ -436,6 +436,22 @@ def gc_generations(
     return deleted
 
 
+def add_files(
+    db: Database,
+    agent_group: str,
+    paths: Sequence[str],
+    store_dir: Optional[str] = None,
+) -> List[int]:
+    """Register files in the group's catalog; with `store_dir`, the
+    samples written into the store (see samples.py) in their place.
+    Gives their catalog ids."""
+    if store_dir is not None:
+        paths = [samples.store(path, store_dir) for path in paths]
+    else:
+        paths = [os.path.realpath(path) for path in paths]
+    return db.register_catalog_files(agent_group, [(p, []) for p in paths])
+
+
 def indexer_main(
     group_id: str, opts: Options, poll_interval: float, once: bool
 ) -> None:
@@ -462,6 +478,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Manage stage-2 index generations."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    add_p = sub.add_parser("add", help="Add files to the catalog.")
+    add_p.add_argument("group_id")
+    add_p.add_argument("paths", nargs="+")
+    add_p.add_argument(
+        "--store", default=None, help="Keep them zstd-compressed in this dir."
+    )
     run_p = sub.add_parser("run", help="Index new catalog files into s2.")
     rb_p = sub.add_parser("rollback", help="Make an older generation current.")
     gc_p = sub.add_parser("gc", help="Delete unpinned old generations.")
@@ -483,7 +505,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     args = parser.parse_args(argv)
     setup_logging(logging.INFO)
-    if args.command == "run":
+    if args.command == "add":
+        ids = add_files(Database(), args.group_id, args.paths, args.store)
+        print(f"group={args.group_id} added={len(ids)}")
+    elif args.command == "run":
         opts = Options(
             data_dir=args.data_dir,
             s2_bin=args.s2_bin,

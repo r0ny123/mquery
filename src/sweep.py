@@ -40,7 +40,7 @@ from . import admission, lanes
 from .config import app_config
 from .db import FILTERED, Claim
 from .jobqueue import StepTimeout
-from .lib import yarax
+from .lib import samples, yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
 from .models.match import Match
@@ -324,7 +324,11 @@ def scan_file(
             if opened is None:
                 return None, 0, None
             path, handle, _ = opened
-            data = yarax.read_file(handle, app_config.yarax.max_file_size)
+            data = yarax.read_file(
+                handle,
+                app_config.yarax.max_file_size,
+                stored=samples.is_stored(path),
+            )
             outcomes = scanner.scan(
                 data, yarax.externals_for(name, admission.options())
             )

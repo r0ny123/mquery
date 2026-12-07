@@ -1,15 +1,17 @@
 """The YARA-X engine layer: every way a scan can end has its own outcome."""
 
+import hashlib
 import os
 import time
 from types import SimpleNamespace
 
 import pytest
 import yara_x
+import zstandard
 
-from .. import admission, scanworker, sweep
+from .. import admission, scanworker, sweep, util
 from ..config import app_config
-from ..lib import yarax
+from ..lib import samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
 from ..models.job import Job
 
@@ -225,6 +227,140 @@ def test_pinned_size_and_size_budget(tmp_path):
     outcome = failed_read(str(path), max_size=5)
     assert (outcome.kind, outcome.reason) == (INCOMPLETE, "size_budget")
     assert yarax.read_file(str(path), max_size=6) == b"abcdef"
+
+
+# The sample store: stored samples read as the bytes they hold
+
+SIZES = """
+rule pattern { strings: $a = "MARKER_ABC" condition: $a }
+rule size_0 { condition: filesize == 0 }
+rule size_1 { condition: filesize == 1 }
+rule size_big { condition: filesize == 300010 }
+"""
+
+FIXTURES = {
+    "empty": b"",
+    "one_byte": b"M",
+    "big": bytes(range(256)) * 1000 + b"MARKER_ABC" + b"\0" * 44_000,
+}
+
+
+def frames(data, cuts=()):
+    """`data` stored as zstd frames, one per piece between `cuts`."""
+    bounds = [0, *cuts, len(data)]
+    compressor = zstandard.ZstdCompressor(level=3, write_checksum=True)
+    return b"".join(
+        compressor.compress(data[a:b])
+        for a, b in zip(bounds, bounds[1:], strict=False)
+    )
+
+
+@pytest.mark.parametrize("name", [*FIXTURES, "multi_frame"])
+def test_stored_sample_scans_like_the_raw_file(tmp_path, name):
+    data = FIXTURES.get(name, FIXTURES["big"])
+    cuts = (1000, 260_000) if name == "multi_frame" else ()
+    raw, stored = tmp_path / name, tmp_path / f"{name}.zst"
+    raw.write_bytes(data)
+    stored.write_bytes(frames(data, cuts))
+    assert yarax.read_file(str(stored), stored=True) == data
+    # The engine's own filesize on the raw bytes is the one to keep.
+    engine = yara_x.compile(SIZES).scan(raw.read_bytes())
+    scanner = scanner_for(SIZES)
+    outcome = scanner.scan(yarax.read_file(str(stored), stored=True))
+    assert outcome == scanner.scan(yarax.read_file(str(raw)))
+    assert outcome.rules == tuple(r.identifier for r in engine.matching_rules)
+    assert outcome.size == len(data)
+
+
+def huge_claim():
+    """A frame whose header claims 5 GiB of content, then one raw byte."""
+    header = b"\x28\xb5\x2f\xfd\xe0" + (5 << 30).to_bytes(8, "little")
+    return header + b"\x09\x00\x00x"
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        b"",
+        frames(FIXTURES["big"])[:-9],
+        frames(FIXTURES["big"], (1000,))[:-5],
+        frames(FIXTURES["big"])[:-1] + b"?",
+        b"MARKER_ABC",
+        huge_claim(),
+    ],
+    ids=["empty", "truncated", "multi_truncated", "checksum", "raw", "huge"],
+)
+def test_damaged_stored_sample_is_an_error(tmp_path, blob):
+    path = tmp_path / "f.zst"
+    path.write_bytes(blob)
+    outcome = failed_read(str(path), max_size=1 << 30, stored=True)
+    assert (outcome.kind, outcome.reason) == (ERROR, "damaged_sample")
+
+
+def test_stored_sample_size_budget_counts_decoded_bytes(tmp_path):
+    path = tmp_path / "f.zst"
+    path.write_bytes(frames(bytes(1 << 20)))
+    assert len(yarax.read_file(str(path), max_size=1 << 20, stored=True))
+    outcome = failed_read(str(path), max_size=(1 << 20) - 1, stored=True)
+    assert (outcome.kind, outcome.reason) == (INCOMPLETE, "size_budget")
+
+
+def test_store_writes_each_sample_once(tmp_path):
+    raw = tmp_path / "raw"
+    raw.write_bytes(FIXTURES["big"])
+    path = samples.store(str(raw), str(tmp_path / "store"))
+    digest = hashlib.sha256(FIXTURES["big"]).hexdigest()
+    assert path == str(tmp_path / "store" / digest[:2] / f"{digest}.zst")
+    blob = open(path, "rb").read()
+    assert len(blob) < len(FIXTURES["big"])
+    assert samples.decode(blob) == FIXTURES["big"]
+    before = os.stat(path)
+    assert samples.store(str(raw), str(tmp_path / "store")) == path
+    assert os.stat(path).st_ctime_ns == before.st_ctime_ns
+    assert util.make_sha256_tag(path, stored=True)["display_text"] == digest
+
+
+CORPUS, CORPUS_RULES = (
+    os.environ.get("MQUERY_TEST_CORPUS"),
+    os.environ.get("MQUERY_TEST_CORPUS_RULES"),
+)
+
+
+@pytest.mark.skipif(
+    not (CORPUS and CORPUS_RULES),
+    reason="MQUERY_TEST_CORPUS and MQUERY_TEST_CORPUS_RULES name no corpus",
+)
+def test_corpus_scans_the_same_from_the_store(tmp_path):
+    """Every rule and pattern match of every file, raw and stored. Up to
+    MQUERY_TEST_CORPUS_FILES files (default 1500), read as bytes only."""
+    assert CORPUS and CORPUS_RULES
+    limit = int(os.environ.get("MQUERY_TEST_CORPUS_FILES", "1500"))
+    paths = sorted(
+        os.path.join(root, name)
+        for root, _, names in os.walk(CORPUS)
+        for name in names
+    )[:limit]
+    with open(CORPUS_RULES) as handle:
+        rules = yara_x.compile(handle.read())
+
+    def matches(data):
+        return [
+            (
+                r.namespace,
+                r.identifier,
+                [
+                    (p.identifier, [(m.offset, m.length) for m in p.matches])
+                    for p in r.patterns
+                ],
+            )
+            for r in yara_x.Scanner(rules).scan(data).matching_rules
+        ]
+
+    for path in paths:
+        stored = samples.store(path, str(tmp_path))
+        decoded = yarax.read_file(stored, stored=True)
+        assert matches(decoded) == matches(yarax.read_file(path)), path
+        os.unlink(stored)
 
 
 # Scanning: outcome mapping
