@@ -23,7 +23,7 @@ dependencies = [
     "uvicorn",
     # Moves only with yx2ursa, whose queries are proven against one YARA-X
     # release (a mismatch makes every search a full scan).
-    "yara-x==1.25.0",
+    "yara-x==1.25.0+mquery.1",
     "zstandard",
 ]
 
@@ -38,6 +38,7 @@ dev = [{ include-group = "test" }, { include-group = "lint" }]
 
 [tool.uv]
 default-groups = ["dev"]
+find-links = ["third_party/yara-x/dist"]
 
 [tool.setuptools]
 package-dir = { mquery = "src" }

@@ -72,8 +72,8 @@ CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 
 def engine_version() -> str:
-    """Version of the YARA-X binding in this process."""
-    return metadata.version("yara-x")
+    """Upstream engine release, shared with the translator and file records."""
+    return metadata.version("yara-x").removesuffix("+mquery.1")
 
 
 class Options(NamedTuple):
