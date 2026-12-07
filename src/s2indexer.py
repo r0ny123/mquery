@@ -38,6 +38,7 @@ from typing import (
 )
 import urllib.parse
 
+from sqlalchemy import text
 from sqlmodel import col, delete, select, update
 
 from .config import app_config
@@ -49,6 +50,8 @@ from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job
 from .models.jobagent import JobAgent
 from .util import setup_logging
+
+PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 
 
 @dataclass(frozen=True)
@@ -519,6 +522,52 @@ def add_files(
     return db.register_catalog_files(agent_group, entries, sources)
 
 
+def pick_sample_group(sample_roots: dict[str, str]) -> str:
+    """Pick the sample disk with the most bytes available to the ingester."""
+
+    def available(group: str) -> int:
+        info = os.statvfs(sample_roots[group])
+        return info.f_bavail * info.f_frsize
+
+    return max(sorted(sample_roots), key=available)
+
+
+def place_files(
+    db: Database, sample_roots: dict[str, str], paths: Sequence[str]
+) -> dict[str, list[int]]:
+    """Place new sources together and keep already placed sources on disk."""
+    sources = list(dict.fromkeys(os.path.realpath(path) for path in paths))
+    by_group: dict[str, list[str]] = {}
+    with db.session() as session:
+        # Serialize placement without holding the catalog lock during writes.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": PLACEMENT_LOCK}
+        )
+        assigned = {}
+        for source, group in session.exec(
+            select(CatalogFile.source, CatalogFile.agent_group)
+            .where(col(CatalogFile.source).in_(sources))
+            .distinct()
+        ):
+            if (
+                group not in sample_roots
+                or assigned.get(source, group) != group
+            ):
+                raise BackendError(
+                    f"Cannot place {source!r}: already in {group}"
+                )
+            assigned[source] = group
+        unassigned = [source for source in sources if source not in assigned]
+        if unassigned:
+            by_group[pick_sample_group(sample_roots)] = unassigned
+        for source, group in assigned.items():
+            by_group.setdefault(group, []).append(source)
+        return {
+            group: add_files(db, group, group_sources, sample_roots[group])
+            for group, group_sources in by_group.items()
+        }
+
+
 def indexer_main(
     group_id: str, opts: Options, poll_interval: float, once: bool
 ) -> None:
@@ -551,6 +600,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     add_p.add_argument(
         "--store", default=None, help="Keep them zstd-compressed in this dir."
     )
+    place_p = sub.add_parser(
+        "place", help="Add files using the sample disk with most free space."
+    )
+    place_p.add_argument("paths", nargs="+")
+    place_p.add_argument(
+        "--sample-root",
+        nargs=2,
+        action="append",
+        required=True,
+        metavar=("GROUP", "DIR"),
+        help="Existing sample root, once per group.",
+    )
     run_p = sub.add_parser("run", help="Index new catalog files into s2.")
     rb_p = sub.add_parser("rollback", help="Make an older generation current.")
     gc_p = sub.add_parser("gc", help="Delete unpinned old generations.")
@@ -575,6 +636,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.command == "add":
         ids = add_files(Database(), args.group_id, args.paths, args.store)
         print(f"group={args.group_id} added={len(ids)}")
+    elif args.command == "place":
+        roots = dict(args.sample_root)
+        if len(roots) != len(args.sample_root):
+            place_p.error("Specify one sample root per group")
+        for group, ids in place_files(Database(), roots, args.paths).items():
+            print(f"group={group} added={len(ids)}")
     elif args.command == "run":
         opts = Options(
             data_dir=args.data_dir,
