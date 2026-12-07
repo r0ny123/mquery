@@ -1,12 +1,15 @@
 import asyncio
 import base64
 import importlib
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
+from sqlalchemy.exc import NoResultFound
 
 app = importlib.import_module("..app", __package__)
 db_module = importlib.import_module("..db", __package__)
@@ -60,6 +63,17 @@ def configure_db(monkeypatch):
         return fake_db
 
     return configure
+
+
+def test_translation_of_unknown_job_returns_404(configure_db):
+    fake_db = configure_db(auth_enabled="false")
+    session = Mock()
+    session.exec.return_value.one.side_effect = NoResultFound
+    fake_db.session.return_value = nullcontext(session)
+
+    with pytest.raises(HTTPException) as exc:
+        app.job_translation("UNKNOWN")
+    assert exc.value.status_code == 404
 
 
 @pytest.mark.parametrize("path", ["/api/config", "/api/job"])

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import create_engine, text, update
+from sqlalchemy import create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel, select
 
@@ -884,12 +884,37 @@ def test_route_combines_stage2_and_v6_groups(monkeypatch):
         assert route.lane == "batch"
         assert route.byte_budget == 100
         assert route.estimate["share"] == 0.01
-        stage2.assert_called_once_with(scope.session, "s2", pin, scope.ir, [])
+        stage2.assert_called_once_with(
+            scope.session, "s2", pin, scope.ir, [], floor=0
+        )
         assert pilot.call_count == 1
     finally:
         monkeypatch.undo()
         app_config.mquery.clear_cache()
         app_config.lanes.clear_cache()
+
+
+def test_s2_estimate_prices_only_the_tail_above_the_reuse_floor():
+    session = MagicMock()
+    session.execute.return_value.one.side_effect = [(2, 2, 100), (1, 1, 1, 3)]
+    pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
+    estimate = lanes.estimate_s2(session, "default", pin, '"all"', [], floor=1)
+    assert estimate == lanes.Estimate(0.03, 3, 100, 0, 0)
+    tail = session.execute.call_args.args[0].compile()
+    assert list(tail.params.values())[-2:] == [2, 2]
+
+
+def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
+    session = MagicMock()
+    session.execute.return_value.one.side_effect = [(1, 1, 10), (1, 1, 1, 10)]
+    pin = indexbackend.PinnedScope(["s2:tail"], None, 1)
+    monkeypatch.setattr(lanes, "monotonic", iter([0, 0.5, 1.0]).__next__)
+    lanes.estimate_s2(session, "default", pin, '"all"', [])
+    assert [
+        args[1]["ms"]
+        for args, _ in session.execute.call_args_list
+        if str(args[0]).startswith("SET LOCAL statement_timeout")
+    ] == [1500, 1000]
 
 
 def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
@@ -1029,6 +1054,74 @@ def test_s2_routes_by_catalog_bytes(
         job.estimate.get("candidate_bytes"),
         job.estimate.get("corpus_bytes"),
     ) == expected
+
+
+@pytest.mark.parametrize("rule", [RULE, "rule all_files { condition: true }"])
+def test_s2_routes_reruns_by_new_candidate_bytes(
+    s2_lanes, fake_s2py, monkeypatch, rule
+):
+    db = s2_lanes.db
+    ids, paths = s2_lanes.add_files([("old", b"HIT" + b"x" * 9997)])
+    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
+    first = s2_lanes.submit(rule)
+    assert db.get_job(first).lane == "sweep"
+
+    # Sweep members have no reusable pins. Finish a direct run as the source.
+    monkeypatch.setenv("LANES_ENABLED", "false")
+    config.app_config.lanes.clear_cache()
+    clean = s2_lanes.submit(rule)
+    s2_lanes.drain()
+    assert db.get_job(clean).status == JobStatus.done
+    _, new_paths = s2_lanes.add_files([("new", b"HIT")])
+
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    config.app_config.lanes.clear_cache()
+    rerun = s2_lanes.submit(rule)
+    job = db.get_job(rerun)
+    assert (job.lane, job.reused_from) == ("interactive", clean)
+    assert job.estimate["candidate_bytes"] == 3
+    assert job.estimate["corpus_bytes"] == 10_003
+    s2_lanes.drain()
+    assert db.get_job(rerun).total_files == 1
+    assert s2_lanes.matched(rerun) == set(paths + new_paths)
+
+    full = db.get_job(s2_lanes.submit(rule, full_run=True))
+    assert (full.lane, full.reused_from) == ("sweep", None)
+    if rule == RULE:
+        assert full.estimate["candidate_bytes"] == 10_003
+
+
+def test_s2_catalog_statement_timeout_routes_to_batch(s2_lanes, monkeypatch):
+    db = s2_lanes.db
+    s2_lanes.add_files([("sample", b"HIT")])
+    monkeypatch.setattr(lanes, "S2_ESTIMATE_SECONDS", 0.05)
+    errors = []
+
+    @event.listens_for(db.engine, "before_cursor_execute", retval=True)
+    def delay_catalog_count(conn, cursor, statement, params, context, many):
+        if (
+            statement.startswith("SELECT count(*)")
+            and "FROM catalogfile" in statement
+        ):
+            statement = statement.replace(
+                "FROM catalogfile",
+                "FROM catalogfile, (SELECT pg_sleep(0.2)) AS delay",
+            )
+        return statement, params
+
+    @event.listens_for(db.engine, "handle_error")
+    def record_error(context):
+        errors.append(context.original_exception.pgcode)
+
+    job_id = s2_lanes.submit()
+    job = db.get_job(job_id)
+    assert (
+        job.lane == "batch"
+        and job.lane_reason == "Candidate bytes are unavailable"
+    )
+    assert errors == ["57014"]  # query_canceled
+    s2_lanes.drain()
+    assert db.get_job(job_id).status == JobStatus.done
 
 
 def test_s2_routing_keeps_admission_candidates_and_matches(
