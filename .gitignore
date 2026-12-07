@@ -15,3 +15,5 @@ dist/
 .venv/
 .lighthouseci/
 .ci-yara-x/
+secrets/
+s2/

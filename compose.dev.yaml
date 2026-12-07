@@ -1,0 +1,67 @@
+# Development on top of compose.yaml: the source is mounted, the web
+# server reloads on change and the daemon restarts.
+#   docker compose -f compose.yaml -f compose.dev.yaml up --build --watch
+# UI with hot reload on http://localhost:3000, API on http://localhost:5000.
+# Add --profile auth for a local Keycloak (admin/admin) on port 8080.
+
+x-dev: &dev
+  image: mquery:dev
+  build:
+    target: deps
+  # Root with the usual capabilities: it installs the mounted source into
+  # the image's venv and writes the index the production user owns.
+  read_only: false
+  user: "0:0"
+  cap_drop: !reset []
+  working_dir: /usr/src/app
+  environment:
+    VIRTUAL_ENV: /opt/venv
+  volumes:
+    - .:/usr/src/app
+
+services:
+  web:
+    <<: *dev
+    command: ["sh", "-c", "uv pip install -q --no-config --no-deps -e . && exec uvicorn mquery.app:app --host 0.0.0.0 --port 5000 --reload --reload-dir src"]
+    ports: !override
+      - 127.0.0.1:5000:5000
+
+  daemon:
+    <<: *dev
+    command: ["sh", "-c", "uv pip install -q --no-config --no-deps -e . && exec mquery-daemon --scale 2"]
+    develop:
+      watch:
+        - action: restart
+          path: ./src
+          ignore: [mqueryfront/, tests/, e2etests/]
+
+  indexer:
+    <<: *dev
+    command: ["sh", "-c", "uv pip install -q --no-config --no-deps -e . && exec mquery-s2-indexer run"]
+
+  volume-init:
+    image: mquery:dev
+
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+      target: frontend
+    image: mquery-frontend:dev
+    environment:
+      API_URL: http://web:5000/
+    ports:
+      - 127.0.0.1:3000:3000
+    volumes:
+      - ./src/mqueryfront/src:/app/src
+    depends_on: [web]
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+    profiles: [auth]
+    command: ["start-dev"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - 127.0.0.1:8080:8080

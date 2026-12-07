@@ -14,3 +14,7 @@ yx2ursa/target
 .venv
 third_party/yara-x/dist
 .ci-yara-x
+.env
+secrets/
+s2/
+postgres/

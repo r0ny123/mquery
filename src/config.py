@@ -42,6 +42,9 @@ class DatabaseConfig(Config):
     url = key(
         cast=str, required=False, default="postgresql://localhost:5432/mquery"
     )
+    # File holding the password, for a url without one (a Docker secret,
+    # for example), so the password stays out of the environment.
+    password_file = key(cast=str, required=False, default="")
 
 
 @section("queue")
@@ -173,6 +176,17 @@ def _config_sources():
 
 
 app_config = AppConfig(sources=_config_sources())
+
+
+def database_connect_args() -> dict:
+    """Extra arguments for the database driver."""
+    path = app_config.database.password_file
+    if not path:
+        return {}
+    with open(path, newline="") as f:
+        # Only the line break an editor or `echo` adds at the end.
+        return {"password": f.read().rstrip("\r\n")}
+
 
 # Read these settings once now, so that a typo like strict_submit=flase
 # or lanes.batch=2 stops the web server and the daemon at startup

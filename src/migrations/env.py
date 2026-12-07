@@ -1,9 +1,10 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 from alembic import context
 from sqlmodel import SQLModel
 from logging.config import fileConfig
 
-from mquery.config import app_config  # type: ignore
+from mquery.config import app_config, database_connect_args  # type: ignore
 from mquery.models.agentgroup import AgentGroup  # type: ignore # noqa
 from mquery.models.configentry import ConfigEntry  # type: ignore # noqa
 from mquery.models.generation import CatalogFile, IndexGeneration  # type: ignore # noqa
@@ -17,13 +18,29 @@ from mquery.models import livehunt as _livehunt  # type: ignore # noqa
 target_metadata = SQLModel.metadata
 
 
-if context.config.config_file_name is not None:
+if (
+    context.config.config_file_name is not None
+    and context.config.attributes.get("configure_logger", True)
+):
     fileConfig(context.config.config_file_name)
 
 
 def run_migrations_online() -> None:
-    connectable = create_engine(app_config.database.url)
+    # NullPool: closing the connection really closes it, which is what
+    # releases the lock below.
+    connectable = create_engine(
+        app_config.database.url,
+        connect_args=database_connect_args(),
+        poolclass=NullPool,
+    )
     with connectable.connect() as connection:
+        # Every web server upgrades the schema when it starts. The lock
+        # makes a second one wait for the first and then find nothing to
+        # do. It is a session lock because some migrations commit midway.
+        connection.execute(text("SELECT pg_advisory_lock(4823190)"))
+        # SQLAlchemy 2 would open a transaction here, and Alembic would then
+        # never commit the migrations. Fail loudly if that day comes.
+        assert not connection.in_transaction()
         context.configure(
             connection=connection, target_metadata=target_metadata
         )
