@@ -10,7 +10,8 @@ A search goes to one of three lanes when it is submitted:
   starts once the waiting rules would together read as much as the whole
   index, or the first of them has waited lanes.sweep_interval.
 
-The cost guard decides by trying the search's ursadb query on the pilot:
+The cost guard reads candidate sizes from the pinned stage-2 catalog.
+For ursadb v6 it tries the search's query on the pilot:
 the largest indexed files and a seeded random sample of the others,
 indexed a second time in datasets of their own (marked with PILOT_TAINT,
 built by mquery-pilot) and kept out of every search. Each pilot file
@@ -23,18 +24,20 @@ the next lane instead of finishing where it is.
 
 A query that selects every file has no plan worth the name, so it goes
 straight to the sweep (with the reason recorded), and so does any search
-the pilot puts past the batch boundary.
+the cost guard puts past the batch boundary.
 """
 
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import and_, func
-from sqlmodel import col, select
+from sqlalchemy import and_, func, select as sa_select
+from sqlmodel import Session, col, select
 
 from .config import app_config
 from .lib import indexbackend
 from .lib.ursadb import PILOT_TAINT, UrsaDb
+from .models.generation import CatalogFile
 from .models.pilotfile import PilotFile
 
 if TYPE_CHECKING:
@@ -54,6 +57,8 @@ SWEEP_TIMEOUTS = 3
 LANE_AGE = 60
 # Where a search goes when it overruns its lane's budget.
 NEXT_LANE = {INTERACTIVE: BATCH, BATCH: SWEEP}
+# How long a stage-2 estimate may take before the search goes to batch.
+S2_ESTIMATE_SECONDS = 2
 
 EVERY_FILE = "{}"
 # Names popped from a pilot iterator at a time.
@@ -94,15 +99,14 @@ def budget(lane: str, corpus_bytes: Optional[int]) -> int:
 
 
 class Estimate(NamedTuple):
-    """What the pilot says about one query."""
+    """The expected cost of one query."""
 
     share: float
     """Estimated share of the indexed bytes that are candidates."""
     candidate_bytes: int
     """The same, in bytes of the whole index."""
     corpus_bytes: int
-    """Estimated bytes in the whole index (the mean size of the files
-    the pilot stands for, times the number of indexed files)."""
+    """Bytes in the eligible corpus, estimated for v6."""
     pilot_files: int
     pilot_candidates: int
 
@@ -112,6 +116,12 @@ class Route(NamedTuple):
     reason: Optional[str]
     byte_budget: int
     estimate: Optional[Dict[str, Any]]
+
+
+class S2Scope(NamedTuple):
+    session: Session
+    pins: Dict[str, indexbackend.PinnedScope]
+    ir: str
 
 
 def pilot_candidates(ursa: UrsaDb, query: str, taints: List[str]) -> List[str]:
@@ -204,14 +214,33 @@ def estimate(
     agents: Dict[str, "AgentGroup"],
     query: str,
     taints: List[str],
+    *,
+    s2: Optional[S2Scope] = None,
 ) -> Optional[Estimate]:
-    """Try the query on the pilot of every worker group's ursadb. None
-    when any of them has no pilot or can't answer: a guess from part of
-    the index is no estimate of the whole."""
-    if app_config.mquery.index_backend == indexbackend.S2:
-        return None
+    """Estimate the query across every worker group with coverage."""
     found = []
-    for backend in sorted({agent.ursadb_url for agent in agents.values()}):
+    v6 = set()
+    for group, agent in agents.items():
+        backend = agent.ursadb_url
+        if not indexbackend.is_s2(app_config.mquery.index_backend, backend):
+            v6.add(backend)
+            continue
+        if s2 is None:
+            return None
+        try:
+            with s2.session.begin_nested():
+                one = estimate_s2(
+                    s2.session, group, s2.pins[group], s2.ir, taints
+                )
+        except Exception:
+            logging.exception(
+                "Cost guard: no estimate from s2 group %s", group
+            )
+            return None
+        if one is None:
+            return None
+        found.append(one)
+    for backend in sorted(v6):
         try:
             one = estimate_one(db, backend, query, taints)
         except Exception:
@@ -233,12 +262,66 @@ def estimate(
     )
 
 
+def estimate_s2(
+    session: Session,
+    group: str,
+    pin: indexbackend.PinnedScope,
+    ir: str,
+    taints: List[str],
+) -> Optional[Estimate]:
+    """Measure candidate bytes against the eligible, pinned catalog,
+    within S2_ESTIMATE_SECONDS."""
+    if pin.tail_watermark is None:
+        return Estimate(0.0, 0, 0, 0, 0)
+    deadline = monotonic() + S2_ESTIMATE_SECONDS
+
+    def remaining_ms() -> int:
+        ms = int((deadline - monotonic()) * 1000)
+        if ms <= 0:
+            raise indexbackend.BackendError("No time left for the estimate")
+        return ms
+
+    total, sized, corpus_bytes = session.execute(
+        sa_select(
+            func.count(),
+            func.count(CatalogFile.size),
+            func.coalesce(func.sum(CatalogFile.size), 0),
+        )
+        .where(CatalogFile.agent_group == group)
+        .where(col(CatalogFile.id) <= pin.tail_watermark)
+        .where(indexbackend.carries(taints))
+    ).one()
+    if total != sized:
+        return None
+    corpus_bytes = int(corpus_bytes)
+    candidates = indexbackend.candidate_bytes(
+        session,
+        group,
+        pin.generation_id,
+        pin.tail_watermark,
+        ir,
+        taints,
+        remaining_ms,
+    )
+    if candidates is None:
+        return None
+    return Estimate(
+        candidates / corpus_bytes if corpus_bytes else 0.0,
+        candidates,
+        corpus_bytes,
+        0,
+        0,
+    )
+
+
 def route(
     db: "Database",
     agents: Dict[str, "AgentGroup"],
     query: str,
     taints: List[str],
     files_limit: int = 0,
+    *,
+    s2: Optional[S2Scope] = None,
 ) -> Route:
     """Pick the lane of a new search and its byte budget there. A search
     with a file limit (or under a YARA scan limit) is never sweepable:
@@ -257,20 +340,25 @@ def route(
         )
         found = None
     else:
-        found = estimate(db, agents, query, taints)
+        found = estimate(db, agents, query, taints, s2=s2)
         if found is None:
             return Route(
                 BATCH,
-                "No pilot sample to estimate the cost with",
+                "Candidate bytes are unavailable"
+                if s2 and s2.pins
+                else "No pilot sample to estimate the cost with",
                 0,
                 record,
             )
         record.update(found._asdict())
         lane = lane_for(found.share)
-        reason = (
-            f"Candidates estimated at {found.share:.4%} of the indexed bytes "
-            f"({found.pilot_candidates} of {found.pilot_files} pilot files)"
-        )
+        if s2 and s2.pins and not found.pilot_files:
+            reason = f"Candidates cover {found.share:.4%} of the indexed bytes"
+        else:
+            reason = (
+                f"Candidates estimated at {found.share:.4%} of the indexed bytes "
+                f"({found.pilot_candidates} of {found.pilot_files} pilot files)"
+            )
     if lane == SWEEP and limited:
         return Route(
             BATCH,

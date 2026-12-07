@@ -49,6 +49,8 @@ class CatalogFile(SQLModel, table=True):
     source: Optional[str] = Field(
         default=None, sa_column=Column(FsPath, nullable=True)
     )
+    # The decoded length for stored samples. Older rows may have no size.
+    size: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
 
 
 class IndexGeneration(SQLModel, table=True):

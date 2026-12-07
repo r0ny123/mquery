@@ -348,7 +348,10 @@ def rollback_generation(
             raise BackendError(f"{agent_group} has no generation {target}")
         tgt_id, manifest = tgt.id, tgt.manifest
     # Verify before taking row locks, which would stall searches.
-    indexbackend.open_segments(indexbackend.parse_manifest(manifest))
+    specs = indexbackend.parse_manifest(manifest)
+    for spec in specs:
+        indexbackend.check_sha256(spec)
+    indexbackend.open_segments(specs)
     with db.session() as session:
         # Same lock order as gc_generations.
         gens = session.exec(

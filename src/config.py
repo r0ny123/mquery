@@ -67,7 +67,8 @@ class MqueryConfig(Config):
     # Index new searches are pinned on: "ursadb_v6" or "s2". A search
     # keeps the one it was pinned on.
     index_backend = key(cast=backend_name, required=False, default="ursadb_v6")
-    # URL to a UrsaDB instance.
+    # URL to a UrsaDB instance. An s2:// URL identifies a stage-2 group
+    # when the web server also serves ursadb v6 groups.
     backend = key(cast=str, required=False, default="tcp://127.0.0.1:9281")
     # List of plugin specifications separated by comma, for example
     # "plugins.archive:GzipPlugin, plugins.custom:CustomPlugin"
