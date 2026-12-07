@@ -1502,7 +1502,14 @@ class Database:
         if job.reused_from:
             # The matches it took over went with the others. Take them
             # again, or scan every file if that search is gone.
-            reuse.take_over(session, job, list(bindings), job.reused_from)
+            planned = reuse.plan(
+                session,
+                job.reuse_key,
+                job.rule_author,
+                {binding.agent_id for binding in bindings},
+                job.reused_from,
+            )
+            reuse.take_over(session, job, list(bindings), planned)
         session.flush()
         if job.shared_sweep:
             for member in self._members(session, job):
@@ -1723,12 +1730,33 @@ class Database:
             raise SearchTopologyError("No worker groups are registered")
         shared_sweep = sweep_members is not None
 
-        # Before the datasets are listed: whatever is written to a file
-        # from here on is not what those datasets describe.
-        pinned_ns = time_ns()
         index_backend = app_config.mquery.index_backend
         pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
+            reuse_key = None
+            planned = None
+            if index_backend == indexbackend.S2 and not (
+                lane == lanes.SWEEP or shared_sweep
+            ):
+                reuse_key = reuse.key(
+                    session,
+                    yarax_ruleset,
+                    (yarax_translator or {}).get("translator_key"),
+                    files_limit=files_limit,
+                    taints=taints,
+                    required_plugins=required_plugins,
+                )
+                if reuse_results and reuse_key:
+                    # The new pins must cover the source's watermarks.
+                    planned = reuse.plan(
+                        session,
+                        reuse_key,
+                        rule_author,
+                        {agent.id for agent in agents.values()},
+                    )
+            # Before the datasets are listed: whatever is written to a file
+            # from here on is not what those datasets describe.
+            pinned_ns = time_ns()
             s2_pins = {}
             if lane != lanes.SWEEP or shared_sweep:
                 for group in sorted(agents):
@@ -1753,7 +1781,12 @@ class Database:
                     ursadb_query,
                     taints,
                     files_limit,
-                    s2=lanes.S2Scope(session, s2_pins, ir)
+                    s2=lanes.S2Scope(
+                        session,
+                        s2_pins,
+                        ir,
+                        planned.floors if planned else None,
+                    )
                     if s2_pins
                     else None,
                 )
@@ -1819,16 +1852,8 @@ class Database:
                 estimate=estimate,
                 shared_sweep=shared_sweep,
                 index_backend=index_backend,
+                reuse_key=reuse_key if not waits else None,
             )
-            if index_backend == indexbackend.S2 and not (
-                waits or shared_sweep
-            ):
-                obj.reuse_key = reuse.key(
-                    session,
-                    obj,
-                    yarax_ruleset,
-                    (yarax_translator or {}).get("translator_key"),
-                )
             session.add(obj)
             session.flush()
             for member in session.exec(
@@ -1870,8 +1895,8 @@ class Database:
                         )
                     )
                 self._reserve_next_select(session, obj, binding.id, now)
-            if reuse_results:
-                reuse.take_over(session, obj, bindings)
+            if planned is not None and not waits:
+                reuse.take_over(session, obj, bindings, planned)
             session.flush()
             self._finalize(session, obj)
             session.commit()

@@ -17,6 +17,7 @@ from starlette.responses import Response, FileResponse, StreamingResponse  # typ
 from starlette.concurrency import run_in_threadpool  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
 from zmq import Again
+from sqlalchemy.exc import NoResultFound
 from typing import (
     Any,
     Callable,
@@ -698,7 +699,10 @@ def job_translation(job_id: str) -> Dict[str, Any]:
     """The ursadb query the YARA-X based translator made for this job,
     rule by rule, and the query the search ran on.
     """
-    return translator.report(db, job_id)
+    try:
+        return translator.report(db, job_id)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
 
 
 @app.delete(

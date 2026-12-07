@@ -382,6 +382,10 @@ def candidate_rows(
     return [value for _, value, carried in rows if carried]
 
 
+def set_statement_timeout(session: Session, ms: int) -> None:
+    session.execute(text("SET LOCAL statement_timeout = :ms"), {"ms": ms})
+
+
 def candidate_bytes(
     session: Session,
     group: str,
@@ -389,11 +393,14 @@ def candidate_bytes(
     tail_watermark: int,
     ir: str,
     taints: List[str],
-    remaining_ms: Callable[[], Optional[int]],
+    remaining_ms: Callable[[], int],
+    floor: int = 0,
 ) -> Optional[int]:
     """The total size of the files `candidate_rows` would list, summed in
     the database. None when any of them has no recorded size."""
-    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    watermark, ids = _selected(
+        session, group, generation_id, ir, remaining_ms, floor
+    )
     ids = sorted(set(ids))
     carried = carries(taints)
     totals = sa_select(
@@ -409,12 +416,13 @@ def candidate_bytes(
             for start in range(0, len(ids), ID_CHUNK)
         )
     ]
+    tail_start = max(watermark, floor) + 1
     scopes.append(
-        (col(CatalogFile.id).between(watermark + 1, tail_watermark), None)
+        (col(CatalogFile.id).between(tail_start, tail_watermark), None)
     )
     total = 0
     for scope, chunk in scopes:
-        remaining_ms()
+        set_statement_timeout(session, remaining_ms())
         found, wanted, sized, size = session.execute(totals.where(scope)).one()
         if chunk is not None and found != len(chunk):
             raise BackendError(

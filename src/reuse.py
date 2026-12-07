@@ -15,7 +15,7 @@ shared sweep has no pins of its own.
 
 import hashlib
 import json
-from typing import Dict, List, Optional
+from typing import AbstractSet, Dict, List, NamedTuple, Optional
 
 from sqlalchemy import text
 from sqlmodel import Session, col, select
@@ -30,9 +30,12 @@ from .models.yarax import YaraxRuleset
 
 def key(
     session: Session,
-    job: Job,
     ruleset_id: Optional[int],
     translator_key: Optional[str],
+    *,
+    files_limit: int,
+    taints: List[str],
+    required_plugins: List[str],
 ) -> Optional[str]:
     """What the outcome of a search depends on besides the files: the
     compiled rules (their serialized form, so imports and includes are
@@ -51,7 +54,7 @@ def key(
     ruleset = session.get(YaraxRuleset, ruleset_id) if ruleset_id else None
     if ruleset is None or not ruleset.compiled_sha256:
         return None
-    if job.files_limit or app_config.mquery.yara_limit:
+    if files_limit or app_config.mquery.yara_limit:
         return None
     config, mquery = app_config.yarax, app_config.mquery
     plugin_config = session.exec(
@@ -70,8 +73,8 @@ def key(
             config.match_cap_limit,
         ],
         "match_limit": mquery.match_limit,
-        "taints": sorted(set(job.taints)),
-        "required_plugins": sorted(set(job.required_plugins)),
+        "taints": sorted(set(taints)),
+        "required_plugins": sorted(set(required_plugins)),
         "plugins": mquery.plugins,
         "plugin_config": sorted(list(row) for row in plugin_config),
     }
@@ -79,18 +82,25 @@ def key(
     return hashlib.sha256(blob).hexdigest()
 
 
-def source(
-    session: Session, job: Job, job_id: Optional[str] = None
-) -> Optional[Job]:
-    """The newest finished search of the same user with `job`'s key (or
-    the one named `job_id`) whose outcomes can be taken over, locked so
-    that it is not deleted while they are copied. A done search with a
-    key had no errors and was not a shared sweep or a livehunt; one that
-    moved to the sweep lane or had files filtered out did not scan every
-    file itself."""
+class Plan(NamedTuple):
+    source: Job
+    floors: Dict[int, int]
+
+
+def plan(
+    session: Session,
+    reuse_key: Optional[str],
+    author: str,
+    agent_ids: AbstractSet[Optional[int]],
+    job_id: Optional[str] = None,
+) -> Optional[Plan]:
+    """Find a clean source with the same key and groups. Lock it until
+    its matches are copied, so pricing and scanning use the same floors."""
+    if reuse_key is None:
+        return None
     query = select(Job).where(
-        Job.reuse_key == job.reuse_key,
-        Job.rule_author == job.rule_author,
+        Job.reuse_key == reuse_key,
+        Job.rule_author == author,
         Job.status == JobStatus.done,
         Job.files_filtered == 0,
         Job.lane != lanes.SWEEP,
@@ -98,41 +108,35 @@ def source(
     )
     if job_id is not None:
         query = query.where(Job.id == job_id)
-    return session.exec(
+    earlier = session.exec(
         query.order_by(col(Job.internal_id).desc())
         .limit(1)
         .with_for_update(read=True)
     ).first()
+    if earlier is None:
+        return None
+    covered = session.exec(
+        select(JobAgent.agent_id, JobAgent.tail_watermark).where(
+            JobAgent.job_id == earlier.internal_id
+        )
+    ).all()
+    floors = {agent: watermark or 0 for agent, watermark in covered}
+    if floors.keys() != agent_ids:
+        return None
+    return Plan(earlier, floors)
 
 
 def take_over(
     session: Session,
     job: Job,
     bindings: List[JobAgent],
-    job_id: Optional[str] = None,
+    planned: Optional[Plan],
 ) -> None:
-    """Start `job` from the outcomes of the newest search it can reuse
-    (or of the one named `job_id`): copy its matches, and keep the
-    catalog ids it covered in each group as the bindings' reuse floors,
-    so that the selects skip them. Without one, `job` covers every file
-    itself."""
-    earlier = source(session, job, job_id) if job.reuse_key else None
-    covered: Dict[int, int] = {}
-    if earlier is not None:
-        covered = dict(
-            session.exec(
-                select(JobAgent.agent_id, JobAgent.tail_watermark).where(
-                    JobAgent.job_id == earlier.internal_id
-                )
-            ).all()
-        )
-    if earlier is None or set(covered) != {b.agent_id for b in bindings}:
-        # The groups changed: matches of a group that is gone must not be
-        # carried over, and one that is new has nothing to reuse.
-        earlier = None
+    """Copy the source's matches and keep its watermarks on the bindings."""
+    earlier = planned.source if planned else None
     for binding in bindings:
         binding.reuse_floor = (
-            (covered[binding.agent_id] or 0) if earlier else None
+            planned.floors[binding.agent_id] if planned else None
         )
     job.reused_from = earlier.id if earlier else None
     job.candidates_reused = 0

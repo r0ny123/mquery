@@ -22,9 +22,8 @@ asks for. The lane boundaries are such shares, and so are the byte
 budgets: a search that scans more than its lane allows is moved to
 the next lane instead of finishing where it is.
 
-A query that selects every file has no plan worth the name, so it goes
-straight to the sweep (with the reason recorded), and so does any search
-the cost guard puts past the batch boundary.
+A query that selects every file goes straight to the sweep unless it can
+reuse an earlier search, as does any search past the batch boundary.
 """
 
 import logging
@@ -122,6 +121,7 @@ class S2Scope(NamedTuple):
     session: Session
     pins: Dict[str, indexbackend.PinnedScope]
     ir: str
+    reuse_floors: Optional[Dict[int, int]] = None
 
 
 def pilot_candidates(ursa: UrsaDb, query: str, taints: List[str]) -> List[str]:
@@ -228,10 +228,20 @@ def estimate(
         if s2 is None:
             return None
         try:
-            with s2.session.begin_nested():
+            floor = 0
+            if s2.reuse_floors and agent.id is not None:
+                floor = s2.reuse_floors.get(agent.id, 0)
+            with s2.session.begin_nested() as attempt:
                 one = estimate_s2(
-                    s2.session, group, s2.pins[group], s2.ir, taints
+                    s2.session,
+                    group,
+                    s2.pins[group],
+                    s2.ir,
+                    taints,
+                    floor=floor,
                 )
+                # Restore the outer transaction's statement timeout.
+                attempt.rollback()
         except Exception:
             logging.exception(
                 "Cost guard: no estimate from s2 group %s", group
@@ -268,6 +278,7 @@ def estimate_s2(
     pin: indexbackend.PinnedScope,
     ir: str,
     taints: List[str],
+    floor: int = 0,
 ) -> Optional[Estimate]:
     """Measure candidate bytes against the eligible, pinned catalog,
     within S2_ESTIMATE_SECONDS."""
@@ -281,6 +292,7 @@ def estimate_s2(
             raise indexbackend.BackendError("No time left for the estimate")
         return ms
 
+    indexbackend.set_statement_timeout(session, remaining_ms())
     total, sized, corpus_bytes = session.execute(
         sa_select(
             func.count(),
@@ -302,6 +314,7 @@ def estimate_s2(
         ir,
         taints,
         remaining_ms,
+        floor,
     )
     if candidates is None:
         return None
@@ -333,7 +346,7 @@ def route(
         raise ValueError("lanes.interactive must not be above lanes.batch")
     limited = bool(files_limit or app_config.mquery.yara_limit)
     record: Dict[str, Any] = {"sweepable": not limited}
-    if query.strip() == EVERY_FILE:
+    if query.strip() == EVERY_FILE and not (s2 and s2.reuse_floors):
         lane: str = SWEEP
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"
