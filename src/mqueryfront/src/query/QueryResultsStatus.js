@@ -1,6 +1,7 @@
 import React from "react";
 import QueryProgressBar from "../components/QueryProgressBar";
 import QueryMatches from "./QueryMatches";
+import QueryTranslation from "./QueryTranslation";
 
 const QueryResultsStatus = (props) => {
     const { job, matches, qhash, pagination, onCancel } = props;
@@ -22,6 +23,9 @@ const QueryResultsStatus = (props) => {
     return (
         <div>
             <QueryProgressBar job={job} onCancel={onCancel} compact={false} />
+            {job.id === qhash && (
+                <QueryTranslation key={qhash} qhash={qhash} job={job} />
+            )}
             {job.error && (
                 <div className="alert alert-danger">
                     {status === "incomplete"
