@@ -41,7 +41,7 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import indexbackend, yarax
 from .lib.ursadb import UrsaDb, display_path, fs_path
-from . import admission, lanes, translator
+from . import admission, lanes, livehunt, translator
 from .models.job import Job, JobView
 from .schema import (
     JobsSchema,
@@ -59,6 +59,7 @@ from .schema import (
     ServerSchema,
     FileToQueueSchema,
     QueueStatusSchema,
+    LivehuntRuleSchema,
 )
 
 
@@ -751,6 +752,121 @@ def get_queue_status(ursadb_id: str) -> QueueStatusSchema:
 def delete_queued_by_id(ursadb_id: str) -> StatusSchema:
     db.delete_queued_files(ursadb_id)
     return StatusSchema(status="ok")
+
+
+def _lh_owner(user: User) -> Optional[str]:
+    """Whose livehunt rule sets `user` sees: everyone's with
+    can_list_all_queries, as for /api/job, else their own."""
+    if UserRole.can_list_all_queries in get_user_roles(user):
+        return None
+    return user.name
+
+
+def _save_livehunt(
+    user: User,
+    data: Optional[LivehuntRuleSchema] = None,
+    rule_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    delete, data = data is None, data or LivehuntRuleSchema()
+    admin = UserRole.can_manage_all_queries in get_user_roles(user)
+    if rule_id is not None and not admin:
+        owned = livehunt.list_rules(db, user.name)["rules"]
+        if all(r["id"] != rule_id for r in owned):
+            raise HTTPException(404, "Livehunt rule not found")
+    try:
+        rule, version = livehunt.save_rule(
+            db,
+            rule_id,
+            name=data.name,
+            raw_yara=data.raw_yara,
+            enabled=data.enabled,
+            actor=user.name,
+            delete=delete,
+        )
+    except yarax.RuleRejected as exc:
+        raise HTTPException(400, f"YARA-X rejected the rule: {exc}") from exc
+    except yarax.CompileTimeout as exc:
+        raise HTTPException(
+            400, f"The rule compiles too slowly: {exc}"
+        ) from exc
+    except yarax.CompileUnavailable as exc:
+        raise HTTPException(503, f"Try again shortly: {exc}") from exc
+    except livehunt.DuplicateRuleError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Livehunt rule not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"rule": rule, "ruleset_version": version}
+
+
+@app.post(
+    "/api/livehunt/rules",
+    tags=["livehunt"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def livehunt_create_rule(
+    data: LivehuntRuleSchema = Body(...), user: User = Depends(current_user)
+) -> Dict[str, Any]:
+    """Add a livehunt rule set. It sees files added from now on; POST
+    /api/query to search the ones already indexed."""
+    return _save_livehunt(user, data)
+
+
+@app.get(
+    "/api/livehunt/rules",
+    tags=["livehunt"],
+    dependencies=[Depends(can_list_queries)],
+)
+def livehunt_list_rules(
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """The livehunt rule sets, the ruleset version and each group's
+    progress."""
+    return livehunt.list_rules(db, _lh_owner(user))
+
+
+@app.put(
+    "/api/livehunt/rules/{rule_id}",
+    tags=["livehunt"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def livehunt_update_rule(
+    rule_id: int,
+    data: LivehuntRuleSchema = Body(...),
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """Change a livehunt rule set: its name, rules or whether it is on."""
+    return _save_livehunt(user, data, rule_id)
+
+
+@app.delete(
+    "/api/livehunt/rules/{rule_id}",
+    response_model=StatusSchema,
+    tags=["livehunt"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def livehunt_delete_rule(
+    rule_id: int, user: User = Depends(current_user)
+) -> StatusSchema:
+    _save_livehunt(user, rule_id=rule_id)
+    return StatusSchema(status="ok")
+
+
+@app.get(
+    "/api/livehunt/matches",
+    tags=["livehunt"],
+    dependencies=[Depends(can_list_queries)],
+)
+def livehunt_matches(
+    version: Optional[int] = Query(None),
+    limit: int = Query(100, ge=1, le=1000),
+    after: Optional[int] = Query(None),
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """Livehunt matches in id order; pass next_cursor as `after` for the
+    next page."""
+    return livehunt.get_matches(db, _lh_owner(user), version, limit, after)
 
 
 # Permissionless routes.

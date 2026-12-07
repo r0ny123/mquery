@@ -257,6 +257,8 @@ class Claim(NamedTuple):
     manifest_sha256: Optional[str] = None
     generation_id: Optional[int] = None
     tail_watermark: Optional[int] = None
+    livehunt_version: Optional[int] = None
+    livehunt_ids: Optional[List[int]] = None
 
 
 class UserModelConfig:
@@ -404,7 +406,7 @@ class Database:
         with self.session() as session:
             query = (
                 select(Job)
-                .where(not_(Job.shared_sweep))
+                .where(not_(Job.shared_sweep), not_(Job.livehunt))
                 .order_by(col(Job.submitted).desc())
             )
             if username_filter:
@@ -646,6 +648,9 @@ class Database:
         with self.session() as session:
             self._synchronous(session, on=False)
             now = self._clock(session)
+            from . import livehunt
+
+            livehunt.fill(session, group, now)
             taken = take_next(
                 session,
                 "jobdelivery",
@@ -679,6 +684,7 @@ class Database:
                 ),
             )
             if taken is None:
+                session.commit()  # what livehunt.fill set up
                 return None
             row = session.exec(
                 select(JobDelivery, Job, JobDataset, JobAgent)
@@ -704,6 +710,11 @@ class Database:
                 generation_id=binding.generation_id,
                 tail_watermark=binding.tail_watermark,
             )
+            if job.livehunt:
+                claim = claim._replace(
+                    livehunt_version=livehunt.version_of(session, job),
+                    livehunt_ids=step.livehunt_meta,
+                )
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
             session.commit()
@@ -761,6 +772,11 @@ class Database:
         back to the queue, where any worker can take it, unless it has
         lost its worker too often already. Call under the job lock."""
         step.lease_until = step.deadline = None
+        if step.attempts >= MAX_STEP_LEASES and job.livehunt:
+            from . import livehunt
+
+            livehunt.give_up(session, job, step, now)
+            return
         if step.attempts >= MAX_STEP_LEASES:
             step.state = FAILED
             step.error = f"Lease ran out {step.attempts} times"
@@ -1364,6 +1380,11 @@ class Database:
             if claimed is None:
                 return
             job, step, _ = claimed
+            if job.livehunt:
+                # A standing search never fails: the step is tried again.
+                self._expire(session, job, step, self._clock(session))
+                session.commit()
+                return
             step.state = FAILED
             step.error = reason
             step.lease_until = step.deadline = None
@@ -1582,6 +1603,7 @@ class Database:
                 idle = session.exec(
                     select(Job.id).where(
                         Job.status == JobStatus.processing,
+                        not_(Job.livehunt),
                         col(Job.last_progress) <= now - queue_wait,
                         or_(*watched),
                     )
@@ -2045,6 +2067,7 @@ class Database:
                     .join(JobAgent, JobAgent.job_id == Job.internal_id)
                     .join(AgentGroup, AgentGroup.id == JobAgent.agent_id)
                     .where(AgentGroup.name == ursadb_id)
+                    .where(not_(Job.livehunt))
                     .where(unfinished())
                     .limit(1)
                 ).first()
@@ -2149,6 +2172,8 @@ class Database:
             session.add_all(rows)
             session.flush()
             ids = [int(row.id) for row in rows if row.id is not None]
+            if rows:
+                self._notify(session)
             session.commit()
         return ids
 
