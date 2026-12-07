@@ -10,7 +10,6 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
-from fastapi.routing import serialize_response
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel
@@ -27,8 +26,7 @@ from .. import (
 )
 from ..db import Database
 from ..jobqueue import StepTimeout
-from ..lib import yarax
-from ..lib.ursadb import PopResult, UrsaDb
+from ..lib import indexbackend, yarax
 from ..metadata import CandidateChanged
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
@@ -48,13 +46,15 @@ def hunt(database_url, monkeypatch, tmp_path):
     reset_database(db.engine)
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
-    db.register_active_agent(WORKER, "fake://ursa", {}, [])
+    db.register_active_agent(WORKER, {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
+    # Sample paths by name. They go into the worker group's s2 catalog,
+    # in this order, when a search is submitted; with no generation built
+    # a search scans every catalog file (the tail of the index).
     datasets = {"a": [], "b": []}
     taints = defaultdict(list)
-    pops = defaultdict(int)
-    positions = defaultdict(int)
+    registered = set()
     select_calls = []
     scanned = []
     lock = threading.Lock()
@@ -63,87 +63,31 @@ def hunt(database_url, monkeypatch, tmp_path):
         datasets=datasets,
         taints=taints,
         scanned=scanned,
-        pops=pops,
-        positions=positions,
         select_calls=select_calls,
-        fault=None,
         bad_scan=None,
-        quarantined=[],
         clock_ahead=0,
-        queries=[],
         on_select=None,
         active_plugins=[],
     )
 
-    def execute(ursa, command, *args, **kwargs):
-        if command == "topology;":
-            return {
-                "result": {
-                    "datasets": {
-                        key: {"taints": state.taints.get(key, [])}
-                        for key in state.datasets
-                    },
-                    "quarantined_datasets": state.quarantined,
-                }
-            }
-        if command.startswith("select "):
-            dataset = command.split('"')[1]
-            select_calls.append(dataset)
-            state.queries.append(command.split("into iterator ")[1][:-1])
-            if state.on_select:
-                reply = state.on_select(command)
-                if reply is not None:
-                    return reply
-            if dataset not in state.datasets:
-                return {
-                    "error": {"message": "Invalid dataset specified in query"}
-                }
-            iterator = f"{dataset}-{len(select_calls)}"
-            return {
-                "result": {
-                    "mode": "iterator",
-                    "iterator": iterator,
-                    "file_count": len(state.datasets[dataset]),
-                }
-            }
-        iterator = command.split('"')[1]
-        dataset = iterator.split("-")[0]
-        count = int(command.removesuffix(";").split()[-1])
-        pops[iterator] += 1
-        start = positions[iterator]
-        end = start + count
-        positions[iterator] = end
-        import base64
-
-        batch = state.datasets[dataset][start:end]
-        safe_files = []
-        raw_names = {}
-        for idx, item in enumerate(batch):
-            raw = (
-                item
-                if isinstance(item, bytes)
-                else item.encode("utf-8", "surrogateescape")
-            )
-            try:
-                safe_files.append(raw.decode("utf-8"))
-            except UnicodeDecodeError:
-                safe_files.append(
-                    "".join(
-                        chr(b) if 0x20 <= b <= 0x7E else f"\\x{b:02x}"
-                        for b in raw
-                    )
+    def sync():
+        for name, paths in state.datasets.items():
+            new = [p for p in paths if p not in registered]
+            if new:
+                db.register_catalog_files(
+                    WORKER, [(p, list(state.taints[name])) for p in new]
                 )
-                raw_names[str(idx)] = base64.b64encode(raw).decode("ascii")
-        result = {
-            "files": safe_files,
-            "iterator_position": end,
-            "total_files": len(state.datasets[dataset]),
-        }
-        if raw_names:
-            result["raw_names"] = raw_names
-        if state.fault:
-            return state.fault(pops[iterator], result)
-        return {"result": result}
+                registered.update(new)
+
+    real_select = indexbackend.select_dataset
+
+    def select_dataset(agent, claim, renew, pop_size):
+        select_calls.append(claim.dataset_id)
+        if state.on_select:
+            state.on_select(claim)
+        return real_select(agent, claim, renew, pop_size)
+
+    monkeypatch.setattr(indexbackend, "select_dataset", select_dataset)
 
     def scan(process, scanner, handle, name, *rest):
         path = os.readlink(handle)  # The open file that is scanned.
@@ -164,9 +108,7 @@ def hunt(database_url, monkeypatch, tmp_path):
         "_clock",
         lambda self, session: real_clock(self, session) + state.clock_ahead,
     )
-    monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", execute)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
-    monkeypatch.setenv("MQUERY_BACKEND", "fake://ursa")
     monkeypatch.setattr(scanworker, "scan", scan)
 
     def inline(job, files, records, next_file):
@@ -187,6 +129,7 @@ def hunt(database_url, monkeypatch, tmp_path):
     monkeypatch.setattr(tasks.PluginManager, "__init__", plugins)
 
     def submit(**kwargs):
+        sync()
         data = QueryRequestSchema(
             method="query",
             raw_yara="rule r { condition: true }",
@@ -242,81 +185,10 @@ def hunt(database_url, monkeypatch, tmp_path):
         files,
     )
     state.steps, state.lease, state.run = steps, lease, run
+    state.sync = sync
     state.lease_expiry = lease_expiry
     yield state
     db.engine.dispose()
-
-
-def test_second_pop_error_leaves_job_incomplete(hunt, monkeypatch):
-    monkeypatch.setattr(tasks, "POP_SIZE", 50)
-    hunt.files("a", 51)
-    hunt.fault = lambda n, result: (
-        {"error": {"message": "iterator disappeared"}}
-        if n == 2
-        else {"result": result}
-    )
-    job_id = hunt.submit()
-    hunt.drain()
-
-    # The select reads its whole iterator before any batch is queued, so
-    # the first 50 were never work.
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert job.files_processed == 0
-    assert not hunt.steps(job_id, "queued") and not hunt.steps(
-        job_id, "staged"
-    )
-    route = next(
-        route
-        for route in app.app.routes
-        if route.path == "/api/matches/{job_id}"
-    )
-    response = run(
-        serialize_response(
-            field=route.secure_cloned_response_field,
-            response_content=app.matches(job_id, 0, 0, None),
-        )
-    )
-    assert response["job"]["status"] == "incomplete"
-    assert response["job"]["retry_at"] == job.retry_at
-    assert "attempt_no" not in response["job"]
-    assert len(response["matches"]) == 0
-
-    hunt.fault = None
-    hunt.db.watch_searches(job.retry_at)
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no, job.files_processed) == (
-        JobStatus.done,
-        2,
-        51,
-    )
-    assert len(hunt.db.get_job_matches(job_id).matches) == 51
-    assert hunt.scanned == hunt.datasets["a"]
-
-
-@pytest.mark.parametrize("defect", ["short", "blank", "position", "total"])
-def test_bad_pop_leaves_job_incomplete(hunt, defect):
-    hunt.files("a", 2)
-
-    def fault(n, result):
-        if defect == "short":
-            result["files"].pop()
-        elif defect == "blank":
-            result["files"][0] = ""
-        elif defect == "position":
-            result["iterator_position"] -= 1
-        else:
-            result["total_files"] += 1
-        return {"result": result}
-
-    hunt.fault = fault
-    job_id = hunt.submit()
-    hunt.drain()
-
-    assert hunt.db.get_job(job_id).status.value == "incomplete"
-    assert hunt.scanned == []
 
 
 def test_file_scan_error_costs_that_file_only(hunt):
@@ -340,18 +212,6 @@ def test_file_scan_error_costs_that_file_only(hunt):
     ]
 
 
-def test_zero_candidates_complete(hunt):
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.total_datasets, job.datasets_left) == (
-        JobStatus.done,
-        2,
-        0,
-    )
-    assert hunt.scanned == []
-
-
 def test_all_pinned_datasets_complete(hunt):
     hunt.files("a", 51)
     hunt.files("b", 2)
@@ -362,7 +222,7 @@ def test_all_pinned_datasets_complete(hunt):
     job = hunt.db.get_job(job_id)
     assert (job.status, job.total_datasets, job.datasets_left) == (
         JobStatus.done,
-        2,
+        1,
         0,
     )
     expected = sorted(hunt.datasets["a"] + hunt.datasets["b"])
@@ -379,8 +239,8 @@ def test_parallel_batches_can_acknowledge_out_of_order(hunt, monkeypatch):
     hunt.files("a", 51)
     job_id = hunt.submit()
     hunt.run_one()
-    # Both batches are queued at once, next to the select of b.
-    assert [step.part for step in hunt.steps(job_id, "queued")] == [0, 1, -1]
+    # Both batches are queued at once.
+    assert [step.part for step in hunt.steps(job_id, "queued")] == [0, 1]
     execute_yara = tasks.Agent.execute_yara
 
     def scan_batch(agent, job, files, *rest):
@@ -395,24 +255,6 @@ def test_parallel_batches_can_acknowledge_out_of_order(hunt, monkeypatch):
     hunt.drain()
     assert hunt.db.get_job(job_id).status == JobStatus.done
     assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
-
-
-def test_overlapping_pop_ranges_leave_job_incomplete(hunt, monkeypatch):
-    monkeypatch.setattr(tasks, "POP_SIZE", 50)
-    hunt.files("a", 51)
-
-    def fault(n, result):
-        if n == 2:
-            result["iterator_position"] -= 1
-        return {"result": result}
-
-    hunt.fault = fault
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "Overlapping" in job.error
-    assert (job.files_processed, job.files_in_progress) == (0, 0)
 
 
 def test_policy_exclusion_gets_separate_credit(hunt):
@@ -448,13 +290,13 @@ def test_policy_exclusion_gets_separate_credit(hunt):
 
 def test_live_plugin_is_required_before_pop(hunt):
     hunt.files("a", 1)
-    hunt.db.register_active_agent("worker", "fake://ursa", {}, ["resolver"])
+    hunt.db.register_active_agent("worker", {}, ["resolver"])
     job_id = hunt.submit(required_plugins=["resolver"])
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
     assert "resolver" in job.error
-    assert not hunt.pops
+    assert not hunt.select_calls
 
 
 def test_cancel_during_scan_fences_results(hunt, monkeypatch):
@@ -583,11 +425,11 @@ def test_lost_worker_gives_its_batch_back(hunt, monkeypatch, phase):
     # the batch back to the queue. The search goes on in this attempt.
     hunt.db.watch_searches(hunt.lease_expiry())
     job = hunt.db.get_job(job_id)
-    assert job.status == JobStatus.processing
     (batch,) = [step for step in hunt.steps(job_id) if step.part == 0]
     if phase == "after ack":
         assert (batch.state, job.files_processed) == ("done", 1)
     else:
+        assert job.status == JobStatus.processing
         assert (batch.state, batch.attempts) == ("queued", 1)
         assert job.files_processed == 0
         assert hunt.db.get_job_matches(job_id).matches == []
@@ -611,15 +453,46 @@ def test_batch_that_keeps_losing_its_worker_ends_the_attempt(hunt):
     assert job.status.value == "incomplete"
     assert "lost its worker 3 times" in job.error
     assert job.retry_at is not None
-    assert [step.state for step in hunt.steps(job_id)] == [
-        "done",
-        "failed",
-        "cancelled",
-    ]
+    assert [step.state for step in hunt.steps(job_id)] == ["done", "failed"]
     hunt.db.watch_searches(job.retry_at)
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no) == (JobStatus.done, 2)
+
+
+@pytest.mark.parametrize("backend", ["ursadb_v6", None])
+def test_search_pinned_on_v6_ends_for_good(hunt, backend):
+    """A search from before ursadb v6 was removed can't select anything:
+    its attempt fails, and the retry ends it with a note to submit it
+    again."""
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    with hunt.db.session() as session:
+        session.execute(
+            text("UPDATE job SET index_backend = :backend WHERE id = :job"),
+            dict(backend=backend, job=job_id),
+        )
+        session.execute(
+            text(
+                "UPDATE jobagent SET tail_watermark = NULL, "
+                "generation_id = NULL WHERE job_id = "
+                "(SELECT internal_id FROM job WHERE id = :job)"
+            ),
+            dict(job=job_id),
+        )
+        session.commit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert job.status == JobStatus.incomplete and job.retry_at is not None
+    hunt.db.watch_searches(job.retry_at)
+    job = hunt.db.get_job(job_id)
+    assert job.status == JobStatus.incomplete
+    assert (job.retry_at, job.attempt_no) == (None, 1)
+    assert job.finished is not None and "submit it again" in job.error
+    hunt.drain()
+    hunt.db.watch_searches(hunt.db.now() + 10**6)
+    assert hunt.db.get_job(job_id).status == JobStatus.incomplete
+    assert hunt.db.get_job(job_id).attempt_no == 1
 
 
 def test_a_new_attempt_starts_its_totals_from_zero(hunt):
@@ -690,7 +563,7 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
         1,
         101,
     )
-    assert hunt.select_calls == ["a", "a", "b"]
+    assert hunt.select_calls == ["s2:tail", "s2:tail"]
     assert hunt.scanned == hunt.datasets["a"]
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert [(step.start_offset, step.end_offset) for step in batches] == [
@@ -775,7 +648,7 @@ def test_select_is_leased_once(hunt):
     hunt.on_select = another_worker
     hunt.run_one()
     assert in_flight == [None]
-    assert hunt.select_calls == ["a"]
+    assert hunt.select_calls == ["s2:tail"]
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no, job.total_files) == (
@@ -860,17 +733,15 @@ def test_acknowledgement_races_lease_expiry(hunt, monkeypatch, winner):
     )
 
 
-def test_select_queues_every_batch_and_reads_its_iterator_to_the_end(hunt):
+def test_select_queues_every_batch(hunt):
     hunt.files("a", 201)
     hunt.files("b", 1)
     job_id = hunt.submit()
     hunt.run_one()
-    # One pop: the iterator is done with when the select is.
-    assert dict(hunt.pops) == {"a-1": 1}
-    assert hunt.positions["a-1"] == 201
+    assert len(hunt.select_calls) == 1
     queued = hunt.steps(job_id, "queued")
-    assert [step.part for step in queued] == [0, 1, 2, 3, 4, -1]
-    assert sum(step.count for step in queued) == 201
+    assert [step.part for step in queued] == [0, 1, 2, 3, 4]
+    assert sum(step.count for step in queued) == 202
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.done, 202)
@@ -883,12 +754,12 @@ def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch):
     job_id = hunt.submit()
     hunt.run_one()
     queued = hunt.steps(job_id, "queued")
-    assert sorted(step.part for step in queued) == [-1, 0, 1]
+    assert sorted(step.part for step in queued) == [0, 1]
     assert len(hunt.steps(job_id, "waiting")) == 3
     hunt.run_one()
     # One done, the next one queued in its place.
     queued = hunt.steps(job_id, "queued")
-    assert sorted(step.part for step in queued) == [-1, 1, 2]
+    assert sorted(step.part for step in queued) == [1, 2]
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.done, 201)
@@ -915,49 +786,6 @@ def test_later_search_gets_workers_before_an_earlier_one_drains(
     assert hunt.db.get_job(second).status == JobStatus.done
     last_of_first = len(order) - 1 - order[::-1].index(first)
     assert order.index(second) < 4 < last_of_first
-
-
-def test_long_select_renews_its_timeout_with_every_chunk(hunt, monkeypatch):
-    """A select whose candidate list takes longer to read than the step
-    timeout goes on as long as every chunk comes in time."""
-    monkeypatch.setattr(tasks, "POP_SIZE", 50)
-    monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "1")
-    tasks.app_config.queue.clear_cache()
-    hunt.files("a", 500)
-    real_pop = UrsaDb.pop
-
-    def slow_pop(ursa, *args, **kwargs):
-        time.sleep(0.25)
-        return real_pop(ursa, *args, **kwargs)
-
-    deadlines = []
-    real_stage = hunt.db.stage_batches
-
-    def stage(job_id, token, *args):
-        ok = real_stage(job_id, token, *args)
-        (step,) = hunt.steps(job_id, "claimed")
-        deadlines.append(step.deadline)
-        return ok
-
-    try:
-        job_id = hunt.submit()
-        monkeypatch.setattr(UrsaDb, "pop", slow_pop)
-        monkeypatch.setattr(hunt.db, "stage_batches", stage)
-        started = time.monotonic()
-        tasks.run_claim(hunt.db, WORKER, hunt.lease())
-        assert time.monotonic() - started > 2  # Twice the timeout.
-    finally:
-        monkeypatch.delenv("QUEUE_JOB_TIMEOUT")
-        tasks.app_config.queue.clear_cache()
-    assert len(deadlines) == 10
-    assert deadlines[-1] > deadlines[0]  # Moved on with the chunks.
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no, job.files_processed) == (
-        JobStatus.done,
-        1,
-        500,
-    )
 
 
 # Several workers at once, for real: Postgres hands each step to one of
@@ -1011,10 +839,10 @@ def test_concurrent_leases_never_share_a_step(hunt):
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(claims) == 41  # 40 batches and the select of b
-    assert len({claim.token for claim in claims}) == 41
-    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 41
-    assert len(hunt.steps(job_id, "claimed")) == 41
+    assert len(claims) == 40
+    assert len({claim.token for claim in claims}) == 40
+    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 40
+    assert len(hunt.steps(job_id, "claimed")) == 40
 
 
 def test_concurrent_workers_scan_every_file_once(hunt):
@@ -1108,6 +936,7 @@ def submit_slow(hunt, tmp_path, slow_files):
     after = tmp_path / "after"
     after.write_bytes(b"after!")
     hunt.datasets["a"].append(str(after))
+    hunt.sync()
     data = QueryRequestSchema(
         method="query", raw_yara=SLOW_RULE, force_slow_queries=True
     )
@@ -1199,6 +1028,7 @@ def test_yarax_scans_and_counts_every_match(hunt, scan_process, tmp_path):
     empty = tmp_path / "empty"
     empty.write_bytes(b"")
     hunt.datasets["a"] += [str(dense), str(sparse), str(empty)]
+    hunt.sync()
     rule = 'rule dense { strings: $a = "needle" condition: #a == 1100000 }'
     data = QueryRequestSchema(method="query", raw_yara=rule)
     job_id = app.query(data, app.User(None)).query_hash
@@ -1386,20 +1216,6 @@ def test_credited_range_is_bound_to_the_names_it_covered(hunt):
     ]
 
 
-def test_name_no_index_can_hold_is_not_scanned(hunt):
-    hunt.files("a", 2)
-
-    def fault(n, result):
-        result["files"][1] = result["files"][0] + "\n" + result["files"][1]
-        return {"result": result}
-
-    hunt.fault = fault
-    job_id = hunt.submit()
-    hunt.drain()
-    assert hunt.db.get_job(job_id).status.value == "incomplete"
-    assert hunt.scanned == []
-
-
 def test_filtered_count_is_checked_when_a_batch_is_recorded(hunt):
     hunt.files("a", 1)
     job_id = hunt.submit()
@@ -1427,45 +1243,6 @@ def test_batch_whose_names_changed_is_not_scanned(hunt):
 
 
 # A commit whose answer is lost has still happened.
-
-
-@pytest.mark.parametrize("comes_back", [True, False])
-def test_retry_that_cannot_list_datasets_waits(hunt, monkeypatch, comes_back):
-    """For as long as a search may wait for a worker, then it is given
-    up."""
-    hunt.files("a", 1)
-    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-
-    def away(ursa):
-        raise RuntimeError("connection refused")
-
-    wait = tasks.app_config.queue.wait
-    with monkeypatch.context() as overrides:
-        overrides.setattr(UrsaDb, "topology", away)
-        hunt.db.watch_searches(job.retry_at)
-        hunt.db.watch_searches(job.retry_at + wait - 1)
-        again = hunt.db.get_job(job_id)
-        assert (again.status.value, again.attempt_no) == ("incomplete", 1)
-        assert again.retry_at == job.retry_at
-        if not comes_back:
-            hunt.db.watch_searches(job.retry_at + wait)
-    job = hunt.db.get_job(job_id)
-    if comes_back:
-        hunt.fault = None
-        hunt.db.watch_searches(job.retry_at)
-        hunt.drain()
-        assert hunt.db.get_job(job_id).status == JobStatus.done
-        return
-    assert (job.status.value, job.attempt_no, job.retry_at) == (
-        "incomplete",
-        1,
-        None,
-    )
-    assert "could not be listed for a retry" in job.error
-    assert job.finished is not None
 
 
 def lose_answer(real):
@@ -1505,7 +1282,6 @@ def test_database_error_without_a_record_runs_the_batch_again(
     again, not the whole search."""
     hunt.files("a", 1)
     job_id = hunt.submit()
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
 
     def no_commit(*args, **kwargs):
         raise OperationalError("COMMIT", {}, Exception("connection lost"))
@@ -1527,40 +1303,6 @@ def test_database_error_without_a_record_runs_the_batch_again(
     assert hunt.scanned == hunt.datasets["a"] * 2
 
 
-# Datasets ursadb has set aside were not searched.
-
-
-def test_quarantined_topology_cannot_be_pinned(hunt):
-    hunt.quarantined = ["set.0badbad0.db.ursa"]
-    hunt.datasets.clear()  # topology lists only the healthy ones: none.
-    with pytest.raises(app.HTTPException) as exc:
-        hunt.submit()
-    assert exc.value.status_code == 503
-    assert "set.0badbad0.db.ursa" in exc.value.detail
-    assert not hunt.db.get_valid_jobs(None)
-
-
-def test_quarantine_reported_by_a_select_is_never_done(hunt):
-    job_id = hunt.submit()  # Two empty datasets: would finish at once.
-
-    def flagged(command):
-        return {
-            "result": {
-                "mode": "iterator",
-                "iterator": "it",
-                "file_count": 0,
-                "quarantined_datasets": ["set.0badbad0.db.ursa"],
-            }
-        }
-
-    hunt.on_select = flagged
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "set.0badbad0.db.ursa" in job.error
-    assert (job.finished is not None, job.retry_at) == (True, None)
-
-
 # The query was settled at submission.
 
 TRANSLATED = "{aa} & filesize < 5"
@@ -1575,33 +1317,20 @@ def plan(monkeypatch):
     )
 
 
-def test_quarantine_fails_the_search_without_another_query(hunt, monkeypatch):
+def test_submission_stores_the_translated_query(hunt, monkeypatch):
     plan(monkeypatch)
-    job_id = hunt.submit()
-    hunt.on_select = lambda command: {
-        "result": {
-            "mode": "iterator",
-            "iterator": "it",
-            "file_count": 0,
-            "quarantined_datasets": ["set.1"],
-        }
-    }
-    hunt.drain()
-    assert hunt.queries == [TRANSLATED]
-    assert hunt.db.get_job(job_id).status.value == "incomplete"
-
-
-def test_submission_stores_the_query_every_attempt_sends(hunt, monkeypatch):
-    plan(monkeypatch)
+    hunt.files("a", 1)
     job_id = hunt.submit()
     assert hunt.db.get_job(job_id).ursadb_query == TRANSLATED
-    hunt.run_one()
-    assert hunt.queries == [TRANSLATED]
 
 
-def test_persistent_pop_failure_exhausts_retries(hunt):
+def test_persistent_select_failure_exhausts_retries(hunt, monkeypatch):
     hunt.files("a", 1)
-    hunt.fault = lambda n, result: {"error": {"message": "missing iterator"}}
+
+    def broken(*args, **kwargs):
+        raise indexbackend.BackendError("segment unreadable")
+
+    monkeypatch.setattr(indexbackend, "candidate_rows", broken)
     job_id = hunt.submit()
     for attempt in (1, 2, 3):
         hunt.drain()
@@ -1613,103 +1342,6 @@ def test_persistent_pop_failure_exhausts_retries(hunt):
     assert job.finished is not None
     assert job.retry_at is None
     assert hunt.scanned == []
-
-
-def test_missing_pinned_dataset_does_not_disappear_on_retry(hunt):
-    """A dataset dropped after submission, with nothing in its place, is
-    not quietly left out of the retry: the search ends incomplete and
-    says which one is gone."""
-    hunt.files("a", 1)
-    hunt.files("b", 1)
-    job_id = hunt.submit()
-    hunt.datasets.pop("a")
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "missing or compacted" in job.error
-    hunt.db.watch_searches(job.retry_at)
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "are gone (dropped or compacted), submit it again: a" in job.error
-    assert (job.attempt_no, job.total_datasets) == (1, 2)
-    assert (job.retry_at, job.finished is not None) == (None, True)
-    assert hunt.select_calls.count("a") == 1
-
-
-def test_retry_keeps_the_datasets_of_the_submission(hunt):
-    """Tags that change and datasets indexed after submission do not
-    change what a retry searches."""
-    hunt.files("a", 1)
-    hunt.files("b", 1)
-    hunt.taints["a"] = hunt.taints["b"] = ["required"]
-    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
-    job_id = hunt.submit(taints=["required"])
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-
-    hunt.fault = None
-    hunt.taints["a"] = []
-    hunt.files("c", 1)
-    hunt.taints["c"] = ["required"]
-    hunt.db.watch_searches(job.retry_at)
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no, job.total_datasets) == (
-        JobStatus.done,
-        2,
-        2,
-    )
-    assert "c" not in hunt.select_calls
-    assert sorted(hunt.scanned) == sorted(
-        hunt.datasets["a"] + hunt.datasets["b"]
-    )
-
-
-def test_compaction_between_attempts_ends_the_search(hunt):
-    """Compaction merged the pinned datasets before the retry. The retry
-    does not guess which new dataset holds their files: the search ends
-    incomplete, and submitting it again searches the merged one."""
-    hunt.files("a", 30)
-    hunt.files("b", 30)
-    job_id = hunt.submit()
-    hunt.datasets["ab"] = hunt.datasets.pop("a") + hunt.datasets.pop("b")
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert "missing or compacted" in job.error
-
-    hunt.db.watch_searches(job.retry_at)
-    job = hunt.db.get_job(job_id)
-    assert (job.status.value, job.attempt_no, job.retry_at) == (
-        "incomplete",
-        1,
-        None,
-    )
-    assert "submit it again: a, b" in job.error
-    assert "ab" not in hunt.select_calls
-
-    again = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(again)
-    assert (job.status, job.files_processed) == (JobStatus.done, 60)
-
-
-def test_file_in_two_datasets_is_one_result(hunt):
-    hunt.files("a", 2)
-    hunt.datasets["b"] = list(hunt.datasets["a"])
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.files_processed, job.files_matched) == (
-        JobStatus.done,
-        4,
-        2,
-    )
-    matches = hunt.db.get_job_matches(job_id).matches
-    assert sorted(match["file"] for match in matches) == hunt.datasets["a"]
 
 
 def test_matches_stop_at_the_limit(hunt, monkeypatch):
@@ -1739,23 +1371,23 @@ def test_no_groups_cannot_submit_search(hunt, monkeypatch):
     assert not hunt.db.get_valid_jobs(None)
 
 
-def test_taints_are_pinned_at_submission(hunt):
+def test_only_files_with_the_taints_are_searched(hunt):
     hunt.files("a", 1)
     hunt.files("b", 1)
-    hunt.taints["a"] = ["required"]
+    hunt.taints["a"] = ["required", "other"]
     job_id = hunt.submit(taints=["required"])
-    hunt.taints["a"] = []
-    hunt.taints["b"] = ["required"]
     hunt.drain()
 
     assert hunt.db.get_job(job_id).status == JobStatus.done
-    assert hunt.select_calls == ["a"]
     assert hunt.scanned == hunt.datasets["a"]
 
 
 def test_dataset_ids_are_scoped_to_worker_groups(hunt):
     hunt.files("a", 1)
-    hunt.db.register_active_agent("second-worker-group", "fake://ursa", {}, [])
+    hunt.db.register_active_agent("second-worker-group", {}, [])
+    hunt.db.register_catalog_files(
+        "second-worker-group", [(hunt.datasets["a"][0], [])]
+    )
     job_id = hunt.submit()
     hunt.drain()
     # The first group's workers leave the second group's steps alone.
@@ -1765,53 +1397,11 @@ def test_dataset_ids_are_scoped_to_worker_groups(hunt):
     job = hunt.db.get_job(job_id)
     assert job.status == JobStatus.done
     assert (job.total_datasets, job.datasets_left, job.agents_left) == (
-        4,
+        2,
         0,
         0,
     )
     assert hunt.scanned == hunt.datasets["a"] * 2
-
-
-def test_locked_iterator_is_retried(hunt, monkeypatch):
-    hunt.files("a", 2)
-    pop = UrsaDb.pop
-    locked = iter([True, True])
-
-    def contended(ursa, iterator, count, **kwargs):
-        if next(locked, False):
-            return PopResult(True, [], 0, 0)
-        return pop(ursa, iterator, count, **kwargs)
-
-    monkeypatch.setattr(UrsaDb, "pop", contended)
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
-    job_id = hunt.submit()
-    hunt.drain()
-
-    assert hunt.db.get_job(job_id).status == JobStatus.done
-    assert hunt.scanned == hunt.datasets["a"]
-
-
-def test_lock_refusals_stop_at_the_budget(hunt, monkeypatch):
-    hunt.files("a", 1)
-    clock = [0.0]
-    waits = []
-
-    def locked(ursa, iterator, count, timeout_ms):
-        waits.append(timeout_ms)
-        clock[0] += 25  # Each refusal takes a while to arrive.
-        return PopResult(True, [], 0, 0)
-
-    monkeypatch.setattr(UrsaDb, "pop", locked)
-    monkeypatch.setattr(tasks, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(tasks, "sleep", lambda seconds: None)
-    job_id = hunt.submit()
-    hunt.drain()
-
-    job = hunt.db.get_job(job_id)
-    assert job.status.value == "incomplete"
-    assert "stayed locked" in job.error
-    # No pop is sent past the budget, and none may wait beyond it.
-    assert waits == [60_000, 35_000, 10_000]
 
 
 # A lease has a deadline, and it is the database's clock that says when.
@@ -1829,13 +1419,13 @@ def test_result_after_the_lease_ran_out_does_not_count(
     if step == "batch":
         hunt.run_one()
     late = tasks.app_config.queue.job_timeout + dbmodule.CLAIM_MARGIN + 2
-    real = UrsaDb._UrsaDb__execute
+    real = indexbackend.candidate_rows
     execute_yara = tasks.Agent.execute_yara
 
-    def slow(ursa, command, *args, **kwargs):
-        reply = real(ursa, command, *args, **kwargs)
+    def slow(*args, **kwargs):
+        rows = real(*args, **kwargs)
         hunt.clock_ahead = late  # The answer took that long.
-        return reply
+        return rows
 
     def slow_scan(agent, *args):
         outcome = execute_yara(agent, *args)
@@ -1843,7 +1433,7 @@ def test_result_after_the_lease_ran_out_does_not_count(
         return outcome
 
     with monkeypatch.context() as overrides:
-        overrides.setattr(UrsaDb, "_UrsaDb__execute", slow)
+        overrides.setattr(indexbackend, "candidate_rows", slow)
         overrides.setattr(tasks.Agent, "execute_yara", slow_scan)
         hunt.run_one()
     job = hunt.db.get_job(job_id)
@@ -1909,56 +1499,6 @@ def test_step_timeout_must_be_finite(monkeypatch, setting):
         tasks.app_config.queue.clear_cache()
 
 
-# An iterator nobody reads is dropped by ursadb after a while.
-
-
-def test_iterator_is_not_left_to_expire_behind_another_dataset(
-    hunt, monkeypatch
-):
-    """A backend that drops an iterator nobody has read from while three
-    other commands went by. A select reads its iterator to the end before
-    anything else happens, so no iterator is left waiting."""
-    hunt.files("a", 201)
-    hunt.files("b", 60)
-    real = UrsaDb._UrsaDb__execute
-    commands = [0]
-    made = {}
-    read = set()
-
-    def forgetful(ursa, command, *args, **kwargs):
-        commands[0] += 1
-        if command.startswith("iterator "):
-            iterator = command.split('"')[1]
-            if iterator not in read and commands[0] - made[iterator] > 3:
-                return {"error": {"message": "non-existent iterator"}}
-            read.add(iterator)
-        reply = real(ursa, command, *args, **kwargs)
-        if command.startswith("select "):
-            made[reply["result"]["iterator"]] = commands[0]
-        return reply
-
-    monkeypatch.setattr(UrsaDb, "_UrsaDb__execute", forgetful)
-    monkeypatch.setattr(tasks, "POP_SIZE", 50)
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.attempt_no) == (JobStatus.done, 1)
-    assert job.files_processed == 261
-
-
-def test_empty_datasets_do_not_stop_the_chain(hunt):
-    hunt.datasets.clear()
-    for name in ("a", "b", "c", "d"):
-        hunt.datasets[name] = []
-    hunt.files("d", 1)
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status, job.total_datasets) == (JobStatus.done, 4)
-    assert hunt.select_calls == ["a", "b", "c", "d"]
-    assert hunt.scanned == hunt.datasets["d"]
-
-
 def test_file_dated_in_the_future_is_scanned(hunt):
     """Unpacked from an archive that says so, long before the search. Its
     mtime says nothing about when it was written: ctime does."""
@@ -1986,9 +1526,13 @@ def test_mtime_set_after_submission_still_counts_as_a_change(hunt):
     assert "changed after the search was submitted" in job.error
 
 
-def test_retry_is_timed_by_the_database_clock(hunt):
+def test_retry_is_timed_by_the_database_clock(hunt, monkeypatch):
     hunt.files("a", 1)
-    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
+
+    def broken(*args, **kwargs):
+        raise indexbackend.BackendError("segment unreadable")
+
+    monkeypatch.setattr(indexbackend, "candidate_rows", broken)
     hunt.clock_ahead = 5000
     job_id = hunt.submit()
     hunt.drain()
@@ -2040,35 +1584,6 @@ def test_requeued_step_keeps_its_timeout(hunt, monkeypatch):
     assert (select_step.timeout, select_step.attempts) == (2000, 2)
 
 
-def test_indexer_is_told_about_a_search_until_it_is_over(hunt):
-    """It puts off compaction for as long: that would take the pinned
-    datasets away."""
-    hunt.files("a", 60)
-    assert not hunt.db.searches_running("worker")
-    job_id = hunt.submit()
-    assert hunt.db.searches_running("worker")
-    assert not hunt.db.searches_running("another")
-    hunt.run_one()
-    hunt.run_one()
-    assert hunt.db.searches_running("worker")
-    hunt.drain()
-    assert hunt.db.get_job(job_id).status == JobStatus.done
-    assert not hunt.db.searches_running("worker")
-
-
-def test_search_waiting_for_its_retry_still_holds_off_compaction(hunt):
-    hunt.files("a", 1)
-    hunt.fault = lambda n, result: {"error": {"message": "ursadb is away"}}
-    job_id = hunt.submit()
-    hunt.drain()
-    job = hunt.db.get_job(job_id)
-    assert (job.status.value, job.attempt_no) == ("incomplete", 1)
-    assert job.retry_at is not None
-    assert hunt.db.searches_running("worker")
-    hunt.db.cancel_job(job_id)
-    assert not hunt.db.searches_running("worker")
-
-
 def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
     import asyncio
     import zipfile
@@ -2080,7 +1595,7 @@ def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
     with open(raw_path, "wb") as fh:
         fh.write(payload)
 
-    hunt.datasets["a"] = [raw_path]
+    hunt.datasets["a"] = [raw_path.decode("utf-8", "surrogateescape")]
     monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     job_id = hunt.submit()
     hunt.drain()

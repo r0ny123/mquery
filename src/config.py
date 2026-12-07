@@ -28,12 +28,6 @@ def non_negative_int(value: str) -> int:
     return number
 
 
-def backend_name(value: str) -> str:
-    if value not in ("ursadb_v6", "s2"):
-        raise ValueError(f"Not an index backend: {value!r} (ursadb_v6 or s2)")
-    return value
-
-
 def positive_int(value: str) -> int:
     """Parse a number of seconds that must be more than 0."""
     number = int(value)
@@ -66,12 +60,6 @@ class QueueConfig(Config):
 class MqueryConfig(Config):
     # Serve Prometheus metrics without API authentication.
     metrics_public = key(cast=strict_bool, required=False, default=False)
-    # Index new searches are pinned on: "ursadb_v6" or "s2". A search
-    # keeps the one it was pinned on.
-    index_backend = key(cast=backend_name, required=False, default="ursadb_v6")
-    # URL to a UrsaDB instance. An s2:// URL identifies a stage-2 group
-    # when the web server also serves ursadb v6 groups.
-    backend = key(cast=str, required=False, default="tcp://127.0.0.1:9281")
     # List of plugin specifications separated by comma, for example
     # "plugins.archive:GzipPlugin, plugins.custom:CustomPlugin"
     plugins = key(cast=str, required=False, default="")
@@ -82,13 +70,6 @@ class MqueryConfig(Config):
     match_limit = key(cast=int, required=False, default=1_000_000)
     # Html code to be displayed on the about page.
     about = key(cast=str, required=False, default="")
-    # The indexer leaves a local file alone until it has not been written
-    # to for this many seconds. An index entry is never refreshed, so a
-    # file must not be indexed while its producer is still writing it
-    # (0: index at once, for producers that rename finished files in).
-    index_min_file_age = key(cast=int, required=False, default=60)
-    # Follow the backend's empty_files capability unless explicitly set.
-    index_empty_files = key(cast=strict_bool, required=False, default=None)
 
 
 @section("yarax")
@@ -152,8 +133,8 @@ class LanesConfig(Config):
     # False keeps every search in the batch lane, first come first served.
     enabled = key(cast=strict_bool, required=False, default=False)
     # Lane boundaries, as the share of the indexed bytes a search's
-    # candidates are estimated to take, from the pilot sample (see
-    # mquery-pilot). Below `interactive` a search is interactive, below
+    # candidates take, measured on the pinned s2 index. Below
+    # `interactive` a search is interactive, below
     # `batch` it is batch, and from there on it goes to the sweep. The
     # same shares of the indexed bytes are the lanes' byte budgets: a
     # search that scans more than its lane allows moves down a lane.
@@ -194,7 +175,7 @@ def _config_sources():
 app_config = AppConfig(sources=_config_sources())
 
 # Read these settings once now, so that a typo like strict_submit=flase
-# or index_backend=s3 stops the web server and the daemon at startup
+# or lanes.batch=2 stops the web server and the daemon at startup
 # instead of failing a request later.
 app_config.mquery.read()
 app_config.yarax.read()

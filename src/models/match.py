@@ -2,7 +2,7 @@ from sqlalchemy import DDL, ForeignKey, LargeBinary, TypeDecorator, event
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, JSON, Relationship
 from typing import List, Union, Dict, Any
 
-from ..lib.ursadb import decode_path, encode_path
+from ..lib.paths import decode_path, encode_path
 from ..models.job import Job
 
 

@@ -12,7 +12,9 @@ true length.
 """
 
 import datetime
+import hashlib
 import importlib
+import logging
 import os
 import re
 import stat
@@ -26,7 +28,8 @@ import zstandard
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.descriptor import FieldDescriptor
 
-from .ursadb import fs_path
+from .paths import fs_path
+from . import yarax
 from .yarax import engine_version
 
 HEADER_BYTES = 4096
@@ -352,3 +355,23 @@ def unpack(sha256: str, size: int, blob: bytes) -> Record:
 def replica(record: Record) -> bytes:
     """What YARA-X scans in place of the file."""
     return record.header.ljust(record.size, b"\0")
+
+
+def save(db: Any, path: str, max_size: int = 0) -> None:
+    """Keep YARA-X's view of the file, so that rules which need nothing
+    else can later be answered without reading it again. The stamp comes
+    from the descriptor the bytes were read from."""
+    try:
+        data, info = yarax.read_file_stat(path, max_size)
+        db.save_file_record(
+            path,
+            stamp(info),
+            hashlib.sha256(data).hexdigest(),
+            yarax.engine_version(),
+            len(data),
+            extract(data),
+        )
+    except yarax.ReadFailed:
+        pass  # Too large, or gone: the scan worker reads it as usual.
+    except Exception:
+        logging.warning("No YARA-X record for %s", path, exc_info=True)

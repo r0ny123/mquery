@@ -17,7 +17,7 @@ from sqlmodel import Session, col, select
 from . import admission, lanes, sweep
 from .config import app_config
 from .lib import yarax
-from .lib.ursadb import PILOT_TAINT, display_path
+from .lib.paths import display_path
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile
 from .models.job import Job, JobStatus
@@ -114,7 +114,6 @@ def _ensure_group(
         JobAgent(
             job_id=job.internal_id,
             agent_id=agent.id,
-            ursadb_url=agent.ursadb_url,
         ),
     )
     dataset = _add(
@@ -368,22 +367,9 @@ def fill(session: Session, group: str, now: int) -> None:
         lh = _ensure_group(
             session, agent, session.execute(newest).scalar_one()
         )
-    binding = session.exec(
-        select(JobAgent).where(JobAgent.job_id == lh.job_id)
-    ).one()
-    if binding.ursadb_url != agent.ursadb_url:  # the group moved
-        session.exec(
-            select(Job).where(Job.internal_id == lh.job_id).with_for_update()
-        ).one()
-        binding.ursadb_url = agent.ursadb_url
     new = (
         select(CatalogFile.id, CatalogFile.path)
         .where(CatalogFile.agent_group == group)
-        .where(
-            text("NOT (:pilot = ANY(catalogfile.taints))").bindparams(
-                pilot=PILOT_TAINT
-            )
-        )
         .order_by(col(CatalogFile.id))
     )
     if (
@@ -407,7 +393,7 @@ def fill(session: Session, group: str, now: int) -> None:
         JobDelivery(
             dataset_id=lh.dataset_id,
             job_id=lh.job_id,
-            agent_id=binding.agent_id,
+            agent_id=agent.id,
             part=int(rows[0][0]),
             # Only the live edge is interactive: a backlog must not
             # starve the batch lane.

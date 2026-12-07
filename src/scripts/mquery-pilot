@@ -1,6 +1,0 @@
-#!/usr/bin/env python
-
-import mquery.pilot
-
-
-mquery.pilot.main()

@@ -42,10 +42,10 @@ import yara_x
 
 try:
     from . import samples
-    from .ursadb import encode_path, fs_path
+    from .paths import encode_path, fs_path
 except ImportError:
     import samples  # type: ignore
-    from ursadb import encode_path, fs_path  # type: ignore
+    from paths import encode_path, fs_path  # type: ignore
 
 # Outcomes. `match` and `no_match` are verdicts, the other three mean the
 # file still has to be looked at by somebody.

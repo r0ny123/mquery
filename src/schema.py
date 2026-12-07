@@ -1,6 +1,5 @@
-from datetime import datetime
 from enum import Enum
-from typing import Any, List, Dict, Optional, Sequence, Literal
+from typing import Any, List, Dict, Optional, Sequence
 from pydantic import BaseModel, Field, validator  # type: ignore
 from .models.job import JobView
 from .models.agentgroup import AgentGroupView
@@ -15,15 +14,6 @@ class ConfigSchema(BaseModel):
     key: str
     value: str
     description: str
-
-
-class TaskSchema(BaseModel):
-    connection_id: str
-    epoch_ms: int
-    id: str
-    request: str
-    work_done: int
-    work_estimated: int
 
 
 class RequestQueryMethod(str, Enum):
@@ -120,7 +110,6 @@ class UserAuthSchema(BaseModel):
 class AgentSchema(BaseModel):
     name: str
     alive: bool
-    tasks: List
     spec: AgentGroupView
 
 
@@ -139,22 +128,6 @@ class ServerSchema(BaseModel):
     openid_url: Optional[str]
     openid_client_id: Optional[str]
     about: str
-
-
-class FileToQueueSchema(BaseModel):
-    path: str
-    index_types: List[Literal["gram3", "text4", "hash4", "wide8"]]
-    tags: List[str]
-
-
-class QueueStatusDatabaseSchema(BaseModel):
-    size: int
-    oldest_file: Optional[datetime]
-    newest_file: Optional[datetime]
-
-
-class QueueStatusSchema(QueueStatusDatabaseSchema):
-    ursadb_id: str
 
 
 class LivehuntRuleSchema(BaseModel):

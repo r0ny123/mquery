@@ -10,12 +10,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from .. import tasks, translator
+from .. import translator
 from ..lib import yarax
-from ..lib.ursadb import UrsaDb
-from ..models.job import JobStatus
 from ..models.yarax import YaraxJob, YaraxRuleset
-from ..plugins import PluginManager
 from . import test_admission
 from .test_admission import RULE, SLOW_PATTERN, configure, submit
 
@@ -518,46 +515,3 @@ def test_build_without_an_identity_counts_as_not_installed(monkeypatch):
 def test_combined_query_size_is_reported_in_bytes():
     kept = yarax.slim_translation({"combined": "é" * 10, "rules": []}, 15)
     assert "is 20 bytes" in kept["combined_dropped"]
-
-
-# ursadb refuses the translator's query
-
-
-def run_select(env, monkeypatch, job_id, refuse):
-    """Run the search's select with an ursadb that refuses some queries."""
-    asked = []
-
-    def ursa_query(self, text, taints=None, dataset=None):
-        asked.append(text)
-        if refuse(text):
-            return {"error": "ursadb failed: syntax error"}
-        return {"file_count": 0, "iterator": "it"}
-
-    monkeypatch.setattr(UrsaDb, "query", ursa_query)
-    monkeypatch.setattr(tasks, "Database", lambda *args: env.db)
-    monkeypatch.setattr(tasks.Agent, "ursa_url", "fake://ursa", raising=False)
-    monkeypatch.setattr(
-        tasks.Agent,
-        "__init__",
-        lambda self, group, db: vars(self).update(
-            group_id=group,
-            db=db,
-            ursa=UrsaDb("fake://ursa"),
-            plugins=PluginManager("", db),
-        ),
-    )
-    try:
-        tasks.run_claim(env.db, "default", env.db.lease("default"))
-    except RuntimeError:
-        pass
-    return asked, env.db.get_job(job_id)
-
-
-def test_query_ursadb_refuses_fails_the_search(env, monkeypatch):
-    configure(monkeypatch, translator_filesize="true")
-    job = submit(env, monkeypatch, SIZED).query_hash
-    sized = sent_to_ursadb(env, job)
-    assert "filesize" in sized
-    asked, after = run_select(env, monkeypatch, job, lambda q: "filesize" in q)
-    assert asked == [sized]
-    assert after.status == JobStatus.incomplete

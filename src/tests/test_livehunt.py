@@ -68,11 +68,9 @@ def check_livehunt_invariant(db, group: str = "default", expect=None) -> dict:
                 " FROM catalogfile c LEFT JOIN livehuntoutcome o"
                 " ON o.catalog_file_id = c.id"
                 " WHERE c.agent_group = :group AND c.id >= :start"
-                " AND NOT (:pilot = ANY(c.taints)) ORDER BY c.id"
+                " ORDER BY c.id"
             ),
-            dict(
-                group=group, start=lh["start_id"], pilot=livehunt.PILOT_TAINT
-            ),
+            dict(group=group, start=lh["start_id"]),
         ).all()
     seen: dict = {}
     for cid, path, version, kind, matched in rows:
@@ -234,8 +232,6 @@ def lh_env(database_url, monkeypatch, tmp_path):
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s2")
-    monkeypatch.setenv("MQUERY_BACKEND", "s2://local")
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
 
@@ -244,7 +240,7 @@ def lh_env(database_url, monkeypatch, tmp_path):
         manager.plugin_classes = []
 
     monkeypatch.setattr(tasks.PluginManager, "__init__", plugins)
-    db.register_active_agent("default", "s2://local", {}, [])
+    db.register_active_agent("default", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
     corpus = tmp_path / "corpus"
@@ -425,7 +421,7 @@ def test_livehunt_cursor_waits_for_gaps_and_handles_sequence_gaps(
 def test_livehunt_reaches_a_group_added_after_the_rules(lh_env):
     db = lh_env.db
     create()
-    db.register_active_agent("late", "s2://local", {}, [])
+    db.register_active_agent("late", {}, [])
     lh_env.add_files([("before.bin", b"HIT")], group="late")
     assert lh_env.drain("late") == 0  # it starts after the newest file
     lh_env.add_files([("other.bin", b"HIT")])
@@ -609,9 +605,7 @@ def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
         other.livehunt = False
         binding = livehunt._add(
             session,
-            livehunt.JobAgent(
-                job_id=other.internal_id, agent_id=1, ursadb_url=""
-            ),
+            livehunt.JobAgent(job_id=other.internal_id, agent_id=1),
         )
         dataset = livehunt._add(
             session,
@@ -656,32 +650,6 @@ def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
         expected = [(lanes.PRIORITY[lanes.INTERACTIVE], 1)]
         expected += [(lanes.PRIORITY[lanes.BATCH], 2)] * 6
         assert sorted(rows) == expected
-
-
-def test_livehunt_follows_a_group_that_moved(lh_env, monkeypatch):
-    db = lh_env.db
-    create()
-    lh_env.add_files([("a.bin", b"HIT")])
-    db.register_active_agent("default", "s2://moved", {}, [])
-    monkeypatch.setenv("MQUERY_BACKEND", "s2://moved")
-    config.app_config.mquery.clear_cache()
-    claim = db.lease("default")
-    assert claim.endpoint == "s2://moved"
-    tasks.run_claim(db, "default", claim)
-    assert outcomes(db) == [(1, 1, "match", None)]
-
-    # A step queued before the move, with no newer file, follows too.
-    lh_env.add_files([("b.bin", b"HIT")])
-    assert db.lease("default").endpoint == "s2://moved"
-    db.register_active_agent("default", "s2://again", {}, [])
-    monkeypatch.setenv("MQUERY_BACKEND", "s2://again")
-    config.app_config.mquery.clear_cache()
-    lh_env.clock_ahead += config.app_config.queue.lease + 5
-    db.watch_searches(db.now())
-    claim = db.lease("default")
-    assert claim.endpoint == "s2://again"
-    tasks.run_claim(db, "default", claim)
-    assert outcomes(db) == [(1, 1, "match", None), (2, 1, "match", None)]
 
 
 def test_livehunt_stored_sample_is_scanned_decompressed(lh_env):

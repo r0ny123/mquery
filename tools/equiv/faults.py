@@ -1,4 +1,4 @@
-"""Fault cases: whole searches through a scratch ursadb, a Postgres queue,
+"""Fault cases: whole searches through a scratch s2 index, a Postgres queue,
 the mquery web server and its daemon, each with one fault injected.
 
 Each case says how its search has to end: done with exactly the files
@@ -6,7 +6,7 @@ YARA-X matches, or incomplete with an error that names the fault. So a
 fault that never fires fails its case, and so does a search that ends done
 short of the YARA-X matches, matches a file YARA-X does not, or never ends.
 
-  python tools/equiv/ursadb_coverage.py faults --ursadb ~/ursadb/build \\
+  python tools/equiv/s2_coverage.py faults --s2 ~/ursadb/target/release/s2 \\
       --work /tmp/faults --database-url postgresql://localhost/mquery_faults
 
 Everything in that database is dropped. The corpus is generated, and files
@@ -28,7 +28,7 @@ from typing import Callable, Dict, NamedTuple, Optional
 import yara_x
 
 from check import REPO
-from ursadb_coverage import Ursadb, free_port
+from s2_coverage import free_port
 
 PROBE = b"mquery-fault-probe"
 # A regex with a one byte atom: YARA-X takes a few seconds on a batch of
@@ -112,7 +112,7 @@ class Stack:
     """The web server and the daemon of one case, with its environment.
     Each runs in a session of its own, which close() kills whole."""
 
-    def __init__(self, work, name, database_url, backend, env):
+    def __init__(self, work, name, database_url, env):
         pkg = os.path.join(work, "pkg")
         os.makedirs(pkg, exist_ok=True)
         link = os.path.join(pkg, "mquery")
@@ -122,7 +122,6 @@ class Stack:
             os.environ,
             PYTHONPATH=pkg,
             DATABASE_URL=database_url,
-            MQUERY_BACKEND=backend,
             QUEUE_LEASE="3",
             **env,
         )
@@ -432,10 +431,9 @@ def run_case(
     case,
     work,
     database_url,
-    backend,
     expected,
-    paths=None,
-    s2_segments=None,
+    paths,
+    s2_segments,
 ):
     t0 = time.time()
     sql(database_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
@@ -447,12 +445,8 @@ def run_case(
             os.rename(gone, hidden)
         if case.stuck:
             os.mkfifo(case.stuck)
-        env = dict(case.env)
-        if s2_segments is not None:
-            env["MQUERY_INDEX_BACKEND"] = "s2"
-        stack = Stack(work, case.name, database_url, backend, env)
-        if s2_segments is not None:
-            _seed_s2_database(work, database_url, paths, s2_segments)
+        stack = Stack(work, case.name, database_url, dict(case.env))
+        _seed_s2_database(work, database_url, paths, s2_segments)
         job_id = stack.submit(RULES[case.rule])
         injected = case.inject(stack, job_id) if case.inject else True
         deadline = time.time() + FINISH_WITHIN
@@ -484,14 +478,7 @@ def run_case(
     )
 
 
-def run(
-    ursadb_build,
-    work,
-    database_url,
-    seed=20261206,
-    backend="ursadb_v6",
-    s2_bin=None,
-):
+def run(s2_bin, work, database_url, seed=20261206):
     """Run every case. Returns their results, one dict each, and keeps
     WORK/faults.json up to date as they come in."""
     work = os.path.abspath(work)
@@ -499,38 +486,21 @@ def run(
     paths = make_corpus(os.path.join(work, "corpus"), seed)
     expected = positives(paths)
     results = []
-    ursa = None
-    s2_segments = None
-    address = "s2://local"
-    if backend == "s2":
-        if not s2_bin:
-            raise SystemExit("--s2 is required with --backend s2")
-        s2_segments = _build_s2_segments(s2_bin, work, paths)
-    else:
-        if not ursadb_build:
-            raise SystemExit("--ursadb is required with --backend ursadb_v6")
-        ursa = Ursadb(ursadb_build, work)
-        ursa.index(paths, "faults")
-        address = ursa.address
-    try:
-        for case in cases(paths):
-            try:
-                res = run_case(
-                    case,
-                    work,
-                    database_url,
-                    address,
-                    expected[case.rule],
-                    paths=paths,
-                    s2_segments=s2_segments,
-                )
-            except Exception as e:
-                res = dict(case=case.name, ok=False, problems=[repr(e)])
-            print(json.dumps(res), flush=True)
-            results.append(res)
-            with open(os.path.join(work, "faults.json"), "w") as fh:
-                json.dump(results, fh, indent=1)
-    finally:
-        if ursa is not None:
-            ursa.close()
+    s2_segments = _build_s2_segments(s2_bin, work, paths)
+    for case in cases(paths):
+        try:
+            res = run_case(
+                case,
+                work,
+                database_url,
+                expected[case.rule],
+                paths,
+                s2_segments,
+            )
+        except Exception as e:
+            res = dict(case=case.name, ok=False, problems=[repr(e)])
+        print(json.dumps(res), flush=True)
+        results.append(res)
+        with open(os.path.join(work, "faults.json"), "w") as fh:
+            json.dump(results, fh, indent=1)
     return results

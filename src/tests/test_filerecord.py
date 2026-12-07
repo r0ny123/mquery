@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 import yara_x
 from sqlalchemy import create_engine, event
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 
-from .. import indexer, scanworker, tasks
+from .. import s2indexer, scanworker, tasks
 from ..db import Database
 from ..lib import filerecord, yarax
 from ..models.yarax import YaraxFilePath, YaraxFileRecord
@@ -321,24 +321,38 @@ def test_indexed_file_is_answered_from_its_record(records):
     small = records.sample("small", FILES["kernel32_small"])
     unindexed = records.sample("unindexed", FILES["user32_big"])
     for path in (big, small):
-        indexer.save_record(records.db, path)
+        filerecord.save(records.db, path)
     found = scan(records, [big, small, unindexed])
     assert records.read_paths == [unindexed]
     assert found == {big: ["big_pe"], unindexed: ["big_pe"]}
+
+
+def test_added_files_get_their_records_once(records):
+    paths = [
+        records.sample("big", FILES["kernel32_big"]),
+        records.sample("small", FILES["kernel32_small"]),
+    ]
+    for _ in range(2):  # Adding the files again changes no record.
+        s2indexer.add_files(records.db, "default", paths)
+        with records.db.session() as session:
+            assert len(session.exec(select(YaraxFilePath)).all()) == 2
+            assert len(session.exec(select(YaraxFileRecord)).all()) == 2
+    found = scan(records, paths)
+    assert records.read_paths == [] and list(found) == [paths[0]]
 
 
 def test_record_of_another_release_is_not_used(records, monkeypatch):
     path = records.sample("old", FILES["kernel32_big"])
     with monkeypatch.context() as patch:
         patch.setattr(yarax, "engine_version", lambda: "1.24.0")
-        indexer.save_record(records.db, path)
+        filerecord.save(records.db, path)
     found = scan(records, [path])
     assert records.read_paths == [path] and found == {path: ["big_pe"]}
 
 
 def test_record_of_a_file_changed_since_is_not_used(records):
     path = records.sample("changed", FILES["kernel32_big"])
-    indexer.save_record(records.db, path)
+    filerecord.save(records.db, path)
     with open(path, "r+b") as handle:
         handle.write(b"XX")  # Same length, no longer a PE.
     found = scan(records, [path])
@@ -363,7 +377,7 @@ def test_record_is_tied_to_the_file_its_bytes_came_from(records, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(yarax, "read_file_stat", retargeted)
-        indexer.save_record(records.db, link)
+        filerecord.save(records.db, link)
     found = scan(records, [link])
     assert records.read_paths == [pe_file] and found == {link: ["big_pe"]}
 
@@ -379,7 +393,7 @@ def test_record_that_cannot_be_replayed_falls_back_to_the_file(
     big = records.sample("big", FILES["kernel32_big"])
     damaged = records.sample("damaged", FILES["user32_big"])
     for path in (big, damaged):
-        indexer.save_record(records.db, path)
+        filerecord.save(records.db, path)
     unpack = filerecord.unpack
 
     def broken(sha256, size, blob):
@@ -404,7 +418,7 @@ def test_failed_replay_past_the_deadline_does_not_read_the_file(
     records, monkeypatch
 ):
     path = records.sample("big", FILES["kernel32_big"])
-    indexer.save_record(records.db, path)
+    filerecord.save(records.db, path)
     configure(monkeypatch, file_records="true", hard_timeout=1)
 
     def slow_failure(*args):
@@ -418,7 +432,7 @@ def test_failed_replay_past_the_deadline_does_not_read_the_file(
 
 def test_rule_that_reads_the_data_never_uses_records(records):
     path = records.sample("big", FILES["kernel32_big"])
-    indexer.save_record(records.db, path)
+    filerecord.save(records.db, path)
     source = SOURCE + "\nrule data { condition: uint8(0x3000) == 0xcc }"
     found = scan(records, [path], source)
     assert records.read_paths == [path]
@@ -429,7 +443,7 @@ def test_records_stay_off_by_default(records, monkeypatch):
     monkeypatch.delenv("YARAX_FILE_RECORDS")
     configure(monkeypatch)
     path = records.sample("big", FILES["kernel32_big"])
-    indexer.save_record(records.db, path)
+    filerecord.save(records.db, path)
     assert tasks.app_config.yarax.file_records is False
     scan(records, [path])
     assert records.read_paths == [path]

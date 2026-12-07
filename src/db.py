@@ -25,7 +25,6 @@ from sqlmodel import (
     and_,
     col,
     delete,
-    desc,
 )
 
 from .models.agentgroup import AgentGroup
@@ -46,22 +45,17 @@ from .models.jobdataset import (
     JobDataset,
 )
 from .models.match import Match
-from .models.queuedfile import QueuedFile
 from .models.yarax import YaraxFilePath, YaraxFileRecord, YaraxJob
 from .schema import (
     HuntAccounting,
     JobDetail,
     MatchesSchema,
     ConfigSchema,
-    FileToQueueSchema,
-    QueueStatusDatabaseSchema,
 )
 from .config import app_config
 from .lib import indexbackend, samples
 from .lib.indexbackend import PinnedScope, SegmentSpec
-from .lib.ursadb import (
-    QuarantinedDatasetsError,
-    UrsaDb,
+from .lib.paths import (
     display_path,
     encode_path,
     encodable,
@@ -112,32 +106,6 @@ def job_matches_query(
     if limit:
         query = query.limit(limit)
     return query
-
-
-def not_held_back(now: int):
-    return or_(
-        col(QueuedFile.held_until).is_(None),
-        col(QueuedFile.held_until) <= now,
-    )
-
-
-def pending_group_query(ursadb_id: str, now: int):
-    """The biggest group of files (same index types and tags) that waits
-    for indexing on the given ursadb. Files the indexer has put off for
-    a while are not counted: they would keep their group on top without
-    ever leaving the queue, and nothing else would get indexed."""
-    return (
-        select(  # type: ignore
-            QueuedFile.index_types,
-            QueuedFile.tags,
-            func.count().label("count"),
-        )
-        .where(QueuedFile.ursadb_id == ursadb_id, not_held_back(now))
-        .group_by(QueuedFile.index_types, QueuedFile.tags)
-        .order_by(desc("count"))
-        .limit(1)
-        .subquery()
-    )
 
 
 def unfinished():
@@ -257,7 +225,6 @@ class Claim(NamedTuple):
 
     job: Job
     token: str
-    endpoint: Optional[str]
     dataset_pk: int
     dataset_id: str
     part: int
@@ -678,7 +645,7 @@ class Database:
         self, session: Session, job: Job, job_agent_id: int, now: int
     ) -> Optional[JobDelivery]:
         """The select of the group's next dataset that has none yet.
-        Selects of a group run one after the other, so ursadb gets one
+        Selects of a group run one after the other, so the index gets one
         query of a search at a time per group."""
         session.flush()
         selected = select(JobDelivery.dataset_id).where(
@@ -704,7 +671,7 @@ class Database:
 
         The step gets a fresh token, a lease that the worker's heartbeat
         has to keep extending, and a deadline. Nothing may be asked of
-        ursadb before this returns a claim.
+        the index before this returns a claim.
 
         `last_lane` is the lowest lane (highest number) to take: a worker
         kept for interactive steps passes 0."""
@@ -762,7 +729,6 @@ class Database:
             claim = Claim(
                 job=job,
                 token=step.token,
-                endpoint=binding.ursadb_url,
                 dataset_pk=dataset.id,  # type: ignore
                 dataset_id=dataset.dataset_id,
                 part=step.part,
@@ -954,7 +920,7 @@ class Database:
                 return False
             job, step, dataset = claimed
             if not files or start + len(files) > expected:
-                raise RuntimeError("Invalid ursadb batch range")
+                raise RuntimeError("Invalid batch range")
             if start == 0:
                 self._drop_stale_batches(session, dataset, token)
             now = self._clock(session)
@@ -1488,14 +1454,11 @@ class Database:
             )
             session.commit()
 
-    def _pins(
-        self, job: Job
-    ) -> Optional[Tuple[Dict[int, List[str]], List[str]]]:
-        """The datasets the search was pinned to, group by group, and the
-        ones of them ursadb no longer has. A retry searches the same
-        datasets: one that is gone (dropped, or merged by compaction)
-        means the search cannot be complete, and a new submission picks
-        up what ursadb has now. None when a group cannot say now."""
+    def _pins(self, job: Job) -> Dict[int, List[str]]:
+        """The datasets the search was pinned to, group by group. A retry
+        searches the same ones: the foreign key keeps each pinned
+        generation's row, and its segment files are kept as long as a
+        search pins it."""
         with self.session() as session:
             pins: Dict[int, List[str]] = {}
             for binding_id, dataset_id in session.exec(
@@ -1505,35 +1468,12 @@ class Database:
                 .order_by(col(JobDataset.id))
             ).all():
                 pins.setdefault(binding_id, []).append(dataset_id)
-            bindings = session.exec(
-                select(JobAgent).where(JobAgent.job_id == job.internal_id)
-            ).all()
-        gone = []
-        for binding in bindings:
-            assert binding.id is not None
-            pinned = pins.setdefault(binding.id, [])
-            if (
-                binding.tail_watermark is not None
-                or job.index_backend == indexbackend.S2
-            ):
-                # The foreign key keeps the pinned generation's row; its
-                # segment files must be kept as long as a search pins it.
-                continue
-            try:
-                existing = set(
-                    UrsaDb(
-                        binding.ursadb_url or app_config.mquery.backend
-                    ).searchable_datasets()
-                )
-            except QuarantinedDatasetsError:
-                raise
-            except Exception:
-                logging.exception(
-                    "Cannot list the datasets for a retry of %s", job.id
-                )
-                return None
-            gone += [dataset for dataset in pinned if dataset not in existing]
-        return pins, gone
+            for binding_id in session.exec(
+                select(JobAgent.id).where(JobAgent.job_id == job.internal_id)
+            ).all():
+                assert binding_id is not None
+                pins.setdefault(binding_id, [])
+        return pins
 
     def _restart(
         self,
@@ -1613,33 +1553,15 @@ class Database:
     def _retry(self, job_id: JobId, now: int) -> None:
         with self.session() as session:
             job = session.exec(select(Job).where(Job.id == job_id)).one()
-        try:
-            plan = self._pins(job)
-        except QuarantinedDatasetsError as exc:
-            self._give_up(job_id, now, str(exc))
-            return
-        if plan is None:
-            # ursadb is away. The next round tries again, for as long as
-            # a search may wait for a worker.
-            wait = app_config.queue.wait
-            if wait > 0 and job.retry_at is not None:
-                if now - job.retry_at >= wait:
-                    self._give_up(
-                        job_id,
-                        now,
-                        f"{job.error}. The datasets could not be listed "
-                        f"for a retry for {wait} s",
-                    )
-            return
-        pins, gone = plan
-        if gone:
+        if not job.livehunt and job.index_backend != indexbackend.S2:
             self._give_up(
                 job_id,
                 now,
-                "Datasets the search was submitted with are gone (dropped "
-                f"or compacted), submit it again: {', '.join(gone)}",
+                "The search was pinned on the removed ursadb v6 index, "
+                "submit it again",
             )
             return
+        pins = self._pins(job)
         with self.session() as session:
             job = self._job_for_update(session, job_id)
             if (
@@ -1659,8 +1581,8 @@ class Database:
         step goes back to the queue, and the worker can no longer record
         it. A step that keeps losing its worker ends the attempt. A search
         no worker has touched for queue.wait is given up for this
-        attempt, and a due retry is started here, on the datasets ursadb
-        lists now. A search waiting for a shared sweep has lanes.
+        attempt, and a due retry is started here, on the datasets it was
+        pinned to. A search waiting for a shared sweep has lanes.
         sweep_interval more, and none while a sweep runs.
 
         A sweep step that waited lanes.LANE_AGE moves up to the batch
@@ -1802,9 +1724,9 @@ class Database:
         shared sweep, which pins and selects every file, and takes those
         searches in.
 
-        A search on the s2 index takes over the outcomes of the last
-        finished search of the same rules (see reuse.py) and scans only
-        the files added since, unless `reuse_results` is False.
+        A search takes over the outcomes of the last finished search of
+        the same rules (see reuse.py) and scans only the files added
+        since, unless `reuse_results` is False.
 
         Job ids double as the only handle to a job's results, so they come
         from the OS CSPRNG, not the seeded `random` module.
@@ -1813,14 +1735,11 @@ class Database:
             raise SearchTopologyError("No worker groups are registered")
         shared_sweep = sweep_members is not None
 
-        index_backend = app_config.mquery.index_backend
         pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
             reuse_key = None
             planned = None
-            if index_backend == indexbackend.S2 and not (
-                lane == lanes.SWEEP or shared_sweep
-            ):
+            if not (lane == lanes.SWEEP or shared_sweep):
                 reuse_key = reuse.key(
                     session,
                     yarax_ruleset,
@@ -1843,23 +1762,19 @@ class Database:
             s2_pins = {}
             if lane != lanes.SWEEP or shared_sweep:
                 for group in sorted(agents):
-                    if indexbackend.is_s2(
-                        index_backend, agents[group].ursadb_url
-                    ):
-                        try:
-                            s2_pins[group] = indexbackend.pin(
-                                session, group, retain=True
-                            )
-                        except Exception as exc:
-                            raise SearchTopologyError(
-                                f"Cannot pin datasets for worker group {group}: {exc}"
-                            ) from exc
+                    try:
+                        s2_pins[group] = indexbackend.pin(
+                            session, group, retain=True
+                        )
+                    except Exception as exc:
+                        raise SearchTopologyError(
+                            f"Cannot pin datasets for worker group {group}: {exc}"
+                        ) from exc
             if lane is None:
                 ir = indexbackend.query_ir(
                     ursadb_query, (yarax_translator or {}).get("translation")
                 )
                 lane, lane_reason, byte_budget, estimate = lanes.route(
-                    self,
                     agents,
                     ursadb_query,
                     taints,
@@ -1869,31 +1784,11 @@ class Database:
                         s2_pins,
                         ir,
                         planned.floors if planned else None,
-                    )
-                    if s2_pins
-                    else None,
+                    ),
                 )
-                if not s2_pins:
-                    pinned_ns = time_ns()
             waits = lane == lanes.SWEEP and not shared_sweep
-            for group, agent in agents.items():
-                if waits:
-                    pinned[group] = PinnedScope([])
-                    continue
-                if group in s2_pins:
-                    pinned[group] = s2_pins[group]
-                    continue
-                try:
-                    # Raises when ursadb has quarantined datasets: a search
-                    # that cannot cover them must not be admitted as
-                    # complete.
-                    pinned[group] = PinnedScope(
-                        UrsaDb(agent.ursadb_url).searchable_datasets(taints)
-                    )
-                except Exception as exc:
-                    raise SearchTopologyError(
-                        f"Cannot pin datasets for worker group {group}: {exc}"
-                    ) from exc
+            for group in agents:
+                pinned[group] = PinnedScope([]) if waits else s2_pins[group]
 
             job = "".join(
                 secrets.choice(string.ascii_uppercase + string.digits)
@@ -1901,7 +1796,7 @@ class Database:
             )
             now = pinned_ns // 10**9
             total = sum(len(scope.datasets) for scope in pinned.values())
-            if not waits and not total and len(s2_pins) == len(agents):
+            if not waits and not total:
                 raise SearchTopologyError("The worker groups have no s2 index")
             self._synchronous(session)
             obj = Job(
@@ -1938,7 +1833,7 @@ class Database:
                 byte_budget=byte_budget,
                 estimate=estimate,
                 shared_sweep=shared_sweep,
-                index_backend=index_backend,
+                index_backend=indexbackend.S2,
                 reuse_key=reuse_key if not waits else None,
             )
             session.add(obj)
@@ -1968,7 +1863,6 @@ class Database:
                 binding = JobAgent(
                     job_id=obj.internal_id,
                     agent_id=agent.id,
-                    ursadb_url=agent.ursadb_url,
                     generation_id=pinned[group].generation_id,
                     tail_watermark=pinned[group].tail_watermark,
                 )
@@ -2044,7 +1938,6 @@ class Database:
     def register_active_agent(
         self,
         group_id: str,
-        ursadb_url: str,
         plugins_spec: Dict[str, Dict[str, str]],
         active_plugins: List[str],
     ) -> None:
@@ -2060,7 +1953,8 @@ class Database:
             ).one_or_none()
             if not entry:
                 entry = AgentGroup(name=group_id)
-            entry.ursadb_url = ursadb_url
+            # The column dates from ursadb v6 and is still required.
+            entry.ursadb_url = indexbackend.S2
             entry.plugins_spec = plugins_spec
             entry.active_plugins = active_plugins
             session.add(entry)
@@ -2154,112 +2048,6 @@ class Database:
         config_file = Path(__file__).parent / "alembic.ini"
         alembic_cfg = Config(str(config_file))
         command.upgrade(alembic_cfg, "head")
-
-    def add_files_to_queue(
-        self, ursadb_id: str, file_paths: List[FileToQueueSchema]
-    ):
-        with self.session() as session:
-            session.bulk_insert_mappings(
-                QueuedFile,
-                [
-                    {
-                        "ursadb_id": ursadb_id,
-                        "path": file.path,
-                        "index_types": file.index_types,
-                        "tags": file.tags,
-                    }
-                    for file in file_paths
-                ],
-            )
-            session.commit()
-
-    def get_queue_info(self, ursadb_id: str) -> QueueStatusDatabaseSchema:
-        with self.session() as session:
-            query = select(  # type: ignore
-                func.count(QueuedFile.id),
-                func.min(QueuedFile.created_at),
-                func.max(QueuedFile.created_at),
-            ).where(QueuedFile.ursadb_id == ursadb_id)
-            queue_info = session.exec(query).one()
-
-        return QueueStatusDatabaseSchema(
-            size=queue_info[0],
-            oldest_file=queue_info[1],
-            newest_file=queue_info[2],
-        )
-
-    def delete_queued_files(self, ursadb_id: str) -> None:
-        with self.session() as session:
-            session.query(QueuedFile).filter_by(ursadb_id=ursadb_id).delete()
-            session.commit()
-
-    def get_pending_files(
-        self, ursadb_id: str, limit: int
-    ) -> List[QueuedFile]:
-        # We can only batch files with the same tags and index types, so first find
-        # the biggest group of files waiting to be indexed:
-        # Then return files from that group.
-        with self.session() as session:
-            now = self._clock(session)
-            group = session.execute(
-                select(pending_group_query(ursadb_id, now))
-            ).first()
-            if not group:
-                return []
-
-            files = session.exec(
-                select(QueuedFile)
-                .where(
-                    QueuedFile.ursadb_id == ursadb_id,
-                    QueuedFile.index_types == group.index_types,
-                    QueuedFile.tags == group.tags,
-                    not_held_back(now),
-                )
-                .order_by(col(QueuedFile.id))
-                .limit(limit)
-            ).all()
-
-            return files
-
-    def hold_back_pending(self, files: list[QueuedFile], seconds: int) -> None:
-        """Leave files in the queue, but out of the indexer's way for a
-        while: it could not index them yet."""
-        ids = [f.id for f in files]
-        with self.session() as session:
-            session.execute(
-                update(QueuedFile)
-                .where(QueuedFile.id.in_(ids))  # type: ignore
-                .values(held_until=self._clock(session) + seconds)
-            )
-            session.commit()
-
-    def searches_running(self, ursadb_id: str) -> bool:
-        """Is a search on this ursadb under way, or waiting for its next
-        attempt? Its datasets are pinned by id, and compaction replaces
-        datasets by new ones: the search could not finish."""
-        with self.session() as session:
-            return (
-                session.exec(
-                    select(Job.internal_id)
-                    .join(JobAgent, JobAgent.job_id == Job.internal_id)
-                    .join(AgentGroup, AgentGroup.id == JobAgent.agent_id)
-                    .where(AgentGroup.name == ursadb_id)
-                    .where(not_(Job.livehunt))
-                    .where(unfinished())
-                    .limit(1)
-                ).first()
-                is not None
-            )
-
-    def remove_from_pending(self, files: list[QueuedFile]) -> None:
-        ids = [f.id for f in files]
-        with self.session() as session:
-            session.execute(
-                delete(QueuedFile).where(
-                    QueuedFile.id.in_(ids),  # type: ignore
-                )
-            )
-            session.commit()
 
     def save_file_record(
         self,

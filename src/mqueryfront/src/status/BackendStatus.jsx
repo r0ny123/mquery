@@ -1,81 +1,38 @@
 import React, { Component } from "react";
 
-class BackendJobRow extends Component {
+class BackendStatus extends Component {
     render() {
-        let shortRequest = this.props.request;
-        if (shortRequest.length > 200) {
-            let prefix = shortRequest.substring(0, 140);
-            let suffix = shortRequest.substring(shortRequest.length - 60);
-            shortRequest = prefix + " (...) " + suffix;
-        }
-        return (
-            <tr>
-                <td>{this.props.id}</td>
-                <td>{this.props.connection_id}</td>
+        const rows = this.props.agents.map((agent) => (
+            <tr key={agent.name}>
+                <td>{agent.name}</td>
                 <td>
-                    <code>{shortRequest}</code>
-                </td>
-                <td>
-                    {this.props.work_done} / {this.props.work_estimated}
+                    {agent.alive ? (
+                        "indexed"
+                    ) : (
+                        <span className="badge bg-secondary badge-sm">
+                            nothing indexed
+                        </span>
+                    )}
                 </td>
             </tr>
-        );
-    }
-}
-
-class AgentStatus extends Component {
-    render() {
-        const backendJobRows = this.props.tasks.map((task) => (
-            <BackendJobRow {...task} key={task.id} />
         ));
-
-        let badge = null;
-        if (!this.props.alive) {
-            badge = (
-                <span className="badge bg-secondary badge-sm">offline</span>
-            );
-        }
 
         return (
             <div>
-                <h2
-                    className="text-center mq-bottom"
-                    data-toggle="tooltip"
-                    title={this.props.url}
-                >
-                    Agent: {this.props.name} {badge}
-                </h2>
+                <h2 className="text-center mq-bottom">Agents</h2>
                 <div className="table-responsive">
                     <table className="table table-striped table-bordered">
                         <thead>
                             <tr>
-                                <th>ID</th>
-                                <th>Connection</th>
-                                <th>Request</th>
-                                <th>Progress</th>
+                                <th>Group</th>
+                                <th>Index</th>
                             </tr>
                         </thead>
-                        <tbody>{backendJobRows}</tbody>
+                        <tbody>{rows}</tbody>
                     </table>
                 </div>
             </div>
         );
-    }
-}
-
-class BackendStatus extends Component {
-    render() {
-        const agentRows = this.props.agents.map((agent) => (
-            <AgentStatus
-                name={agent.name}
-                alive={agent.alive}
-                tasks={agent.tasks}
-                url={agent.url}
-                key={agent.name}
-            />
-        ));
-
-        return <div>{agentRows}</div>;
     }
 }
 

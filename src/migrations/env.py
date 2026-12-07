@@ -10,8 +10,6 @@ from mquery.models.generation import CatalogFile, IndexGeneration  # type: ignor
 from mquery.models.job import Job  # type: ignore # noqa
 from mquery.models.jobdataset import JobDelivery, JobDataset  # type: ignore # noqa
 from mquery.models.match import Match  # type: ignore # noqa
-from mquery.models.pilotfile import PilotFile  # type: ignore # noqa
-from mquery.models.queuedfile import QueuedFile  # type: ignore # noqa
 from mquery.models import yarax as _yarax  # type: ignore # noqa
 from mquery.models import livehunt as _livehunt  # type: ignore # noqa
 

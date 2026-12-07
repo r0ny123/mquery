@@ -19,7 +19,7 @@ import threading
 from time import monotonic, monotonic_ns
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import BigInteger, String, and_, any_, func, literal, text
+from sqlalchemy import BigInteger, String, any_, func, literal, text
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import Session, col, select
@@ -28,7 +28,7 @@ from ..models.generation import CatalogFile, IndexGeneration
 from ..models.job import Job
 from ..models.jobdataset import SELECT_PART
 from ..models.yarax import YaraxJob
-from .ursadb import PILOT_TAINT, fs_path
+from .paths import fs_path
 
 S2 = "s2"
 EVERY_FILE = "{}"
@@ -250,10 +250,6 @@ def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     )
 
 
-def is_s2(default: str, url: str) -> bool:
-    return default == S2 or url.startswith("s2://")
-
-
 def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
     watermark, both from one snapshot. Retain the row during admission
@@ -301,13 +297,9 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
 
 
 def carries(taints: List[str]) -> Any:
-    """SQL condition: the catalog file carries every one of `taints`, and
-    the pilot taint only when it is asked for."""
-    has = col(CatalogFile.taints).op("@>")
-    found = has(literal(taints, ARRAY(String)))
-    if PILOT_TAINT in taints:
-        return found
-    return and_(found, ~has(literal([PILOT_TAINT], ARRAY(String))))
+    """SQL condition: the catalog file carries every one of `taints`."""
+    has = col(CatalogFile.taints).op("@>", is_comparison=True)
+    return has(literal(taints, ARRAY(String)))
 
 
 def _selected(

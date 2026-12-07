@@ -16,8 +16,7 @@ from sqlmodel import SQLModel, select
 from .. import admission, app
 from ..config import app_config
 from ..db import Database
-from ..lib import yarax
-from ..lib.ursadb import UrsaDb
+from ..lib import indexbackend, yarax
 from ..models.job import Job
 from ..models.yarax import YaraxJob, YaraxRuleset
 from ..schema import QueryRequestSchema
@@ -72,9 +71,13 @@ def submit(env, monkeypatch, raw_yara, method="query", **kwargs):
     monkeypatch.setattr(app, "db", env.db)
     # One pinned dataset, so the search waits for a worker.
     monkeypatch.setattr(
-        UrsaDb, "searchable_datasets", lambda self, taints=None: ["dataset"]
+        indexbackend,
+        "pin",
+        lambda session, group, retain=False: indexbackend.PinnedScope(
+            ["s2:tail"], None, 1
+        ),
     )
-    env.db.register_active_agent("default", "fake://ursa", {}, [])
+    env.db.register_active_agent("default", {}, [])
     request = QueryRequestSchema(
         raw_yara=raw_yara, taints=[], method=method, **kwargs
     )

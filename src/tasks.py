@@ -1,6 +1,6 @@
 import os
 from typing import Callable, Dict, List, Optional
-from time import monotonic, monotonic_ns, sleep
+from time import monotonic, monotonic_ns
 import logging
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError
@@ -23,7 +23,7 @@ from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
 from .lib import filerecord, indexbackend, yarax
-from .lib.ursadb import QuarantinedDatasetsError, UrsaDb, fs_path
+from .lib.paths import fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, livehunt, scanworker, sweep
 
@@ -39,7 +39,7 @@ def job_pin(job: Job) -> int:
 def check_not_changed(info: os.stat_result, pin: int, orig_name: str) -> None:
     """The index describes a file as it was when it was indexed, before
     the search was pinned. One written, replaced or moved into place
-    after that is not the candidate ursadb meant, whatever a scan of it
+    after that is not the candidate the index meant, whatever a scan of it
     says.
 
     ctime is what tells: every write moves it, and so does setting the
@@ -101,13 +101,11 @@ class Agent:
     def __init__(self, group_id: str, db: Optional[Database] = None) -> None:
         """Creates a new agent instance. Every agents belongs to some group
         (identified by the group_id). There may be multiple agent workers in a
-        single group, but they must all work on the same ursadb instance.
-        Reads connection parameters and plugins from the global config.
+        single group, but they must all work on the same s2 index.
+        Reads plugins from the global config.
         """
         self.group_id = group_id
-        self.ursa_url = app_config.mquery.backend
         self.db = db if db is not None else Database()
-        self.ursa = UrsaDb(self.ursa_url)
         self.plugins = PluginManager(app_config.mquery.plugins, self.db)
 
     def register(self) -> None:
@@ -120,7 +118,6 @@ class Agent:
         }
         self.db.register_active_agent(
             self.group_id,
-            self.ursa_url,
             plugins_spec,
             [
                 active_plugin.get_name()
@@ -228,10 +225,6 @@ def search_step(db: Database, group: str, claim: Claim):
     job_id, token = claim.job.id, claim.token
     try:
         agent = Agent(group, db)
-        if agent.ursa_url != claim.endpoint:
-            raise RuntimeError(
-                f"Worker group {group} no longer uses its pinned ursadb endpoint"
-            )
         active = {plugin.get_name() for plugin in agent.plugins.active_plugins}
         configured = {
             plugin.get_name() for plugin in agent.plugins.plugin_classes
@@ -260,11 +253,7 @@ def search_step(db: Database, group: str, claim: Claim):
                 str(exc),
                 retryable=not isinstance(
                     exc,
-                    (
-                        PermanentSearchError,
-                        CandidateChanged,
-                        QuarantinedDatasetsError,
-                    ),
+                    (PermanentSearchError, CandidateChanged),
                 ),
                 scan_error=isinstance(
                     exc,
@@ -282,82 +271,8 @@ def search_step(db: Database, group: str, claim: Claim):
         raise
 
 
-# How long a select keeps asking for its iterator when ursadb says it is
-# locked, sends and waits included.
-POP_BUDGET_SECONDS = 60
-# Candidates a select reads from its iterator at a time.
+# Candidates a select queues at a time.
 POP_SIZE = 20 * BATCH_SIZE
-
-
-def pop_batch(agent: Agent, iterator: str, count: int):
-    """Pop `count` names. ursadb refuses the iterator's lock while
-    someone else is popping, before it does anything, so asking again is
-    safe. Any other failure leaves the iterator in an unknown place and
-    ends the attempt."""
-    deadline = monotonic() + POP_BUDGET_SECONDS
-    refusals = 0
-    while True:
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise RuntimeError("ursadb iterator stayed locked")
-        pop = agent.ursa.pop(iterator, count, timeout_ms=int(remaining * 1000))
-        if not pop.was_locked:
-            return pop
-        refusals += 1
-        pause = min(0.05 * 2**refusals, 0.5, deadline - monotonic())
-        if pause > 0:
-            sleep(pause)
-
-
-def select_dataset(
-    agent: Agent, claim: Claim, renew: Callable[[], None]
-) -> None:
-    """Select a pinned dataset, read its iterator to the end into batch
-    rows, and queue them. The iterator is done with before the step is,
-    so no batch depends on ursadb keeping it.
-
-    Every chunk written renews the step's timeout (`renew`, and the
-    deadline in the database), so a long candidate list needs each
-    chunk, not the whole list, to come within the timeout."""
-    job = claim.job
-    if (
-        claim.tail_watermark is not None
-        or job.index_backend == indexbackend.S2
-    ):
-        indexbackend.select_dataset(agent, claim, renew, POP_SIZE)
-        return
-    if claim.part != SELECT_PART or job.ursadb_query is None:
-        raise RuntimeError("Not a dataset select")
-
-    # Eligibility was decided at admission. Live tags cannot change it.
-    # A quarantine flag raises from here.
-    started = monotonic_ns()
-    result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
-    lookup_ns = monotonic_ns() - started
-    if "error" in result:
-        reason = result["error"]
-        if "Invalid dataset specified in query" in reason:
-            reason = f"Pinned dataset {claim.dataset_id} missing or compacted: {reason}"
-        raise RuntimeError(reason)
-
-    iterator, expected = result["iterator"], result["file_count"]
-    position = 0
-    while position < expected:
-        count = min(POP_SIZE, expected - position)
-        started = monotonic_ns()
-        pop = pop_batch(agent, iterator, count)
-        lookup_ns += monotonic_ns() - started
-        if pop.total_files != expected:
-            raise RuntimeError("ursadb pop changed the candidate total")
-        if pop.iterator_pos != position + count:
-            raise RuntimeError("Overlapping ursadb cursor ranges")
-        if not agent.db.stage_batches(
-            job.id, claim.token, expected, position, pop.files
-        ):
-            return
-        renew()
-        position += count
-    agent.db.record_select(job.id, claim.token, expected, lookup_ns)
 
 
 def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
@@ -435,7 +350,7 @@ def run_claim(db: Database, group: str, claim: Claim) -> None:
         with jobqueue.time_limit(claim.timeout) as renew:
             with search_step(db, group, claim) as agent:
                 if claim.part == SELECT_PART:
-                    select_dataset(agent, claim, renew)
+                    indexbackend.select_dataset(agent, claim, renew, POP_SIZE)
                 else:
                     scan_batch(agent, claim, renew)
 

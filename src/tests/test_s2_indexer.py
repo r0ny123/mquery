@@ -146,8 +146,6 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s2")
-    monkeypatch.setenv("MQUERY_BACKEND", "s2://local")
     monkeypatch.setenv("MQUERY_S2_BIN", s2_bin)
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
@@ -167,7 +165,7 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(scanworker, "run", inline)
-    db.register_active_agent("default", "s2://local", {}, [])
+    db.register_active_agent("default", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
     data_dir = tmp_path / "s2data"
@@ -626,8 +624,6 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
         env=dict(
             os.environ,
             DATABASE_URL=s2_env.db_url,
-            MQUERY_INDEX_BACKEND="s2",
-            MQUERY_BACKEND="s2://local",
         ),
         start_new_session=True,
     )
@@ -827,7 +823,7 @@ def test_live_segments_keep_their_identity(s2_env):
     assert indexbackend._identity(first.path) == identity
 
 
-def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
+def test_rollback_drill(s2_env):
     _, p1 = s2_env.add_files([("a", b"HIT_OLD"), ("b", b"MISS")])
     opts = s2_env.opts(batch_size=2)
     s2indexer.drain(s2_env.db, "default", opts)
@@ -876,16 +872,6 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
     forward = s2indexer.rollback_generation(s2_env.db, "default", 2)
     assert forward.generation == 2 and forward.current
     check_inventory(s2_env.db)
-
-    # Flipping back to ursadb_v6 lets already-pinned s2 jobs finish on s2.
-    pinned_before_v6 = s2_env.submit(
-        'rule r3 { strings: $a = "HIT_NEW" condition: $a }'
-    )
-    config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(pinned_before_v6).status == JobStatus.done
-    assert s2_env.matched(pinned_before_v6) == {p2[0]}
 
 
 def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
@@ -1181,15 +1167,6 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
     assert got.status_code == 422 and b"damaged_sample" in got.body
 
 
-def test_the_store_needs_the_s2_backend(s2_env, tmp_path, monkeypatch):
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
-    config.app_config.mquery.clear_cache()
-    raw = tmp_path / "raw"
-    raw.write_bytes(b"x")
-    with pytest.raises(BackendError, match="s2"):
-        s2indexer.add_files(s2_env.db, "default", [str(raw)], str(tmp_path))
-
-
 def _catalog_paths(db, ids):
     CatalogFile = generation.CatalogFile
     with Session(db.engine) as session:
@@ -1231,7 +1208,7 @@ def shards(s2_env):
     files = {}
     for i, group in enumerate(("default", "east", "west", "south")):
         (s2_env.corpus_dir / group).mkdir()
-        s2_env.db.register_active_agent(group, "s2://local", {}, [])
+        s2_env.db.register_active_agent(group, {}, [])
         ids, paths = s2_env.add_files(
             [
                 (f"{group}/a", b"ALPHA BETA" if i % 2 else b"ALPHA"),
@@ -1285,7 +1262,7 @@ def test_four_shards_match_one_by_catalog_id(s2_env, shards):
             update(generation.CatalogFile).values(agent_group="single")
         )
         session.commit()
-    db.register_active_agent("single", "s2://local", {}, [])
+    db.register_active_agent("single", {}, [])
     s2indexer.drain(db, "single", s2_env.opts())
     for rule, matches in zip(rules, sharded, strict=True):
         scanner = yara_x.compile(rule)

@@ -15,7 +15,6 @@ dependencies = [
     "psycopg2-binary",
     "pydantic<2",
     "pyjwt[crypto]",
-    "pyzmq",
     "requests",
     "sqlalchemy",
     "sqlmodel",
@@ -28,7 +27,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["minio"]
 mwdb = ["mwdblib==3.2.1"]
 
 [dependency-groups]
@@ -54,8 +52,6 @@ packages = [
 # process that runs its script again.
 script-files = [
     "src/scripts/mquery-daemon",
-    "src/scripts/mquery-indexer",
-    "src/scripts/mquery-pilot",
     "src/scripts/mquery-s2-indexer",
 ]
 
@@ -96,7 +92,7 @@ include = [
     "src/tests/test_yarax.py",
     "src/tests/test_translator.py",
     "src/tests/test_completion.py",
-    "src/tests/test_ursadb.py",
+    "src/tests/test_paths.py",
     "src/tests/test_lanes.py",
     "src/tests/test_filerecord.py",
     "src/tests/test_scanworker.py",

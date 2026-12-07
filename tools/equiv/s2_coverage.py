@@ -1,5 +1,5 @@
 """Coverage harness: for every rule, the files YARA-X matches must be among
-the files a real ursadb returns for the query mquery builds for that rule.
+the files a real s2 index returns for the query mquery builds for that rule.
 
 equiv.py checks the queries by evaluating them in Python. This goes through
 the index instead, by rule and by file:
@@ -12,27 +12,26 @@ the index instead, by rule and by file:
      list, so each (rule, file) pair has one outcome on record.
   3. A rule that matched nothing gets planted positives (plant.py), which
      are scanned and indexed like any other file.
-  4. Everything is indexed into a scratch ursadb, in a fixed number of
-     datasets. Each dataset holds a canary file with a canary rule of its
-     own.
-  5. Each rule's query is run per dataset through mquery's own client
-     (select into an iterator, then pop), for the yx2ursa translation: the
-     rule's own query, and the combined query of its file, which is the
-     one mquery sends.
+  4. Everything is indexed into scratch s2 segments (the `s2` CLI), in a
+     fixed number of datasets. Each dataset holds a canary file with a
+     canary rule of its own.
+  5. Each rule's query is run per dataset through s2py, for the yx2ursa
+     translation: the rule's own query, and the combined query of its
+     file, which is the one mquery sends.
 
 The run fails on a match that is not among the candidates, and also on
 anything that would let one hide: a file without a scan outcome, with two,
 or one nobody asked for; a file missing from the index or returned twice;
-a rule the translator has no query for; a query ursadb rejects; an
-iterator that hands out fewer files than it counted; a dataset without a
-canary, or a canary that does not come back.
+a rule the translator has no query for; a query s2 rejects or does not
+complete; a dataset without a canary, or a canary that does not come
+back.
 
-  python tools/equiv/ursadb_coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
-      --ursadb ~/ursadb/build --work /tmp/cov \\
+  python tools/equiv/s2_coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
+      --s2 ~/ursadb/target/release/s2 --work /tmp/cov \\
       --rules signator=~/signator-rules/rules --corpus malpedia=~/malpedia
 
 `slice` writes the crafted and regression cases of equiv.py out as a rule
-set and a corpus, which is what CI runs. Files are read, never executed.
+set and a corpus. Files are read, never executed.
 
 `faults` runs whole searches with a fault injected in each (a missing
 object, a killed worker or daemon, the match cap, a timeout), see
@@ -43,7 +42,6 @@ import argparse
 import collections
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import multiprocessing
 import multiprocessing.pool
@@ -68,9 +66,7 @@ from check import (  # noqa: E402
     yx2ursa_backend,
 )
 
-INDEX_TYPES = ["gram3", "text4", "wide8", "hash4"]  # utils/index.py default
 EVERY_FILE = "{}"
-LOCK_PATIENCE = 60  # seconds a pop may keep finding its iterator locked
 CANARY, PLANTED = "canary", "planted"
 
 # What a rule has to contain for a bug planted in the translator (yx2ursa
@@ -460,18 +456,7 @@ def canary(i):
     return data, rule
 
 
-# ---- ursadb ---------------------------------------------------------------
-
-
-def load_client():
-    """mquery's own ursadb client (src/lib/ursadb.py), so a select goes out
-    and comes back the way it does in a search."""
-    path = os.path.join(REPO, "src", "lib", "ursadb.py")
-    spec = importlib.util.spec_from_file_location("coverage_ursadb", path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+# ---- s2 index -------------------------------------------------------------
 
 
 def free_port():
@@ -480,154 +465,6 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-class Ursadb:
-    """A scratch ursadb daemon on a free local port."""
-
-    def __init__(self, build, work):
-        self.dir = os.path.join(work, "db")
-        shutil.rmtree(self.dir, ignore_errors=True)
-        os.makedirs(self.dir)
-        db = os.path.join(self.dir, "db.ursa")
-        subprocess.run(
-            [os.path.join(build, "ursadb_new"), db],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        self.mod = load_client()
-        self.log = open(os.path.join(work, "ursadb.log"), "w")
-        # The port is free when it is picked and may be taken by the time
-        # ursadb binds it, so a daemon that dies gets another port.
-        for _ in range(5):
-            self.address = f"tcp://127.0.0.1:{free_port()}"
-            self.proc = subprocess.Popen(
-                [os.path.join(build, "ursadb"), db, self.address],
-                stdout=self.log,
-                stderr=subprocess.STDOUT,
-            )
-            self.client = self.mod.UrsaDb(self.address)
-            for _ in range(60):
-                try:
-                    status = self.client.status()
-                    self.version = status["result"]["ursadb_version"]
-                    return
-                except Exception:
-                    if self.proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
-            self.close(keep_log=True)
-        self.log.close()
-        with open(self.log.name, errors="replace") as fh:
-            said = fh.read()[-2000:]
-        raise RuntimeError(
-            f"ursadb did not start (exit {self.proc.returncode}):\n{said}"
-        )
-
-    def close(self, keep_log=False):
-        self.proc.terminate()
-        try:
-            self.proc.wait(30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        if not keep_log:
-            self.log.close()
-
-    def datasets(self):
-        """{dataset id: taints}. Raises if a dataset is quarantined."""
-        # The client gives topology two seconds, and a daemon that is
-        # busy merging takes longer.
-        for attempt in range(300):
-            try:
-                ids = self.client.searchable_datasets()
-                topology = self.client.topology()["datasets"]
-                return {d: topology[d].get("taints", []) for d in ids}
-            except Exception as e:
-                if type(e).__name__ != "Again" or attempt == 299:
-                    raise
-                time.sleep(1)
-
-    def index(self, paths, taint):
-        """Index one batch and merge what ursadb split it into, so the
-        batch (and its canary) ends up as one dataset. Merging as it
-        goes: every dataset costs half a gigabyte on disk, however
-        small."""
-        for i in range(0, len(paths), 5000):
-            self.client.index(
-                paths[i : i + 5000],
-                index_types=INDEX_TYPES,
-                tags=[taint],
-                verify_duplicates=False,
-            )
-            for _ in range(100):
-                mine = [d for d, t in self.datasets().items() if taint in t]
-                if len(mine) <= 1:
-                    break
-                res = self.client.execute_command("compact all;")
-                if "error" in res:
-                    raise RuntimeError(f"compact failed: {res['error']}")
-            else:
-                raise RuntimeError(f"batch {taint} did not merge")
-
-    def files_of(self, dataset):
-        res = self.client.execute_command(
-            f"select with datasets [{self.mod.escape(dataset)}] {EVERY_FILE};"
-        )
-        if "error" in res:
-            raise RuntimeError(f"listing {dataset} failed: {res['error']}")
-        return res["result"]["files"]
-
-    def candidates(self, query, datasets):
-        """Files ursadb returns for a query, dataset by dataset the way a
-        search does. Returns (paths, error): a rejected query or an
-        iterator that comes up short is an error, not a short answer."""
-        out = []
-        for ds in datasets:
-            res = self.client.query(query, dataset=ds)
-            if "error" in res:
-                return out, res["error"]
-            total = res["file_count"]
-            if not total:
-                # Nothing to pop, but one pop makes ursadb drop the
-                # iterator. Left alone they pile up by the hundred
-                # thousand and slow every later select.
-                self.client.execute_command(
-                    f"iterator {self.mod.escape(res['iterator'])} pop 1;"
-                )
-            got = 0
-            deadline = time.monotonic() + LOCK_PATIENCE
-            while got < total:
-                left = deadline - time.monotonic()
-                try:
-                    # one slow pop counts against the patience as well
-                    pop = self.client.pop(
-                        res["iterator"],
-                        min(10000, total - got),
-                        timeout_ms=max(1, int(left * 1000)),
-                    )
-                except Exception as e:
-                    if not isinstance(e, RuntimeError) and (
-                        type(e).__name__ != "Again"
-                    ):
-                        raise
-                    return out, (
-                        f"pop on dataset {ds} failed: {type(e).__name__} {e}"
-                    )
-                if pop.was_locked:
-                    if time.monotonic() > deadline:
-                        return out, f"iterator of dataset {ds} stayed locked"
-                    time.sleep(0.05)
-                    continue
-                deadline = time.monotonic() + LOCK_PATIENCE
-                got += len(pop.files)
-                out += pop.files
-                if (pop.iterator_pos, pop.total_files) != (got, total):
-                    return out, (
-                        f"iterator of dataset {ds} counted {total} files "
-                        f"and is at {pop.iterator_pos} of "
-                        f"{pop.total_files} after {got}"
-                    )
-        return out, None
 
 
 class Bits:
@@ -651,7 +488,7 @@ class Bits:
 
 
 def check_index(listing, expected_paths, canary_paths, report):
-    """listing: {dataset: [paths]} from ursadb. Every expected file in
+    """listing: {dataset: [paths]} from the index. Every expected file in
     exactly one dataset, nothing else, and a canary in each dataset."""
     seen = set()
     for ds, paths in listing.items():
@@ -679,7 +516,6 @@ class S2Index:
         self.dir = os.path.join(work, "s2db")
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
-        self.version = "s2"
         self.next_id = 1
         self.catalog = {}
         self.segments = {}
@@ -775,13 +611,7 @@ def check_rule(
 def cmd_faults(a):
     import faults
 
-    results = faults.run(
-        a.ursadb,
-        a.work,
-        a.database_url,
-        backend=a.backend,
-        s2_bin=a.s2,
-    )
+    results = faults.run(a.s2, a.work, a.database_url)
     failed = [r["case"] for r in results if not r["ok"]]
     print(f"{len(results) - len(failed)} fault cases passed, failed: {failed}")
     return 1 if failed else 0
@@ -833,7 +663,7 @@ def _corpus_files(name, root, limit, seed):
     return [(f"{name}/{os.path.relpath(p, root)}", p) for p in paths]
 
 
-def translate(units, backend, report, use_ir=False):
+def translate(units, backend, report):
     """{rule id: {kind: query}} for every public rule, plus the pattern
     sources per unit for planting."""
     queries = collections.defaultdict(dict)
@@ -870,11 +700,9 @@ def translate(units, backend, report, use_ir=False):
         }
         for n, (private, _) in mine.items():
             if not private:
-                queries[u.rid(n)]["yx2ursa rule"] = (
-                    json.dumps(by[n]["ir"]) if use_ir else by[n]["query"]
-                )
-                queries[u.rid(n)]["yx2ursa combined"] = (
-                    json.dumps(tr["combined_ir"]) if use_ir else tr["combined"]
+                queries[u.rid(n)]["yx2ursa rule"] = json.dumps(by[n]["ir"])
+                queries[u.rid(n)]["yx2ursa combined"] = json.dumps(
+                    tr["combined_ir"]
                 )
     return queries, patterns
 
@@ -966,9 +794,7 @@ def cmd_run(a):
     n_files = collections.Counter(u.set for u in units)
     units, rejected, empty = accept(units, report)
     rule_ids = {rid for u in units for rid in u.public}
-    queries, patterns = translate(
-        units, backend, report, use_ir=(a.backend == "s2")
-    )
+    queries, patterns = translate(units, backend, report)
     for rid in rule_ids:
         if "yx2ursa rule" not in queries.get(rid, {}):
             report.problem("rule without a query", rule=rid)
@@ -1024,16 +850,7 @@ def cmd_run(a):
     per = -(-len(corpus) // a.datasets) or 1
     batches = [corpus[i * per : (i + 1) * per] for i in range(a.datasets)]
     batches.append(planted)
-    if a.backend == "s2":
-        if not a.s2:
-            raise SystemExit("--s2 is required with --backend s2")
-        ursa = S2Index(a.s2, work)
-        every_query = '"all"'
-    else:
-        if not a.ursadb:
-            raise SystemExit("--ursadb is required with --backend ursadb_v6")
-        ursa = Ursadb(a.ursadb, work)
-        every_query = EVERY_FILE
+    ursa = S2Index(a.s2, work)
     try:
         for i, batch in enumerate(batches):
             ursa.index(
@@ -1042,13 +859,11 @@ def cmd_run(a):
         datasets = ursa.datasets()
         listing = {d: ursa.files_of(d) for d in datasets}
         for fid, row in outcomes.items():
-            # ursadb must have indexed the bytes YARA-X scanned
+            # s2 must have indexed the bytes YARA-X scanned
             if not unchanged(expected[fid], row):
                 report.problem("file changed since it was scanned", file=fid)
         t = phase("index", t)
-        print(
-            f"{a.backend} {ursa.version}: {len(datasets)} datasets", flush=True
-        )
+        print(f"s2: {len(datasets)} datasets", flush=True)
         canary_paths = {p for _, p in canary_files}
         check_index(listing, set(number), canary_paths, report)
         if len(datasets) != n_batches:
@@ -1119,7 +934,7 @@ def cmd_run(a):
         # the canaries once more, on their own: each must come back from
         # its own dataset for the every-file query too
         for d in listing:
-            got, error = ursa.candidates(every_query, [d])
+            got, error = ursa.candidates('"all"', [d])
             if error or not canary_paths & set(got):
                 report.problem(
                     "canary not returned (every-file query)",
@@ -1149,9 +964,8 @@ def cmd_run(a):
     )
     summary.update(
         yara_x=yara_version(),
-        ursadb=ursa.version,
+        index="s2",
         translator=backend.name + ("" if a.filesize else " --no-filesize"),
-        index_types=INDEX_TYPES,
         datasets=len(datasets),
         seconds=round(time.time() - t0),
         phases=phases,
@@ -1189,7 +1003,7 @@ def cmd_run(a):
             print(f"::error title=coverage::{msg}")
         print(msg)
         return 1
-    print("OK: every YARA-X match is among the ursadb candidates")
+    print("OK: every YARA-X match is among the s2 candidates")
     return 0
 
 
@@ -1320,7 +1134,7 @@ def cmd_slice(a):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    sp = sub.add_parser("run", help="rule sets against a corpus, on ursadb")
+    sp = sub.add_parser("run", help="rule sets against a corpus, on s2")
     sp.add_argument(
         "--rules", action="append", required=True, metavar="NAME=DIR"
     )
@@ -1329,10 +1143,8 @@ def main(argv=None):
     )
     sp.add_argument("--yx2ursa", required=True, help="binary path or 'module'")
     sp.add_argument(
-        "--backend", choices=("ursadb_v6", "s2"), default="ursadb_v6"
+        "--s2", required=True, help="path to the stage-2 s2 CLI binary"
     )
-    sp.add_argument("--ursadb", help="directory with ursadb and ursadb_new")
-    sp.add_argument("--s2", help="path to the stage-2 s2 CLI binary")
     sp.add_argument(
         "--work", required=True, help="scratch and output directory"
     )
@@ -1341,7 +1153,7 @@ def main(argv=None):
         "--no-filesize",
         dest="filesize",
         action="store_false",
-        help="translate without ursadb's filesize filter",
+        help="translate without the filesize filter",
     )
     sp.add_argument("--no-plant", dest="plant", action="store_false")
     sp.add_argument("--datasets", type=int, default=8)
@@ -1364,10 +1176,8 @@ def main(argv=None):
     sp.set_defaults(func=cmd_run)
     sp = sub.add_parser("faults", help="only the fault cases")
     sp.add_argument(
-        "--backend", choices=("ursadb_v6", "s2"), default="ursadb_v6"
+        "--s2", required=True, help="path to the stage-2 s2 CLI binary"
     )
-    sp.add_argument("--ursadb")
-    sp.add_argument("--s2", help="path to the stage-2 s2 CLI binary")
     sp.add_argument("--work", required=True)
     sp.add_argument("--database-url", required=True, help="wiped")
     sp.set_defaults(func=cmd_faults)

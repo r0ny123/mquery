@@ -11,7 +11,6 @@ class JobAgent(SQLModel, table=True):
     """Information about job relating to a specific agent group."""
 
     id: Union[int, None] = Field(default=None, primary_key=True)
-    ursadb_url: Optional[str] = None
     generation_id: Optional[int] = Field(
         default=None,
         sa_column=Column(

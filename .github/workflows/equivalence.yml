@@ -1,15 +1,10 @@
 name: Equivalence
 
-# A file YARA-X matches must never be dropped by the ursadb query mquery
+# A file YARA-X matches must never be dropped by the index query mquery
 # builds for the same rules. Pull requests get the crafted, regression and
 # fixed-seed fuzz cases; the nightly run uses a bigger budget plus two fresh
 # seeds. The real-corpus layer (tools/equiv/equiv.py real) needs a Malpedia
 # API key, so it is run by hand and not here.
-#
-# The coverage job runs the same crafted cases through a real ursadb: index
-# the samples, send each rule's query, and require every YARA-X match among
-# the returned files (tools/equiv/ursadb_coverage.py). It then runs whole
-# searches with faults such as a killed worker or a missing file.
 
 on:
   push:
@@ -36,7 +31,7 @@ jobs:
   yara-x:
     uses: $/.github/workflows/yara-x.yml
 
-  # Both jobs below use the same two translator builds: the release one, and
+  # The equivalence job uses two translator builds: the release one, and
   # the debug one with the mutate feature, which carries the planted bugs.
   translator:
     name: translator
@@ -61,11 +56,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           cp target/release/yx2ursa "$RUNNER_TEMP/bin/yx2ursa"
           cp target/debug/yx2ursa "$RUNNER_TEMP/bin/yx2ursa-mutate"
-      # The Python binding, for the coverage job's whole searches.
-      - name: Build the binding
-        run: >-
-          uvx maturin@1.16.0 build --release --locked -m py/Cargo.toml
-          --out "$RUNNER_TEMP/bin"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: translator
@@ -118,109 +108,3 @@ jobs:
       # Every planted bug must be caught.
       - name: Mutation check
         run: .venv/bin/python tools/equiv/equiv.py mutation --yx2ursa bin/yx2ursa-mutate
-
-  coverage:
-    name: coverage
-    needs: [translator, yara-x]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    services:
-      # For the fault cases: their searches go through the Postgres queue.
-      postgres:
-        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a # 16.16
-        env:
-          POSTGRES_PASSWORD: faults
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready --health-interval 2s --health-retries 30
-    env:
-      # extern/libzmq still says cmake_minimum_required(2.8), which CMake 4
-      # refuses.
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # ursadb's dev branch, pinned: the queries use its filesize filter and
-      # the client reads its quarantine flag. Move the pin along with dev.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: r0ny123/ursadb
-          ref: e52a8c8b280a77f269a4a6cf716d9dce869dd0cc
-          path: ursadb-src
-          submodules: true
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      - name: Build ursadb
-        run: |
-          cmake -S ursadb-src -B ursadb-src/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build ursadb-src/build -j "$(nproc)" --target ursadb ursadb_new
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: translator
-          path: bin
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: yara-x
-          path: third_party/yara-x/dist
-      # With the translator binding: without it every rule is a full scan.
-      - name: Install
-        run: |
-          chmod +x bin/yx2ursa*
-          uv sync --locked --no-install-project --no-default-groups
-          uv pip install --python .venv bin/*.whl
-      # The crafted cases written out as rules and samples.
-      - name: Slice
-        run: >-
-          .venv/bin/python tools/equiv/ursadb_coverage.py slice
-          --out "$RUNNER_TEMP/slice" --every 10
-      # Every YARA-X match must be among the ursadb candidates.
-      - name: Coverage
-        run: >-
-          .venv/bin/python tools/equiv/ursadb_coverage.py run
-          --rules "crafted=$RUNNER_TEMP/slice/rules"
-          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa bin/yx2ursa
-          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov" --datasets 3
-      # The same run with a bug planted in the translator has to come out
-      # as misses, or the run above proves nothing. The bug lives in the
-      # debug build, so that build goes first without it and has to pass:
-      # the misses are then down to the planted bug and not to the build.
-      - name: Control run
-        run: >-
-          .venv/bin/python tools/equiv/ursadb_coverage.py run
-          --rules "crafted=$RUNNER_TEMP/slice/rules"
-          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa bin/yx2ursa-mutate
-          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-control"
-          --datasets 3
-      - name: Planted bug
-        run: >-
-          .venv/bin/python tools/equiv/ursadb_coverage.py run
-          --rules "crafted=$RUNNER_TEMP/slice/rules"
-          --corpus "crafted=$RUNNER_TEMP/slice/corpus"
-          --yx2ursa bin/yx2ursa-mutate --mutate size
-          --ursadb ursadb-src/build --work "$RUNNER_TEMP/cov-mutate"
-          --datasets 3
-      # Whole searches through ursadb, the queue, the web server and the
-      # daemon, with a fault each. Each must end incomplete or with every
-      # YARA-X match.
-      # Each fault must end a search incomplete, never short.
-      - name: Faults
-        run: >-
-          .venv/bin/python tools/equiv/ursadb_coverage.py faults
-          --ursadb ursadb-src/build --work "$RUNNER_TEMP/faults"
-          --database-url postgresql://postgres:faults@127.0.0.1:5432/postgres
-      - name: Upload logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: searches
-          path: |
-            ${{ runner.temp }}/faults/stack.log
-            ${{ runner.temp }}/faults/ursadb.log
-            ${{ runner.temp }}/faults/faults.json
-          if-no-files-found: ignore

@@ -16,38 +16,18 @@ class StatusPage extends Component {
                 components: [],
             },
             error: null,
-            ursaIDs: [],
         };
     }
 
     componentDidMount() {
         api.get("/backend")
             .then((response) => {
-                this.setState({
-                    backend: response.data,
-                    ursaIDs: response.data.agents.map(
-                        (agent) => agent.spec.name,
-                    ), // TODO: collect from endpoint
-                });
+                this.setState({ backend: response.data });
             })
             .catch((error) => {
                 this.setState({ error: error });
             });
         this._ismounted = true;
-    }
-
-    getAgentsUrsaURLDuplicatesWarning(agentgroups) {
-        var ursaURLS = agentgroups.map((agent) => agent.spec.ursadb_url);
-        var duplicateURLS = ursaURLS.filter(
-            (url, index) => ursaURLS.indexOf(url) !== index,
-        );
-        if (!duplicateURLS.length) {
-            return null;
-        }
-        return `At least two agents share the same UrsaDB URL(s): \
-        ${duplicateURLS.join(
-            ", ",
-        )}. Something might be wrong with backend configuration.`;
     }
 
     getNoAgentsWarning(agentgroups) {
@@ -58,18 +38,12 @@ class StatusPage extends Component {
     }
 
     render() {
-        const ursaURLWarning = this.getAgentsUrsaURLDuplicatesWarning(
-            this.state.backend.agents,
-        );
         const noAgentsWarning = this.getNoAgentsWarning(
             this.state.backend.agents,
         );
         return (
             <ErrorBoundary error={this.state.error}>
                 <div className="container-fluid">
-                    {this._ismounted && ursaURLWarning && (
-                        <WarningPage msg={ursaURLWarning} dismissable />
-                    )}
                     <h1 className="text-center mq-bottom">Status</h1>
                     <div className="row">
                         <div className="col-md-6">

@@ -1,16 +1,12 @@
 """End-to-end tests for the whole infrastructure."""
 
-import json
 import logging
 import string
 import time
-import zmq  # type: ignore
 import pytest  # type: ignore
 import requests
 import random
 import os
-
-from ..lib.ursadb import UrsaDb  # noqa
 
 
 @pytest.mark.timeout(30)
@@ -123,54 +119,6 @@ def test_query_two_results(add_files_to_index):
 
 
 @pytest.mark.timeout(30)
-def test_query_with_taints(add_files_to_index):
-    log = logging.getLogger()
-
-    # a bit hacky, but this calls for a whole test framework otherwise
-    db = UrsaDb("tcp://ursadb:9281")
-
-    random_taint = os.urandom(8).hex()
-    for dataset_id in db.datasets().keys():
-        out = db.execute_command(
-            f'dataset "{dataset_id}" taint "{random_taint}";'
-        )
-        log.info("taint result: %s", out)
-
-    files_to_detect = add_files_to_index["files_to_detect"]
-    clue_words = add_files_to_index["clue_words"]
-
-    yara_tests = []
-    without_single_clue_words = set(files_to_detect) - set(clue_words)
-
-    for i in without_single_clue_words:
-        test_yara = """
-    rule nymaim {{
-        strings:
-            $check = "{0}"
-        condition:
-            any of them
-    }}
-    """.format(i)
-        yara_tests.append(test_yara)
-
-    for i in yara_tests:
-        res = request_query(log, i)
-        m = res.json()["matches"]
-        assert len(m) == 1
-        with open(m[0]["file"], "r") as file:
-            text = file.read()
-        assert text in files_to_detect
-
-        res = request_query(log, i, ["anothertaint"])
-        m = res.json()["matches"]
-        assert len(m) == 0
-
-        res = request_query(log, i, [random_taint])
-        m = res.json()["matches"]
-        assert len(m) == 1
-
-
-@pytest.mark.timeout(30)
 def test_translator_query_is_the_one_sent(add_files_to_index):
     """The search runs on the query the YARA-X based translator made, and
     finds what it should."""
@@ -209,84 +157,6 @@ def test_api_server_runs():
     assert "version" in res.json()
 
 
-@pytest.mark.timeout(120)
-def test_second_pop_error_leaves_job_incomplete(monkeypatch):
-    """An ursadb error on the second pop must not let the search finish.
-
-    The search runs against the real Postgres and ursadb, in a worker
-    group of its own that an in-process worker serves from the Postgres
-    queue. The select's second pop asks ursadb for an iterator that does
-    not exist, so ursadb replies with a real error.
-    """
-    # Point mquery's config at the compose services before it is read.
-    monkeypatch.setenv("MQUERY_BACKEND", "tcp://ursadb:9281")
-    monkeypatch.setenv(
-        "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
-    )
-    from sqlmodel import delete
-
-    from .. import db as dbmodule, tasks
-    from ..config import app_config
-    from ..db import Database
-    from ..models.agentgroup import AgentGroup
-
-    group = "e2e-pop-fault"
-    db = Database()
-
-    pops = []
-    real_pop = UrsaDb.pop
-
-    def second_pop_fails(ursa, iterator, count, **kwargs):
-        pops.append(iterator)
-        if len(pops) == 2:
-            iterator = "0000000000000000"  # Not a live iterator.
-        return real_pop(ursa, iterator, count, **kwargs)
-
-    monkeypatch.setattr(UrsaDb, "pop", second_pop_fails)
-    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 4)
-    monkeypatch.setattr(tasks, "POP_SIZE", 4)
-
-    db.register_active_agent(group, app_config.mquery.backend, {}, [])
-    job_id = None
-    try:
-        agent = db.get_active_agents()[group]
-        job_id = db.create_search_task(
-            "pop_fault",
-            "e2e",
-            "rule pop_fault { condition: true }",
-            0,
-            "",
-            [],
-            {group: agent},
-            "{}",
-            [],
-        )
-        while tasks.work_once(db, group):
-            pass
-
-        job = db.get_job(job_id)
-        assert len(pops) >= 2  # So there were more than 4 candidates.
-        assert job.status.value == "incomplete"
-        assert job.error is not None
-        assert "ursadb pop failed" in job.error
-        # The select reads the whole iterator before it queues a batch.
-        assert job.files_processed == 0
-
-        res = requests.get(
-            f"http://web:5000/api/matches/{job_id}?offset=0&limit=50"
-        )
-        res.raise_for_status()
-        assert res.json()["job"]["status"] == "incomplete"
-    finally:
-        # Leave no group behind that later searches would wait for.
-        if job_id is not None:
-            db.cancel_job(job_id)
-            db.remove_query(job_id)
-        with db.session() as session:
-            session.execute(delete(AgentGroup).where(AgentGroup.name == group))
-            session.commit()
-
-
 @pytest.fixture(scope="session", autouse=True)
 def add_files_to_index(check_operational):
     num_files = 100
@@ -319,14 +189,16 @@ def add_files_to_index(check_operational):
         with open("/mnt/samples/file{0}.txt".format(num), "w") as f:
             f.write(i)
 
-    context = zmq.Context()
-    socket = context.socket(zmq.REQ)
-    socket.connect("tcp://ursadb:9281")
-
-    socket.send_string(
-        'index "/mnt/samples" with [gram3, text4, hash4, wide8];'
+    # Into the catalog of the daemon's group. Without a generation built
+    # yet, a search scans every catalog file (the tail of the index).
+    os.environ.setdefault(
+        "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
     )
-    assert json.loads(socket.recv_string()).get("result").get("status") == "ok"
+    from ..db import Database
+    from ..s2indexer import add_files
+
+    paths = [f"/mnt/samples/file{n}.txt" for n in range(1, num + 1)]
+    assert len(add_files(Database(), "default", paths)) == num
 
     return {"files_to_detect": files_to_detect, "clue_words": clue_words}
 
