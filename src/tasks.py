@@ -176,7 +176,7 @@ class Agent:
                 job.id,
                 job.raw_yara,
                 job_pin(job),
-                self.db.stored_sources(files),
+                self.db.stored_sources(files, self.group_id),
             ),
             files,
             self.records(job, files),

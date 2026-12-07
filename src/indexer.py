@@ -74,15 +74,12 @@ def supports_empty_files(ursa: UrsaDb) -> bool:
     return isinstance(capabilities, list) and "empty_files" in capabilities
 
 
-def save_record(db: Database, path: str, stored: bool = False) -> None:
-    """Keep YARA-X's view of the file (of the bytes it holds, when it is
-    a `stored` sample), so that rules which need nothing else can later
-    be answered without reading it again. The stamp comes from the
-    descriptor the bytes were read from."""
+def save_record(db: Database, path: str) -> None:
+    """Keep YARA-X's view of the file, so that rules which need nothing
+    else can later be answered without reading it again. The stamp comes
+    from the descriptor the bytes were read from."""
     try:
-        data, info = yarax.read_file_stat(
-            path, app_config.yarax.max_file_size, stored=stored
-        )
+        data, info = yarax.read_file_stat(path, app_config.yarax.max_file_size)
         db.save_file_record(
             path,
             filerecord.stamp(info),

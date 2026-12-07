@@ -403,11 +403,16 @@ def download(
         )
     if source is not None:
         # A stored sample: the bytes it holds, under its original name.
+        try:
+            data = yarax.read_file(
+                final_path, app_config.yarax.max_file_size, stored=True
+            )
+        except yarax.ReadFailed as failed:
+            reason = failed.outcome.reason
+            return Response(f"Cannot read the sample: {reason}", 422)
         quoted = urllib.parse.quote(filename)
         return Response(
-            yarax.read_file(
-                final_path, app_config.yarax.max_file_size, stored=True
-            ),
+            data,
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f"attachment; filename*=utf-8''{quoted}"

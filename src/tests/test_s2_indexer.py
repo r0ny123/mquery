@@ -959,12 +959,20 @@ def test_store_sample_is_written_once(tmp_path):
     store = tmp_path / "store"
     path = s2indexer.store_sample(str(raw), str(store))
     digest = hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert path == str(store / digest[:2] / f"{digest}.zst")
+    assert Path(path).parent == store / digest[:2]
+    assert Path(path).name.startswith(digest) and path.endswith(".zst")
     assert samples.decode(Path(path).read_bytes()) == raw.read_bytes()
     before = os.stat(path)
     assert s2indexer.store_sample(str(raw), str(store)) == path
     assert os.stat(path).st_ctime_ns == before.st_ctime_ns
-    assert os.listdir(store / digest[:2]) == [f"{digest}.zst"]
+    # The same content under another name is a sample of its own.
+    other = tmp_path / "other"
+    other.write_bytes(raw.read_bytes())
+    second = s2indexer.store_sample(str(other), str(store))
+    assert second != path
+    assert sorted(os.listdir(store / digest[:2])) == sorted(
+        [Path(path).name, Path(second).name]
+    )
 
 
 def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
@@ -974,10 +982,14 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
         raw.append(str(s2_env.corpus_dir / name))
         Path(raw[-1]).write_bytes(content)
     ids = s2indexer.add_files(db, "default", raw[:2], store)
-    # The same content again in the group gets no second row.
+    # The same file again in the group gets no second row.
     assert s2indexer.add_files(db, "default", raw[:1], store) == []
     stored = _catalog_paths(db, ids)
     assert db.stored_sources(stored) == dict(zip(stored, raw, strict=False))
+    assert db.stored_sources(stored, "other") == {}
+    # A stored sample can't be added as a raw file too.
+    with pytest.raises(BackendError, match="stored sample"):
+        s2indexer.add_files(db, "other", stored[:1])
     # A raw zstd archive stays a raw file.
     archive = str(s2_env.corpus_dir / "archive.zst")
     Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
@@ -995,6 +1007,14 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
     (segment,) = indexbackend.parse_manifest(_current(db).manifest)
     expected = (tmp_path / "raw.s2seg").read_bytes()
     assert Path(segment.path).read_bytes() == expected
+    # The same content under another name, in the tail: a sample of its
+    # own, under its own name.
+    twin = str(s2_env.corpus_dir / "twin")
+    Path(twin).write_bytes(Path(raw[0]).read_bytes())
+    (twin_path,) = _catalog_paths(
+        db, s2indexer.add_files(db, "default", [twin], store)
+    )
+    assert db.stored_sources([twin_path], "default") == {twin_path: twin}
     # A damaged sample in the tail is an error, never "no match".
     (bad,) = _catalog_paths(
         db, s2indexer.add_files(db, "default", raw[2:], store)
@@ -1006,8 +1026,16 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
     )
     s2_env.drain_jobs()
     job = db.get_job(job_id)
-    assert s2_env.matched(job_id) == {stored[0], archive}
+    assert s2_env.matched(job_id) == {stored[0], twin_path, archive}
     assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
+    # Downloads give the bytes it holds, under its name, or say why not.
+    plugins = SimpleNamespace(filter=lambda path: path)
+    got = app.download(job_id, file_path=twin_path, plugins=plugins)
+    assert got.body == Path(twin).read_bytes()
+    assert got.headers["content-disposition"].endswith("twin_")
+    Path(twin_path).write_bytes(b"damaged")
+    got = app.download(job_id, file_path=twin_path, plugins=plugins)
+    assert got.status_code == 422 and b"damaged_sample" in got.body
 
 
 def test_the_store_needs_the_s2_backend(s2_env, tmp_path, monkeypatch):

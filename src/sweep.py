@@ -383,7 +383,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     # search.
     exceptions: List[List[str]] = []
     deadline = time.monotonic() + claim.timeout
-    stored = agent.db.stored_sources(files)
+    stored = agent.db.stored_sources(files, agent.group_id)
     try:
         for name in files:
             # The engine gives up on a file first, so the step never does.

@@ -458,12 +458,16 @@ def gc_generations(
 
 def store_sample(source: str, store_dir: str) -> str:
     """Write the file at `source` into the sample store, once: gives the
-    path of the stored sample, `<store_dir>/<sha256[:2]>/<sha256>.zst`."""
+    path of the stored sample, `<store_dir>/<sha256[:2]>/<sha256>-<tag>.zst`
+    where the tag stands for the source path. So a stored path belongs to
+    one source, and the same content under another name is a sample of
+    its own: rules see each name."""
     with open(fs_path(source), "rb") as handle:
         data = handle.read()
     digest = hashlib.sha256(data).hexdigest()
+    tag = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
     folder = Path(os.path.realpath(store_dir)) / digest[:2]
-    path = folder / f"{digest}{samples.SUFFIX}"
+    path = folder / f"{digest}-{tag}{samples.SUFFIX}"
     if path.exists():
         return str(path)
     folder.mkdir(parents=True, exist_ok=True)
@@ -491,14 +495,22 @@ def add_files(
 ) -> List[int]:
     """Register files in the group's catalog. With `store_dir` the files
     are written into the sample store, and the stored samples registered
-    in their place, once per group. Gives the ids of the new rows."""
+    in their place, once per group and source path. Gives the ids of the
+    new rows."""
     if store_dir is None:
         entries = [(os.path.realpath(path), []) for path in paths]
+        stored = db.stored_sources([path for path, _ in entries])
+        if stored:
+            # One path is either a stored sample or a raw file, never both.
+            raise BackendError(f"{next(iter(stored))!r} is a stored sample")
         return db.register_catalog_files(agent_group, entries)
     if app_config.mquery.index_backend != indexbackend.S2:
         # ursadb v6 would index the compressed bytes.
         raise BackendError("The sample store needs the s2 index backend")
-    sources = {store_sample(p, store_dir): os.path.realpath(p) for p in paths}
+    sources = {}
+    for path in paths:
+        source = os.path.realpath(path)
+        sources[store_sample(source, store_dir)] = source
     known = db.stored_sources(list(sources), agent_group)
     entries = [(path, []) for path in sources if path not in known]
     return db.register_catalog_files(agent_group, entries, sources)
