@@ -188,3 +188,7 @@ class JobDelivery(SQLModel, table=True):
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
     """Catalog file ids of a livehunt batch, until the batch is recorded."""
+    livehunt_version: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """Ruleset version of the current livehunt lease."""

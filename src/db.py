@@ -711,8 +711,9 @@ class Database:
                 tail_watermark=binding.tail_watermark,
             )
             if job.livehunt:
+                step.livehunt_version = livehunt.version_of(session, job)
                 claim = claim._replace(
-                    livehunt_version=livehunt.version_of(session, job),
+                    livehunt_version=step.livehunt_version,
                     livehunt_ids=step.livehunt_meta,
                 )
             # Keep what was loaded: the commit would expire it.
@@ -775,7 +776,11 @@ class Database:
         if step.attempts >= MAX_STEP_LEASES and job.livehunt:
             from . import livehunt
 
-            livehunt.give_up(session, job, step, now)
+            # A lease taken by an older worker has no version recorded.
+            version = step.livehunt_version or livehunt.version_of(
+                session, job
+            )
+            livehunt.give_up(session, step, version, now)
             return
         if step.attempts >= MAX_STEP_LEASES:
             step.state = FAILED
@@ -788,6 +793,7 @@ class Database:
             )
             return
         step.state = QUEUED
+        step.livehunt_version = None
         self._notify(session)
 
     def _claimed(
