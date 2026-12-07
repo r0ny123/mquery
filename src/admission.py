@@ -8,7 +8,7 @@ and so, for now, is one it gave no answer for (busy, timed out, crashed).
 import logging
 import threading
 from time import monotonic
-from typing import Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, col
@@ -66,6 +66,64 @@ def compile_slots() -> threading.BoundedSemaphore:
         return _compile_slots
 
 
+# The editor's live checks get one slot of their own per process, apart
+# from the ones searches and livehunt saves compile in: typing never
+# takes a slot a submission needs.
+_check_slot = threading.BoundedSemaphore(1)
+
+
+def compile_bounded(
+    source: str,
+    slots: Optional[threading.BoundedSemaphore] = None,
+    keep_blob: bool = True,
+) -> yarax.Compiled:
+    """Compile a rule as a search or a livehunt save does, storing
+    nothing: in a child process, within compile_timeout, in one of
+    `slots` (the compile slots unless told otherwise)."""
+    slots = slots or compile_slots()
+    if not slots.acquire(blocking=False):
+        raise yarax.CompileUnavailable(BUSY)
+    try:
+        return yarax.compile_isolated(
+            source,
+            options(),
+            timeout=app_config.yarax.compile_timeout,
+            memory=app_config.yarax.compile_memory,
+            keep_blob=keep_blob,
+        )
+    finally:
+        slots.release()
+
+
+def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, str]:
+    return dict(
+        source_sha256=yarax.source_sha256(raw_yara),
+        engine_version=yarax.engine_version(),
+        options=opts.key(),
+    )
+
+
+def _known(db: Database, key: Dict[str, str]) -> Optional[YaraxRuleset]:
+    with db.session() as session:
+        return session.exec(select(YaraxRuleset).filter_by(**key)).first()
+
+
+def check(db: Database, raw_yara: str) -> Dict[str, Any]:
+    """Return diagnostics from the stored verdict or the check slot."""
+    known = _known(db, _ruleset_key(raw_yara, options()))
+    if known is not None:
+        if known.error is None:
+            return {"errors": []}
+        if known.diagnostics is not None:
+            return known.diagnostics
+        # Older verdicts only kept the rendered error, without byte spans.
+    try:
+        compile_bounded(raw_yara, _check_slot, keep_blob=False)
+    except yarax.RuleRejected as exc:
+        return exc.diagnostics()
+    return {"errors": []}
+
+
 def admit(db: Database, raw_yara: str) -> Admission:
     """Compile a submitted rule with YARA-X, once, remember the result,
     and translate it.
@@ -76,18 +134,13 @@ def admit(db: Database, raw_yara: str) -> Admission:
     so and nothing is stored.
     """
     opts = options()
-    key = dict(
-        source_sha256=yarax.source_sha256(raw_yara),
-        engine_version=yarax.engine_version(),
-        options=opts.key(),
-    )
+    key = _ruleset_key(raw_yara, opts)
     now = monotonic()
     for stale in [k for k, (t, _) in _unavailable_until.items() if t <= now]:
         _unavailable_until.pop(stale, None)
     wanted = translator.request(opts)
     tkey = translator.request_key(wanted)
-    with db.session() as session:
-        known = session.exec(select(YaraxRuleset).filter_by(**key)).first()
+    known = _known(db, key)
     if known is not None:
         translation = None
         if known.status == "compiled":
@@ -118,7 +171,12 @@ def admit(db: Database, raw_yara: str) -> Admission:
         )
     except yarax.RuleRejected as exc:
         translation = None
-        row = YaraxRuleset(status="rejected", error=str(exc), **key)
+        row = YaraxRuleset(
+            status="rejected",
+            error=str(exc),
+            diagnostics=exc.diagnostics(),
+            **key,
+        )
     except yarax.CompileTimeout as exc:
         return Admission(too_slow=str(exc))
     except yarax.CompileUnavailable as exc:

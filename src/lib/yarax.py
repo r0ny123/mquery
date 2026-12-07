@@ -118,9 +118,57 @@ def externals_for(name: str, options: Options) -> Dict[str, bytes]:
 class RuleRejected(Exception):
     """YARA-X refused the rule source."""
 
-    def __init__(self, message: str, errors: List[Any]) -> None:
+    def __init__(
+        self, message: str, errors: List[Dict[str, Any]], error_count: int = 0
+    ) -> None:
         super().__init__(message)
         self.errors = errors
+        self.error_count = error_count
+
+    def diagnostics(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"errors": self.errors}
+        if self.error_count > len(self.errors):
+            result["error_count"] = self.error_count
+        return result
+
+
+def _editor_errors(
+    source: str, message: str, errors: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Limit the reply and convert byte spans to UTF-16 offsets."""
+    diagnostics: List[Dict[str, Any]] = []
+    for error in errors[:100]:
+        labels = error.get("labels") or []
+        span = (labels[0].get("span") if labels else None) or {
+            "start": 0,
+            "end": 0,
+        }
+        diagnostics.append(
+            {
+                "code": error.get("code"),
+                "message": "\n".join(
+                    [error["title"], *(label["text"] for label in labels)]
+                )[:512],
+                **span,
+            }
+        )
+    if not diagnostics:
+        return [{"code": None, "message": message[:512], "start": 0, "end": 0}]
+
+    raw = source.encode("utf-8")
+    offsets = {}
+    previous = units = 0
+    # Measure disjoint slices, even when spans overlap or arrive out of order.
+    for end in sorted(
+        {d[key] for d in diagnostics for key in ("start", "end")}
+    ):
+        units += len(raw[previous:end].decode().encode("utf-16-le")) // 2
+        offsets[end] = units
+        previous = end
+    for diagnostic in diagnostics:
+        diagnostic["start"] = offsets[diagnostic["start"]]
+        diagnostic["end"] = offsets[diagnostic["end"]]
+    return diagnostics
 
 
 class CompileUnavailable(Exception):
@@ -171,7 +219,9 @@ def source_sha256(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
-def compile_rules(source: str, options: Options = Options()) -> Compiled:
+def compile_rules(
+    source: str, options: Options = Options(), serialize: bool = True
+) -> Compiled:
     """Strict compile: no includes, slow patterns are errors.
 
     The source is passed through untouched. Raises RuleRejected with
@@ -189,11 +239,17 @@ def compile_rules(source: str, options: Options = Options()) -> Compiled:
         compiler.add_source(source)
         rules = compiler.build()
     except yara_x.CompileError as exc:
-        raise RuleRejected(str(exc), list(compiler.errors())) from exc
+        message = str(exc)
+        errors = compiler.errors()
+        raise RuleRejected(
+            message, _editor_errors(source, message, errors), len(errors)
+        ) from exc
     warnings = len(compiler.warnings())
-    buffer = io.BytesIO()
-    rules.serialize_into(buffer)
-    blob = buffer.getvalue()
+    blob = b""
+    if serialize:
+        buffer = io.BytesIO()
+        rules.serialize_into(buffer)
+        blob = buffer.getvalue()
     return Compiled(
         rules,
         blob,
@@ -436,6 +492,7 @@ def compile_isolated(
     timeout: float = 30,
     memory: int = 0,
     translate: Optional[TranslateRequest] = None,
+    keep_blob: bool = True,
 ) -> Compiled:
     """compile_rules, but in a child process with a deadline.
 
@@ -452,6 +509,9 @@ def compile_isolated(
     compile standing and comes back as a Translation without a result.
     """
     request = _child_request(source, options, timeout, memory, translate)
+    if not keep_blob:
+        # Only the verdict is wanted: the artifact stays in the child.
+        request["blob"] = False
     stdout, code = _run_child(request, timeout)
     late = CompileTimeout(f"rule did not compile within {timeout:g} seconds")
     head, _, rest = stdout.partition(b"\n")
@@ -466,7 +526,7 @@ def compile_isolated(
             f"the YARA-X compiler failed (exit {code})"
         ) from None
     if not reply["ok"]:
-        raise RuleRejected(reply["error"], reply["errors"])
+        raise RuleRejected(reply["error"], **reply["diagnostics"])
     blob, tail = rest[: reply["size"]], rest[reply["size"] :]
     if len(blob) != reply["size"]:
         if code is None:
@@ -541,13 +601,20 @@ def _compile_child() -> None:
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     out = sys.stdout.buffer
     if request.get("compile", True):
+        keep_blob = request.get("blob", True)
         try:
             done = compile_rules(
-                request["source"], Options.from_key(request["options"])
+                request["source"],
+                Options.from_key(request["options"]),
+                keep_blob,
             )
         except RuleRejected as exc:
-            reply = {"ok": False, "error": str(exc), "errors": exc.errors}
-            out.write(json.dumps(reply, default=str).encode("utf-8") + b"\n")
+            reply = {
+                "ok": False,
+                "error": str(exc) if keep_blob else exc.errors[0]["message"],
+                "diagnostics": exc.diagnostics(),
+            }
+            out.write(json.dumps(reply).encode("utf-8") + b"\n")
             return
         reply = {
             "ok": True,

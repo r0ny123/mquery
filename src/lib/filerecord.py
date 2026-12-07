@@ -14,6 +14,7 @@ true length.
 import datetime
 import importlib
 import os
+import re
 import stat
 import struct
 from functools import lru_cache
@@ -133,6 +134,95 @@ def _messages() -> Dict[str, Any]:
         )
         for module, name in MODULES.items()
     }
+
+
+# The functions YARA-X 1.25 modules export, from #[module_export] in the
+# yara-x crate's src/modules, with the argument types of each overload.
+# A function may go on over several lines. Methods of structures are
+# left out.
+FUNCTIONS = """\
+console log(string | string, string | int, int | string, int, int)
+console log(bool | string, bool | int | string, int | float | string, float)
+console hex(int | string, int)
+crx permhash()
+cuckoo network.dns_lookup(regexp) network.http_request(regexp)
+cuckoo network.http_get(regexp) network.http_post(regexp)
+cuckoo network.http_user_agent(regexp) network.tcp(regexp, int)
+cuckoo network.udp(regexp, int) network.host(regexp) sync.mutex(regexp)
+cuckoo filesystem.file_access(regexp) registry.key_access(regexp)
+dex checksum() signature() has_string(string)
+dex has_method(string | regexp | string, string | regexp, regexp)
+dex has_class(string | regexp)
+dex contains_string(string) contains_class(string | regexp)
+dex contains_method(string | regexp | string, string | regexp, regexp)
+elf import_md5() telfhash()
+hash md5(int, int | string) sha1(int, int | string)
+hash sha256(int, int | string) crc32(int, int | string)
+hash checksum32(int, int | string)
+macho file_index_for_arch(int | int, int)
+macho entry_point_for_arch(int | int, int) has_entitlement(string)
+macho has_dylib(string) has_rpath(string) has_import(string)
+macho has_export(string) dylib_hash() entitlement_hash() export_hash()
+macho import_hash() symhash()
+math min(int, int) max(int, int) abs(int)
+math in_range(float, float, float | int, int, int)
+math to_string(int | int, int) to_number(bool) count(int, int, int | int)
+math percentage(int | int, int, int) mode( | int, int)
+math entropy(int, int | string) deviation(int, int, float | string, float)
+math mean(int, int | string) serial_correlation(int, int | string)
+math monte_carlo_pi(int, int | string)
+pe is_32bit() is_64bit() is_dll() rva_to_offset(int) offset_to_rva(int)
+pe calculate_checksum() section_index(string | int) imphash()
+pe rich_signature.toolid(int | int, int)
+pe rich_signature.version(int | int, int)
+pe imports(string | string, string | string, int | regexp, regexp)
+pe imports(int, string | int, string, string | int, string, int)
+pe imports(int, regexp, regexp)
+pe import_rva(string, string | string, int)
+pe delayed_import_rva(string, string | string, int)
+pe exports(string | int | regexp) exports_index(string | int | regexp)
+pe locale(int) language(int)
+string to_int(string | string, int) length(string)
+time now()
+"""
+
+
+@lru_cache(maxsize=None)
+def module_fields() -> Dict[str, Any]:
+    """Every module a rule can import, with the fields and constants of
+    those with protos here as nested names (None for a leaf) and its
+    functions as lists of argument types, one per overload, for the rule
+    editor to complete."""
+
+    def fields(message: Any, seen: frozenset) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for field in message.fields:
+            sub = field.message_type
+            nested = sub and not sub.GetOptions().map_entry
+            if nested and sub.full_name not in seen:
+                out[field.name] = fields(sub, seen | {sub.full_name})
+            else:
+                out[field.name] = None
+        return out
+
+    names = yara_x.module_names()  # type: ignore  # missing from the stubs
+    tree: Dict[str, Any] = dict.fromkeys(names)
+    for module, message in _messages().items() if usable() else ():
+        root = message.DESCRIPTOR
+        tree[module] = fields(root, frozenset([root.full_name]))
+        for enum in root.file.enum_types_by_name.values():
+            tree[module].update((value.name, None) for value in enum.values)
+    for line in FUNCTIONS.splitlines():
+        module, _, calls = line.partition(" ")
+        if module not in tree:
+            continue
+        for name, args in re.findall(r"([\w.]+)\(([^)]*)\)", calls):
+            *path, leaf = name.split(".")
+            tree[module] = node = tree[module] or {}
+            for part in path:
+                node[part] = node = node.get(part) or {}
+            node.setdefault(leaf, []).extend(args.split(" | "))
+    return tree
 
 
 @lru_cache(maxsize=None)

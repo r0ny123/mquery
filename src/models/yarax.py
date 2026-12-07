@@ -7,7 +7,7 @@ before can still run on it. A later migration drops them.
 """
 
 from time import time
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 import sqlalchemy
 from sqlalchemy import (
@@ -44,6 +44,10 @@ class YaraxRuleset(SQLModel, table=True):
     status: str
     """"compiled" or "rejected"."""
     error: Optional[str] = None
+    diagnostics: Optional[Dict[str, Any]] = Field(
+        default=None,
+        sa_column=Column(sqlalchemy.JSON(none_as_null=True), nullable=True),
+    )
     warnings: int = 0
     compiled_sha256: Optional[str] = None
     compile_seconds: float = 0.0
