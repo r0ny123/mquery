@@ -1,0 +1,1 @@
+rule r { strings: $a = /x(ab(cd|ef)gh|ijkl)y/ condition: $a }

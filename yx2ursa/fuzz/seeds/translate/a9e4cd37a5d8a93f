@@ -1,0 +1,1 @@
+rule r { strings: $a = "abcdef" $b = "ghijkl" condition: for any of ($a,$b) : ($ at 0) }

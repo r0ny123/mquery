@@ -1,0 +1,1 @@
+rule r { strings: $a = /abc{2}def/ condition: $a }

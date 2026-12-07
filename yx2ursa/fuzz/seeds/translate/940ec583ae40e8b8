@@ -1,0 +1,1 @@
+rule r { strings: $a = "abcdef" xor wide condition: $a }

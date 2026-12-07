@@ -1,0 +1,1 @@
+rule t { strings: $a = /foo[[:alpha:]]bar/ condition: $a }

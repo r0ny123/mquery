@@ -1,0 +1,2 @@
+rule a1 { strings: $a = "abcdef" condition: $a }
+rule c { condition: any of (a*) }

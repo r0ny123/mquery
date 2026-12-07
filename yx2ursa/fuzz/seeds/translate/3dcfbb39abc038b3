@@ -1,0 +1,1 @@
+rule r { strings: $a = "abcdef" condition: $a or filesize < 10 }

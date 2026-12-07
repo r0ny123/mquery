@@ -1,0 +1,3 @@
+rule a1 { strings: $a = "abcdef" condition: $a }
+rule b1 { strings: $b = "ghijkl" condition: $b }
+rule c { condition: any of (a1, b1) }

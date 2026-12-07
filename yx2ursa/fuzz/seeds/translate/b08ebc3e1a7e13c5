@@ -1,0 +1,7 @@
+
+rule wc_all_unparsable {
+    strings:
+        $a1 = /[0-9]+/
+    condition:
+        1 of ($a*)
+}
