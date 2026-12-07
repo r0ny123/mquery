@@ -858,6 +858,17 @@ def test_livehunt_up_and_down(tmp_path):
 
     alembic(tmp_path, "upgrade", LIVEHUNT)
     assert lh_tables.issubset(tables())
+    with engine.connect() as c:
+        key = c.execute(
+            text(
+                "select a.attname from pg_index i join pg_attribute a"
+                " on a.attrelid = i.indrelid and a.attnum = any(i.indkey)"
+                " where i.indrelid = 'livehuntoutcome'::regclass"
+                " and i.indisprimary order by 1"
+            )
+        ).all()
+    # A file has one outcome per version: recording relies on this key.
+    assert key == [("catalog_file_id",), ("ruleset_version",)]
 
     alembic(tmp_path, "downgrade", CATALOG_SOURCE)
     assert not (lh_tables & tables())
