@@ -70,6 +70,10 @@ class IndexGeneration(SQLModel, table=True):
         default=0,
         sa_column=Column(BigInteger, nullable=False, server_default="0"),
     )
+    # The generation that was current when this one was published.
+    previous: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
     current: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),

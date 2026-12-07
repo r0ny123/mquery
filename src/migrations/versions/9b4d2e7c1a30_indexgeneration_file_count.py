@@ -1,4 +1,4 @@
-"""Store file count on indexgeneration
+"""Store file count and previous generation on indexgeneration
 
 Revision ID: 9b4d2e7c1a30
 Revises: 8a3c9e1f4d20
@@ -20,6 +20,10 @@ def upgrade() -> None:
             "file_count", sa.BigInteger(), nullable=False, server_default="0"
         ),
     )
+    op.add_column(
+        "indexgeneration",
+        sa.Column("previous", sa.BigInteger(), nullable=True),
+    )
     op.execute(
         "UPDATE indexgeneration g SET file_count = ("
         " SELECT count(*) FROM catalogfile c"
@@ -29,4 +33,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_column("indexgeneration", "previous")
     op.drop_column("indexgeneration", "file_count")

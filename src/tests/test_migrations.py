@@ -784,6 +784,6 @@ def test_indexgeneration_file_count_up_and_down(tmp_path):
                 )
             ).all()
         }
-        assert "file_count" not in cols
+        assert not {"file_count", "previous"} & cols
 
     alembic(tmp_path, "upgrade", "head")

@@ -1,26 +1,30 @@
-"""Tests for the stage-2 indexer: batch indexing, tiered compaction,
+"""Tests for the stage-2 indexer: batch indexing, size-tiered compaction,
 resumability across SIGKILL, rollback, pin-aware GC, and the inventory
 invariant.
 
 Unit tests run standalone with the real `s2` CLI and `s2py` binding.
 Database tests and drills run against Postgres when
 `MQUERY_TEST_DATABASE_URL` is set (or a local throwaway server can start)
-and skip cleanly otherwise.
+and skip cleanly otherwise. The Malpedia drill runs only when
+`MQUERY_TEST_MALPEDIA` names a corpus directory.
 """
 
 import errno
+import fcntl
 import importlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, text
-from sqlmodel import SQLModel, select
+from sqlmodel import Session, SQLModel, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -37,9 +41,8 @@ s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 
-IndexGeneration = importlib.import_module(
-    f"{_pkg}.models.generation"
-).IndexGeneration
+generation = importlib.import_module(f"{_pkg}.models.generation")
+IndexGeneration = generation.IndexGeneration
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 JobAgent = importlib.import_module(f"{_pkg}.models.jobagent").JobAgent
@@ -47,6 +50,7 @@ QueryRequestSchema = importlib.import_module(
     f"{_pkg}.schema"
 ).QueryRequestSchema
 BackendError = indexbackend.BackendError
+Options = s2indexer.Options
 
 
 def _find_s2() -> str:
@@ -57,18 +61,50 @@ def _find_s2() -> str:
         raise
 
 
-def _find_malpedia() -> Path:
-    candidates = []
-    if os.environ.get("MQUERY_MALPEDIA_DIR"):
-        candidates.append(Path(os.environ["MQUERY_MALPEDIA_DIR"]))
-    candidates.extend(
-        [Path("/data/malpedia"), Path("/home/user/equiv/malpedia")]
-    )
-    for root in candidates:
-        if root.is_dir():
-            return root
-    pytest.skip("Malpedia corpus directory not present")
-    raise AssertionError("unreachable")
+def _build(s2_bin, segment, manifest, *extra):
+    s2indexer._run_s2([s2_bin, "build", str(segment), str(manifest), *extra])
+
+
+def check_inventory(db, group="default"):
+    """Check, in one snapshot, that the current generation's segments hold
+    exactly the group's catalog ids up to its watermark."""
+    engine = db.engine.execution_options(isolation_level="REPEATABLE READ")
+    with Session(engine) as session:
+        current = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == group)
+            .where(IndexGeneration.current)
+        ).one_or_none()
+        ids, watermark = [], 0
+        if current is not None:
+            watermark = current.watermark
+            specs = indexbackend.parse_manifest(current.manifest)
+            segments = indexbackend.open_segments(specs)
+            ids, complete = indexbackend.s2py(
+                "select", lambda m: m.select(segments, '"all"')
+            )
+            assert complete
+            assert len(ids) == sum(s.file_count for s in segments)
+        first = db.catalog_mismatch(session, group, watermark, ids)
+        assert first is None, f"inventory differs at id {first}"
+        total = session.execute(
+            text("SELECT count(*) FROM catalogfile WHERE agent_group = :g"),
+            {"g": group},
+        ).scalar_one()
+    return {
+        "segment_files": len(ids),
+        "tail_files": total - len(ids),
+        "total_files": total,
+    }
+
+
+def _current(db, group="default"):
+    with db.session() as session:
+        return session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == group)
+            .where(IndexGeneration.current)
+        ).one_or_none()
 
 
 @pytest.fixture(scope="session")
@@ -160,8 +196,12 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
         found = db.get_job_matches(job_id, limit=10000).matches
         return {m["file"] for m in found}
 
+    def opts(**kwargs):
+        return Options(data_dir=data_dir, s2_bin=s2_bin, **kwargs)
+
     yield SimpleNamespace(
         db=db,
+        opts=opts,
         db_url=pg_database_url,
         s2_bin=s2_bin,
         data_dir=data_dir,
@@ -179,16 +219,24 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
 
 
 def test_group_dirs_and_resolve_s2_bin(tmp_path, monkeypatch):
-    s2_bin = _find_s2()
-    assert Path(s2_bin).is_file()
     seg_dir, stg_dir = s2indexer.group_dirs(tmp_path, "grp/1")
     assert seg_dir.is_dir() and stg_dir.is_dir()
     assert seg_dir.parent == stg_dir.parent
     assert "grp%2F1" in str(seg_dir)
     with pytest.raises(ValueError):
         s2indexer.group_dirs(tmp_path, "")
-    monkeypatch.setenv("MQUERY_S2_BIN", s2_bin)
-    assert s2indexer.resolve_s2_bin() == s2_bin
+    # Any spelling of the data dir gives the same absolute paths.
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    monkeypatch.chdir(tmp_path)
+    resolved = s2indexer.group_dirs(real.resolve(), "g")
+    assert s2indexer.group_dirs("link", "g") == resolved
+    assert s2indexer.group_dirs("./real/../real", "g") == resolved
+    assert resolved[0].is_absolute()
+    monkeypatch.setenv("MQUERY_S2_BIN", "/x/s2")
+    assert s2indexer.resolve_s2_bin() == "/x/s2"
+    assert s2indexer.resolve_s2_bin("/y/s2") == "/y/s2"
 
 
 def test_write_manifest_and_rejects_bad_paths(tmp_path):
@@ -201,37 +249,55 @@ def test_write_manifest_and_rejects_bad_paths(tmp_path):
             s2indexer._write_manifest(manifest, [(1, bad)])
 
 
-def test_s2_build_and_compact_resumable_after_sigkill(tmp_path):
+def test_compaction_inputs_keep_write_amplification_logarithmic():
+    def spec(size):
+        return indexbackend.SegmentSpec("/s", "a" * 64, size)
+
+    assert s2indexer.compaction_inputs([spec(8), spec(1)], 2) == []
+    assert s2indexer.compaction_inputs([spec(1), spec(1)], 2) == [
+        spec(1),
+        spec(1),
+    ]
+    assert s2indexer.compaction_inputs([spec(1)] * 3, 4) == []
+    picked = s2indexer.compaction_inputs([spec(9), spec(4)] + [spec(1)] * 4, 4)
+    assert [s.size for s in picked] == [4, 1, 1, 1, 1]
+
+    # Simulate 4096 equal batches: segments stay few and every byte is
+    # rewritten only a logarithmic number of times.
+    for min_merge in (2, 4):
+        sizes, written, peak = [], 0, 0
+        for _ in range(4096):
+            sizes.append(1)
+            while merge := s2indexer.compaction_inputs(
+                [spec(n) for n in sizes], min_merge
+            ):
+                merged = sum(s.size for s in merge)
+                written += merged
+                sizes = sizes[: -len(merge)] + [merged]
+            peak = max(peak, len(sizes))
+        assert written <= 4096 * 13
+        assert peak <= 12 + min_merge
+
+
+def test_s2_build_resumes_after_sigkill(tmp_path):
     s2_bin = _find_s2()
     s2py = pytest.importorskip("s2py")
-    files = []
-    # Write enough unique 4-grams so `--run-mib 1` spills runs during shingle.
+    # Enough unique 4-grams so `--run-mib 1` spills runs during shingle.
     payload = os.urandom(96 * 1024)
+    files = []
     for idx in range(24):
         p = tmp_path / f"f{idx}"
         p.write_bytes(payload + f"TOKEN_{idx:04d}".encode())
         files.append((idx + 1, str(p)))
-
     staging = tmp_path / "staging"
     staging.mkdir()
     manifest = staging / "delta-0-24.manifest"
     s2indexer._write_manifest(manifest, files)
-
     staged = staging / "delta-0-24.s2seg"
     scratch = staging / "s2-build-delta-0-24.s2seg"
+    args = ["--scratch", str(staging), "--run-mib", "1", "--workers", "1"]
     proc = subprocess.Popen(
-        [
-            s2_bin,
-            "build",
-            str(staged),
-            str(manifest),
-            "--scratch",
-            str(staging),
-            "--run-mib",
-            "1",
-            "--workers",
-            "1",
-        ]
+        [s2_bin, "build", str(staged), str(manifest), *args]
     )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not scratch.exists():
@@ -242,71 +308,14 @@ def test_s2_build_and_compact_resumable_after_sigkill(tmp_path):
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait()
 
-    # Resume (or finish) via s2 build; staged segment matches an
-    # uninterrupted build.
-    s2indexer._run_s2(
-        [
-            s2_bin,
-            "build",
-            str(staged),
-            str(manifest),
-            "--scratch",
-            str(staging),
-            "--run-mib",
-            "1",
-            "--workers",
-            "1",
-        ]
-    )
+    _build(s2_bin, staged, manifest, *args)
     assert not scratch.exists()
-    assert staged.is_file()
-    # A second check after s2 finished reuses the staged segment without
-    # re-running s2 build (which would return EEXIST).
-    assert s2indexer._staged_matches(staged, scratch, list(range(1, 25)))
-
-    clean_seg = tmp_path / "clean.s2seg"
-    s2indexer._run_s2(
-        [
-            s2_bin,
-            "build",
-            str(clean_seg),
-            str(manifest),
-            "--scratch",
-            str(staging),
-            "--run-mib",
-            "1",
-            "--workers",
-            "1",
-        ]
-    )
-    assert staged.read_bytes() == clean_seg.read_bytes()
-
-    # Also check compaction resumption after interrupted scratch dir.
-    seg_a = tmp_path / "a.s2seg"
-    seg_b = tmp_path / "b.s2seg"
-    ma = staging / "a.manifest"
-    mb = staging / "b.manifest"
-    s2indexer._write_manifest(ma, files[:12])
-    s2indexer._write_manifest(mb, files[12:])
-    s2indexer._run_s2([s2_bin, "build", str(seg_a), str(ma)])
-    s2indexer._run_s2([s2_bin, "build", str(seg_b), str(mb)])
-
-    compacted = staging / "compact.s2seg"
-    compact_scratch = staging / "s2-compact-compact.s2seg"
-    compact_scratch.mkdir()
-    s2indexer._run_s2(
-        [
-            s2_bin,
-            "compact",
-            str(compacted),
-            str(seg_a),
-            str(seg_b),
-            "--scratch",
-            str(staging),
-        ]
-    )
-    assert not compact_scratch.exists()
-    assert s2py.select([str(compacted)], '"all"') == (list(range(1, 25)), True)
+    assert s2indexer._holds(staged, list(range(1, 25)))
+    assert not s2indexer._holds(staged, list(range(1, 24)))
+    clean = tmp_path / "clean.s2seg"
+    _build(s2_bin, clean, manifest, *args)
+    assert staged.read_bytes() == clean.read_bytes()
+    assert s2py.select([str(staged)], '"all"') == (list(range(1, 25)), True)
 
 
 def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
@@ -317,7 +326,7 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
     manifest = tmp_path / "m.manifest"
     manifest.write_text(f"1\t{sample}\n")
     seg = tmp_path / "seg.s2seg"
-    s2indexer._run_s2([s2_bin, "build", str(seg), str(manifest)])
+    _build(s2_bin, seg, manifest)
 
     # Already read-only: os.chmod must not be invoked (read-only mounts EROFS).
     seg.chmod(0o444)
@@ -366,6 +375,25 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
         db.publish_generation("default", 1, [seg])
 
 
+def test_indexer_main_backs_off_on_errors(monkeypatch):
+    calls, sleeps = [], []
+
+    def step(db, group, opts):
+        calls.append(group)
+        if len(calls) <= 2:
+            raise BackendError("boom")
+        if len(calls) == 3:
+            return True
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(s2indexer, "Database", lambda: None)
+    monkeypatch.setattr(s2indexer, "step", step)
+    monkeypatch.setattr(s2indexer, "sleep", sleeps.append)
+    with pytest.raises(KeyboardInterrupt):
+        s2indexer.indexer_main("g", Options(), 5.0, once=False)
+    assert sleeps == [10.0, 20.0]
+
+
 # --- Postgres + real s2/s2py tests and drills ---
 
 
@@ -382,7 +410,7 @@ def test_publish_merge_compare_and_file_count(s2_env, tmp_path):
         f"{ids[2]}\t{s2_env.corpus_dir / 'f3'}\n"
     )
     bad_seg = tmp_path / "gap.s2seg"
-    s2indexer._run_s2([s2_env.s2_bin, "build", str(bad_seg), str(manifest)])
+    _build(s2_env.s2_bin, bad_seg, manifest)
     with pytest.raises(BackendError, match=f"at id {ids[1]}"):
         s2_env.db.publish_generation("default", ids[2], [bad_seg])
 
@@ -393,107 +421,87 @@ def test_publish_merge_compare_and_file_count(s2_env, tmp_path):
         f"{foreign}\t{s2_env.corpus_dir / 'f1'}\n"
     )
     foreign_seg = tmp_path / "foreign.s2seg"
-    s2indexer._run_s2(
-        [s2_env.s2_bin, "build", str(foreign_seg), str(foreign_m)]
-    )
+    _build(s2_env.s2_bin, foreign_seg, foreign_m)
     with pytest.raises(BackendError, match=f"at id {foreign}"):
         s2_env.db.publish_generation("default", ids[1], [foreign_seg])
 
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=3,
-    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=3))
     assert s2_env.db.generation_files() == {"default:gen:1": 3}
-    with s2_env.db.session() as session:
-        gen = session.exec(
-            select(IndexGeneration).where(IndexGeneration.current)
-        ).one()
-        assert gen.file_count == 3
-    report = s2indexer.check_inventory(s2_env.db, "default")
+    assert _current(s2_env.db).file_count == 3
+    report = check_inventory(s2_env.db)
     assert report["total_files"] == 3 and report["tail_files"] == 0
 
 
-def test_tiered_compaction_and_inventory_invariant(s2_env):
+def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
     s2_env.add_files(
         [(f"s{i}", f"PAYLOAD_{i:03d}".encode()) for i in range(18)]
     )
-    # batch_size=2, max_deltas=2 -> 9 batches trigger both Tier 1 and Tier 2.
-    while s2indexer.step(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=2,
-        max_deltas=2,
-        keep_generations=20,
-    ):
-        report = s2indexer.check_inventory(s2_env.db, "default")
-        assert (
-            report["segment_files"] + report["tail_files"]
-            == report["total_files"]
-        )
+    hashed = []
+    real_hash = indexbackend.file_sha256
 
+    def counting_hash(path, *args, **kwargs):
+        hashed.append(Path(path).name)
+        return real_hash(path, *args, **kwargs)
+
+    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
+    opts = s2_env.opts(batch_size=2, min_merge=2, keep_generations=50)
+    while True:
+        before = len(hashed)
+        if not s2indexer.step(s2_env.db, "default", opts):
+            break
+        # Publishing hashes the new segment once, never the kept ones.
+        assert len(hashed) == before + 1
+        report = check_inventory(s2_env.db)
+        assert report["segment_files"] + report["tail_files"] == 18
     with s2_env.db.session() as session:
         gens = session.exec(
-            select(IndexGeneration)
-            .where(IndexGeneration.agent_group == "default")
-            .order_by(IndexGeneration.generation)
+            select(IndexGeneration).order_by(IndexGeneration.generation)
         ).all()
-    assert any(
-        len(g.manifest["base_segments"]) >= 2 for g in gens
-    )  # Tier 1 ran
-    current = gens[-1]
-    assert current.current
-    assert len(current.manifest["base_segments"]) == 1
-    assert len(current.manifest["delta_segments"]) == 0
-    assert current.file_count == 18
+    newest = [Path(g.manifest["base_segments"][-1]["path"]).name for g in gens]
+    assert any(name.startswith("compact-") for name in newest)
+    assert all(len(g.manifest["base_segments"]) <= 4 for g in gens)
+    assert gens[-1].current and gens[-1].file_count == 18
 
 
-def test_malpedia_2000_live_ingest_and_isolation(s2_env, tmp_path):
-    malpedia_root = _find_malpedia()
-    all_files = sorted(p for p in malpedia_root.rglob("*") if p.is_file())[
-        :2000
-    ]
-    if len(all_files) < 2000:
-        pytest.skip(f"Need at least 2000 files in {malpedia_root}")
-
-    first_batch = [(str(p), []) for p in all_files[:1200]]
-    second_batch = [(str(p), []) for p in all_files[1200:]]
-    s2_env.db.register_catalog_files("default", first_batch)
-
-    # Index one batch so a current generation exists, then pin a search
-    # before publishing the remaining batches + concurrent live ingest.
-    s2indexer.step(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=400,
-        max_deltas=2,
+def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
+    root = os.environ.get("MQUERY_TEST_MALPEDIA")
+    if not root or not Path(root).is_dir():
+        pytest.skip("Set MQUERY_TEST_MALPEDIA to a Malpedia corpus to run")
+    count = int(os.environ.get("MQUERY_TEST_MALPEDIA_FILES", "2000"))
+    all_files = sorted(p for p in Path(root).rglob("*") if p.is_file())
+    all_files = all_files[:count]
+    if len(all_files) < count:
+        pytest.skip(f"Need at least {count} files in {root}")
+    # Segments and scratch take a few times the corpus size.
+    need = 4 * sum(p.stat().st_size for p in all_files) + (1 << 30)
+    if shutil.disk_usage(tmp_path).free < need:
+        pytest.skip(f"Needs {need >> 20} MiB free disk")
+    split, batch = count * 3 // 5, max(count // 5, 1)
+    s2_env.db.register_catalog_files(
+        "default", [(str(p), []) for p in all_files[:split]]
     )
-    s2indexer.check_inventory(s2_env.db, "default")
+    opts = s2_env.opts(batch_size=batch, min_merge=2)
 
+    # Index one batch, then pin a search before publishing the rest while
+    # another process registers more files.
+    s2indexer.step(s2_env.db, "default", opts)
+    check_inventory(s2_env.db)
     rule = 'rule mz { strings: $a = "MZ" condition: $a }'
     pinned_job = s2_env.submit(rule)
 
-    # Second process registers the remaining 800 files concurrently while
-    # the indexer finishes indexing.
     ingest_script = (
-        "import os, sys\n"
+        "import sys\n"
         "from pathlib import Path\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "db_mod = __import__(sys.argv[2] + '.db', fromlist=['Database'])\n"
         "db = db_mod.Database()\n"
         "paths = Path(sys.argv[3]).read_text().splitlines()\n"
-        "for i in range(0, len(paths), 200):\n"
-        "    db.register_catalog_files('default', [(p, []) for p in paths[i:i+200]])\n"
+        "for i in range(0, len(paths), 50):\n"
+        "    db.register_catalog_files("
+        "'default', [(p, []) for p in paths[i:i+50]])\n"
     )
     list_file = tmp_path / "ingest.txt"
-    list_file.write_text("\n".join(p for p, _ in second_batch))
-    env = dict(os.environ, DATABASE_URL=s2_env.db_url)
+    list_file.write_text("\n".join(str(p) for p in all_files[split:]))
     ingestor = subprocess.Popen(
         [
             sys.executable,
@@ -503,228 +511,204 @@ def test_malpedia_2000_live_ingest_and_isolation(s2_env, tmp_path):
             _pkg,
             str(list_file),
         ],
-        env=env,
+        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
     )
-
     while (
-        s2indexer.step(
-            s2_env.db,
-            "default",
-            data_dir=s2_env.data_dir,
-            s2_bin=s2_env.s2_bin,
-            batch_size=400,
-            max_deltas=2,
-        )
-        or ingestor.poll() is None
+        s2indexer.step(s2_env.db, "default", opts) or ingestor.poll() is None
     ):
-        s2indexer.check_inventory(s2_env.db, "default")
-
+        check_inventory(s2_env.db)
     assert ingestor.wait() == 0
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=400,
-        max_deltas=2,
-    )
-    report = s2indexer.check_inventory(s2_env.db, "default")
-    assert report["total_files"] == 2000 and report["tail_files"] == 0
+    s2indexer.drain(s2_env.db, "default", opts)
+    report = check_inventory(s2_env.db)
+    assert report["total_files"] == count and report["tail_files"] == 0
 
-    # Pinned job runs AFTER newer generations published; it must still
-    # scan only the 1200 files pinned when it was submitted.
+    # The pinned job runs after newer generations were published and
+    # still scans only the files pinned when it was submitted.
     s2_env.drain_jobs()
-    job_before = s2_env.db.get_job(pinned_job)
-    assert job_before.status == JobStatus.done
+    assert s2_env.db.get_job(pinned_job).status == JobStatus.done
     matches_before = s2_env.matched(pinned_job)
-    assert matches_before.issubset({str(p) for p in all_files[:1200]})
-
+    assert matches_before.issubset({str(p) for p in all_files[:split]})
     after_job = s2_env.submit(rule)
     s2_env.drain_jobs()
-    job_after = s2_env.db.get_job(after_job)
-    assert job_after.status == JobStatus.done
+    assert s2_env.db.get_job(after_job).status == JobStatus.done
     assert matches_before.issubset(s2_env.matched(after_job))
 
 
-def _run_indexer_subprocess_until_kill(
-    db_url: str,
-    data_dir: Path,
-    s2_bin: str,
-    *,
-    batch_size: int,
-    max_deltas: int,
-    keep: int,
-    kill_hook: str | None = None,
-    watch_staging_prefix: str | None = None,
-    run_mib: int | None = None,
-) -> None:
-    """Run one indexer step in a separate OS process group and SIGKILL it
-    at the requested hook or as soon as `watch_staging_prefix` appears."""
-    runner = (
-        "import os, signal, sys\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "pkg = sys.argv[2]\n"
-        "dbm = __import__(pkg + '.db', fromlist=['Database'])\n"
-        "idx = __import__(pkg + '.s2indexer', fromlist=['drain'])\n"
-        "kill_at = sys.argv[8] or None\n"
-        "run_mib = int(sys.argv[9]) if sys.argv[9] else None\n"
-        "def hook(stage):\n"
-        "    if stage == kill_at:\n"
-        "        os.killpg(0, signal.SIGKILL)\n"
-        "idx.drain(\n"
-        "    dbm.Database(),\n"
-        "    'default',\n"
-        "    data_dir=sys.argv[3],\n"
-        "    s2_bin=sys.argv[4],\n"
-        "    batch_size=int(sys.argv[5]),\n"
-        "    max_deltas=int(sys.argv[6]),\n"
-        "    keep_generations=int(sys.argv[7]),\n"
-        "    run_mib=run_mib,\n"
-        "    workers=1,\n"
-        "    hook=hook,\n"
-        ")\n"
-    )
-    env = dict(os.environ, DATABASE_URL=db_url)
-    proc = subprocess.Popen(
+_RUNNER = (
+    "import os, signal, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "dbm = __import__(sys.argv[2] + '.db', fromlist=['Database'])\n"
+    "idx = __import__(sys.argv[2] + '.s2indexer', fromlist=['drain'])\n"
+    "def checkpoint(stage):\n"
+    "    if stage == sys.argv[5]:\n"
+    "        os.killpg(0, signal.SIGKILL)\n"
+    "idx.checkpoint = checkpoint\n"
+    "idx.drain(dbm.Database(), 'default', idx.Options(\n"
+    "    data_dir=sys.argv[3], s2_bin=sys.argv[4], batch_size=4,\n"
+    "    min_merge=2, keep_generations=1, run_mib=1, workers=1))\n"
+)
+
+
+def _start_indexer(s2_env, s2_bin, kill_at=""):
+    """Run the indexer in its own process group, killing the whole group
+    at checkpoint `kill_at`."""
+    return subprocess.Popen(
         [
             sys.executable,
             "-c",
-            runner,
+            _RUNNER,
             str(_src.parent),
             _pkg,
-            str(data_dir),
+            str(s2_env.data_dir),
             s2_bin,
-            str(batch_size),
-            str(max_deltas),
-            str(keep),
-            kill_hook or "",
-            str(run_mib) if run_mib is not None else "",
+            kill_at,
         ],
-        env=env,
+        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
         start_new_session=True,
     )
-    if watch_staging_prefix is not None:
-        staging = data_dir / "default" / "staging"
-        deadline = time.monotonic() + 15
-        killed = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            if staging.is_dir() and any(
-                p.name.startswith(watch_staging_prefix)
-                for p in staging.iterdir()
-            ):
-                os.killpg(proc.pid, signal.SIGKILL)
-                killed = True
-                break
-            time.sleep(0.005)
-        proc.wait()
-        assert killed or proc.returncode != 0
-    else:
-        rc = proc.wait()
-        assert rc == -signal.SIGKILL
+
+
+def _kill_when_staged(proc, staging, prefix):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and proc.poll() is None:
+        if staging.is_dir() and any(
+            p.name.startswith(prefix) for p in staging.iterdir()
+        ):
+            os.killpg(proc.pid, signal.SIGKILL)
+            break
+        time.sleep(0.005)
+    proc.wait()
+
+
+def _random_files(s2_env, count):
+    # Random data so `--run-mib 1` spills runs during shingle and merge.
+    payload = os.urandom(96 * 1024)
+    return s2_env.add_files(
+        [(f"k{i}", payload + f"UNIQUE_{i:04d}".encode()) for i in range(count)]
+    )
 
 
 def test_kill9_drill_across_all_stages(s2_env, tmp_path):
-    # Create 12 files with enough random data so `--run-mib 1` spills
-    # runs during shingle/merge and triggers compaction at max_deltas=2.
-    payload = os.urandom(96 * 1024)
-    specs = [
-        (f"k{i}", payload + f"UNIQUE_{i:04d}".encode()) for i in range(12)
-    ]
-    ids, _ = s2_env.add_files(specs)
-
-    # Build an uninterrupted one-shot segment over the exact same (id, path)
-    # pairs so we can verify byte-identical compaction output.
-    uninterrupted_manifest = tmp_path / "uninterrupted.manifest"
-    s2indexer._write_manifest(
-        uninterrupted_manifest,
-        [(cid, str(s2_env.corpus_dir / f"k{i}")) for i, cid in enumerate(ids)],
-    )
-    uninterrupted_seg = tmp_path / "uninterrupted.s2seg"
-    s2indexer._run_s2(
-        [
-            s2_env.s2_bin,
-            "build",
-            str(uninterrupted_seg),
-            str(uninterrupted_manifest),
-            "--run-mib",
-            "1",
-            "--workers",
-            "1",
-        ]
-    )
-
-    # Kill points: shingle (s2-build-*), before_publish, after_publish,
-    # compaction (s2-compact-*), before_gc_commit, after_gc_commit.
-    for watch_prefix, hook_name in [
-        ("s2-build-", None),
-        (None, "before_publish"),
-        (None, "after_publish"),
-        ("s2-compact-", None),
-        (None, "before_gc_commit"),
-        (None, "after_gc_commit"),
+    ids, paths = _random_files(s2_env, 12)
+    staging = s2_env.data_dir / "default" / "staging"
+    for prefix, kill_at in [
+        ("s2-build-", ""),
+        ("", "before_publish"),
+        ("", "after_publish"),
+        ("s2-compact-", ""),
+        ("", "before_gc_commit"),
+        ("", "after_gc_commit"),
     ]:
-        _run_indexer_subprocess_until_kill(
-            s2_env.db_url,
-            s2_env.data_dir,
-            s2_env.s2_bin,
-            batch_size=4,
-            max_deltas=2,
-            keep=1,
-            kill_hook=hook_name,
-            watch_staging_prefix=watch_prefix,
-            run_mib=1,
-        )
-        s2indexer.check_inventory(s2_env.db, "default")
+        proc = _start_indexer(s2_env, s2_env.s2_bin, kill_at)
+        if prefix:
+            _kill_when_staged(proc, staging, prefix)
+        else:
+            assert proc.wait() == -signal.SIGKILL
+        check_inventory(s2_env.db)
 
-    # Resume to completion and verify invariant + byte-identical segment.
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=4,
-        max_deltas=2,
-        keep_generations=1,
-        run_mib=1,
-        workers=1,
-    )
-    report = s2indexer.check_inventory(s2_env.db, "default")
+    opts = s2_env.opts(batch_size=4, min_merge=2, keep_generations=1)
+    s2indexer.drain(s2_env.db, "default", opts)
+    report = check_inventory(s2_env.db)
     assert report["segment_files"] == 12 and report["tail_files"] == 0
-
-    with s2_env.db.session() as session:
-        cur_default = session.exec(
-            select(IndexGeneration)
-            .where(IndexGeneration.agent_group == "default")
-            .where(IndexGeneration.current)
-        ).one()
-    specs = indexbackend.parse_manifest(cur_default.manifest)
-    assert len(specs) == 1
-    assert Path(specs[0].path).read_bytes() == uninterrupted_seg.read_bytes()
-    assert (
-        len(list((s2_env.data_dir / "default" / "segments").glob("*.s2seg")))
-        == 1
+    # After a GC only the current generation's segments remain (a kill
+    # after the GC commit leaves files until the next GC), and the idle
+    # step emptied staging.
+    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
+    s2indexer.gc_generations(s2_env.db, "default", segments, 1)
+    current = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert {Path(s.path) for s in current} == set(segments.glob("*.s2seg"))
+    assert not any(staging.iterdir())
+    # Merging what the drill left equals one uninterrupted build.
+    manifest = tmp_path / "all.manifest"
+    s2indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
+    whole, merged = tmp_path / "whole.s2seg", tmp_path / "merged.s2seg"
+    _build(s2_env.s2_bin, whole, manifest)
+    s2indexer._run_s2(
+        [s2_env.s2_bin, "compact", str(merged), *(s.path for s in current)]
     )
+    assert merged.read_bytes() == whole.read_bytes()
+
+
+def test_orphaned_s2_child_keeps_the_group_locked(s2_env, tmp_path):
+    _random_files(s2_env, 4)
+    started = tmp_path / "started"
+    slow_s2 = tmp_path / "slow-s2"
+    slow_s2.write_text(
+        f'#!/bin/sh\ntouch "{started}"\nsleep 3\nexec "{s2_env.s2_bin}" "$@"\n'
+    )
+    slow_s2.chmod(0o755)
+    proc = _start_indexer(s2_env, str(slow_s2))
+    deadline = time.monotonic() + 15
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert started.exists()
+    # Kill only the indexer: its s2 child lives on, holding the lock.
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    lock = s2_env.data_dir.resolve() / "default" / "lock"
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+    # A new run waits for the orphan, then reuses or redoes its output.
+    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=4))
+    assert check_inventory(s2_env.db)["tail_files"] == 0
+
+
+def test_staging_leftovers_and_finished_output_are_reused(s2_env, tmp_path):
+    ids, paths = s2_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
+    segments, staging = s2indexer.group_dirs(s2_env.data_dir, "default")
+    key = f"delta-0-{ids[-1]}"
+    manifest = staging / f"{key}.manifest"
+    s2indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
+    _build(s2_env.s2_bin, staging / f"{key}.s2seg", manifest)
+    # s2 was killed while removing its scratch dir after finishing.
+    (staging / f"s2-build-{key}.s2seg").mkdir()
+    (staging / f"s2-build-{key}.s2seg" / "run-0").write_bytes(b"x")
+    # And older runs left these.
+    (staging / "s2-build-delta-9-99.s2seg").mkdir()
+    (staging / "compact-0-abc.s2seg").write_bytes(b"x")
+    (staging / "delta-1-2.s2seg.tmp").write_bytes(b"x")
+    # s2 must not run: the staged output is complete.
+    opts = Options(data_dir=s2_env.data_dir, s2_bin="/bin/false")
+    assert s2indexer.step(s2_env.db, "default", opts)
+    assert {p.name for p in staging.iterdir()} == {f"{key}.manifest"}
+    assert check_inventory(s2_env.db)["tail_files"] == 0
+    assert not s2indexer.step(s2_env.db, "default", opts)
+    assert not any(staging.iterdir())
+
+    # A segment placed but not published before a kill is reused.
+    more, more_paths = s2_env.add_files([("c", b"GAMMA")])
+    key = f"delta-{ids[-1]}-{more[0]}"
+    manifest = staging / f"{key}.manifest"
+    s2indexer._write_manifest(
+        manifest, list(zip(more, more_paths, strict=True))
+    )
+    placed = segments / f"{key}-0123456789ab.s2seg"
+    _build(s2_env.s2_bin, placed, manifest)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert specs[-1].path == str(placed)
+
+
+def test_live_segments_keep_their_identity(s2_env):
+    s2_env.add_files([(f"i{i}", f"IDENT_{i}".encode()) for i in range(3)])
+    opts = s2_env.opts(batch_size=1, min_merge=100, keep_generations=1)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    (first,) = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    identity = indexbackend._identity(first.path)
+    s2indexer.drain(s2_env.db, "default", opts)
+    assert indexbackend._identity(first.path) == identity
 
 
 def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
     _, p1 = s2_env.add_files([("a", b"HIT_OLD"), ("b", b"MISS")])
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=2,
-    )
+    opts = s2_env.opts(batch_size=2)
+    s2indexer.drain(s2_env.db, "default", opts)
     _, p2 = s2_env.add_files([("c", b"HIT_NEW")])
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=2,
-    )
+    s2indexer.drain(s2_env.db, "default", opts)
 
     pinned_on_n1 = s2_env.submit(
         'rule r1 { strings: $a = "HIT_" condition: $a }'
@@ -735,22 +719,16 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
             .join(Job, Job.internal_id == JobAgent.job_id)
             .where(Job.id == pinned_on_n1)
         ).one()
-        gen1 = session.exec(
-            select(IndexGeneration)
-            .where(IndexGeneration.agent_group == "default")
-            .where(IndexGeneration.generation == 1)
-        ).one()
-        gen2 = session.exec(
-            select(IndexGeneration)
-            .where(IndexGeneration.agent_group == "default")
-            .where(IndexGeneration.generation == 2)
-        ).one()
-        assert gen_pin == gen2.id
+        gens = {
+            g.generation: g.id for g in session.exec(select(IndexGeneration))
+        }
+        assert gen_pin == gens[2]
 
     t0 = time.monotonic()
-    rolled = s2indexer.rollback_generation(s2_env.db, "default")
-    rollback_wall = time.monotonic() - t0
-    assert rollback_wall < 15.0
+    rolled = s2indexer.rollback_generation(
+        s2_env.db, "default", s2_env.data_dir
+    )
+    assert time.monotonic() - t0 < 15.0
     assert rolled.generation == 1 and rolled.current
 
     # Search submitted while rolled back pins gen 1 (+ tail c).
@@ -762,7 +740,7 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
                 .join(Job, Job.internal_id == JobAgent.job_id)
                 .where(Job.id == on_n)
             ).one()
-            == gen1.id
+            == gens[1]
         )
 
     # Pinned job on N+1 and new search on N both finish cleanly.
@@ -773,9 +751,11 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
     assert s2_env.matched(on_n) == {p1[0]}
 
     # Roll forward back to N+1.
-    forward = s2indexer.rollback_generation(s2_env.db, "default", 2)
+    forward = s2indexer.rollback_generation(
+        s2_env.db, "default", s2_env.data_dir, 2
+    )
     assert forward.generation == 2 and forward.current
-    s2indexer.check_inventory(s2_env.db, "default")
+    check_inventory(s2_env.db)
 
     # Flipping back to ursadb_v6 lets already-pinned s2 jobs finish on s2.
     pinned_before_v6 = s2_env.submit(
@@ -788,36 +768,94 @@ def test_rollback_drill_and_v6_fallback(s2_env, monkeypatch):
     assert s2_env.matched(pinned_before_v6) == {p2[0]}
 
 
+def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
+    opts = s2_env.opts(batch_size=1, min_merge=100, keep_generations=10)
+    s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    s2indexer.drain(s2_env.db, "default", opts)
+    with s2_env.db.session() as session:
+        gen1_id, gen2_id = [
+            g.id
+            for g in session.exec(
+                select(IndexGeneration).order_by(IndexGeneration.generation)
+            )
+        ]
+    s2_env.add_files([("c", b"THREE")])
+
+    rollback = threading.Thread(
+        target=s2indexer.rollback_generation,
+        args=(s2_env.db, "default", s2_env.data_dir, 1),
+    )
+
+    def checkpoint(stage):
+        if stage == "before_publish" and not rollback.is_alive():
+            rollback.start()
+            time.sleep(0.5)
+            assert rollback.is_alive()  # Waits for the group lock.
+
+    monkeypatch.setattr(s2indexer, "checkpoint", checkpoint)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    rollback.join(30)
+    assert not rollback.is_alive()
+    assert _current(s2_env.db).generation == 1
+    monkeypatch.setattr(s2indexer, "checkpoint", lambda stage: None)
+
+    # Publishing on a generation that is no longer current is refused.
+    with s2_env.db.session() as session:
+        gen3 = session.exec(
+            select(IndexGeneration).where(IndexGeneration.generation == 3)
+        ).one()
+    assert gen3.previous == 2
+    specs = indexbackend.parse_manifest(gen3.manifest)
+    with pytest.raises(BackendError, match="changed"):
+        s2_env.db.publish_generation(
+            "default", gen3.watermark, specs, expected=gen2_id
+        )
+
+    # The default target is the generation current before the latest
+    # publish, not the one numbered just below it.
+    assert s2indexer.step(s2_env.db, "default", opts)
+    assert _current(s2_env.db).previous == 1
+    back = s2indexer.rollback_generation(s2_env.db, "default", s2_env.data_dir)
+    assert back.generation == 1 and back.id == gen1_id
+
+
+def test_pin_does_not_wait_for_a_publish(s2_env):
+    s2_env.add_files([("a", b"PIN")])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    gen1 = _current(s2_env.db)
+    with s2_env.db.engine.connect() as publisher:
+        trans = publisher.begin()
+        publisher.execute(
+            text("UPDATE indexgeneration SET current = false WHERE current")
+        )
+        publisher.execute(
+            text(
+                "INSERT INTO indexgeneration (agent_group, generation,"
+                " watermark, manifest, file_count, current) VALUES"
+                " ('default', 2, :w, :m, 1, true)"
+            ),
+            {"w": gen1.watermark, "m": '{"version": 1}'},
+        )
+        with s2_env.db.session() as session:
+            session.execute(text("SET LOCAL lock_timeout = '2s'"))
+            scope = indexbackend.pin(session, "default")
+        assert scope.generation_id == gen1.id
+        trans.commit()
+    with s2_env.db.session() as session:
+        scope = indexbackend.pin(session, "default")
+    assert scope.generation_id not in (None, gen1.id)
+
+
 def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(s2_env):
     s2_env.add_files([(f"g{i}", f"VAL_{i}".encode()) for i in range(5)])
-    # Publish generation 1 (one file) and pin a search on it before
-    # publishing generations 2..5.
-    s2indexer.step(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=1,
-        max_deltas=1,
-        keep_generations=2,
-    )
+    opts = s2_env.opts(batch_size=1, min_merge=2, keep_generations=2)
+    s2indexer.step(s2_env.db, "default", opts)
     pinned_job = s2_env.submit(
         'rule r { strings: $a = "VAL_0" condition: $a }'
     )
-
-    # Finish indexing remaining files with max_deltas=1 so compaction
-    # replaces gen 1's segment in later generations.
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=1,
-        max_deltas=1,
-        keep_generations=2,
-    )
+    s2indexer.drain(s2_env.db, "default", opts)
     with s2_env.db.session() as session:
-        gens_before = {
+        gens = {
             g.generation: g
             for g in session.exec(
                 select(IndexGeneration).where(
@@ -825,37 +863,58 @@ def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(s2_env):
                 )
             ).all()
         }
-    assert 1 in gens_before  # Kept because pinned_job is unfinished.
+    assert 1 in gens  # Kept because pinned_job is unfinished.
     gen1_paths = [
         Path(spec.path)
-        for spec in indexbackend.parse_manifest(gens_before[1].manifest)
+        for spec in indexbackend.parse_manifest(gens[1].manifest)
     ]
     assert all(p.is_file() for p in gen1_paths)
+    # Compaction replaced gen 1's segment in the current generation.
+    current = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert not set(gen1_paths) & {Path(s.path) for s in current}
 
-    # Finish the pinned job, then run GC again.
     s2_env.drain_jobs()
     assert s2_env.db.get_job(pinned_job).status == JobStatus.done
-    deleted = s2indexer.gc_generations(
-        s2_env.db,
-        "default",
-        keep=2,
-        segments_dir=s2_env.data_dir / "default" / "segments",
-    )
+    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
+    deleted = s2indexer.gc_generations(s2_env.db, "default", segments, 2)
     assert 1 in deleted
     assert all(not p.exists() for p in gen1_paths)
+
+
+def test_gc_with_the_data_dir_spelled_differently(s2_env, tmp_path):
+    real = s2_env.data_dir
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    s2_env.add_files([(f"l{i}", f"LINK_{i}".encode()) for i in range(3)])
+    opts = Options(
+        data_dir=link, s2_bin=s2_env.s2_bin, batch_size=1, min_merge=100
+    )
+    s2indexer.drain(s2_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert len(specs) == 3
+    assert all(s.path.startswith(str(real.resolve())) for s in specs)
+
+    # GC through either spelling keeps every live segment.
+    for spelling in (real, link, Path(os.path.relpath(real))):
+        with s2indexer.group_lock(spelling, "default") as (segs, _, _):
+            s2indexer.gc_generations(s2_env.db, "default", segs, 1)
+        assert all(Path(s.path).is_file() for s in specs)
+        check_inventory(s2_env.db)
+
+    # A directory that lacks the live segments is not swept at all.
+    stray_dir = tmp_path / "elsewhere"
+    stray_dir.mkdir()
+    (stray_dir / "x.s2seg").write_bytes(b"x")
+    s2indexer.gc_generations(s2_env.db, "default", stray_dir, 1)
+    assert (stray_dir / "x.s2seg").exists()
 
 
 def test_smoke_web_queue_daemon_on_s2(s2_env):
     _, indexed_paths = s2_env.add_files(
         [("idx1", b"MATCH_ME one"), ("idx2", b"decoy")]
     )
-    s2indexer.drain(
-        s2_env.db,
-        "default",
-        data_dir=s2_env.data_dir,
-        s2_bin=s2_env.s2_bin,
-        batch_size=2,
-    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=2))
     _, tail_paths = s2_env.add_files([("tail1", b"MATCH_ME tail")])
     job_id = s2_env.submit(
         'rule smoke { strings: $a = "MATCH_ME" condition: $a }'

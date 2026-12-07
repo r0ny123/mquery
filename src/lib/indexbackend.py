@@ -137,18 +137,16 @@ def verify_segment(path: str | Path) -> Tuple[Dict[str, Any], Any]:
     return entry, s2py(f"verify of {path}", check)
 
 
-def parse_manifest_parts(
-    raw: Any,
-) -> Tuple[List[SegmentSpec], List[SegmentSpec]]:
-    """Return `(base_segments, delta_segments)` from a generation manifest."""
+def parse_manifest(raw: Any) -> List[SegmentSpec]:
+    """The segments of a manifest: {"version": 1, "base_segments": [...],
+    "delta_segments": [...]}, each a {"path", "sha256", "size"} object."""
     if not isinstance(raw, dict) or raw.get("version") != MANIFEST_VERSION:
         raise BackendError("Unsupported generation manifest")
-    parts: List[List[SegmentSpec]] = []
+    specs = []
     for field in ("base_segments", "delta_segments"):
         items = raw.get(field)
         if not isinstance(items, list):
             raise BackendError(f"Manifest {field} must be a list")
-        specs: List[SegmentSpec] = []
         for item in items:
             path = item.get("path") if isinstance(item, dict) else None
             digest = item.get("sha256") if isinstance(item, dict) else None
@@ -169,15 +167,7 @@ def parse_manifest_parts(
             ):
                 raise BackendError(f"Invalid segment in manifest {field}")
             specs.append(SegmentSpec(path, digest, size))
-        parts.append(specs)
-    return parts[0], parts[1]
-
-
-def parse_manifest(raw: Any) -> List[SegmentSpec]:
-    """The segments of a manifest: {"version": 1, "base_segments": [...],
-    "delta_segments": [...]}, each a {"path", "sha256", "size"} object."""
-    base, delta = parse_manifest_parts(raw)
-    return base + delta
+    return specs
 
 
 def _identity(path: str) -> Tuple[int, ...]:
@@ -237,6 +227,18 @@ def open_segments(
     return [_open_segment(spec, progress) for spec in specs]
 
 
+def open_trusted(spec: SegmentSpec) -> Any:
+    """Open a segment of a published generation without hashing it
+    again, which publishing a generation that keeps it can skip."""
+    try:
+        size = os.stat(fs_path(spec.path)).st_size
+    except OSError as exc:
+        raise BackendError(f"Cannot read segment {spec.path!r}: {exc}")
+    if size != spec.size:
+        raise BackendError(f"Segment {spec.path!r} size mismatch")
+    return s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
+
+
 def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     """The yx2ursa JSON IR for `job`, or '"all"' for a full scan."""
     if (
@@ -258,88 +260,28 @@ def _taints_match(file_taints: List[str], requested: List[str]) -> bool:
     return set(requested).issubset(file_taints)
 
 
-def pin(session: Session, group: str, lock: bool = False) -> PinnedScope:
+def pin(session: Session, group: str) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot. Nothing for a group with neither.
-
-    When `lock` is true, holds `FOR SHARE` on the pinned generation row so
-    GC cannot remove it before the job's `JobAgent` pin commits.
-    """
-    clause = " FOR SHARE" if lock else ""
-    generation = session.execute(
+    watermark, both from one snapshot. Nothing for a group with neither."""
+    generation, top = session.execute(
         text(
-            "SELECT id FROM indexgeneration"
-            f" WHERE agent_group = :group AND current = true{clause}"
+            """
+            SELECT
+                (SELECT id FROM indexgeneration
+                 WHERE agent_group = :group AND current = true),
+                COALESCE(
+                    (SELECT max(id) FROM catalogfile
+                     WHERE agent_group = :group),
+                    0
+                )
+            """
         ),
         {"group": group},
-    ).scalar_one_or_none()
-    top = session.execute(
-        text(
-            "SELECT COALESCE(max(id), 0) FROM catalogfile"
-            " WHERE agent_group = :group"
-        ),
-        {"group": group},
-    ).scalar_one()
+    ).one()
     if generation is None and top == 0:
         return PinnedScope([])
     label = f"s2:gen:{generation}" if generation is not None else "s2:tail"
     return PinnedScope([label], generation, int(top))
-
-
-def check_inventory(session: Session, agent_group: str) -> Dict[str, int]:
-    """Verify the inventory invariant for `agent_group` within `session`:
-    (ids in current generation's segments) U (catalog ids > W) == all
-    catalog ids of the group, and the two sets are disjoint.
-    """
-    current = session.exec(
-        select(IndexGeneration)
-        .where(IndexGeneration.agent_group == agent_group)
-        .where(IndexGeneration.current)
-    ).one_or_none()
-    watermark = current.watermark if current is not None else 0
-    seg_ids: List[int] = []
-    if current is not None:
-        segments = open_segments(parse_manifest(current.manifest))
-        held = sum(seg.file_count for seg in segments)
-        seg_ids, complete = s2py(
-            "select", lambda m: m.select(segments, '"all"')
-        )
-        if not complete or len(seg_ids) != held:
-            raise BackendError(
-                f"Generation {current.generation} segments hold {held} files"
-                f" ({len(seg_ids)} distinct), incomplete={not complete}"
-            )
-    all_ids = [
-        int(cid)
-        for cid in session.exec(
-            select(CatalogFile.id)
-            .where(CatalogFile.agent_group == agent_group)
-            .order_by(col(CatalogFile.id))
-        ).all()
-        if cid is not None
-    ]
-    below = [cid for cid in all_ids if cid <= watermark]
-    tail = [cid for cid in all_ids if cid > watermark]
-    overlap = set(seg_ids) & set(tail)
-    if overlap:
-        raise BackendError(
-            f"Inventory invariant violated for {agent_group}: "
-            f"ids in both segments and tail (first {min(overlap)})"
-        )
-    if seg_ids != below:
-        missing = sorted(set(below) - set(seg_ids))
-        extra = sorted(set(seg_ids) - set(below))
-        raise BackendError(
-            f"Inventory invariant violated for {agent_group}: "
-            f"missing={missing[:5]}, extra={extra[:5]}"
-        )
-    return {
-        "generation": int(current.generation) if current is not None else 0,
-        "watermark": int(watermark),
-        "segment_files": len(seg_ids),
-        "tail_files": len(tail),
-        "total_files": len(all_ids),
-    }
 
 
 def select_dataset(
