@@ -5,7 +5,6 @@ import DatabaseTopology from "./DatabaseTopology";
 import VersionStatus from "./VersionStatus";
 import api from "../api";
 import WarningPage from "../components/WarningPage";
-import { Link } from "react-router-dom";
 
 class StatusPage extends Component {
     constructor(props) {
@@ -27,7 +26,7 @@ class StatusPage extends Component {
                 this.setState({
                     backend: response.data,
                     ursaIDs: response.data.agents.map(
-                        (agent) => agent.spec.name
+                        (agent) => agent.spec.name,
                     ), // TODO: collect from endpoint
                 });
             })
@@ -40,14 +39,14 @@ class StatusPage extends Component {
     getAgentsUrsaURLDuplicatesWarning(agentgroups) {
         var ursaURLS = agentgroups.map((agent) => agent.spec.ursadb_url);
         var duplicateURLS = ursaURLS.filter(
-            (url, index) => ursaURLS.indexOf(url) !== index
+            (url, index) => ursaURLS.indexOf(url) !== index,
         );
         if (!duplicateURLS.length) {
             return null;
         }
         return `At least two agents share the same UrsaDB URL(s): \
         ${duplicateURLS.join(
-            ", "
+            ", ",
         )}. Something might be wrong with backend configuration.`;
     }
 
@@ -60,10 +59,10 @@ class StatusPage extends Component {
 
     render() {
         const ursaURLWarning = this.getAgentsUrsaURLDuplicatesWarning(
-            this.state.backend.agents
+            this.state.backend.agents,
         );
         const noAgentsWarning = this.getNoAgentsWarning(
-            this.state.backend.agents
+            this.state.backend.agents,
         );
         return (
             <ErrorBoundary error={this.state.error}>

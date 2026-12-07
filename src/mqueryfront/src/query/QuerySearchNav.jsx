@@ -18,6 +18,7 @@ const QuerySearchNav = (props) => {
 
     return (
         <Select
+            aria-label="Search only datasets with these taints"
             onChange={onChange}
             options={options}
             value={props.selectedTaints}

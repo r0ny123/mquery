@@ -2,14 +2,6 @@ export const isStatusFinished = (status, retryAt) =>
     ["done", "cancelled"].includes(status) ||
     (status === "incomplete" && !retryAt);
 
-const statusClassMap = {
-    done: "success",
-    new: "info",
-    processing: "info",
-    cancelled: "danger",
-    incomplete: "warning",
-};
-
 export const isAuthEnabled = (config) =>
     config && config["auth_enabled"] && config["auth_enabled"] !== "false";
 
@@ -23,7 +15,7 @@ export const openidLoginUrl = (config) => {
     login_url.searchParams.append("response_type", "code");
     login_url.searchParams.append(
         "redirect_uri",
-        window.location.origin + "/auth"
+        window.location.origin + "/auth",
     );
     return login_url;
 };

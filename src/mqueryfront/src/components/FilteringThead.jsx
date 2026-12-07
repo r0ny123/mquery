@@ -30,7 +30,7 @@ const FilteringThead = (props) => {
                         props.filterData.onClick(
                             props.filterData.attributeName,
                             el,
-                            index
+                            index,
                         )
                     }
                     key={index}

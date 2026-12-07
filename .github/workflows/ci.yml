@@ -69,22 +69,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: yarn
-          cache-dependency-path: src/mqueryfront/yarn.lock
-      - name: No console.log
-        run: |
-          if git grep -n "console.log" -- '*.js' ':!*.min.js' | grep -v noqa; then
-            echo "::error::Remove console.log calls (or mark them with noqa)."
-            exit 1
-          fi
-      - name: Prettier
-        run: npx --yes prettier@2.0.4 --tab-width=4 --check "src/**/*.js"
+          cache: npm
+          cache-dependency-path: src/mqueryfront/package-lock.json
       - name: Install
-        run: yarn install --frozen-lockfile --ignore-scripts
+        run: npm ci --ignore-scripts
+      # oxlint (bugs, React hooks, accessibility, no console.log) and Prettier.
+      - name: Lint
+        run: npm run lint
       - name: Build
-        run: yarn build
+        run: npm run build
       - name: Tests
-        run: yarn test
+        run: npm test
 
   unit:
     name: unit tests
@@ -136,6 +131,15 @@ jobs:
         run: >-
           docker run --rm --net mquery_default
           -v "$(readlink -f ./samples):/mnt/samples" mquery_tests
+      - name: Lighthouse
+        run: npx --yes @lhci/cli@0.16.1 autorun --config=src/mqueryfront/lighthouserc.json
+      - name: Upload Lighthouse reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lighthouse
+          path: .lighthouseci
+          if-no-files-found: ignore
       # Compose doesn't start the indexer, so its image is only built here.
       - name: Build indexer image
         run: docker build -f deploy/docker/indexer.Dockerfile .

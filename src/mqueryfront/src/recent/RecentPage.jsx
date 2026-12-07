@@ -108,7 +108,7 @@ class RecentPage extends Component {
         arrayOfObjects,
         attributeName,
         sortNumerically = false,
-        allElement = "All"
+        allElement = "All",
     ) {
         let returnList = null;
 

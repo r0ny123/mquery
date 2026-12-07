@@ -58,7 +58,7 @@ class QueryTimer extends Component {
             let processedTime =
                 this.state.currentTime - this.props.job.submitted;
             countDownSec = Math.round(
-                processedFiles * processedTime - processedTime
+                processedFiles * processedTime - processedTime,
             );
         }
 

@@ -23,7 +23,7 @@ function loadModules() {
         () => {
             modules = null;
             return {};
-        }
+        },
     );
     return modules;
 }
@@ -58,7 +58,7 @@ class QueryMonaco extends Component {
         };
         const { Error, Info } = monaco.MarkerSeverity;
         const markers = errors.map(({ start, end, message, code }) =>
-            marker(start, end, message, Error, code || undefined)
+            marker(start, end, message, Error, code || undefined),
         );
         if (count > errors.length) {
             const { end } = errors[errors.length - 1];
@@ -90,7 +90,7 @@ class QueryMonaco extends Component {
             const { data } = await api.post(
                 "/yara/check",
                 { raw_yara: model.getValue() },
-                request.signal
+                request.signal,
             );
             if (current()) this.setMarkers(data.errors, data.error_count);
         } catch (error) {
@@ -104,7 +104,7 @@ class QueryMonaco extends Component {
                 const delay = RETRY_DELAYS[attempt] ?? RETRY_DELAYS.at(-1);
                 this.checkTimer = setTimeout(
                     () => current() && this.check(attempt + 1),
-                    delay
+                    delay,
                 );
             }
         } finally {
@@ -122,7 +122,7 @@ class QueryMonaco extends Component {
     handleEditorDidMount(editor, monaco) {
         this.monacoEditor = editor;
         this.contentListener = editor.onDidChangeModelContent(() =>
-            this.scheduleCheck()
+            this.scheduleCheck(),
         );
         monaco.editor.addEditorAction({
             id: "submit",
@@ -204,7 +204,7 @@ loader.init().then((monaco) => {
             const found = suggest(
                 model.getValue(),
                 model.getOffsetAt(position),
-                await loadModules()
+                await loadModules(),
             );
             const word = model.getWordUntilPosition(position);
             const range = {

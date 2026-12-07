@@ -17,14 +17,14 @@ export function TranslationDetails({ translation, job }) {
 
     const rows = rules.slice(0, MAX_ROWS).map((rule, index) => {
         const sizeTerms = rule.query?.match(
-            /\bfilesize\s*(?:<=|>=|<|>)\s*\d+/g
+            /\bfilesize\s*(?:<=|>=|<|>)\s*\d+/g,
         );
         const status =
             rule.all === true
                 ? "No index constraint"
                 : rule.all === false
-                ? "Planned"
-                : "Unknown";
+                  ? "Planned"
+                  : "Unknown";
         const fallbacks = rule.fallbacks?.join("; ");
         return (
             <tr key={index}>
@@ -100,7 +100,6 @@ export default function QueryTranslation({ qhash, job }) {
 
     useEffect(() => {
         let current = true;
-        setTranslation(null);
         api.get(`/job/${qhash}/translation`)
             .then((response) => {
                 if (current) setTranslation(response.data);
@@ -113,6 +112,8 @@ export default function QueryTranslation({ qhash, job }) {
             });
         return () => {
             current = false;
+            // Don't show the previous job's plan while the next one loads.
+            setTranslation(null);
         };
     }, [qhash]);
 

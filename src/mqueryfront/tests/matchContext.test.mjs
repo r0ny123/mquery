@@ -32,11 +32,11 @@ test("markup in the sample stays text", () => {
 test("empty match and empty context", () => {
     assert.deepEqual(
         contextLines({ before: "ab", matching: "", after: "" }, 8, same),
-        [[{ text: "ab", bold: false }]]
+        [[{ text: "ab", bold: false }]],
     );
     assert.deepEqual(
         contextLines({ before: "", matching: "", after: "" }, 8, same),
-        []
+        [],
     );
 });
 

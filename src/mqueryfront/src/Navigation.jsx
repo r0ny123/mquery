@@ -1,6 +1,6 @@
 import React from "react";
 import { Link } from "react-router-dom";
-import { ReactComponent as Logo } from "./logo.svg";
+import Logo from "./logo.svg?react";
 import { isAuthEnabled, openidLoginUrl } from "./utils";
 
 function Navigation(props) {
@@ -22,9 +22,13 @@ function Navigation(props) {
         }
         loginElm = (
             <li className="nav-item nav-right">
-                <a className="nav-link" href="#" onClick={props.logout}>
+                <button
+                    type="button"
+                    className="nav-link btn btn-link"
+                    onClick={props.logout}
+                >
                     Logout ({props.session.preferred_username})
-                </a>
+                </button>
             </li>
         );
     } else {
@@ -40,7 +44,11 @@ function Navigation(props) {
     return (
         <nav className="navbar navbar-expand-lg navbar-dark bg-dark mb-3">
             <div className="container-fluid">
-                <Link className="navbar-brand" to={"/"}>
+                <Link
+                    className="navbar-brand"
+                    to={"/"}
+                    aria-label="mquery home"
+                >
                     <Logo width="150" />
                 </Link>
                 <button

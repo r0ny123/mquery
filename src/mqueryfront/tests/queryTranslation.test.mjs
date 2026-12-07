@@ -10,8 +10,8 @@ const { renderToStaticMarkup } = require("react-dom/server");
 
 function load(react = React, api = {}, name = "QueryTranslation", mocks = {}) {
     const source = readFileSync(
-        new URL(`../src/query/${name}.js`, import.meta.url),
-        "utf8"
+        new URL(`../src/query/${name}.jsx`, import.meta.url),
+        "utf8",
     );
     const { code } = transformSync(source, { loader: "jsx", format: "cjs" });
     const module = { exports: {} };
@@ -24,7 +24,7 @@ function load(react = React, api = {}, name = "QueryTranslation", mocks = {}) {
     new Function("module", "exports", "require", code)(
         module,
         module.exports,
-        mockedRequire
+        mockedRequire,
     );
     return module.exports;
 }
@@ -51,7 +51,7 @@ test("renders rule plans, size terms and the search-wide outcome", () => {
     };
     const job = { lane: "sweep", lane_reason: "The search is broad." };
     const html = renderToStaticMarkup(
-        React.createElement(TranslationDetails, { translation, job })
+        React.createElement(TranslationDetails, { translation, job }),
     );
     for (const text of [
         "How this search runs",
@@ -69,11 +69,11 @@ test("renders rule plans, size terms and the search-wide outcome", () => {
     const row = (name) => rows.find((item) => item.includes(`>${name}</th>`));
     assert.match(
         row("planned"),
-        /Planned.*\{414243\}.*filesize &gt;= 2.*filesize &lt; 4096/
+        /Planned.*\{414243\}.*filesize &gt;= 2.*filesize &lt; 4096/,
     );
     assert.match(
         row("unplanned"),
-        /No index constraint.*no usable atoms.*\{\}/
+        /No index constraint.*no usable atoms.*\{\}/,
     );
     assert.match(row("shortened"), /Planned.*Details omitted.*Unknown/);
 
@@ -81,7 +81,7 @@ test("renders rule plans, size terms and the search-wide outcome", () => {
         React.createElement(TranslationDetails, {
             translation: { query: "{414243}", rules: [translation.rules[0]] },
             job: { lane: "interactive" },
-        })
+        }),
     );
     assert.match(narrowed, /Combined index query:.*\{414243\}/);
     assert.doesNotMatch(narrowed, /every file/);
@@ -94,7 +94,7 @@ test("hides empty translations and keeps returned text as text", () => {
             React.createElement(TranslationDetails, {
                 translation,
                 job: { lane: "batch" },
-            })
+            }),
         );
     for (const translation of [null, undefined, {}, { rules: [] }]) {
         assert.equal(render(translation), "");
@@ -115,7 +115,7 @@ test("caps long rule tables and reports load failures", async () => {
         React.createElement(TranslationDetails, {
             translation: { rules },
             job: {},
-        })
+        }),
     );
     assert.equal((html.match(/<tr>/g) || []).length, 201);
     assert.ok(html.includes("5 more rules not shown."));
@@ -157,7 +157,7 @@ test("discards a translation response after changing jobs", async () => {
     effect();
     assert.deepEqual(
         requests.map(({ path }) => path),
-        ["/job/first/translation", "/job/second/translation"]
+        ["/job/first/translation", "/job/second/translation"],
     );
     requests[1].resolve({ data: { query: "second" } });
     requests[0].resolve({ data: { query: "first" } });

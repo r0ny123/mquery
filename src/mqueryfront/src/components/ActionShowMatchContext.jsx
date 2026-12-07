@@ -55,7 +55,7 @@ function ContextCell({ foundSample, lineLength, transformFunc }) {
         <React.Fragment key={line}>
             {line > 0 && <br />}
             {pieces.map((piece, i) =>
-                piece.bold ? <b key={i}>{piece.text}</b> : piece.text
+                piece.bold ? <b key={i}>{piece.text}</b> : piece.text,
             )}
         </React.Fragment>
     ));
@@ -73,6 +73,7 @@ const ActionShowMatchContext = (props) => {
             <button
                 type="button"
                 className="btn-close"
+                aria-label="Close"
                 onClick={() => setShowModal(false)}
             />
         </div>
@@ -84,19 +85,19 @@ const ActionShowMatchContext = (props) => {
                 const foundSample = props.context[rulename][identifier];
                 return (
                     <React.Fragment key={identifier}>
-                        <td scope="row">
+                        <td>
                             <span className="badge rounded-pill bg-info ms-1 mt-1">
                                 {identifier}
                             </span>
                         </td>
-                        <td scope="row" className="text-monospace">
+                        <td className="text-monospace">
                             <ContextCell
                                 foundSample={foundSample}
                                 lineLength={48}
                                 transformFunc={base64ToHex}
                             />
                         </td>
-                        <td scope="row" className="text-monospace">
+                        <td className="text-monospace">
                             <ContextCell
                                 foundSample={foundSample}
                                 lineLength={8}
@@ -105,16 +106,13 @@ const ActionShowMatchContext = (props) => {
                         </td>
                     </React.Fragment>
                 );
-            }
+            },
         );
 
         return (
             <React.Fragment key={rulename}>
                 <tr>
-                    <td
-                        scope="row fit-content"
-                        rowSpan={Object.keys(props.context[rulename]).length}
-                    >
+                    <td rowSpan={Object.keys(props.context[rulename]).length}>
                         <span className="badge rounded-pill bg-primary ms-1 mt-1">
                             {rulename}
                         </span>
@@ -156,7 +154,9 @@ const ActionShowMatchContext = (props) => {
                         className="modal-container"
                         style={{ zIndex: focus ? 100 : 10 }}
                         ref={ref}
-                        onClick={() => setFocus(true)}
+                        role="dialog"
+                        aria-label={`Match context for ${props.filename}`}
+                        onPointerDown={() => setFocus(true)}
                     >
                         <div
                             className="modal modal-block"

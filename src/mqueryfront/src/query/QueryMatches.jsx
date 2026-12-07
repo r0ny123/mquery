@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import Pagination from "replace-js-pagination";
+import { Pagination } from "replace-js-pagination";
 import FilterIcon from "../components/FilterIcon";
 import QueryMatchesItem from "./QueryMatchesItem";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
@@ -87,10 +87,10 @@ const QueryMatches = (props) => {
             }
             return null;
         })
-        .map((match, index) => {
+        .map((match) => {
             const downloadUrl = new URL(
                 `${api_url}/download`,
-                document.baseURI
+                document.baseURI,
             );
             const params =
                 match.id !== undefined && match.id !== null
@@ -111,13 +111,14 @@ const QueryMatches = (props) => {
         });
 
     const filtersHead = filters.map((v) => (
-        <span
+        <button
+            type="button"
             key={v}
-            className="badge rounded-pill bg-secondary ms-1 mt-1 cursor-pointer"
+            className="badge rounded-pill bg-secondary ms-1 mt-1 border-0"
             onClick={() => updateFilter(v)}
         >
             {v}
-        </span>
+        </button>
     ));
 
     return (

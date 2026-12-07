@@ -11,8 +11,8 @@ const busy = { response: { status: 503 } };
 
 function load(name, mocks, { setTimeout, clearTimeout } = globalThis) {
     const source = readFileSync(
-        new URL(`../src/query/${name}.js`, import.meta.url),
-        "utf8"
+        new URL(`../src/query/${name}.jsx`, import.meta.url),
+        "utf8",
     );
     const { code } = transformSync(source, { loader: "jsx", format: "cjs" });
     const module = { exports: {} };
@@ -20,7 +20,7 @@ function load(name, mocks, { setTimeout, clearTimeout } = globalThis) {
         module,
         (id) => (id in mocks ? mocks[id] : require(id)),
         setTimeout,
-        clearTimeout
+        clearTimeout,
     );
     return module.exports.default;
 }
@@ -80,7 +80,7 @@ function editor() {
                 return timer;
             },
             clearTimeout: (id) => timers.delete(id),
-        }
+        },
     );
     const component = new QueryMonaco({ onValueChanged() {} });
     component.handleEditorDidMount(
@@ -92,7 +92,7 @@ function editor() {
                 return { dispose: () => (contentChanged = undefined) };
             },
         },
-        monaco
+        monaco,
     );
     return {
         component,

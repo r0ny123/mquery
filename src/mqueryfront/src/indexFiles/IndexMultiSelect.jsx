@@ -13,6 +13,7 @@ class IndexMultiselect extends Component {
         return (
             <Select
                 name={this.props.name}
+                aria-label={this.props.label}
                 options={this.optionsList}
                 placeholder={this.props.placeholder}
                 value={this.props.value}

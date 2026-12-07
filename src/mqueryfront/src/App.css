@@ -74,10 +74,6 @@
     color: var(--blue) !important;
 }
 
-.cursor-pointer {
-    cursor: pointer;
-}
-
 .modal-container {
     position: absolute;
     offset-distance: 10px;

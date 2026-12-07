@@ -8,13 +8,13 @@ class ErrorBoundary extends Component {
         this.state = { error: error };
     }
 
-    componentDidUpdate(prevProps, prevState, snapshot) {
+    componentDidUpdate() {
         if (this.props.error !== this.state.error) {
             this.setState({ error: this.props.error });
         }
     }
 
-    componentDidCatch(error, info) {
+    componentDidCatch(error) {
         this.setState({ error: error });
     }
 
