@@ -2,6 +2,7 @@
 import argparse
 from multiprocessing import Process
 import logging
+import uuid
 from time import sleep
 
 from .util import setup_logging
@@ -56,6 +57,7 @@ def main() -> None:
 
     for child in children:
         child.start()
+    presence_id = uuid.uuid4().hex
     try:
         db = Database()
         # The reaper: leases of dead workers go back to the queue.
@@ -65,6 +67,10 @@ def main() -> None:
                 db.watch_searches(db.now())
             except Exception:
                 logging.exception("Search watchdog failed")
+            try:
+                db.report_workers(presence_id, args.group_id, len(children))
+            except Exception:
+                logging.exception("Could not report live workers")
             sleep(interval)
         # Let the service supervisor restart the daemon and workers together.
         raise SystemExit("An mquery worker exited")

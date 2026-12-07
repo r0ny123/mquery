@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import stat
 import threading
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy import BigInteger, String, and_, any_, func, literal, text
@@ -464,6 +464,7 @@ def select_dataset(
             raise BackendError("No time left for the s2 select")
         return ms
 
+    started = monotonic_ns()
     progress()
     group = agent.group_id
     floor = claim.reuse_floor or 0
@@ -483,6 +484,7 @@ def select_dataset(
             remaining_ms,
             floor,
         )
+    lookup_ns = monotonic_ns() - started
     expected = len(candidates)
     for position in range(0, expected, pop_size):
         chunk = candidates[position : position + pop_size]
@@ -491,4 +493,4 @@ def select_dataset(
         ):
             return
         renew()
-    agent.db.record_select(job.id, claim.token, expected)
+    agent.db.record_select(job.id, claim.token, expected, lookup_ns)

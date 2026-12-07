@@ -5,7 +5,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from itertools import zip_longest
 from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
-from time import time, time_ns
+from time import monotonic_ns, time, time_ns
 import base64
 import hashlib
 import json
@@ -49,6 +49,8 @@ from .models.match import Match
 from .models.queuedfile import QueuedFile
 from .models.yarax import YaraxFilePath, YaraxFileRecord, YaraxJob
 from .schema import (
+    HuntAccounting,
+    JobDetail,
     MatchesSchema,
     ConfigSchema,
     FileToQueueSchema,
@@ -177,6 +179,14 @@ class PermanentSearchError(RuntimeError):
 
 def lease_seconds() -> int:
     return app_config.queue.lease
+
+
+# Seconds a daemon's report of its live workers holds.
+WORKER_TTL = 20
+
+
+def seconds(ns: Optional[int]) -> Optional[float]:
+    return None if ns is None else ns / 1e9
 
 
 def match_rows(matches: List[Match]) -> str:
@@ -401,6 +411,58 @@ class Database:
             found = self.__get_job(session, job)
             self._with_progress(session, [found])
             return found
+
+    def get_job_detail(self, job_id: JobId) -> JobDetail:
+        """A job with what its current attempt has cost so far: running
+        totals the acknowledgements keep. A search in a shared sweep gets
+        the sweep's work, and the timeouts of its own scans."""
+        with self.session() as session:
+            job = self.__get_job(session, job_id)
+            self._with_progress(session, [job])
+            work = session.get(Job, job.sweep_id) if job.sweep_id else job
+            assert work is not None
+            return JobDetail(
+                **job.dict(),
+                accounting=HuntAccounting(
+                    candidates=work.total_files,
+                    files_scanned=work.files_processed,
+                    bytes_scanned=work.bytes_scanned,
+                    timeouts=job.sweep_timeouts
+                    if job.sweep_id
+                    else job.scan_timeouts,
+                    scan_cpu_seconds=work.scan_cpu_ns / 1e9,
+                    index_lookup_seconds=work.lookup_ns / 1e9,
+                    scan_seconds=work.scan_ns / 1e9,
+                    translate_seconds=seconds(job.translate_ns),
+                    admission_seconds=seconds(job.admission_ns),
+                ),
+            )
+
+    def report_workers(self, instance: str, group: str, workers: int) -> None:
+        """Renew this daemon's count of live workers for WORKER_TTL
+        seconds, on the database clock, and forget expired ones."""
+        with self.session() as session:
+            session.execute(
+                text(
+                    """
+                    WITH clock AS (SELECT extract(epoch FROM
+                        statement_timestamp())::bigint AS now
+                    ), expired AS (
+                        DELETE FROM workerpresence
+                        WHERE expires <= (SELECT now FROM clock) AND id <> :id
+                    )
+                    INSERT INTO workerpresence (id, agent_id, workers, expires)
+                    SELECT :id, g.id, :workers, clock.now + :ttl
+                    FROM agentgroup g, clock WHERE g.name = :group
+                    ON CONFLICT (id) DO UPDATE SET agent_id = excluded.agent_id,
+                        workers = excluded.workers, expires = excluded.expires
+                    """
+                ),
+                dict(
+                    id=instance, group=group, workers=workers, ttl=WORKER_TTL
+                ),
+            )
+            session.commit()
 
     def get_valid_jobs(self, username_filter: Optional[str]) -> List[Job]:
         """Retrieves valid (accessible) jobs from the database."""
@@ -928,7 +990,13 @@ class Database:
             session.commit()
         return True
 
-    def record_select(self, job_id: JobId, token: str, expected: int) -> bool:
+    def record_select(
+        self,
+        job_id: JobId,
+        token: str,
+        expected: int,
+        lookup_ns: int = 0,
+    ) -> bool:
         """The select has read its iterator to the end and staged every
         candidate: queue its first BATCH_WINDOW batches (the rest wait
         behind them), and the group's next select."""
@@ -973,6 +1041,7 @@ class Database:
             job.total_files += expected
             job.last_progress = now
             dataset.expected = expected
+            job.lookup_ns += lookup_ns
             step.state = DONE
             step.lease_until = step.deadline = None
             if expected == 0:
@@ -996,7 +1065,8 @@ class Database:
             SET state = 'done', lease_until = NULL, deadline = NULL,
                 files = NULL, filtered = :filtered,
                 matched = (SELECT count(*) FROM added),
-                exceptions = CAST(:exceptions AS json)
+                exceptions = CAST(:exceptions AS json),
+                scanned_bytes = :bytes, scan_cpu_ns = :scan_cpu_ns
             WHERE id = :step
         ), promoted AS (
             UPDATE jobdelivery SET state = 'queued', queued_at = :now
@@ -1016,6 +1086,9 @@ class Database:
                 files_errored = files_errored + :errored,
                 files_matched = files_matched + (SELECT count(*) FROM added),
                 bytes_scanned = bytes_scanned + :bytes,
+                scan_timeouts = scan_timeouts + :timeouts,
+                scan_cpu_ns = scan_cpu_ns + :scan_cpu_ns,
+                scan_ns = scan_ns + :scan_ns,
                 last_progress = :now
             WHERE internal_id = :job
             RETURNING files_processed + files_filtered = total_files
@@ -1037,6 +1110,9 @@ class Database:
         scanned_bytes: int = 0,
         fan_out: Optional[Dict[int, Tuple[List[Match], int, int]]] = None,
         errored: int = 0,
+        timeouts: int = 0,
+        scan_cpu_ns: int = 0,
+        scan_ns: int = 0,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
@@ -1094,6 +1170,9 @@ class Database:
                     exceptions=json.dumps(exceptions) if exceptions else None,
                     bytes=scanned_bytes,
                     errored=errored,
+                    timeouts=timeouts,
+                    scan_cpu_ns=scan_cpu_ns,
+                    scan_ns=scan_ns,
                 ),
             ).one()
             if drained or complete or over:
@@ -1497,6 +1576,8 @@ class Database:
         job.retry_at = job.finished = job.error = None
         job.files_processed = job.files_filtered = job.files_matched = 0
         job.files_errored = job.total_files = 0
+        job.bytes_scanned = job.scan_timeouts = job.scan_cpu_ns = 0
+        job.scan_ns = job.lookup_ns = 0
         job.datasets_left = job.total_datasets = total
         job.agents_left = sum(bool(ids) for ids in pins.values())
         if job.reused_from:
@@ -1710,6 +1791,8 @@ class Database:
         estimate: Optional[Dict[str, Any]] = None,
         sweep_members: Optional[List[JobId]] = None,
         reuse_results: bool = True,
+        started_ns: Optional[int] = None,
+        translate_ns: Optional[int] = None,
     ) -> JobId:
         """Pin submission-time coverage and queue the first selects, in one
         transaction.
@@ -1832,6 +1915,10 @@ class Database:
                 rule_author=rule_author,
                 raw_yara=raw_yara,
                 submitted=now,
+                translate_ns=translate_ns,
+                admission_ns=None
+                if started_ns is None
+                else monotonic_ns() - started_ns - (translate_ns or 0),
                 pinned_ns=pinned_ns,
                 files_limit=files_limit,
                 reference=reference,

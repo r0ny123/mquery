@@ -231,6 +231,7 @@ def test_compile_and_translation_come_from_one_child(monkeypatch):
     assert len(calls) == 1 and calls[0]["translate"]["filesize"] is False
     assert done.translation.result["combined"] == MARKER
     assert done.translation.error is None
+    assert done.translation.elapsed_ns > 0
     assert done.sha256 == yarax.compile_rules(RULE).sha256
     # Nobody asked: no translation, and the old reply format.
     assert yarax.compile_isolated(RULE).translation is None

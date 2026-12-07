@@ -348,6 +348,10 @@ def test_one_sweep_scans_for_all_waiting_searches(tmp):
             60,
             expected,
         )
+        accounting = lane_hunt.db.get_job_detail(ids[key]).accounting
+        assert accounting.candidates == accounting.files_scanned == 60
+        assert accounting.bytes_scanned == 30 * (len(b"candidate") + 100)
+        assert accounting.scan_cpu_seconds > 0
     # The sweep itself is not listed as a search.
     listed = {job.id for job in lane_hunt.db.get_valid_jobs(None)}
     assert listed == set(ids.values())
@@ -833,6 +837,11 @@ def test_timeouts_count_over_the_whole_sweep(tmp, monkeypatch):
     )
     assert fast.status == JobStatus.done
     assert "taken out of the sweep" in slow[0].error
+    # Each search keeps its own timeouts; the sweep's work is shared.
+    fast_work = tmp.db.get_job_detail(fast.id).accounting
+    slow_work = tmp.db.get_job_detail(slow[0].id).accounting
+    assert fast_work.timeouts == 0 < slow_work.timeouts
+    assert fast_work.files_scanned == slow_work.files_scanned
 
 
 def test_a_search_in_the_sweep_keeps_its_match_limit(tmp, monkeypatch):

@@ -157,8 +157,10 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
 
     def inline(job, files, records, next_file):
         state = scanworker.ProcessState(db)
-        return scanworker.settle(
-            scanworker.scan_batch(state, job, files, records)
+        return scanworker.ScanResults(
+            scanworker.settle(
+                scanworker.scan_batch(state, job, files, records)
+            )
         )
 
     monkeypatch.setattr(scanworker, "run", inline)

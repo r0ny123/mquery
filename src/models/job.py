@@ -23,6 +23,13 @@ def _bigint(nullable: bool = False):
     return Field(sa_column=Column(BigInteger, nullable=nullable))
 
 
+def _counter():
+    return Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default="0"),
+    )
+
+
 class JobStatus(Enum):
     done = "done"
     new = "new"
@@ -109,6 +116,22 @@ class Job(JobView, table=True):
         UniqueConstraint("id", name="uq_job_id"),
         {"extend_existing": True},
     )
+
+    translate_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    admission_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """Time the submission spent translating the rules, and the rest of
+    its time before the search was queued."""
+    scan_timeouts: int = _counter()
+    scan_cpu_ns: int = _counter()
+    scan_ns: int = _counter()
+    lookup_ns: int = _counter()
+    """Running totals of the current attempt, kept by the steps'
+    acknowledgements: timed-out files, scan process CPU time, scan and
+    index lookup wall time."""
 
     attempt_no: int = 0
     last_progress: Optional[int] = Field(

@@ -999,3 +999,43 @@ def test_result_reuse_up_and_down(tmp_path):
             == 0
         )
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_hunt_accounting_migration_up_and_down(tmp_path):
+    before = "e7b2d9a4c1f6"
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", before)
+    alembic(tmp_path, "upgrade", "head")
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into agentgroup (name, ursadb_url) values ('workers', 'u')"
+            )
+        )
+        c.execute(
+            text(
+                "insert into workerpresence (id, agent_id, workers, expires) "
+                "select 'instance', id, 2, 123 from agentgroup"
+            )
+        )
+        assert (
+            c.execute(text("select workers from workerpresence")).scalar_one()
+            == 2
+        )
+        assert (
+            c.execute(text("select scanned_bytes from jobdelivery")).all()
+            == []
+        )
+    alembic(tmp_path, "downgrade", before)
+    assert "translate_ns" not in column_types(engine)
+    with engine.connect() as c:
+        assert (
+            c.execute(
+                text("select to_regclass('workerpresence')")
+            ).scalar_one()
+            is None
+        )
+    alembic(tmp_path, "upgrade", "head")

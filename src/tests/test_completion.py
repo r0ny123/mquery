@@ -1,6 +1,7 @@
 """Exercise the submission, the Postgres work queue and the completion
 paths without Docker."""
 
+import json
 import os
 import threading
 import time
@@ -19,6 +20,7 @@ from .. import (
     db as dbmodule,
     jobqueue,
     metadata,
+    metrics,
     scanworker,
     tasks,
     translator,
@@ -32,6 +34,7 @@ from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
 from ..schema import QueryRequestSchema
 from .conftest import reset_database
+from .test_auth import parse_metrics, request
 
 REAL_SCAN = scanworker.scan
 REAL_RUN = scanworker.run
@@ -169,8 +172,10 @@ def hunt(database_url, monkeypatch, tmp_path):
     def inline(job, files, records, next_file):
         """The scan process's work, done in this process."""
         state = scanworker.ProcessState(db)
-        return scanworker.settle(
-            scanworker.scan_batch(state, job, files, records)
+        return scanworker.ScanResults(
+            scanworker.settle(
+                scanworker.scan_batch(state, job, files, records)
+            )
         )
 
     monkeypatch.setattr(scanworker, "run", inline)
@@ -615,6 +620,37 @@ def test_batch_that_keeps_losing_its_worker_ends_the_attempt(hunt):
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no) == (JobStatus.done, 2)
+
+
+def test_a_new_attempt_starts_its_totals_from_zero(hunt):
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.run_one()
+    for _ in range(dbmodule.MAX_STEP_LEASES):
+        assert hunt.lease() is not None  # ... and the worker dies.
+        hunt.db.watch_searches(hunt.lease_expiry())
+    retry_at = hunt.db.get_job(job_id).retry_at
+    assert retry_at is not None
+    # What the first attempt spent, and a budget one file fits in.
+    totals = ("bytes_scanned", "scan_timeouts", "scan_cpu_ns", "scan_ns")
+    with hunt.db.session() as session:
+        session.execute(
+            text(
+                "UPDATE job SET byte_budget = :size, "
+                + ", ".join(f"{total} = 1000" for total in totals)
+                + " WHERE id = :job"
+            ),
+            dict(size=len(b"candidate"), job=job_id),
+        )
+        session.commit()
+    hunt.db.watch_searches(retry_at)
+    job = hunt.db.get_job(job_id)
+    assert job.attempt_no == 2
+    assert [getattr(job, total) for total in (*totals, "lookup_ns")] == [0] * 5
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.lane) == (JobStatus.done, "batch")
+    assert job.bytes_scanned == len(b"candidate")
 
 
 def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
@@ -2084,3 +2120,76 @@ def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
     with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
         sha = match["meta"]["sha256"]["display_text"]
         assert zf.read(sha) == payload
+
+
+def test_hunt_accounting_matches_outcomes(hunt, monkeypatch):
+    hunt.files("a", 3)
+    hunt.datasets["a"].append("/nonexistent")
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job_detail(job_id)
+    rows = [row for row in hunt.steps(job_id, "done") if row.part >= 0]
+    assert job.status == JobStatus.incomplete  # The missing file errs.
+    accounting = job.accounting
+    assert accounting.candidates == sum(row.count for row in rows) == 4
+    assert accounting.files_scanned == 4
+    assert accounting.bytes_scanned == 3 * len(b"candidate")
+    assert job.files_matched == 3 and job.files_errored == 1
+    assert accounting.timeouts == 0
+    for phase in ("translate", "admission", "index_lookup", "scan"):
+        assert getattr(accounting, f"{phase}_seconds") > 0
+    status, _, body = run(request(f"/api/job/{job_id}"))
+    assert status == 200
+    assert json.loads(body)["accounting"]["candidates"] == 4
+
+    hunt.db.report_workers("daemon", WORKER, 2)
+    hunt.db.report_workers("other", WORKER, 1)
+    hunt.db.report_workers("expired", WORKER, 7)
+    with hunt.db.session() as session:
+        session.execute(
+            text("UPDATE workerpresence SET expires = 0 WHERE id = 'expired'")
+        )
+        session.commit()
+    monkeypatch.setattr(metrics, "_cache", (0.0, ""))
+    status, _, body = run(request("/metrics"))
+    assert status == 200
+    samples = parse_metrics(body)
+    group = f'{{group="{WORKER}"}}'
+    assert samples["mquery_live_workers" + group] == 3
+    assert samples["mquery_retained_files_scanned" + group] == 4
+    assert samples["mquery_retained_bytes_scanned" + group] == 27
+    # The job ended incomplete: not among the finished hunts.
+    within = "mquery_retained_hunts_within_seconds"
+    assert samples[within + '{phase="total",le="+Inf"}'] == 0
+    assert samples['mquery_queue_depth{lane="batch"}'] == 0
+    # Rendered once for a few seconds.
+    monkeypatch.setattr(metrics, "exposition", lambda _: "")
+    assert run(request("/metrics"))[2] == body
+    assert metrics.label('a"\\\n') == 'a\\"\\\\\\n'
+
+
+def test_hunt_records_timeouts_once_under_the_current_lease(hunt, monkeypatch):
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    assert hunt.run_one()
+    first = hunt.lease()
+    assert first is not None
+    hunt.db.watch_searches(hunt.lease_expiry())
+
+    def timed_out(*args, **kwargs):
+        result, data = REAL_SCAN(*args, **kwargs)
+        return yarax.Outcome(
+            yarax.TIMEOUT, "test_timeout", size=result.size
+        ), data
+
+    monkeypatch.setattr(scanworker, "scan", timed_out)
+    # The lease that ran out records nothing.
+    assert not hunt.db.acknowledge_batch(
+        job_id, first.token, [], 0, scan_cpu_ns=10**12
+    )
+    hunt.drain()
+    accounting = hunt.db.get_job_detail(job_id).accounting
+    assert accounting.files_scanned == accounting.timeouts == 2
+    assert accounting.scan_cpu_seconds < 1000
+    step = next(step for step in hunt.steps(job_id) if step.part == 0)
+    assert step.attempts == 2

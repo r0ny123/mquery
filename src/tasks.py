@@ -1,6 +1,6 @@
 import os
 from typing import Callable, Dict, List, Optional
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 import logging
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError
@@ -169,7 +169,7 @@ class Agent:
 
     def execute_yara(
         self, job: Job, files: List[str], next_file: Callable[[], None]
-    ) -> List[scanworker.Result]:
+    ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
         return scanworker.run(
@@ -331,7 +331,9 @@ def select_dataset(
 
     # Eligibility was decided at admission. Live tags cannot change it.
     # A quarantine flag raises from here.
+    started = monotonic_ns()
     result = agent.ursa.query(job.ursadb_query, dataset=claim.dataset_id)
+    lookup_ns = monotonic_ns() - started
     if "error" in result:
         reason = result["error"]
         if "Invalid dataset specified in query" in reason:
@@ -342,7 +344,9 @@ def select_dataset(
     position = 0
     while position < expected:
         count = min(POP_SIZE, expected - position)
+        started = monotonic_ns()
         pop = pop_batch(agent, iterator, count)
+        lookup_ns += monotonic_ns() - started
         if pop.total_files != expected:
             raise RuntimeError("ursadb pop changed the candidate total")
         if pop.iterator_pos != position + count:
@@ -353,7 +357,7 @@ def select_dataset(
             return
         renew()
         position += count
-    agent.db.record_select(job.id, claim.token, expected)
+    agent.db.record_select(job.id, claim.token, expected, lookup_ns)
 
 
 def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
@@ -384,16 +388,19 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
             agent.db.renew_deadline(claim.token, budget)
             deadline = monotonic() + budget
 
+    started = monotonic_ns()
     results = agent.execute_yara(job, files, next_file)
+    scan_ns = monotonic_ns() - started
     matches = []
     exceptions: List[List[str]] = []
-    filtered = errored = scanned_bytes = 0
+    filtered = errored = timeouts = scanned_bytes = 0
     for name, outcome, meta in results:
         if outcome is None:
             filtered += 1
             exceptions.append([name, FILTERED])
         elif not outcome.is_verdict:
             errored += 1
+            timeouts += outcome.kind == yarax.TIMEOUT
             exceptions.append([name, f"{outcome.kind}:{outcome.reason}"[:200]])
         else:
             scanned_bytes += max(0, outcome.size)
@@ -414,6 +421,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         exceptions,
         scanned_bytes,
         errored=errored,
+        timeouts=timeouts,
+        scan_cpu_ns=results.cpu_ns,
+        scan_ns=scan_ns,
     )
 
 

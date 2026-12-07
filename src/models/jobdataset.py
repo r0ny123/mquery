@@ -192,3 +192,11 @@ class JobDelivery(SQLModel, table=True):
         default=None, sa_column=Column(BigInteger)
     )
     """Ruleset version of the current livehunt lease."""
+    scanned_bytes: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    scan_cpu_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """What a batch cost, for the scan figures per worker group: bytes
+    scanned and the scan process's CPU time."""

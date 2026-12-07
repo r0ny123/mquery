@@ -92,6 +92,12 @@ class Found(NamedTuple):
 Result = Tuple[str, Optional[yarax.Outcome], Optional[Dict[str, Any]]]
 
 
+class ScanResults(List[Result]):
+    """A batch's outcomes, and the scan process CPU time they took."""
+
+    cpu_ns = 0
+
+
 class InFlight(NamedTuple):
     seq: int
     name: Optional[str]  # None between two files of the batch
@@ -108,6 +114,8 @@ class Slot:
     """
 
     def __init__(self) -> None:
+        # CPU time of the batch so far, still there if the process dies.
+        self.cpu_ns = RawValue(ctypes.c_uint64, 0)
         self._seq = RawValue(ctypes.c_uint64, 0)
         self._deadline = RawValue(ctypes.c_double, 0.0)
         self._busy = RawValue(ctypes.c_int, 0)
@@ -461,6 +469,7 @@ def scan_batch(
     """Scan a batch: an outcome for each file, or a reason the batch
     can't have any ("rejected", the rules don't compile; "changed", a
     file is not the one the search was pinned to)."""
+    started = time.process_time_ns()
     settings = Settings.now()
     results: List[Result] = []
     state.slot.batch(True)
@@ -484,11 +493,13 @@ def scan_batch(
                     return results, ("changed", str(exc))
                 results.append((name, outcome, meta))
                 state.journal.add(results[-1])
+                state.slot.cpu_ns.value = time.process_time_ns() - started
         finally:
             state.plugins.cleanup()
             state.journal.finish()
         return results, None
     finally:
+        state.slot.cpu_ns.value = time.process_time_ns() - started
         state.slot.batch(False)
 
 
@@ -571,21 +582,23 @@ class ScanProcess:
         files: List[str],
         records: Dict[str, Found],
         next_file: Callable[[], None],
-    ) -> List[Result]:
+    ) -> ScanResults:
         """An outcome for each of `files`. `next_file` is called each
         time the process starts on a file, to keep the step alive: each
         file has hard_timeout, whatever the files before it took."""
-        results: List[Result] = []
+        results = ScanResults()
         rest = list(files)
         while rest:
             if self.process is None or not self.process.is_alive():
                 self.stop()
                 self._start()
+            self.slot.cpu_ns.value = 0
             try:
                 reply, lost = self._wait(job, rest, records, next_file)
             except BaseException:
                 self.stop()
                 raise
+            results.cpu_ns += self.slot.cpu_ns.value
             if reply is not None:
                 if any(
                     o and o.reason in RECYCLE_AFTER for _, o, _ in reply[0]
@@ -595,9 +608,10 @@ class ScanProcess:
                         "Scan process replaced after an engine fault"
                     )
                     self.stop()
-                return results + settle(reply)
+                results.extend(settle(reply))
+                return results
             self.stop()
-            results += lost
+            results.extend(lost)
             rest = rest[len(lost) :]
         return results
 
@@ -681,7 +695,7 @@ def run(
     files: List[str],
     records: Dict[str, Found],
     next_file: Callable[[], None],
-) -> List[Result]:
+) -> ScanResults:
     """Scan a batch of a search in the worker's scan process."""
     return _process.run(job, files, records, next_file)
 

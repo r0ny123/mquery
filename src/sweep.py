@@ -208,7 +208,9 @@ def _engine_main(conn, *load) -> None:
             scanner = SharedScanner(*externals)
             conn.send(None)
             continue
-        conn.send(scanner.scan(data, externals))
+        started = time.process_time_ns()
+        outcomes = scanner.scan(data, externals)
+        conn.send((outcomes, time.process_time_ns() - started))
 
 
 class EngineError(RuntimeError):
@@ -227,6 +229,7 @@ class Engine:
     next scan starts a new child."""
 
     def __init__(self) -> None:
+        self.cpu_ns = 0  # Scan CPU time of the child, all along.
         self.process: Optional[multiprocessing.process.BaseProcess] = None
         self.conn: Optional[Any] = None
         self.key: Optional[tuple] = None
@@ -306,7 +309,9 @@ class Engine:
         try:
             self.conn.send((data, externals))
             if self.conn.poll(self.limit()):
-                return self.conn.recv()
+                outcomes, cpu_ns = self.conn.recv()
+                self.cpu_ns += cpu_ns
+                return outcomes
             outcome = yarax.Outcome(yarax.TIMEOUT, "hard_timeout")
         except (EOFError, OSError):
             outcome = yarax.Outcome(yarax.ERROR, "engine_died")
@@ -389,6 +394,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     the time it can take (Engine.limit), on the step's timer and its
     deadline. A member that has timed out on lanes.SWEEP_TIMEOUTS files
     of the sweep is not scanned for any more."""
+    started = time.monotonic_ns()
     sweep = claim.job
     files = claim.files or []
     searches = members(agent.db, sweep)
@@ -397,10 +403,11 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         agent.db.cancel_job(sweep.id)
         return
     scanner = engine(sweep, searches)
+    cpu_ns = scanner.cpu_ns
     found: Dict[int, List[Match]] = {m.internal_id: [] for m in searches}
     errored = dict.fromkeys(found, 0)
     timeouts = dict.fromkeys(found, 0)
-    filtered = scanned_bytes = 0
+    filtered = scanned_bytes = timed_out = 0
     by_id = {m.internal_id: m for m in searches}
     # Files that were not plainly scanned: [name, outcome] for a filtered
     # file, [name, outcome, search] for a file without a verdict for one
@@ -424,6 +431,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                 exceptions.append([name, FILTERED])
                 continue
             scanned_bytes += size
+            before = sum(timeouts.values())
             for member_id, outcome in outcomes.items():
                 if outcome.kind == yarax.MATCH:
                     found[member_id].append(
@@ -451,6 +459,8 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                             by_id[member_id].id,
                         ]
                     )
+            # Files a member's own scan timed out on, once each.
+            timed_out += sum(timeouts.values()) > before
             slow = [
                 m
                 for m in searches
@@ -470,6 +480,9 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         filtered,
         exceptions,
         scanned_bytes,
+        timeouts=timed_out,
+        scan_cpu_ns=scanner.cpu_ns - cpu_ns,
+        scan_ns=time.monotonic_ns() - started,
         fan_out={
             member_id: (
                 found[member_id],
