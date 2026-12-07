@@ -25,14 +25,24 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 from time import sleep
-from typing import Iterator, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Collection,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 import urllib.parse
 
 from sqlmodel import col, delete, select, update
 
+from .config import app_config
 from .db import Database, unfinished
-from .lib import indexbackend
+from .lib import indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.ursadb import fs_path
 from .models.generation import CatalogFile, IndexGeneration
@@ -103,8 +113,12 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _write_manifest(
-    manifest_path: Path, batch: Sequence[Tuple[int, str]]
+    manifest_path: Path,
+    batch: Sequence[Tuple[int, str]],
+    stored: Collection[int] = (),
 ) -> None:
+    """List `batch` for `s2 build`; the ids in `stored` are samples of
+    the store, which it reads decoded."""
     lines: List[bytes] = []
     for cid, file_path in batch:
         if "\n" in file_path or "\r" in file_path or "\0" in file_path:
@@ -112,7 +126,8 @@ def _write_manifest(
                 f"Catalog path {file_path!r} (id {cid}) cannot go in a manifest"
             )
         try:
-            encoded = f"{cid}\t{file_path}\n".encode("utf-8")
+            marker = ":zstd" if cid in stored else ""
+            encoded = f"{cid}{marker}\t{file_path}\n".encode("utf-8")
         except UnicodeEncodeError as exc:
             raise BackendError(
                 f"Catalog path {file_path!r} (id {cid}) is not valid UTF-8"
@@ -240,7 +255,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 []
                 if merge
                 else session.exec(
-                    select(CatalogFile.id, CatalogFile.path)
+                    select(
+                        CatalogFile.id, CatalogFile.path, CatalogFile.source
+                    )
                     .where(CatalogFile.agent_group == agent_group)
                     .where(col(CatalogFile.id) > prev)
                     .order_by(col(CatalogFile.id))
@@ -269,8 +286,11 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             watermark, kept = prev, specs[: -len(merge)]
         else:
             manifest = staging / f"{key}.manifest"
-            _write_manifest(manifest, [(int(i), str(p)) for i, p in batch])
-            ids = [int(i) for i, _ in batch]
+            ids = [int(i) for i, _, _ in batch]
+            stored = {int(i) for i, _, source in batch if source is not None}
+            _write_manifest(
+                manifest, [(int(i), str(p)) for i, p, _ in batch], stored
+            )
             args = ["build", str(manifest)]
             if opts.run_mib is not None:
                 args += ["--run-mib", str(opts.run_mib)]
@@ -436,6 +456,66 @@ def gc_generations(
     return deleted
 
 
+def store_sample(source: str, store_dir: str) -> str:
+    """Write the file at `source` into the sample store, once: gives the
+    path of the stored sample, `<store_dir>/<sha256[:2]>/<sha256>-<tag>.zst`
+    where the tag stands for the source path. So a stored path belongs to
+    one source, and the same content under another name is a sample of
+    its own: rules see each name."""
+    with open(fs_path(source), "rb") as handle:
+        data = handle.read()
+    digest = hashlib.sha256(data).hexdigest()
+    tag = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
+    folder = Path(os.path.realpath(store_dir)) / digest[:2]
+    path = folder / f"{digest}-{tag}{samples.SUFFIX}"
+    if path.exists():
+        return str(path)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(samples.encode(data))
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)  # Never replaces a sample once written.
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+    _fsync_dir(folder)
+    return str(path)
+
+
+def add_files(
+    db: Database,
+    agent_group: str,
+    paths: Sequence[str],
+    store_dir: Optional[str] = None,
+) -> List[int]:
+    """Register files in the group's catalog. With `store_dir` the files
+    are written into the sample store, and the stored samples registered
+    in their place, once per group and source path. Gives the ids of the
+    new rows."""
+    if store_dir is None:
+        entries = [(os.path.realpath(path), []) for path in paths]
+        stored = db.stored_sources([path for path, _ in entries])
+        if stored:
+            # One path is either a stored sample or a raw file, never both.
+            raise BackendError(f"{next(iter(stored))!r} is a stored sample")
+        return db.register_catalog_files(agent_group, entries)
+    if app_config.mquery.index_backend != indexbackend.S2:
+        # ursadb v6 would index the compressed bytes.
+        raise BackendError("The sample store needs the s2 index backend")
+    sources = {}
+    for path in paths:
+        source = os.path.realpath(path)
+        sources[store_sample(source, store_dir)] = source
+    known = db.stored_sources(list(sources), agent_group)
+    entries = [(path, []) for path in sources if path not in known]
+    return db.register_catalog_files(agent_group, entries, sources)
+
+
 def indexer_main(
     group_id: str, opts: Options, poll_interval: float, once: bool
 ) -> None:
@@ -462,6 +542,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Manage stage-2 index generations."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    add_p = sub.add_parser("add", help="Add files to the catalog.")
+    add_p.add_argument("group_id")
+    add_p.add_argument("paths", nargs="+")
+    add_p.add_argument(
+        "--store", default=None, help="Keep them zstd-compressed in this dir."
+    )
     run_p = sub.add_parser("run", help="Index new catalog files into s2.")
     rb_p = sub.add_parser("rollback", help="Make an older generation current.")
     gc_p = sub.add_parser("gc", help="Delete unpinned old generations.")
@@ -483,7 +569,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     args = parser.parse_args(argv)
     setup_logging(logging.INFO)
-    if args.command == "run":
+    if args.command == "add":
+        ids = add_files(Database(), args.group_id, args.paths, args.store)
+        print(f"group={args.group_id} added={len(ids)}")
+    elif args.command == "run":
         opts = Options(
             data_dir=args.data_dir,
             s2_bin=args.s2_bin,

@@ -25,7 +25,14 @@ class CatalogFile(SQLModel, table=True):
     commit in order; nothing in the database enforces that.
     """
 
-    __table_args__ = (Index("ix_catalogfile_group_id", "agent_group", "id"),)
+    __table_args__ = (
+        Index("ix_catalogfile_group_id", "agent_group", "id"),
+        Index(
+            "ix_catalogfile_stored",
+            "path",
+            postgresql_where=text("source IS NOT NULL"),
+        ),
+    )
 
     id: Optional[int] = Field(
         default=None,
@@ -36,6 +43,11 @@ class CatalogFile(SQLModel, table=True):
     taints: List[str] = Field(
         default_factory=list,
         sa_column=Column(ARRAY(String), nullable=False, server_default="{}"),
+    )
+    # Set for a sample kept in the store (see lib/samples.py), and only
+    # for one: the path it was added from, the name rules see.
+    source: Optional[str] = Field(
+        default=None, sa_column=Column(FsPath, nullable=True)
     )
 
 

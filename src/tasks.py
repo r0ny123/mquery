@@ -134,11 +134,13 @@ class Agent:
         path: str,
         matches: List[str],
         context: Dict[str, Dict[str, Dict[str, str]]],
+        sha256: Optional[str] = None,
     ) -> Match:
         """Collect the match and its metadata for the batch acknowledgement."""
+        meta = match_metadata(self.plugins, job, orig_name, path, None, sha256)
         return Match(
             file=orig_name,
-            meta=match_metadata(self.plugins, job, orig_name, path),
+            meta=meta,
             matches=matches,
             context=context,
         )
@@ -170,7 +172,12 @@ class Agent:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
         return scanworker.run(
-            scanworker.ScanJob(job.id, job.raw_yara, job_pin(job)),
+            scanworker.ScanJob(
+                job.id,
+                job.raw_yara,
+                job_pin(job),
+                self.db.stored_sources(files, self.group_id),
+            ),
             files,
             self.records(job, files),
             next_file,
@@ -183,14 +190,20 @@ def match_metadata(
     orig_name: str,
     path: str,
     handle: Optional[str] = None,
+    sha256: Optional[str] = None,
 ) -> Metadata:
     """The metadata of a match, from the extractor plugins. `handle`
-    names the open file that was scanned, when it is not simply `path`."""
+    names the open file that was scanned, when it is not simply `path`;
+    `sha256` is the file's hash when the caller already has it."""
     # Initialise default values in the metadata.
     metadata: Metadata = {
         "job": job,
         "path": path,
-        "sha256": make_sha256_tag(handle or path),
+        "sha256": (
+            {"display_text": sha256, "hidden": True}
+            if sha256
+            else make_sha256_tag(handle or path)
+        ),
     }
     # Run all the plugins in configured order.
     for plugin in plugins.active_plugins:

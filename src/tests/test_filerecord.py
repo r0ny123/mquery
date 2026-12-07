@@ -207,10 +207,10 @@ def records(env, monkeypatch):
     read_paths = []
     read = yarax.read_file
 
-    def counting_read(path, *args):
+    def counting_read(path, *args, **kwargs):
         # The worker reads the file it has open, by its descriptor.
         read_paths.append(os.path.realpath(path))
-        return read(path, *args)
+        return read(path, *args, **kwargs)
 
     monkeypatch.setattr(yarax, "read_file", counting_read)
     env.read_paths = read_paths

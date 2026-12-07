@@ -10,6 +10,7 @@ and skip cleanly otherwise. The Malpedia drill runs only when
 """
 
 import errno
+import hashlib
 import fcntl
 import importlib
 import os
@@ -23,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, text
-from sqlmodel import Session, SQLModel, select
+from sqlmodel import Session, SQLModel, col, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -37,6 +38,7 @@ dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
+samples = importlib.import_module(f"{_pkg}.lib.samples")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 
@@ -949,3 +951,105 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
     job = s2_env.db.get_job(job_id)
     assert job.status == JobStatus.done
     assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
+
+
+def test_store_sample_is_written_once(tmp_path):
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"MATCH_ME " * 1000)
+    store = tmp_path / "store"
+    path = s2indexer.store_sample(str(raw), str(store))
+    digest = hashlib.sha256(raw.read_bytes()).hexdigest()
+    assert Path(path).parent == store / digest[:2]
+    assert Path(path).name.startswith(digest) and path.endswith(".zst")
+    assert samples.decode(Path(path).read_bytes()) == raw.read_bytes()
+    before = os.stat(path)
+    assert s2indexer.store_sample(str(raw), str(store)) == path
+    assert os.stat(path).st_ctime_ns == before.st_ctime_ns
+    # The same content under another name is a sample of its own.
+    other = tmp_path / "other"
+    other.write_bytes(raw.read_bytes())
+    second = s2indexer.store_sample(str(other), str(store))
+    assert second != path
+    assert sorted(os.listdir(store / digest[:2])) == sorted(
+        [Path(path).name, Path(second).name]
+    )
+
+
+def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
+    db, store = s2_env.db, str(tmp_path / "store")
+    raw = []
+    for name, content in [("a", b"MATCH_ME 1"), ("b", b"no"), ("c", b"x")]:
+        raw.append(str(s2_env.corpus_dir / name))
+        Path(raw[-1]).write_bytes(content)
+    ids = s2indexer.add_files(db, "default", raw[:2], store)
+    # The same file again in the group gets no second row.
+    assert s2indexer.add_files(db, "default", raw[:1], store) == []
+    stored = _catalog_paths(db, ids)
+    assert db.stored_sources(stored) == dict(zip(stored, raw, strict=False))
+    assert db.stored_sources(stored, "other") == {}
+    # A stored sample can't be added as a raw file too.
+    with pytest.raises(BackendError, match="stored sample"):
+        s2indexer.add_files(db, "other", stored[:1])
+    # A raw zstd archive stays a raw file.
+    archive = str(s2_env.corpus_dir / "archive.zst")
+    Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
+    ids += s2indexer.add_files(db, "default", [archive])
+    s2indexer.drain(db, "default", s2_env.opts(batch_size=10))
+    # The segment is the one the raw files make under the same ids.
+    manifest = tmp_path / "raw.manifest"
+    manifest.write_text(
+        "".join(
+            f"{i}\t{p}\n"
+            for i, p in zip(ids, [*raw[:2], archive], strict=True)
+        )
+    )
+    _build(s2_env.s2_bin, tmp_path / "raw.s2seg", manifest)
+    (segment,) = indexbackend.parse_manifest(_current(db).manifest)
+    expected = (tmp_path / "raw.s2seg").read_bytes()
+    assert Path(segment.path).read_bytes() == expected
+    # The same content under another name, in the tail: a sample of its
+    # own, under its own name.
+    twin = str(s2_env.corpus_dir / "twin")
+    Path(twin).write_bytes(Path(raw[0]).read_bytes())
+    (twin_path,) = _catalog_paths(
+        db, s2indexer.add_files(db, "default", [twin], store)
+    )
+    assert db.stored_sources([twin_path], "default") == {twin_path: twin}
+    # A damaged sample in the tail is an error, never "no match".
+    (bad,) = _catalog_paths(
+        db, s2indexer.add_files(db, "default", raw[2:], store)
+    )
+    Path(bad).write_bytes(Path(bad).read_bytes()[:-3])
+    job_id = s2_env.submit(
+        'rule m { strings: $a = "MATCH_ME" condition: $a }\n'
+        "rule zstd { condition: uint32(0) == 0xFD2FB528 }"
+    )
+    s2_env.drain_jobs()
+    job = db.get_job(job_id)
+    assert s2_env.matched(job_id) == {stored[0], twin_path, archive}
+    assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
+    # Downloads give the bytes it holds, under its name, or say why not.
+    plugins = SimpleNamespace(filter=lambda path: path)
+    got = app.download(job_id, file_path=twin_path, plugins=plugins)
+    assert got.body == Path(twin).read_bytes()
+    assert got.headers["content-disposition"].endswith("twin_")
+    Path(twin_path).write_bytes(b"damaged")
+    got = app.download(job_id, file_path=twin_path, plugins=plugins)
+    assert got.status_code == 422 and b"damaged_sample" in got.body
+
+
+def test_the_store_needs_the_s2_backend(s2_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
+    config.app_config.mquery.clear_cache()
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"x")
+    with pytest.raises(BackendError, match="s2"):
+        s2indexer.add_files(s2_env.db, "default", [str(raw)], str(tmp_path))
+
+
+def _catalog_paths(db, ids):
+    CatalogFile = generation.CatalogFile
+    with Session(db.engine) as session:
+        query = select(CatalogFile).where(col(CatalogFile.id).in_(ids))
+        rows = session.exec(query.order_by(CatalogFile.id)).all()
+    return [row.path for row in rows]

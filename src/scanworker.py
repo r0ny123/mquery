@@ -25,6 +25,7 @@ incomplete (see Database._finalize).
 """
 
 import ctypes
+import hashlib
 import json
 import logging
 import mmap
@@ -72,6 +73,8 @@ class ScanJob(NamedTuple):
     id: str
     raw_yara: str
     pin: int  # when the search's datasets were pinned, in ns
+    # The batch's stored samples, with the paths they were added from.
+    stored: Dict[str, str] = {}
 
 
 class Found(NamedTuple):
@@ -365,18 +368,22 @@ def scan(
     name: str,
     settings: Settings,
     deadline: float,
-) -> yarax.Outcome:
-    """Read the open file `handle`, indexed as `name`, and scan it."""
+    stored: bool = False,
+) -> Tuple[yarax.Outcome, bytes]:
+    """Read the open file `handle`, named `name` for the rules, and scan
+    it; the bytes it holds when it is a `stored` sample. Gives the bytes
+    scanned too."""
     state.slot.stage("read")
     try:
-        data = yarax.read_file(handle, settings.max_file_size)
+        data = yarax.read_file(handle, settings.max_file_size, stored=stored)
     except yarax.ReadFailed as failed:
-        return failed.outcome
+        return failed.outcome, b""
     if time.monotonic() > deadline:
-        return yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data))
+        timeout = yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data))
+        return timeout, data
     state.slot.stage("scan")
     externals = yarax.externals_for(name, settings.options)
-    return scanner.scan(data, externals, deadline)
+    return scanner.scan(data, externals, deadline), data
 
 
 def verify_file(
@@ -401,9 +408,10 @@ def verify_file(
             if opened is None:
                 return None, None
             path, handle, _ = opened
-            outcome = None
+            outcome, data = None, b""
+            source = job.stored.get(name)
             found = records.get(name)
-            if modules is not None and found is not None:
+            if modules is not None and found is not None and source is None:
                 state.slot.stage("scan")
                 outcome = replay(
                     scanner, found, modules, handle, name, settings, deadline
@@ -411,13 +419,21 @@ def verify_file(
                 if outcome is None and time.monotonic() > deadline:
                     outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
             if outcome is None:
-                outcome = scan(
-                    state, scanner, handle, name, settings, deadline
+                outcome, data = scan(
+                    state,
+                    scanner,
+                    handle,
+                    source or name,
+                    settings,
+                    deadline,
+                    source is not None,
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
+                # A stored sample's hash is of the bytes it holds.
+                digest = hashlib.sha256(data).hexdigest() if source else None
                 meta = match_metadata(
-                    state.plugins, job.id, name, path, handle
+                    state.plugins, job.id, name, path, handle, digest
                 )
         return outcome, meta
     except (CandidateChanged, StepTimeout):

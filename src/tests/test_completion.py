@@ -149,7 +149,8 @@ def hunt(database_url, monkeypatch, tmp_path):
         if path == state.bad_scan:
             raise OSError("scan failed")
         size = os.stat(handle).st_size
-        return yarax.Outcome(yarax.MATCH, rules=("r",), context={}, size=size)
+        match = yarax.Outcome(yarax.MATCH, rules=("r",), context={}, size=size)
+        return match, b""
 
     # Samples are written right before the search is submitted, which the
     # slack for rounded timestamps would take for "changed".
@@ -1190,7 +1191,7 @@ def test_file_without_a_verdict_is_not_credited(hunt, monkeypatch, outcome):
 
     def scan(state, scanner, handle, name, *rest):
         if name == first:
-            return outcome
+            return outcome, b""
         return real(state, scanner, handle, name, *rest)
 
     monkeypatch.setattr(scanworker, "scan", scan)
@@ -1242,7 +1243,7 @@ def test_file_written_during_its_scan_is_not_credited(hunt, monkeypatch):
     def scan(*args):
         with open(path, "ab") as file:
             file.write(b"more")
-        return yarax.Outcome(yarax.NO_MATCH, size=9)
+        return yarax.Outcome(yarax.NO_MATCH, size=9), b""
 
     monkeypatch.setattr(scanworker, "scan", scan)
     job_id = hunt.submit()
@@ -1266,7 +1267,7 @@ def test_file_replaced_during_its_scan_is_not_credited(hunt, monkeypatch):
         os.replace(path + ".new", path)
         with open(handle, "rb") as file:
             seen.append(file.read())
-        return yarax.Outcome(yarax.MATCH, rules=("r",), size=9)
+        return yarax.Outcome(yarax.MATCH, rules=("r",), size=9), b""
 
     monkeypatch.setattr(scanworker, "scan", scan)
     job_id = hunt.submit()

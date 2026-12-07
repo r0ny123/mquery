@@ -38,8 +38,10 @@ from typing import (
 import yara_x
 
 try:
+    from . import samples
     from .ursadb import encode_path, fs_path
 except ImportError:
+    import samples  # type: ignore
     from ursadb import encode_path, fs_path  # type: ignore
 
 # Outcomes. `match` and `no_match` are verdicts, the other three mean the
@@ -590,17 +592,23 @@ def _read_all(fd: int) -> bytes:
 
 
 def read_file(
-    path: str, max_size: int = 0, expected_size: Optional[int] = None
+    path: str,
+    max_size: int = 0,
+    expected_size: Optional[int] = None,
+    stored: bool = False,
 ) -> bytes:
     """Return the complete content of a file, or raise ReadFailed.
 
     See read_file_stat, which also says which file the bytes came from.
     """
-    return read_file_stat(path, max_size, expected_size)[0]
+    return read_file_stat(path, max_size, expected_size, stored)[0]
 
 
 def read_file_stat(
-    path: str, max_size: int = 0, expected_size: Optional[int] = None
+    path: str,
+    max_size: int = 0,
+    expected_size: Optional[int] = None,
+    stored: bool = False,
 ) -> Tuple[bytes, os.stat_result]:
     """The complete content of a file and the fstat of the descriptor it
     was read from, or ReadFailed.
@@ -610,6 +618,11 @@ def read_file_stat(
     caller has one pinned), because a short read handed to the engine
     looks exactly like a small file that matches nothing. An empty file
     is a perfectly good file and comes back as b"".
+
+    A `stored` file is a sample of the store (see samples.py): its
+    content is the bytes its frames hold, and damaged frames are an
+    error, never a shorter file. `max_size` then bounds the decoded
+    length, and `expected_size` the file itself.
     """
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
@@ -629,7 +642,7 @@ def read_file_stat(
         size = before.st_size
         if expected_size is not None and size != expected_size:
             raise ReadFailed(Outcome(ERROR, "size_mismatch", size=size))
-        if max_size and size > max_size:
+        if max_size and size > max_size and not stored:
             raise ReadFailed(Outcome(INCOMPLETE, "size_budget", size=size))
         if hasattr(os, "posix_fadvise"):
             try:
@@ -659,6 +672,15 @@ def read_file_stat(
         before.st_ino,
     ):
         raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
+    if stored:
+        try:
+            data = samples.decode(data, max_size)
+        except samples.TooLarge:
+            raise ReadFailed(Outcome(INCOMPLETE, "size_budget")) from None
+        except samples.Damaged:
+            raise ReadFailed(Outcome(ERROR, "damaged_sample")) from None
+        except MemoryError:
+            raise ReadFailed(Outcome(ERROR, "memory_limit")) from None
     return data, after
 
 
