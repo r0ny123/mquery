@@ -1,5 +1,5 @@
 import React, { Component } from "react";
-import api from "../api";
+import api, { errorText } from "../api";
 import { isStatusFinished } from "../utils";
 import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
@@ -25,6 +25,7 @@ class QueryPageInner extends Component {
         super(props);
 
         this.state = INITIAL_STATE;
+        this.editorRef = React.createRef();
         this.trackJobTimeout = null;
 
         this.handleCollapsePane = this.handleCollapsePane.bind(this);
@@ -162,35 +163,37 @@ class QueryPageInner extends Component {
     }
 
     async submitJob(method) {
+        // A parse answer is about the text it was asked for, so it is
+        // dropped once that text has changed.
+        const editor = this.editorRef.current;
+        const model = editor?.getModel();
+        const version = model?.getVersionId();
+        const current = () =>
+            model === editor?.getModel() && version === model?.getVersionId();
         try {
             const taints =
                 this.state.selectedTaints.map((obj) => obj.value) || [];
 
             const response = await api.post("/query", {
-                raw_yara: this.state.rawYara,
+                raw_yara: model?.getValue() ?? this.state.rawYara,
                 method: method,
                 taints: taints,
                 force_slow_queries: this.state.forceSlowQueries,
             });
             if (method === "query") {
                 this.props.navigate(`/query/${response.data.query_hash}`);
-            } else if (method === "parse") {
-                this.setState({
-                    queryPlan: response.data,
-                    queryError: null,
-                });
+            } else if (method === "parse" && current()) {
+                this.setState({ queryPlan: response.data, queryError: null });
             }
         } catch (error) {
-            this.setState({
-                queryError: error.response
-                    ? error.response.data.detail
-                    : error.toString(),
-                queryPlan: null,
-            });
-            if (this.state.queryError.match(/You can force a slow query/)) {
-                this.setState({
-                    forceSlowQueries: true,
-                });
+            if (!current()) return;
+            const queryError = errorText(error);
+            this.setState({ queryError, queryPlan: null });
+            // The editor marks the errors where they are, as it does
+            // while the rule is written.
+            editor?.check();
+            if (queryError.includes("You can force a slow query")) {
+                this.setState({ forceSlowQueries: true });
             }
         }
     }
@@ -212,19 +215,6 @@ class QueryPageInner extends Component {
 
     get queryHash() {
         return this.props.params.hash;
-    }
-
-    get parsedError() {
-        if (this.state.queryError) {
-            // Where YARA-X says the error is, from its message:
-            // "error[E009]: unknown identifier `x`\n --> line:4:2"
-            const found = this.state.queryError.match(
-                /error\[\w+\]: (.*)\n\s*--> line:(\d+):(\d+)/
-            );
-            if (found)
-                return [found[0], found[2], found[3], undefined, found[1]];
-        }
-        return [];
     }
 
     render() {
@@ -256,8 +246,8 @@ class QueryPageInner extends Component {
                     onTaintSelect={this.handleTaintsSelection}
                     availableTaints={this.availableTaints}
                     rawYara={this.state.rawYara}
+                    editorRef={this.editorRef}
                     onYaraUpdate={this.handleYaraUpdate}
-                    parsedError={this.parsedError}
                     selectedTaints={this.state.selectedTaints}
                     forceSlowQueries={this.state.forceSlowQueries}
                 />

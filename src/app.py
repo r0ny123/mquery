@@ -39,7 +39,7 @@ from .config import app_config
 from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
-from .lib import indexbackend, yarax
+from .lib import filerecord, indexbackend, yarax
 from .lib.ursadb import UrsaDb, display_path, fs_path
 from . import admission, lanes, livehunt, translator
 from .models.job import Job, JobView
@@ -60,6 +60,7 @@ from .schema import (
     FileToQueueSchema,
     QueueStatusSchema,
     LivehuntRuleSchema,
+    RuleCheckSchema,
 )
 
 
@@ -605,6 +606,34 @@ def query(
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return QueryResponseSchema(query_hash=job)
+
+
+@app.post(
+    "/api/yara/check",
+    tags=["yara"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
+    """YARA-X's errors for a rule, the ones a search or a livehunt save
+    of it is refused with. Nothing is stored."""
+    try:
+        return admission.check(db, data.raw_yara)
+    except yarax.CompileTimeout as exc:
+        raise HTTPException(422, "Compiling the rule took too long") from exc
+    except yarax.CompileUnavailable as exc:
+        raise HTTPException(
+            503, "YARA-X could not check the rule right now, try again"
+        ) from exc
+
+
+@app.get(
+    "/api/yara/modules",
+    tags=["yara"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def yara_modules() -> Dict[str, Any]:
+    """Modules a rule can import, with the fields the editor completes."""
+    return filerecord.module_fields()
 
 
 @app.get(

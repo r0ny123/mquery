@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
-from typing import List, Dict, Optional, Sequence, Literal
-from pydantic import BaseModel, Field  # type: ignore
+from typing import Any, List, Dict, Optional, Sequence, Literal
+from pydantic import BaseModel, Field, validator  # type: ignore
 from .models.job import JobView
 from .models.agentgroup import AgentGroupView
 
@@ -37,8 +37,35 @@ class RequestConfigEdit(BaseModel):
     value: str
 
 
+# Longest rule source accepted, in UTF-8 bytes.
+MAX_RULE_BYTES = 1 << 20
+
+
+def rule_source(value: Optional[str]) -> Optional[str]:
+    """Rule source text: well-formed Unicode, at most MAX_RULE_BYTES."""
+    if value is None:
+        return None
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("the rule is not valid Unicode") from None
+    if size > MAX_RULE_BYTES:
+        raise ValueError(f"the rule is over {MAX_RULE_BYTES} bytes")
+    return value
+
+
+def _rule_source() -> Any:
+    return validator("raw_yara", allow_reuse=True)(rule_source)
+
+
+class RuleCheckSchema(BaseModel):
+    raw_yara: str
+    _raw_yara = _rule_source()
+
+
 class QueryRequestSchema(BaseModel):
     raw_yara: str
+    _raw_yara = _rule_source()
     taints: Optional[List[str]]
     method: str
     files_limit: Optional[int]
@@ -130,4 +157,5 @@ class QueueStatusSchema(QueueStatusDatabaseSchema):
 class LivehuntRuleSchema(BaseModel):
     name: Optional[str] = None
     raw_yara: Optional[str] = None
+    _raw_yara = _rule_source()
     enabled: Optional[bool] = None

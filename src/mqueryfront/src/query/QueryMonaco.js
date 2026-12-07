@@ -2,58 +2,129 @@ import React, { Component } from "react";
 import * as monaco from "monaco-editor/esm/vs/editor/edcore.main";
 import Editor, { loader } from "@monaco-editor/react";
 import YARA from "./yara-lang";
+import { suggest } from "./yaraComplete";
+import api, { errorText } from "../api";
 
 loader.config({ monaco });
+
+// Milliseconds without typing before the rule is checked, before a
+// check is given up on, and before one that failed for want of a server
+// is tried again, doubling up to the last.
+const CHECK_DELAY = 300;
+// Longer than the server's own compile limit, so it gives up first.
+const CHECK_TIMEOUT = 40000;
+const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+// Modules a rule can import and the fields of each, asked for once.
+let modules = null;
+function loadModules() {
+    modules ??= api.get("/yara/modules").then(
+        (response) => response.data,
+        () => {
+            modules = null;
+            return {};
+        }
+    );
+    return modules;
+}
 
 class QueryMonaco extends Component {
     constructor(props) {
         super(props);
-        this.editor = null;
         this.handleEditorDidMount = this.handleEditorDidMount.bind(this);
-        this.handleEditorChange = this.handleEditorChange.bind(this);
-        this.decorations = null;
     }
 
-    setError(error, startLine, startColumn, endColumn, errorMessage) {
-        if (!this.editor || !error) {
-            return;
-        }
+    getModel() {
+        return this.monacoEditor?.getModel();
+    }
 
-        this.decorations = this.monacoEditor.deltaDecorations(
-            [],
-            [
-                {
-                    range: new monaco.Range(
-                        Number(startLine),
-                        Number(startColumn),
-                        Number(startLine),
-                        Number(endColumn) + 1 // Increase by one because it excludes end column
-                    ),
-                    options: {
-                        isWholeLine: endColumn === undefined,
-                        className: "contentError",
-                        glyphMarginClassName: "glyphMargin",
-                    },
-                },
-            ]
+    // Show YARA-X's errors under the code they are about, and how many
+    // more there are past those the server sent.
+    setMarkers(errors, count = errors.length) {
+        const model = this.getModel();
+        if (!model) return;
+        const marker = (start, end, message, severity, code) => {
+            const from = model.getPositionAt(start);
+            const to = model.getPositionAt(Math.max(end, start + 1));
+            return {
+                severity,
+                message,
+                code,
+                startLineNumber: from.lineNumber,
+                startColumn: from.column,
+                endLineNumber: to.lineNumber,
+                endColumn: to.column,
+            };
+        };
+        const { Error, Info } = monaco.MarkerSeverity;
+        const markers = errors.map(({ start, end, message, code }) =>
+            marker(start, end, message, Error, code || undefined)
         );
+        if (count > errors.length) {
+            const { end } = errors[errors.length - 1];
+            const more = `${count - errors.length} more errors not shown`;
+            markers.push(marker(end, end, more, Info));
+        }
+        monaco.editor.setModelMarkers(model, "yara-x", markers);
     }
 
-    handleEditorChange(value, event) {
-        this.props.onValueChanged(value);
-
-        // A dirty hack to clear all decorations when the user
-        // started typing after the error has showed
-        if (this.decorations) {
-            this.monacoEditor.deltaDecorations(this.decorations, []);
+    // Check the text as it is now. A newer check or edit supersedes this
+    // one, which keeps being retried while the text stays the same.
+    async check(attempt = 0) {
+        const model = this.getModel();
+        if (!model) return;
+        clearTimeout(this.checkTimer);
+        this.request?.abort();
+        const request = (this.request = new AbortController());
+        let timedOut = false;
+        const timeout = setTimeout(() => {
+            timedOut = true;
+            request.abort();
+        }, CHECK_TIMEOUT);
+        const version = model.getVersionId();
+        const current = () =>
+            request === this.request &&
+            model === this.getModel() &&
+            version === model.getVersionId();
+        try {
+            const { data } = await api.post(
+                "/yara/check",
+                { raw_yara: model.getValue() },
+                request.signal
+            );
+            if (current()) this.setMarkers(data.errors, data.error_count);
+        } catch (error) {
+            if (!current()) return;
+            const status = error.response?.status;
+            if (status === 422) {
+                this.setMarkers([
+                    { message: errorText(error), start: 0, end: 0 },
+                ]);
+            } else if (status === 503 || (!error.response && !timedOut)) {
+                const delay = RETRY_DELAYS[attempt] ?? RETRY_DELAYS.at(-1);
+                this.checkTimer = setTimeout(
+                    () => current() && this.check(attempt + 1),
+                    delay
+                );
+            }
+        } finally {
+            clearTimeout(timeout);
         }
+    }
+
+    scheduleCheck() {
+        clearTimeout(this.checkTimer);
+        this.request?.abort();
+        this.setMarkers([]);
+        this.checkTimer = setTimeout(() => this.check(), CHECK_DELAY);
     }
 
     handleEditorDidMount(editor, monaco) {
         this.monacoEditor = editor;
-        this.editor = monaco.editor;
-
-        this.editor.addEditorAction({
+        this.contentListener = editor.onDidChangeModelContent(() =>
+            this.scheduleCheck()
+        );
+        monaco.editor.addEditorAction({
             id: "submit",
             label: "Submit",
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter],
@@ -64,14 +135,13 @@ class QueryMonaco extends Component {
     }
 
     componentWillUnmount() {
-        this.editor = null;
+        clearTimeout(this.checkTimer);
+        this.request?.abort();
+        this.contentListener?.dispose();
+        this.monacoEditor = null;
     }
 
     componentDidUpdate(prevProps) {
-        if (this.props.error !== prevProps.error) {
-            this.setError(...this.props.error);
-        }
-
         //workaround for clearing editor content
         if (
             prevProps.rawYara !== "" &&
@@ -79,7 +149,7 @@ class QueryMonaco extends Component {
             prevProps.readOnly &&
             !this.props.readOnly
         ) {
-            this.editor.setValue("");
+            this.monacoEditor?.setValue("");
         }
     }
 
@@ -92,11 +162,10 @@ class QueryMonaco extends Component {
                 theme={this.props.readOnly ? "readOnlyTheme" : "light"}
                 value={this.props.rawYara}
                 onMount={this.handleEditorDidMount}
-                onChange={this.handleEditorChange}
+                onChange={this.props.onValueChanged}
                 options={{
                     selectOnLineNumber: true,
                     lineNumbersMinChars: 0,
-                    glyphMargin: true,
                     readOnly: this.props.readOnly,
                     automaticLayout: true,
                     hover: {
@@ -119,21 +188,50 @@ loader.init().then((monaco) => {
     // Register a tokens provider for yara
     monaco.languages.setMonarchTokensProvider("yara", YARA.TOKEN_PROVIDER);
 
-    // Register a completion item provider for yara
+    const kinds = monaco.languages.CompletionItemKind;
+    const kindOf = {
+        snippet: kinds.Snippet,
+        module: kinds.Module,
+        field: kinds.Field,
+        variable: kinds.Variable,
+        function: kinds.Function,
+        rule: kinds.Reference,
+        keyword: kinds.Keyword,
+    };
     monaco.languages.registerCompletionItemProvider("yara", {
-        provideCompletionItems: () => {
-            var suggestions = [
-                {
-                    label: "rule",
-                    kind: monaco.languages.CompletionItemKind.Snippet,
-                    insertText: YARA.COMPLETION_RULE,
-                    insertTextRules:
-                        monaco.languages.CompletionItemInsertTextRule
-                            .InsertAsSnippet,
-                    documentation: "Generate a rule skeleton",
-                },
-            ];
-            return { suggestions: suggestions };
+        triggerCharacters: [".", "$", "#", "@", "!", '"'],
+        provideCompletionItems: async (model, position) => {
+            const found = suggest(
+                model.getValue(),
+                model.getOffsetAt(position),
+                await loadModules()
+            );
+            const word = model.getWordUntilPosition(position);
+            const range = {
+                startLineNumber: position.lineNumber,
+                endLineNumber: position.lineNumber,
+                startColumn: word.startColumn,
+                endColumn: word.endColumn,
+            };
+            const top = new monaco.Range(1, 1, 1, 1);
+            const suggestions = found.map((item) => ({
+                label: item.label,
+                kind: kindOf[item.kind],
+                insertText: item.insert ?? item.label,
+                // "$a" is offered for the "a" typed after the "$".
+                filterText: item.kind === "variable" ? item.insert : undefined,
+                detail: item.detail,
+                insertTextRules:
+                    item.kind === "snippet" || item.kind === "function"
+                        ? monaco.languages.CompletionItemInsertTextRule
+                              .InsertAsSnippet
+                        : undefined,
+                range,
+                additionalTextEdits: item.imports
+                    ? [{ range: top, text: `import "${item.label}"\n` }]
+                    : undefined,
+            }));
+            return { suggestions };
         },
     });
 

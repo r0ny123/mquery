@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from . import lanes, sweep
+from . import admission, lanes, sweep
 from .config import app_config
 from .lib import yarax
 from .lib.ursadb import PILOT_TAINT, display_path
@@ -188,26 +188,6 @@ def _edit(
     return entry
 
 
-def _check(source: str) -> None:
-    """Compile one rule set as admission compiles a search's rules: in a
-    child process, within compile_timeout, in one of the compile slots.
-    In its own namespace it compiles alone just as it does with others."""
-    from . import admission
-
-    slots = admission.compile_slots()
-    if not slots.acquire(blocking=False):
-        raise yarax.CompileUnavailable(admission.BUSY)
-    try:
-        yarax.compile_isolated(
-            source,
-            admission.options(),
-            timeout=app_config.yarax.compile_timeout,
-            memory=app_config.yarax.compile_memory,
-        )
-    finally:
-        slots.release()
-
-
 def save_rule(
     db: Any,
     rule_id: Optional[int] = None,
@@ -248,7 +228,9 @@ def save_rule(
         with db.session() as session:
             _, _, entry = edit(session)
         if unchecked(entry, checked):
-            _check(entry["raw_yara"])
+            # In its own namespace it compiles alone just as it does
+            # with others.
+            admission.compile_bounded(entry["raw_yara"])
             checked = entry["raw_yara"]
         with db.session() as session:
             db._synchronous(session)

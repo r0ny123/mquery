@@ -24,8 +24,8 @@ const QueryLayoutManager = (props) => {
         onTaintSelect,
         availableTaints,
         rawYara,
+        editorRef,
         onYaraUpdate,
-        parsedError,
         selectedTaints,
         forceSlowQueries,
     } = props;
@@ -71,8 +71,8 @@ const QueryLayoutManager = (props) => {
                     onTaintSelect={onTaintSelect}
                     availableTaints={availableTaints}
                     rawYara={rawYara}
+                    editorRef={editorRef}
                     onYaraUpdate={onYaraUpdate}
-                    parsedError={parsedError}
                     selectedTaints={selectedTaints}
                     forceSlowQueries={forceSlowQueries}
                 />

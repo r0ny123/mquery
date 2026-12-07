@@ -16,10 +16,10 @@ const QueryField = (props) => (
         />
         <div className="mt-2 monaco-container">
             <QueryMonaco
+                ref={props.editorRef}
                 readOnly={props.readOnly}
                 rawYara={props.rawYara}
                 onValueChanged={props.onYaraUpdate}
-                error={props.parsedError}
                 onSubmitQuery={props.onSubmitQuery}
             />
         </div>
