@@ -1,17 +1,18 @@
 """The YARA-X engine layer: every way a scan can end has its own outcome."""
 
-import hashlib
 import os
+import resource
 import time
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
 import yara_x
 import zstandard
 
-from .. import admission, scanworker, sweep, util
+from .. import admission, s2indexer, scanworker, sweep
 from ..config import app_config
-from ..lib import samples, yarax
+from ..lib import yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
 from ..models.job import Job
 
@@ -274,7 +275,7 @@ def test_stored_sample_scans_like_the_raw_file(tmp_path, name):
 
 def huge_claim():
     """A frame whose header claims 5 GiB of content, then one raw byte."""
-    header = b"\x28\xb5\x2f\xfd\xe0" + (5 << 30).to_bytes(8, "little")
+    header = b"\x28\xb5\x2f\xfd\xe4" + (5 << 30).to_bytes(8, "little")
     return header + b"\x09\x00\x00x"
 
 
@@ -285,39 +286,60 @@ def huge_claim():
         frames(FIXTURES["big"])[:-9],
         frames(FIXTURES["big"], (1000,))[:-5],
         frames(FIXTURES["big"])[:-1] + b"?",
+        zstandard.ZstdCompressor(level=3).compress(FIXTURES["big"]),
         b"MARKER_ABC",
         huge_claim(),
     ],
-    ids=["empty", "truncated", "multi_truncated", "checksum", "raw", "huge"],
+    ids=[
+        "empty",
+        "truncated",
+        "multi_truncated",
+        "checksum",
+        "unchecked",
+        "raw",
+        "huge",
+    ],
 )
 def test_damaged_stored_sample_is_an_error(tmp_path, blob):
-    path = tmp_path / "f.zst"
+    path = tmp_path / "f"
     path.write_bytes(blob)
-    outcome = failed_read(str(path), max_size=1 << 30, stored=True)
+    outcome = failed_read(str(path), stored=True)
     assert (outcome.kind, outcome.reason) == (ERROR, "damaged_sample")
 
 
-def test_stored_sample_size_budget_counts_decoded_bytes(tmp_path):
-    path = tmp_path / "f.zst"
-    path.write_bytes(frames(bytes(1 << 20)))
+@pytest.mark.parametrize("sized", [True, False])
+def test_stored_sample_size_budget_counts_decoded_bytes(tmp_path, sized):
+    compressor = zstandard.ZstdCompressor(
+        level=3, write_checksum=True, write_content_size=sized
+    )
+    path = tmp_path / "f"
+    path.write_bytes(compressor.compress(bytes(1 << 20)))
     assert len(yarax.read_file(str(path), max_size=1 << 20, stored=True))
     outcome = failed_read(str(path), max_size=(1 << 20) - 1, stored=True)
     assert (outcome.kind, outcome.reason) == (INCOMPLETE, "size_budget")
+    path.write_bytes(huge_claim())
+    outcome = failed_read(str(path), max_size=1 << 30, stored=True)
+    assert (outcome.kind, outcome.reason) == (INCOMPLETE, "size_budget")
 
 
-def test_store_writes_each_sample_once(tmp_path):
-    raw = tmp_path / "raw"
-    raw.write_bytes(FIXTURES["big"])
-    path = samples.store(str(raw), str(tmp_path / "store"))
-    digest = hashlib.sha256(FIXTURES["big"]).hexdigest()
-    assert path == str(tmp_path / "store" / digest[:2] / f"{digest}.zst")
-    blob = open(path, "rb").read()
-    assert len(blob) < len(FIXTURES["big"])
-    assert samples.decode(blob) == FIXTURES["big"]
-    before = os.stat(path)
-    assert samples.store(str(raw), str(tmp_path / "store")) == path
-    assert os.stat(path).st_ctime_ns == before.st_ctime_ns
-    assert util.make_sha256_tag(path, stored=True)["display_text"] == digest
+def test_stored_sample_bomb_stops_early(tmp_path):
+    # 256 MiB of zeros in a few KiB, without a size in the header.
+    path = tmp_path / "f"
+    compressor = zstandard.ZstdCompressor(
+        level=3, write_checksum=True, write_content_size=False
+    )
+    path.write_bytes(compressor.compress(bytes(256 << 20)))
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    outcome = failed_read(str(path), max_size=1 << 20, stored=True)
+    assert (outcome.kind, outcome.reason) == (INCOMPLETE, "size_budget")
+    grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+    assert grown < 128 << 10  # KiB
+
+
+def test_raw_zstd_file_is_read_as_it_is(tmp_path):
+    path = tmp_path / "archive.zst"
+    path.write_bytes(frames(b"MARKER_ABC"))
+    assert yarax.read_file(str(path)) == path.read_bytes()
 
 
 CORPUS, CORPUS_RULES = (
@@ -357,7 +379,7 @@ def test_corpus_scans_the_same_from_the_store(tmp_path):
         ]
 
     for path in paths:
-        stored = samples.store(path, str(tmp_path))
+        stored = s2indexer.store_sample(path, str(tmp_path))
         decoded = yarax.read_file(stored, stored=True)
         assert matches(decoded) == matches(yarax.read_file(path)), path
         os.unlink(stored)
@@ -653,7 +675,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
             submitted=0,
             pinned_ns=int(time.time() * 10**9) + 10**10,
         )
-        outcomes, scanned_bytes, _ = sweep.scan_file(
+        outcomes, scanned_bytes, _, _ = sweep.scan_file(
             agent, sweep_job, shared, name
         )
         assert scanned_bytes == len(payload)
@@ -661,5 +683,52 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
         assert outcomes[2].kind == MATCH and outcomes[2].rules == (
             "by_content",
         )
+    finally:
+        app_config.yarax.clear_cache()
+
+
+def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
+    payload = b"marker_external_payload"
+    raw = tmp_path / "sample.exe"
+    raw.write_bytes(payload)
+    stored = s2indexer.store_sample(str(raw), str(tmp_path / "store"))
+    monkeypatch.setenv("YARAX_EXTERNALS", "filename")
+    app_config.yarax.clear_cache()
+    try:
+        options = admission.options()
+        named = 'rule by_name { condition: filename == "sample.exe" }'
+        content = 'rule by_content { strings: $a = "marker" condition: $a }'
+        rules = yarax.compile_rules(f"{named}\n{content}", options).rules
+        state = SimpleNamespace(
+            slot=scanworker.Slot(),
+            plugins=SimpleNamespace(
+                filter=lambda p: p, active_plugins=[], pin=lambda pin: None
+            ),
+        )
+        pin = time.time_ns() + 10**10
+        outcome, meta = scanworker.verify_file(
+            state,
+            scanworker.ScanJob("j0", "", pin, {stored: str(raw)}),
+            (yarax.FileScanner(rules, options, timeout=5), None),
+            stored,
+            scanworker.Settings(options, 180, 1 << 30),
+            {},
+        )
+        assert outcome.rules == ("by_content", "by_name")
+        assert outcome.size == len(payload)
+        assert meta["sha256"]["display_text"] == sha256(payload).hexdigest()
+
+        members = [
+            sweep.Member(1, "j1", named),
+            sweep.Member(2, "j2", content),
+        ]
+        shared = sweep.SharedScanner(members, options, timeout=5)
+        agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
+        sweep_job = Job(id="s", raw_yara="", submitted=0, pinned_ns=pin)
+        outcomes, size, _, digest = sweep.scan_file(
+            agent, sweep_job, shared, stored, str(raw)
+        )
+        assert [outcomes[i].kind for i in (1, 2)] == [MATCH, MATCH]
+        assert (size, digest) == (len(payload), sha256(payload).hexdigest())
     finally:
         app_config.yarax.clear_cache()

@@ -28,6 +28,7 @@ the worker's heartbeat. A child that dies or hangs costs the file it was
 on, and the next file gets a new one.
 """
 
+import hashlib
 import logging
 import multiprocessing
 import time
@@ -40,7 +41,7 @@ from . import admission, lanes
 from .config import app_config
 from .db import FILTERED, Claim
 from .jobqueue import StepTimeout
-from .lib import samples, yarax
+from .lib import yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
 from .models.match import Match
@@ -308,43 +309,54 @@ def engine(sweep: Job, searches: List[Member]) -> Engine:
 
 
 def scan_file(
-    agent, sweep: Job, scanner: Engine, name: str
-) -> Tuple[Optional[Dict[int, yarax.Outcome]], int, Optional[str]]:
-    """Fetch, read and scan one file. Returns the outcome per member,
-    the bytes scanned, and the path the file was scanned from. No
-    outcomes means a filter plugin left the file out."""
+    agent, sweep: Job, scanner: Engine, name: str, source: Optional[str] = None
+) -> Tuple[
+    Optional[Dict[int, yarax.Outcome]], int, Optional[str], Optional[str]
+]:
+    """Fetch, read and scan one file, a stored sample added from `source`
+    when there is one. Returns the outcome per member, the bytes scanned,
+    the path the file was scanned from and, for a stored sample that
+    matched, the sha256 of its bytes. No outcomes means a filter plugin
+    left the file out."""
     from .tasks import candidate, job_pin
 
-    def everyone(outcome: yarax.Outcome) -> Dict[int, yarax.Outcome]:
-        return {m.internal_id: outcome for m in scanner.searches}
+    def failed(outcome: yarax.Outcome):
+        return (
+            {m.internal_id: outcome for m in scanner.searches},
+            0,
+            path,
+            None,
+        )
 
     path = None
     try:
         with candidate(agent.plugins, job_pin(sweep), name) as opened:
             if opened is None:
-                return None, 0, None
+                return None, 0, None, None
             path, handle, _ = opened
             data = yarax.read_file(
                 handle,
                 app_config.yarax.max_file_size,
-                stored=samples.is_stored(path),
+                stored=source is not None,
             )
             outcomes = scanner.scan(
-                data, yarax.externals_for(name, admission.options())
+                data, yarax.externals_for(source or name, admission.options())
             )
     except (StepTimeout, EngineError):
         raise
-    except yarax.ReadFailed as failed:
-        return everyone(failed.outcome), 0, path
+    except yarax.ReadFailed as exc:
+        return failed(exc.outcome)
     except CandidateChanged as exc:
-        return everyone(yarax.Outcome(yarax.ERROR, str(exc)[:200])), 0, path
+        return failed(yarax.Outcome(yarax.ERROR, str(exc)[:200]))
     except OSError as exc:
-        reason = f"open_failed:{exc.errno}"
-        return everyone(yarax.Outcome(yarax.ERROR, reason)), 0, path
+        return failed(yarax.Outcome(yarax.ERROR, f"open_failed:{exc.errno}"))
     except Exception:
         logging.exception("Could not fetch %s", name)
-        return everyone(yarax.Outcome(yarax.ERROR, "fetch_failed")), 0, path
-    return outcomes, len(data), path
+        return failed(yarax.Outcome(yarax.ERROR, "fetch_failed"))
+    digest = None
+    if source and any(o.kind == yarax.MATCH for o in outcomes.values()):
+        digest = hashlib.sha256(data).hexdigest()
+    return outcomes, len(data), path, digest
 
 
 def scan_batch(agent, claim: Claim, renew) -> None:
@@ -371,6 +383,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     # search.
     exceptions: List[List[str]] = []
     deadline = time.monotonic() + claim.timeout
+    stored = agent.db.stored_sources(files)
     try:
         for name in files:
             # The engine gives up on a file first, so the step never does.
@@ -379,7 +392,9 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             if time.monotonic() + budget > deadline:
                 agent.db.renew_deadline(claim.token, budget)
                 deadline = time.monotonic() + budget
-            outcomes, size, path = scan_file(agent, sweep, scanner, name)
+            outcomes, size, path, digest = scan_file(
+                agent, sweep, scanner, name, stored.get(name)
+            )
             if outcomes is None:
                 filtered += 1
                 exceptions.append([name, FILTERED])
@@ -394,6 +409,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                             path or name,
                             list(outcome.rules),
                             outcome.context or {},
+                            digest,
                         )
                     )
                 elif not outcome.is_verdict:

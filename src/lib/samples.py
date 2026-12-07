@@ -1,65 +1,64 @@
-"""The sample store: each sample is kept as zstd level-3 frames in a file
-of its own, named `<sha256>.zst`.
+"""The sample store: each sample can be kept as one zstd level-3 frame
+with a checksum, in a file of its own named `<sha256>.zst`.
 
-The `.zst` suffix is what tells a stored sample from a raw file, so raw
-corpora and the store sit side by side in one catalog, and raw files
-keep working unchanged. A stored sample is the bytes its frames hold:
-the scan worker reads it once and decodes it, YARA-X's `filesize` is
-the decoded length, and `s2 build` indexes the decoded bytes too.
+Whether a catalog file is a stored sample is its catalog row's to say
+(CatalogFile.source, set only by `s2indexer add --store`), never its
+name: a raw file may well be a zstd archive. A stored sample is the
+bytes its frames hold. The scan worker and the sweep read it once and
+decode it, YARA-X's `filesize` is the decoded length, and `s2 build`
+indexes the decoded bytes too.
 """
 
-import hashlib
-import os
 from typing import List
 
 import zstandard
 
 SUFFIX = ".zst"
 LEVEL = 3
-# Compressed bytes fed to the decoder at once. Small enough that output
-# past the limit is noticed early, even for a frame that expands a lot.
-PIECE = zstandard.DECOMPRESSION_RECOMMENDED_INPUT_SIZE
+# Compressed bytes fed to the decoder at once for a frame that does not
+# say how large it is: 1 KiB decodes to at most some tens of MiB.
+PIECE = 1024
 
 
 class Damaged(Exception):
-    """The frames are not a whole, intact zstd sample."""
+    """The frames are not a whole, intact, checksummed zstd sample."""
 
 
 class TooLarge(Exception):
     """The sample holds more bytes than it may."""
 
 
-def is_stored(path: str) -> bool:
-    return path.endswith(SUFFIX)
+def encode(data: bytes) -> bytes:
+    compressor = zstandard.ZstdCompressor(level=LEVEL, write_checksum=True)
+    return compressor.compress(data)
 
 
 def decode(blob: bytes, limit: int = 0) -> bytes:
     """The bytes a stored sample holds, one or more frames end to end.
-    Raises Damaged for anything else, a frame cut short included, and
-    TooLarge once there are more than `limit` bytes (0: no limit)."""
+    Raises Damaged for anything else (a frame cut short, or without a
+    checksum, included), and TooLarge once there are, or a frame header
+    says there will be, more than `limit` bytes (0: no limit)."""
     decompressor = zstandard.ZstdDecompressor()
-    try:
-        claim = zstandard.frame_content_size(blob)
-    except zstandard.ZstdError as exc:
-        raise Damaged(str(exc)) from None
-    if limit and 0 <= claim <= limit:
-        # The store writes one frame with its length: decode it in one go.
-        try:
-            return decompressor.decompress(blob, allow_extra_data=False)
-        except zstandard.ZstdError:
-            pass  # Several frames, or damaged: the long way tells which.
-    # Frame by frame, the output growing as it is decoded, whatever a
-    # frame header claims.
     parts: List[bytes] = []
     total = pos = 0
     view = memoryview(blob)
     try:
-        while pos < len(view):
-            frame = decompressor.decompressobj()
+        while pos < len(view) or not parts:
+            header = zstandard.get_frame_parameters(view[pos:])
+            if not header.has_checksum:
+                raise Damaged("frame without a checksum")
+            claim = header.content_size
+            sized = claim != zstandard.CONTENTSIZE_UNKNOWN
+            if limit and sized and total + claim > limit:
+                raise TooLarge()
+            # A sized frame comes out in one piece, up to 64 MiB.
+            frame = decompressor.decompressobj(
+                write_size=max(1, min(claim, 1 << 26)) if sized else 1 << 16
+            )
             while not frame.eof:
                 if pos >= len(view):
                     raise Damaged("frame cut short")
-                piece = view[pos : pos + PIECE]
+                piece = view[pos:] if sized else view[pos : pos + PIECE]
                 pos += len(piece)
                 parts.append(frame.decompress(piece))
                 total += len(parts[-1])
@@ -69,26 +68,3 @@ def decode(blob: bytes, limit: int = 0) -> bytes:
     except zstandard.ZstdError as exc:
         raise Damaged(str(exc)) from None
     return b"".join(parts)
-
-
-def store(source: str, store_dir: str) -> str:
-    """Write the file at `source` into the store, once: gives the path
-    of the stored sample, `<store_dir>/<sha256[:2]>/<sha256>.zst`."""
-    with open(source, "rb") as handle:
-        data = handle.read()
-    digest = hashlib.sha256(data).hexdigest()
-    folder = os.path.join(os.path.realpath(store_dir), digest[:2])
-    path = os.path.join(folder, digest + SUFFIX)
-    if os.path.exists(path):
-        return path  # Stored samples are written once, never again.
-    os.makedirs(folder, exist_ok=True)
-    packed = zstandard.ZstdCompressor(
-        level=LEVEL, write_checksum=True
-    ).compress(data)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "wb") as handle:
-        handle.write(packed)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    return path

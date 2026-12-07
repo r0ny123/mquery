@@ -2121,12 +2121,23 @@ class Database:
         return {f"{group}:gen:{gen}": int(files) for group, gen, files in rows}
 
     def register_catalog_files(
-        self, agent_group: str, entries: List[Tuple[str, List[str]]]
+        self,
+        agent_group: str,
+        entries: List[Tuple[str, List[str]]],
+        sources: Optional[Dict[str, str]] = None,
     ) -> List[int]:
-        """Add (path, taints) files to the group's s2 catalog. Gives their
-        catalog ids, which commit in the order they are handed out."""
+        """Add (path, taints) files to the group's s2 catalog; `sources`
+        maps the paths that are stored samples to the paths they were
+        added from. Gives their catalog ids, which commit in the order
+        they are handed out."""
+        sources = sources or {}
         rows = [
-            CatalogFile(agent_group=agent_group, path=path, taints=taints)
+            CatalogFile(
+                agent_group=agent_group,
+                path=path,
+                taints=taints,
+                source=sources.get(path),
+            )
             for path, taints in entries
         ]
         with self.session() as session:
@@ -2140,6 +2151,20 @@ class Database:
             ids = [int(row.id) for row in rows if row.id is not None]
             session.commit()
         return ids
+
+    def stored_sources(
+        self, paths: List[str], agent_group: Optional[str] = None
+    ) -> Dict[str, str]:
+        """The paths, of `paths`, that are stored samples in the catalog
+        (of `agent_group`, or any), with the paths they were added from."""
+        query = select(CatalogFile.path, CatalogFile.source).where(
+            col(CatalogFile.source).is_not(None),
+            col(CatalogFile.path).in_(paths),
+        )
+        if agent_group is not None:
+            query = query.where(CatalogFile.agent_group == agent_group)
+        with self.session() as session:
+            return {p: s for p, s in session.exec(query) if s is not None}
 
     @staticmethod
     def catalog_mismatch(

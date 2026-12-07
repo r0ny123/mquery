@@ -28,6 +28,7 @@ from typing import (
     cast,
 )
 import tempfile
+import urllib.parse
 import zipfile
 import jwt
 import logging
@@ -38,7 +39,7 @@ from .config import app_config
 from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
-from .lib import indexbackend
+from .lib import indexbackend, yarax
 from .lib.ursadb import UrsaDb, display_path, fs_path
 from . import admission, lanes, translator
 from .models.job import Job, JobView
@@ -393,20 +394,28 @@ def download(
     if real_path is None:
         return Response("No such file in result set.", status_code=404)
 
-    attach_name, ext = os.path.splitext(
-        os.path.basename(display_path(real_path))
-    )
+    source = db.stored_sources([real_path]).get(real_path)
+    filename = os.path.basename(display_path(source or real_path)) + "_"
     final_path = plugins.filter(real_path)
     if final_path is None:
         raise RuntimeError(
             "Unexpected: trying to download a file excluded by filters"
         )
+    if source is not None:
+        # A stored sample: the bytes it holds, under its original name.
+        quoted = urllib.parse.quote(filename)
+        return Response(
+            yarax.read_file(
+                final_path, app_config.yarax.max_file_size, stored=True
+            ),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f"attachment; filename*=utf-8''{quoted}"
+            },
+        )
 
     # FileResponse accepts POSIX bytes paths at runtime; stubs only list str.
-    return FileResponse(
-        cast(str, fs_path(final_path)),
-        filename=attach_name + ext + "_",
-    )
+    return FileResponse(cast(str, fs_path(final_path)), filename=filename)
 
 
 @app.get(
@@ -427,6 +436,8 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
     with sha256) and returns it as a stream of bytes.
     """
     plugins = PluginManager(app_config.mquery.plugins, db)
+    entries = list(entries)
+    stored = db.stored_sources([path for _, path in entries])
 
     with tempfile.NamedTemporaryFile() as writer:
         with open(writer.name, "rb") as reader:
@@ -435,7 +446,15 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
                     file_path = plugins.filter(raw_path)
                     if file_path is None:
                         raise RuntimeError("Zipped file excluded by filters")
-                    zipwriter.write(cast(str, fs_path(file_path)), sha256)
+                    if raw_path in stored:
+                        data = yarax.read_file(
+                            file_path,
+                            app_config.yarax.max_file_size,
+                            stored=True,
+                        )
+                        zipwriter.writestr(sha256, data)
+                    else:
+                        zipwriter.write(cast(str, fs_path(file_path)), sha256)
                     yield reader.read()
             writer.flush()
             yield reader.read()

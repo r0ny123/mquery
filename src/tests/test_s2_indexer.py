@@ -10,6 +10,7 @@ and skip cleanly otherwise. The Malpedia drill runs only when
 """
 
 import errno
+import hashlib
 import fcntl
 import importlib
 import os
@@ -37,6 +38,7 @@ dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
+samples = importlib.import_module(f"{_pkg}.lib.samples")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 
@@ -951,19 +953,44 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
     assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
 
 
+def test_store_sample_is_written_once(tmp_path):
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"MATCH_ME " * 1000)
+    store = tmp_path / "store"
+    path = s2indexer.store_sample(str(raw), str(store))
+    digest = hashlib.sha256(raw.read_bytes()).hexdigest()
+    assert path == str(store / digest[:2] / f"{digest}.zst")
+    assert samples.decode(Path(path).read_bytes()) == raw.read_bytes()
+    before = os.stat(path)
+    assert s2indexer.store_sample(str(raw), str(store)) == path
+    assert os.stat(path).st_ctime_ns == before.st_ctime_ns
+    assert os.listdir(store / digest[:2]) == [f"{digest}.zst"]
+
+
 def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
     db, store = s2_env.db, str(tmp_path / "store")
     raw = []
     for name, content in [("a", b"MATCH_ME 1"), ("b", b"no"), ("c", b"x")]:
-        raw.append(s2_env.corpus_dir / name)
-        raw[-1].write_bytes(content)
+        raw.append(str(s2_env.corpus_dir / name))
+        Path(raw[-1]).write_bytes(content)
     ids = s2indexer.add_files(db, "default", raw[:2], store)
+    # The same content again in the group gets no second row.
+    assert s2indexer.add_files(db, "default", raw[:1], store) == []
     stored = _catalog_paths(db, ids)
-    assert all(path.endswith(".zst") for path in stored)
+    assert db.stored_sources(stored) == dict(zip(stored, raw, strict=False))
+    # A raw zstd archive stays a raw file.
+    archive = str(s2_env.corpus_dir / "archive.zst")
+    Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
+    ids += s2indexer.add_files(db, "default", [archive])
     s2indexer.drain(db, "default", s2_env.opts(batch_size=10))
     # The segment is the one the raw files make under the same ids.
     manifest = tmp_path / "raw.manifest"
-    manifest.write_text(f"{ids[0]}\t{raw[0]}\n{ids[1]}\t{raw[1]}\n")
+    manifest.write_text(
+        "".join(
+            f"{i}\t{p}\n"
+            for i, p in zip(ids, [*raw[:2], archive], strict=True)
+        )
+    )
     _build(s2_env.s2_bin, tmp_path / "raw.s2seg", manifest)
     (segment,) = indexbackend.parse_manifest(_current(db).manifest)
     expected = (tmp_path / "raw.s2seg").read_bytes()
@@ -973,11 +1000,23 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
         db, s2indexer.add_files(db, "default", raw[2:], store)
     )
     Path(bad).write_bytes(Path(bad).read_bytes()[:-3])
-    job_id = s2_env.submit("rule every { condition: true }")
+    job_id = s2_env.submit(
+        'rule m { strings: $a = "MATCH_ME" condition: $a }\n'
+        "rule zstd { condition: uint32(0) == 0xFD2FB528 }"
+    )
     s2_env.drain_jobs()
     job = db.get_job(job_id)
-    assert s2_env.matched(job_id) == set(stored)
+    assert s2_env.matched(job_id) == {stored[0], archive}
     assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
+
+
+def test_the_store_needs_the_s2_backend(s2_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
+    config.app_config.mquery.clear_cache()
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"x")
+    with pytest.raises(BackendError, match="s2"):
+        s2indexer.add_files(s2_env.db, "default", [str(raw)], str(tmp_path))
 
 
 def _catalog_paths(db, ids):

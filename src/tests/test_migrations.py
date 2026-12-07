@@ -787,3 +787,40 @@ def test_indexgeneration_file_count_up_and_down(tmp_path):
         assert not {"file_count", "previous"} & cols
 
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_catalogfile_source_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", GENERATION_FILE_COUNT)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into catalogfile (id, agent_group, path) "
+                "values (1, 'default', '\\x61')"
+            )
+        )
+
+    def columns():
+        with engine.connect() as c:
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select column_name from information_schema.columns "
+                        "where table_name = 'catalogfile'"
+                    )
+                )
+            }
+
+    alembic(tmp_path, "upgrade", "head")
+    assert "source" in columns()
+    with engine.connect() as c:
+        assert c.execute(text("select source from catalogfile")).all() == [
+            (None,)
+        ]
+    alembic(tmp_path, "downgrade", GENERATION_FILE_COUNT)
+    assert "source" not in columns()
+    alembic(tmp_path, "upgrade", "head")
