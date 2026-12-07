@@ -22,11 +22,14 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from importlib import metadata
+from mmap import ACCESS_READ, mmap
 from typing import (
     Any,
     Callable,
     Dict,
+    Generator,
     List,
     Mapping,
     NamedTuple,
@@ -698,6 +701,27 @@ def read_file_stat(
     error, never a shorter file. `max_size` then bounds the decoded
     length, and `expected_size` the file itself.
     """
+    with _open_read(path, max_size, expected_size, stored) as (fd, before):
+        data, after = _read_checked(fd, before)
+    if stored:
+        try:
+            data = samples.decode(data, max_size)
+        except samples.TooLarge:
+            raise ReadFailed(Outcome(INCOMPLETE, "size_budget")) from None
+        except samples.Damaged:
+            raise ReadFailed(Outcome(ERROR, "damaged_sample")) from None
+        except MemoryError:
+            raise ReadFailed(Outcome(ERROR, "memory_limit")) from None
+    return data, after
+
+
+@contextmanager
+def _open_read(
+    path: str,
+    max_size: int,
+    expected_size: Optional[int] = None,
+    stored: bool = False,
+) -> Generator[Tuple[int, os.stat_result]]:
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
         # makes no difference for a regular file.
@@ -718,44 +742,86 @@ def read_file_stat(
             raise ReadFailed(Outcome(ERROR, "size_mismatch", size=size))
         if max_size and size > max_size and not stored:
             raise ReadFailed(Outcome(INCOMPLETE, "size_budget", size=size))
-        if hasattr(os, "posix_fadvise"):
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-            except OSError:
-                pass
-        try:
-            data = _read_all(fd)
-        except MemoryError:
-            raise ReadFailed(
-                Outcome(ERROR, "memory_limit", size=size)
-            ) from None
-        except OSError as exc:
-            raise ReadFailed(
-                Outcome(ERROR, f"read_failed:{exc.errno}", size=size)
-            ) from None
-        after = os.fstat(fd)
+        yield fd, before
     finally:
         os.close(fd)
+
+
+def _read_checked(
+    fd: int, before: os.stat_result
+) -> Tuple[bytes, os.stat_result]:
+    size = before.st_size
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+        except OSError:
+            pass
+    try:
+        data = _read_all(fd)
+    except MemoryError:
+        raise ReadFailed(Outcome(ERROR, "memory_limit", size=size)) from None
+    except OSError as exc:
+        raise ReadFailed(
+            Outcome(ERROR, f"read_failed:{exc.errno}", size=size)
+        ) from None
+    after = os.fstat(fd)
     if len(data) < size:
         raise ReadFailed(Outcome(ERROR, "short_read", size=size))
-    if len(data) != size or after.st_size != size:
+    if len(data) != size:
         raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
-    if (after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
+    _check_read_stat(before, after)
+    return data, after
+
+
+def _check_read_stat(before: os.stat_result, after: os.stat_result) -> None:
+    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
+        before.st_size,
         before.st_mtime_ns,
         before.st_ctime_ns,
         before.st_ino,
     ):
-        raise ReadFailed(Outcome(ERROR, "changed_while_reading", size=size))
+        raise ReadFailed(
+            Outcome(ERROR, "changed_while_reading", size=before.st_size)
+        )
+
+
+@contextmanager
+def scan_file(
+    path: str, max_size: int = 0, stored: bool = False
+) -> Generator[Union[bytes, memoryview]]:
+    """Borrow a read-only buffer for one scan in the supervised process."""
     if stored:
-        try:
-            data = samples.decode(data, max_size)
-        except samples.TooLarge:
-            raise ReadFailed(Outcome(INCOMPLETE, "size_budget")) from None
-        except samples.Damaged:
-            raise ReadFailed(Outcome(ERROR, "damaged_sample")) from None
-        except MemoryError:
-            raise ReadFailed(Outcome(ERROR, "memory_limit")) from None
-    return data, after
+        yield read_file(path, max_size, stored=True)
+        return
+
+    with _open_read(path, max_size) as (fd, before):
+        if before.st_size:
+            try:
+                mapping = mmap(fd, before.st_size, access=ACCESS_READ)
+            except (OSError, ValueError, OverflowError, MemoryError):
+                # Some filesystems can't map every regular file.
+                pass
+            else:
+                with mapping, memoryview(mapping) as view:
+                    _check_read_stat(before, os.fstat(fd))
+                    # A truncate during access can still kill the subprocess.
+                    # The worker settles that file as an error and keeps going.
+                    yield view
+                    _check_read_stat(before, os.fstat(fd))
+                return
+        yield _read_checked(fd, before)[0]
+
+
+def prefetch_file(path: str, max_size: int) -> None:
+    """Ask the kernel for the start of the next local file in the batch."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        with _open_read(path, max_size) as (fd, info):
+            if info.st_size:
+                os.posix_fadvise(fd, 0, 128 * 1024, os.POSIX_FADV_WILLNEED)
+    except (ReadFailed, OSError, ValueError):
+        pass
 
 
 def _is_binding_panic(exc: BaseException) -> bool:
@@ -773,7 +839,9 @@ def rule_name(rule: Any, namespaced: bool = False) -> str:
 
 
 def match_context(
-    data: bytes, matching_rules: Any, namespaced: bool = False
+    data: Union[bytes, memoryview],
+    matching_rules: Any,
+    namespaced: bool = False,
 ) -> Dict[str, Dict[str, Dict[str, str]]]:
     """Bytes around the first hit of each pattern, as the UI expects."""
     context: Dict[str, Dict[str, Dict[str, str]]] = {}
@@ -836,7 +904,7 @@ class FileScanner:
 
     def scan(
         self,
-        data: bytes,
+        data: Union[bytes, memoryview],
         externals: Optional[Mapping[str, Union[str, bytes]]] = None,
         deadline: Optional[float] = None,
         outputs: Optional[Dict[str, bytes]] = None,

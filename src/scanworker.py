@@ -5,9 +5,8 @@ sweep.py).
 Each worker keeps one scan process, started with spawn and kept from one
 batch to the next. It has its plugins and a small cache of compiled
 rulesets, so the steady state is: fetch a file, read it once (or answer
-it from its file record), scan those bytes, note the outcome. YARA-X
-keeps the GIL while it scans, and in a process of its own that never
-holds up the worker's heartbeat.
+it from its file record), scan those bytes, note the outcome. Scans run
+away from the worker's heartbeat.
 
 The engine's own timeout is cooperative and doesn't cover everything (a
 module parsing a hostile file, a hung fetch), so the process publishes
@@ -377,21 +376,24 @@ def scan(
     settings: Settings,
     deadline: float,
     stored: bool = False,
-) -> Tuple[yarax.Outcome, bytes]:
-    """Read the open file `handle`, named `name` for the rules, and scan
-    it; the bytes it holds when it is a `stored` sample. Gives the bytes
-    scanned too."""
+) -> Tuple[yarax.Outcome, Optional[str]]:
+    """Scan the open file and hash the decoded bytes of a stored match."""
     state.slot.stage("read")
     try:
-        data = yarax.read_file(handle, settings.max_file_size, stored=stored)
+        with yarax.scan_file(handle, settings.max_file_size, stored) as data:
+            if time.monotonic() > deadline:
+                return yarax.Outcome(
+                    yarax.TIMEOUT, "deadline:read", size=len(data)
+                ), None
+            state.slot.stage("scan")
+            externals = yarax.externals_for(name, settings.options)
+            outcome = scanner.scan(data, externals, deadline)
+            digest = None
+            if stored and outcome.kind == yarax.MATCH:
+                digest = hashlib.sha256(data).hexdigest()
+            return outcome, digest
     except yarax.ReadFailed as failed:
-        return failed.outcome, b""
-    if time.monotonic() > deadline:
-        timeout = yarax.Outcome(yarax.TIMEOUT, "deadline:read", size=len(data))
-        return timeout, data
-    state.slot.stage("scan")
-    externals = yarax.externals_for(name, settings.options)
-    return scanner.scan(data, externals, deadline), data
+        return failed.outcome, None
 
 
 def verify_file(
@@ -401,6 +403,7 @@ def verify_file(
     name: str,
     settings: Settings,
     records: Dict[str, Found],
+    next_name: Optional[str] = None,
 ) -> Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]:
     """Fetch, read and scan one file: its outcome (None when a filter
     plugin left it out), with the metadata of a match. Raises
@@ -416,7 +419,9 @@ def verify_file(
             if opened is None:
                 return None, None
             path, handle, _ = opened
-            outcome, data = None, b""
+            if next_name is not None:
+                yarax.prefetch_file(next_name, settings.max_file_size)
+            outcome, digest = None, None
             source = job.stored.get(name)
             found = records.get(name)
             if modules is not None and found is not None and source is None:
@@ -427,7 +432,7 @@ def verify_file(
                 if outcome is None and time.monotonic() > deadline:
                     outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
             if outcome is None:
-                outcome, data = scan(
+                outcome, digest = scan(
                     state,
                     scanner,
                     handle,
@@ -438,8 +443,6 @@ def verify_file(
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
-                # A stored sample's hash is of the bytes it holds.
-                digest = hashlib.sha256(data).hexdigest() if source else None
                 meta = match_metadata(
                     state.plugins, job.id, name, path, handle, digest
                 )
@@ -484,10 +487,13 @@ def scan_batch(
         state.journal.start(files)
         state.plugins.pin(job.pin)
         try:
-            for name in files:
+            for index, name in enumerate(files):
+                next_name = (
+                    files[index + 1] if index + 1 < len(files) else None
+                )
                 try:
                     outcome, meta = verify_file(
-                        state, job, loaded, name, settings, records
+                        state, job, loaded, name, settings, records, next_name
                     )
                 except CandidateChanged as exc:
                     return results, ("changed", str(exc))
