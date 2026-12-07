@@ -40,7 +40,7 @@ function App() {
             const logout_url = new URL(config["openid_url"] + "/logout");
             logout_url.searchParams.append(
                 "redirect_uri",
-                window.location.origin
+                window.location.origin,
             );
             window.location.href = logout_url;
         } else {
@@ -54,24 +54,26 @@ function App() {
     return (
         <div className="App">
             <Navigation session={token} config={config} logout={logout} />
-            <Routes>
-                <Route exact path="/" element={<QueryPage />} />
-                <Route path="/query/:hash" element={<QueryPage />} />
-                <Route exact path="/recent" element={<RecentPage />} />
-                <Route exact path="/config" element={<ConfigPage />} />
-                <Route exact path="/status" element={<StatusPage />} />
-                <Route
-                    exact
-                    path="/about"
-                    element={<AboutPage config={config} />}
-                />
-                <Route
-                    exact
-                    path="/auth"
-                    element={<AuthPage config={config} login={login} />}
-                />
-                <Route path="/ursadb/:ursa_id" element={<IndexPage />} />
-            </Routes>
+            <main>
+                <Routes>
+                    <Route exact path="/" element={<QueryPage />} />
+                    <Route path="/query/:hash" element={<QueryPage />} />
+                    <Route exact path="/recent" element={<RecentPage />} />
+                    <Route exact path="/config" element={<ConfigPage />} />
+                    <Route exact path="/status" element={<StatusPage />} />
+                    <Route
+                        exact
+                        path="/about"
+                        element={<AboutPage config={config} />}
+                    />
+                    <Route
+                        exact
+                        path="/auth"
+                        element={<AuthPage config={config} login={login} />}
+                    />
+                    <Route path="/ursadb/:ursa_id" element={<IndexPage />} />
+                </Routes>
+            </main>
         </div>
     );
 }

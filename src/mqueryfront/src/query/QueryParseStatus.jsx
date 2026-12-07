@@ -6,13 +6,8 @@ const QueryParseStatus = (props) => {
     if (!queryPlan) return null;
 
     const parseResult = queryPlan.map((rule) => {
-        const {
-            is_private,
-            is_global,
-            is_degenerate,
-            rule_name,
-            parsed,
-        } = rule;
+        const { is_private, is_global, is_degenerate, rule_name, parsed } =
+            rule;
 
         const private_badge = is_private ? (
             <span className="badge bg-info">private</span>

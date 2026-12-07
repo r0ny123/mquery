@@ -14,6 +14,7 @@ from fastapi import (
 )  # type: ignore
 from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
+from starlette.concurrency import run_in_threadpool  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
 from zmq import Again
 from typing import (
@@ -161,17 +162,46 @@ def current_user(authorization: Optional[str] = Header(None)) -> User:
     return User(token_json)
 
 
+def content_security_policy() -> str:
+    """The CSP for the web app's pages.
+
+    The login flow posts to the OpenID server from the browser, so its
+    origin is allowed too. Monaco injects its own styles.
+    """
+    connect = "'self'"
+    openid_url = db.config.openid_url
+    if openid_url:
+        url = urllib.parse.urlsplit(openid_url)
+        if url.scheme in ("http", "https") and url.netloc:
+            connect += f" {url.scheme}://{url.netloc}"
+    return (
+        "default-src 'self'; "
+        f"connect-src {connect}; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "worker-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    )
+
+
 @app.middleware("http")
 async def add_headers(request: Request, call_next: Callable) -> Response:
     response = await call_next(request)
-    response.headers["X-Frame-Options"] = "deny"
-    response.headers["Access-Control-Allow-Origin"] = request.client.host  # type: ignore
-    response.headers["Access-Control-Allow-Headers"] = (
-        "cache-control,x-requested-with,content-type,authorization"
-    )
-    response.headers["Access-Control-Allow-Methods"] = (
-        "POST, PUT, GET, OPTIONS, DELETE"
-    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    # The API docs pages load their scripts from a CDN, so only the app's
+    # own pages get the policy.
+    is_page = response.headers.get("content-type", "").startswith("text/html")
+    if is_page and not request.url.path.startswith(("/docs", "/redoc")):
+        # Reading the OpenID setting is a blocking database call.
+        csp = await run_in_threadpool(content_security_policy)
+        response.headers["Content-Security-Policy"] = csp
     return response
 
 

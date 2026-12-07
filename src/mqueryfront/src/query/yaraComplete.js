@@ -30,7 +30,7 @@ const KEYWORDS = [
     "matches",
 ];
 const FUNCTIONS = ["8", "16", "32", "64"].flatMap((bits) =>
-    ["int", "uint"].flatMap((t) => [t + bits, t + bits + "be"])
+    ["int", "uint"].flatMap((t) => [t + bits, t + bits + "be"]),
 );
 const MODIFIERS = [
     "ascii",
@@ -48,7 +48,8 @@ const SECTIONS = ["meta", "strings", "condition"].map((label) => ({
     insert: label + ":",
 }));
 const RULE_HEAD = /\brule\s+(\w+)(?:\s*:\s*\w+(?:\s+\w+)*)?\s*\{/g;
-const TOKEN = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[^\r\n]|[^"\\\r\n])*(?:(")|\\?(?=[\r\n]|$))|=\s*\{[^}]*\}|\/(?:\\.|[^/\\\r\n])+\/[a-z]*|\$?\w+|[^\s]/g;
+const TOKEN =
+    /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[^\r\n]|[^"\\\r\n])*(?:(")|\\?(?=[\r\n]|$))|=\s*\{[^}]*\}|\/(?:\\.|[^/\\\r\n])+\/[a-z]*|\$?\w+|[^\s]/g;
 
 const items = (names, kind) => names.map((label) => ({ label, kind }));
 
@@ -65,7 +66,7 @@ const members = (node) =>
                       : `${label}()`,
                   detail: overloads.map((a) => `${label}(${a})`).join("\n"),
               }
-            : { label, kind: "field" }
+            : { label, kind: "field" },
     );
 
 function tokenize(text, offset) {

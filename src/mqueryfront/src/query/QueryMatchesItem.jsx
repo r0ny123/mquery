@@ -1,5 +1,4 @@
 import React from "react";
-import path from "path-browserify";
 import ActionDownload from "../components/ActionDownload";
 import ActionCopyToClipboard from "../components/ActionCopyToClipboard";
 import ActionShowMatchContext from "../components/ActionShowMatchContext";
@@ -8,7 +7,7 @@ const QueryMatchesItem = (props) => {
     const { match, download_url } = props;
     const { matches, meta, file, context } = match;
 
-    const fileBasename = path.basename(file);
+    const fileBasename = file.split("/").pop();
 
     const metadataBadges = Object.values(meta)
         .filter((v) => !v.hidden)
@@ -23,13 +22,14 @@ const QueryMatchesItem = (props) => {
     const matchBadges = (
         <div>
             {Object.values(matches).map((v) => (
-                <span
+                <button
+                    type="button"
                     key={v}
-                    className="badge rounded-pill bg-primary ms-1 mt-1 cursor-pointer text-wrap"
+                    className="badge rounded-pill bg-primary ms-1 mt-1 border-0 text-wrap"
                     onClick={() => props.changeFilter(v)}
                 >
                     {v}
-                </span>
+                </button>
             ))}
         </div>
     );

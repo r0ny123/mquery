@@ -56,7 +56,7 @@ class QueryPageInner extends Component {
         this.cancelJobReload();
     }
 
-    componentDidUpdate(prevProps, prevState) {
+    componentDidUpdate(prevProps) {
         const prevQueryHash = prevProps.params.hash;
         if (this.queryHash) {
             if (prevQueryHash !== this.queryHash) {
@@ -136,7 +136,7 @@ class QueryPageInner extends Component {
             },
             () => {
                 this.trackJob();
-            }
+            },
         );
     }
 

@@ -64,7 +64,7 @@ class IndexPageInner extends Component {
             .then((response) => {
                 this.setState({
                     availableTaints: getAvailableTaintsListFromDatasets(
-                        response.data.datasets
+                        response.data.datasets,
                     ),
                 });
             })
@@ -166,6 +166,7 @@ class IndexPageInner extends Component {
                                     <button
                                         type="button"
                                         className="btn-close"
+                                        aria-label="Close"
                                         onClick={() =>
                                             this.setState({
                                                 modalShowClearQueue: false,
@@ -213,7 +214,7 @@ class IndexPageInner extends Component {
                                 this.state.alertShowFileLen
                             } ${pluralize(
                                 "file",
-                                this.state.alertShowFileLen
+                                this.state.alertShowFileLen,
                             )}!`}
                             onClick={this.handleAlertClose}
                         />
@@ -233,6 +234,7 @@ class IndexPageInner extends Component {
                             onChange={this.handleTextareaInput}
                         />
                         <IndexMultiSelect
+                            label="Index types"
                             placeholder="Select nGrams"
                             options={this.state.availableNGrams}
                             onChange={this.handleNGramSelect}
@@ -240,6 +242,7 @@ class IndexPageInner extends Component {
                         />
                         {this.state.availableTaints.length > 0 && (
                             <IndexMultiSelect
+                                label="Taints"
                                 placeholder="Select taints"
                                 options={this.state.availableTaints}
                                 onChange={this.handleTaintSelect}
@@ -255,7 +258,7 @@ class IndexPageInner extends Component {
                                 fileLen > 0
                                     ? ` ${fileLen} ${pluralize(
                                           "file",
-                                          fileLen
+                                          fileLen,
                                       )}`
                                     : ""
                             } to queue`}

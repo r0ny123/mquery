@@ -1,19 +1,12 @@
 import React from "react";
 import FilteringTableHeader from "../components/FilteringTableHeader";
 import FilteringTitle from "../components/FilteringTitle";
-import Pagination from "replace-js-pagination";
+import { Pagination } from "replace-js-pagination";
 import SearchJobItem, { SearchJobItemEmpty } from "./SearchJobItem";
 
 const SearchJobs = (props) => {
-    const {
-        jobs,
-        head,
-        filter,
-        onCancel,
-        onRemove,
-        onFilter,
-        pagination,
-    } = props;
+    const { jobs, head, filter, onCancel, onRemove, onFilter, pagination } =
+        props;
 
     const filterValue = filter ? filter.value : null;
 

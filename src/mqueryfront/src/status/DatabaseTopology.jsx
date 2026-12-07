@@ -76,7 +76,7 @@ class DatabaseTopology extends Component {
         var fileCountThreshold = 1000 * 1000;
         var amountThreshhold = 20;
         var smallDatasets = datasets.filter(
-            (dataset) => dataset.file_count < fileCountThreshold
+            (dataset) => dataset.file_count < fileCountThreshold,
         );
         if (smallDatasets.length < amountThreshhold) {
             return null;
@@ -86,15 +86,15 @@ class DatabaseTopology extends Component {
     }
 
     render() {
-        const datasetRows = Object.keys(
-            this.state.datasets
-        ).map((dataset_id) => (
-            <DatasetRow
-                {...this.state.datasets[dataset_id]}
-                id={dataset_id}
-                key={dataset_id}
-            />
-        ));
+        const datasetRows = Object.keys(this.state.datasets).map(
+            (dataset_id) => (
+                <DatasetRow
+                    {...this.state.datasets[dataset_id]}
+                    id={dataset_id}
+                    key={dataset_id}
+                />
+            ),
+        );
 
         const datasets = Object.values(this.state.datasets);
         const datasetTooltip = `Number of datasets: ${datasets.length}`;
@@ -107,9 +107,8 @@ class DatabaseTopology extends Component {
         const totalSize = filesize(totalBytes, { standard: "iec" });
         const filesTooltip = `Total files: ${totalCount} (${totalSize})`;
 
-        const datasetsCompactingWarning = this.getDatasetsCompactingWarning(
-            datasets
-        );
+        const datasetsCompactingWarning =
+            this.getDatasetsCompactingWarning(datasets);
 
         return (
             <ErrorBoundary error={this.state.error}>
