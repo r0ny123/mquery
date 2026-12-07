@@ -1,0 +1,509 @@
+"""Stage-2 ("s2") indexer, compaction, rollback, and pin-aware GC.
+
+Each group's state lives in PostgreSQL (`catalogfile` and `indexgeneration`)
+and on disk under `<data_dir>/<group>/` on one filesystem: `segments/` holds
+the immutable `.s2seg` files that published generations list, `staging/`
+holds the manifest, scratch and output of the one build or compaction in
+progress, and `lock` serializes the indexer and GC of the group. The data
+dir must be local: the lock is an flock, which NFS does not keep reliably.
+
+Every step is safe to kill with SIGKILL and restart: `s2 build` resumes from
+its scratch directory, a finished staged or placed segment is checked and
+reused, and publishing a generation is one PostgreSQL transaction that
+refuses if another generation became current (say, by a rollback) since the
+step read it. The `s2` child inherits the group lock, so an orphaned child
+keeps the group locked until it exits.
+"""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from time import sleep
+from typing import Iterator, List, Optional, Sequence, Set, Tuple
+import urllib.parse
+
+from sqlmodel import col, delete, select, update
+
+from .db import Database, unfinished
+from .lib import indexbackend
+from .lib.indexbackend import BackendError, SegmentSpec
+from .lib.ursadb import fs_path
+from .models.generation import CatalogFile, IndexGeneration
+from .models.job import Job
+from .models.jobagent import JobAgent
+from .util import setup_logging
+
+
+@dataclass(frozen=True)
+class Options:
+    data_dir: str | Path = "/var/lib/mquery/s2"
+    s2_bin: Optional[str] = None
+    batch_size: int = 1000
+    # Merge segments only when at least this many would merge.
+    min_merge: int = 4
+    keep_generations: int = 3
+    run_mib: Optional[int] = None
+    workers: Optional[int] = None
+
+
+def checkpoint(stage: str) -> None:
+    """Called where tests kill or interleave a step."""
+
+
+def resolve_s2_bin(s2_bin: Optional[str] = None) -> str:
+    """The `s2` CLI: the argument, else $MQUERY_S2_BIN, else on PATH."""
+    found = s2_bin or os.environ.get("MQUERY_S2_BIN") or shutil.which("s2")
+    if not found:
+        raise FileNotFoundError("Cannot find `s2`; pass --s2-bin")
+    return found
+
+
+def group_dirs(data_dir: str | Path, agent_group: str) -> Tuple[Path, Path]:
+    """`(segments_dir, staging_dir)` of `agent_group`, resolved, so the
+    paths stored in manifests do not depend on how data_dir is spelled."""
+    if agent_group in ("", ".", ".."):
+        raise ValueError(f"Invalid agent group {agent_group!r}")
+    safe = urllib.parse.quote(agent_group, safe="._-")
+    base = Path(os.path.realpath(data_dir)) / safe
+    for sub in ("segments", "staging"):
+        (base / sub).mkdir(parents=True, exist_ok=True)
+    return base / "segments", base / "staging"
+
+
+@contextmanager
+def group_lock(
+    data_dir: str | Path, agent_group: str
+) -> Iterator[Tuple[Path, Path, int]]:
+    """Hold the group's lock; gives its dirs and the lock fd. The flock
+    belongs to the open file, so an `s2` child that inherits the fd keeps
+    the group locked even if this process is killed."""
+    segments_dir, staging_dir = group_dirs(data_dir, agent_group)
+    lock = fs_path(str(segments_dir.parent / "lock"))
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield segments_dir, staging_dir, fd
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(fs_path(os.fspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_manifest(
+    manifest_path: Path, batch: Sequence[Tuple[int, str]]
+) -> None:
+    lines: List[bytes] = []
+    for cid, file_path in batch:
+        if "\n" in file_path or "\r" in file_path or "\0" in file_path:
+            raise BackendError(
+                f"Catalog path {file_path!r} (id {cid}) cannot go in a manifest"
+            )
+        try:
+            encoded = f"{cid}\t{file_path}\n".encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise BackendError(
+                f"Catalog path {file_path!r} (id {cid}) is not valid UTF-8"
+            ) from exc
+        lines.append(encoded)
+    tmp = manifest_path.with_suffix(".manifest.tmp")
+    with open(fs_path(os.fspath(tmp)), "wb") as handle:
+        handle.writelines(lines)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(fs_path(os.fspath(tmp)), fs_path(os.fspath(manifest_path)))
+    _fsync_dir(manifest_path.parent)
+
+
+def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        pass_fds=() if lock_fd is None else (lock_fd,),
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise BackendError(
+            f"{Path(cmd[0]).name} {cmd[1]} failed ({proc.returncode}): "
+            f"{detail}"
+        )
+
+
+def _holds(segment: Path, ids: List[int]) -> bool:
+    """Whether `segment` opens and holds exactly `ids`."""
+    try:
+        held = indexbackend.s2py(
+            "select", lambda m: m.select([str(segment)], '"all"')
+        )
+    except BackendError:
+        return False
+    return held == (ids, True)
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def compaction_inputs(
+    specs: List[SegmentSpec], min_merge: int
+) -> List[SegmentSpec]:
+    """The newest segments (`specs` lists the oldest first) to merge into
+    one, or none. The newest segments merge, together with the next older
+    one, once they outweigh it. That keeps sizes geometric, so a
+    generation holds O(log n) segments and each byte is rewritten
+    O(log n) times; `min_merge` makes merges less frequent."""
+    first, newer = len(specs), 0
+    for i in range(len(specs) - 1, -1, -1):
+        size = specs[i].size or 0
+        if newer >= size:
+            first = i
+        newer += size
+    return specs[first:] if len(specs) - first >= max(min_merge, 2) else []
+
+
+def _make_segment(
+    exe: str,
+    args: List[str],
+    key: str,
+    ids: List[int],
+    dirs: Tuple[Path, Path, int],
+    listed: Set[str],
+) -> Path:
+    """Run `s2 <args[0]> <staged> <args[1:]>` and move its output into
+    the segments dir, reusing what a killed run of `key` finished. Never
+    reuses a segment a generation lists: it may be one rolled back."""
+    segments_dir, staging_dir, lock_fd = dirs
+    for placed in sorted(segments_dir.glob(f"{key}-*.s2seg")):
+        if str(placed) not in listed and _holds(placed, ids):
+            return placed
+    staged = staging_dir / f"{key}.s2seg"
+    if staged.exists():
+        # s2 renames its output into place, so it is complete; a killed
+        # run may have left the scratch dir behind.
+        if not _holds(staged, ids):
+            staged.unlink()
+        _remove(staging_dir / f"s2-{args[0]}-{staged.name}")
+    if not staged.exists():
+        cmd = [exe, args[0], str(staged), *args[1:]]
+        _run_s2([*cmd, "--scratch", str(staging_dir)], lock_fd)
+    # One filesystem: the rename is atomic and leaves the file unchanged.
+    placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
+    os.rename(fs_path(str(staged)), fs_path(str(placed)))
+    _fsync_dir(segments_dir)
+    return placed
+
+
+def step(db: Database, agent_group: str, opts: Options) -> bool:
+    """Publish one compaction, or else one batch of new catalog files, as
+    the group's next generation, then collect garbage. True if it did."""
+    exe = resolve_s2_bin(opts.s2_bin)
+    with group_lock(opts.data_dir, agent_group) as dirs:
+        staging = dirs[1]
+        with db.session() as session:
+            current = session.exec(
+                select(IndexGeneration)
+                .where(IndexGeneration.agent_group == agent_group)
+                .where(IndexGeneration.current)
+            ).one_or_none()
+            prev = current.watermark if current is not None else 0
+            specs = []
+            if current is not None:
+                specs = indexbackend.parse_manifest(current.manifest)
+            merge = compaction_inputs(specs, opts.min_merge)
+            listed = {
+                spec.path
+                for manifest in session.exec(
+                    select(IndexGeneration.manifest).where(
+                        IndexGeneration.agent_group == agent_group
+                    )
+                )
+                for spec in indexbackend.parse_manifest(manifest)
+            }
+            batch = (
+                []
+                if merge
+                else session.exec(
+                    select(CatalogFile.id, CatalogFile.path)
+                    .where(CatalogFile.agent_group == agent_group)
+                    .where(col(CatalogFile.id) > prev)
+                    .order_by(col(CatalogFile.id))
+                    .limit(opts.batch_size)
+                ).all()
+            )
+        key = None
+        if merge:
+            digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
+            key = f"compact-{prev}-{digest.hexdigest()[:12]}"
+        elif batch:
+            key = f"delta-{prev}-{batch[-1][0]}"
+        ours = {f"{key}.manifest", f"{key}.s2seg"}
+        ours |= {f"s2-build-{key}.s2seg", f"s2-compact-{key}.s2seg"}
+        # Anything else in staging is left over from a killed run.
+        for entry in staging.iterdir():
+            if key is None or entry.name not in ours:
+                _remove(entry)
+        if key is None:
+            return False
+        if merge:
+            ids, _ = indexbackend.s2py(
+                "select", lambda m: m.select([s.path for s in merge], '"all"')
+            )
+            args = ["compact", *(s.path for s in merge)]
+            watermark, kept = prev, specs[: -len(merge)]
+        else:
+            manifest = staging / f"{key}.manifest"
+            _write_manifest(manifest, [(int(i), str(p)) for i, p in batch])
+            ids = [int(i) for i, _ in batch]
+            args = ["build", str(manifest)]
+            if opts.run_mib is not None:
+                args += ["--run-mib", str(opts.run_mib)]
+            if opts.workers is not None:
+                args += ["--workers", str(opts.workers)]
+            watermark, kept = ids[-1], specs
+        placed = _make_segment(exe, args, key, ids, dirs, listed)
+        checkpoint("before_publish")
+        gen = db.publish_generation(
+            agent_group,
+            watermark,
+            [*kept, placed],
+            expected=current.id if current is not None else 0,
+        )
+        checkpoint("after_publish")
+        logging.info(
+            "Published %s generation %s (%s)",
+            agent_group,
+            gen.generation,
+            key,
+        )
+        gc_generations(db, agent_group, dirs[0], opts.keep_generations)
+        return True
+
+
+def drain(db: Database, agent_group: str, opts: Options) -> int:
+    """Run steps until there is nothing to do. Gives how many did work."""
+    steps = 0
+    while step(db, agent_group, opts):
+        steps += 1
+    return steps
+
+
+def rollback_generation(
+    db: Database, agent_group: str, target: Optional[int] = None
+) -> IndexGeneration:
+    """Make generation `target` current again, by default the one that
+    was current when the current one was published. Takes effect at
+    once: a step that read the old current generation then fails to
+    publish and starts over on this one."""
+    with db.session() as session:
+        cur = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == agent_group)
+            .where(IndexGeneration.current)
+        ).one_or_none()
+        if target is None and cur is not None:
+            target = cur.previous
+        tgt = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == agent_group)
+            .where(IndexGeneration.generation == target)
+        ).one_or_none()
+        if tgt is None:
+            raise BackendError(f"{agent_group} has no generation {target}")
+        tgt_id, manifest = tgt.id, tgt.manifest
+    # Verify before taking row locks, which would stall searches.
+    indexbackend.open_segments(indexbackend.parse_manifest(manifest))
+    with db.session() as session:
+        # Same lock order as gc_generations.
+        gens = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == agent_group)
+            .order_by(col(IndexGeneration.id))
+            .with_for_update()
+        ).all()
+        cur = next((g for g in gens if g.current), None)
+        tgt = next((g for g in gens if g.id == tgt_id), None)
+        # A generation published meanwhile does not matter: the target
+        # is what was asked for.
+        if tgt is None:
+            raise BackendError(f"Generation {target} was deleted meanwhile")
+        if cur is not None and cur.id != tgt.id:
+            cur.current = False
+            session.flush()
+        tgt.current = True
+        session.commit()
+        session.refresh(tgt)
+        return tgt
+
+
+def _inode(path: str | Path) -> Tuple[int, int]:
+    st = os.stat(fs_path(str(path)))
+    return st.st_dev, st.st_ino
+
+
+def gc_generations(
+    db: Database, agent_group: str, segments_dir: Path, keep: int
+) -> List[int]:
+    """Delete the generations that are not current, among the newest
+    `keep`, or pinned by an unfinished search, then the files in
+    `segments_dir` that no remaining generation lists. Callers hold the
+    group lock. Gives the deleted generation numbers.
+
+    A search pins the current generation in the transaction that adds its
+    `JobAgent` row, whose foreign key on the generation is RESTRICT: if
+    GC deletes a generation that a search is pinning, one of the two
+    fails instead of the search running on deleted segments.
+    """
+    if keep < 1:
+        raise ValueError("keep must be at least 1")
+    with db.session() as session:
+        # Same lock order as rollback_generation.
+        gens = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == agent_group)
+            .order_by(col(IndexGeneration.id))
+            .with_for_update()
+        ).all()
+        newest = sorted(gens, key=lambda g: g.generation, reverse=True)
+        keep_ids = {g.id for g in newest[:keep]}
+        keep_ids |= {g.id for g in gens if g.current}
+        unfinished_jobs = select(Job.internal_id).where(unfinished())
+        keep_ids |= set(
+            session.exec(
+                select(JobAgent.generation_id)
+                .where(col(JobAgent.generation_id).in_([g.id for g in gens]))
+                .where(col(JobAgent.job_id).in_(unfinished_jobs))
+            ).all()
+        )
+        doomed = [g for g in gens if g.id not in keep_ids]
+        kept = [
+            spec
+            for g in gens
+            if g.id in keep_ids
+            for spec in indexbackend.parse_manifest(g.manifest)
+        ]
+        deleted = [int(g.generation) for g in doomed]
+        doomed_ids = [g.id for g in doomed]
+        if doomed:
+            session.execute(
+                update(JobAgent)
+                .where(col(JobAgent.generation_id).in_(doomed_ids))
+                .where(~col(JobAgent.job_id).in_(unfinished_jobs))
+                .values(generation_id=None)
+                .execution_options(synchronize_session=False)
+            )
+            session.execute(
+                delete(IndexGeneration)
+                .where(col(IndexGeneration.id).in_(doomed_ids))
+                .execution_options(synchronize_session=False)
+            )
+        checkpoint("before_gc_commit")
+        session.commit()
+    checkpoint("after_gc_commit")
+    if not kept:
+        return deleted  # No generations: nothing tells live files apart.
+    try:
+        listing = {_inode(p): p for p in segments_dir.glob("*.s2seg")}
+        live = {_inode(spec.path) for spec in kept}
+    except OSError as exc:
+        logging.warning("Not sweeping %s: %s", segments_dir, exc)
+        return deleted
+    if not live <= listing.keys():
+        # Then the generations do not use this directory: sweep nothing.
+        logging.warning(
+            "Not sweeping %s: live segments elsewhere", segments_dir
+        )
+        return deleted
+    for found, path in listing.items():
+        if found not in live:
+            path.unlink(missing_ok=True)
+    return deleted
+
+
+def indexer_main(
+    group_id: str, opts: Options, poll_interval: float, once: bool
+) -> None:
+    db = Database()
+    if once:
+        drain(db, group_id, opts)
+        return
+    delay = poll_interval
+    while True:
+        try:
+            did_work = step(db, group_id, opts)
+            delay = poll_interval
+            if did_work:
+                continue
+        except Exception:
+            logging.exception("Indexing %s failed", group_id)
+            delay = min(delay * 2, 300.0)
+        sleep(delay)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    defaults = Options()
+    parser = argparse.ArgumentParser(
+        description="Manage stage-2 index generations."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    run_p = sub.add_parser("run", help="Index new catalog files into s2.")
+    rb_p = sub.add_parser("rollback", help="Make an older generation current.")
+    gc_p = sub.add_parser("gc", help="Delete unpinned old generations.")
+    for p in (run_p, rb_p, gc_p):
+        p.add_argument("group_id", nargs="?", default="default")
+    for p in (run_p, gc_p):
+        p.add_argument("--data-dir", default=defaults.data_dir)
+        p.add_argument(
+            "--keep-generations", type=int, default=defaults.keep_generations
+        )
+    run_p.add_argument("--s2-bin", default=None)
+    run_p.add_argument("--batch-size", type=int, default=defaults.batch_size)
+    run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
+    run_p.add_argument("--run-mib", type=int, default=None)
+    run_p.add_argument("--workers", type=int, default=None)
+    run_p.add_argument("--poll-interval", type=float, default=5.0)
+    run_p.add_argument("--once", action="store_true")
+    rb_p.add_argument("--generation", type=int, default=None)
+
+    args = parser.parse_args(argv)
+    setup_logging(logging.INFO)
+    if args.command == "run":
+        opts = Options(
+            data_dir=args.data_dir,
+            s2_bin=args.s2_bin,
+            batch_size=args.batch_size,
+            min_merge=args.min_merge,
+            keep_generations=args.keep_generations,
+            run_mib=args.run_mib,
+            workers=args.workers,
+        )
+        indexer_main(args.group_id, opts, args.poll_interval, args.once)
+    elif args.command == "rollback":
+        gen = rollback_generation(Database(), args.group_id, args.generation)
+        print(f"group={args.group_id} current_generation={gen.generation}")
+    elif args.command == "gc":
+        with group_lock(args.data_dir, args.group_id) as (segs, _, _):
+            deleted = gc_generations(
+                Database(), args.group_id, segs, args.keep_generations
+            )
+        print(f"group={args.group_id} deleted_generations={deleted}")
+
+
+if __name__ == "__main__":
+    main()

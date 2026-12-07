@@ -126,6 +126,20 @@ def test_parse_manifest():
         {**good, "base_segments": [{"path": "", "sha256": "a" * 64}]},
         {**good, "base_segments": [{"path": "/x", "sha256": "bad"}]},
         {**good, "delta_segments": ["/x"]},
+        {
+            **good,
+            "base_segments": [{"path": "/x", "sha256": "a" * 64, "size": -1}],
+        },
+        {
+            **good,
+            "base_segments": [
+                {"path": "/x", "sha256": "a" * 64, "size": True}
+            ],
+        },
+        {
+            **good,
+            "base_segments": [{"path": "/x", "sha256": "a" * 64, "size": "1"}],
+        },
     ]:
         with pytest.raises(BackendError):
             indexbackend.parse_manifest(bad)
@@ -197,6 +211,24 @@ def test_real_s2py_segment(tmp_path):
     # A publish verifies the contents, whatever their sha256.
     with pytest.raises(BackendError, match="verify"):
         indexbackend.verify_segment(path)
+
+    # A file that grew past the manifest size fails immediately and
+    # file_sha256 stops at the recorded size limit.
+    original = write_golden_segment(tmp_path / "grow.s2seg")
+    grown_entry, _ = indexbackend.verify_segment(original)
+    assert grown_entry["size"] == original.stat().st_size
+    assert (
+        indexbackend.file_sha256(original, limit=grown_entry["size"])
+        == grown_entry["sha256"]
+    )
+    with open(original, "ab") as fh:
+        fh.write(b"trailing")
+    assert (
+        indexbackend.file_sha256(original, limit=grown_entry["size"])
+        == grown_entry["sha256"]
+    )
+    with pytest.raises(BackendError, match="size mismatch"):
+        indexbackend.open_segments([SegmentSpec(**grown_entry)])
 
 
 @pytest.fixture

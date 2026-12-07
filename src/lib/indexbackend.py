@@ -61,6 +61,7 @@ class PinnedScope(NamedTuple):
 class SegmentSpec(NamedTuple):
     path: str
     sha256: str
+    size: Optional[int] = None
 
 
 def s2py(what: str, call: Callable[[Any], Any]) -> Any:
@@ -77,21 +78,53 @@ def s2py(what: str, call: Callable[[Any], Any]) -> Any:
 
 
 def file_sha256(
-    path: str | Path, progress: Optional[Callable[[], None]] = None
+    path: str | Path,
+    progress: Optional[Callable[[], None]] = None,
+    limit: Optional[int] = None,
 ) -> str:
-    """The sha256 of a file; `progress` is called after every GiB."""
+    """The sha256 of a file; `progress` is called after every GiB.
+
+    When `limit` is given, hashing stops at `limit` bytes so a growing
+    file cannot keep renewing a worker's lease forever.
+    """
     digest = hashlib.sha256()
-    with open(fs_path(str(path)), "rb") as handle:
-        for n, chunk in enumerate(iter(lambda: handle.read(1 << 20), b"")):
+    total = 0
+    with open(fs_path(os.fspath(path)), "rb") as handle:
+        chunk_no = 0
+        while True:
+            step = 1 << 20
+            if limit is not None:
+                step = min(step, limit - total)
+                if step <= 0:
+                    break
+            chunk = handle.read(step)
+            if not chunk:
+                break
             digest.update(chunk)
-            if progress is not None and n % 1024 == 1023:
+            total += len(chunk)
+            if progress is not None and chunk_no % 1024 == 1023:
                 progress()
+            chunk_no += 1
+    if limit is not None and total != limit:
+        raise BackendError(
+            f"Segment {str(path)!r} ended at {total} bytes, expected {limit}"
+        )
     return digest.hexdigest()
 
 
-def verify_segment(path: str | Path) -> Tuple[Dict[str, str], Any]:
+def verify_segment(path: str | Path) -> Tuple[Dict[str, Any], Any]:
     """Check a segment's contents through. Gives its manifest entry and
     the open segment. Refuses a slice, which cannot answer every query."""
+    raw = fs_path(os.fspath(path))
+    try:
+        size = os.stat(raw).st_size
+        digest = file_sha256(path, limit=size)
+        if os.stat(raw).st_size != size:
+            raise BackendError(f"Segment {str(path)!r} changed while verified")
+    except OSError as exc:
+        raise BackendError(
+            f"Cannot read segment {str(path)!r}: {exc}"
+        ) from exc
 
     def check(module: Any) -> Any:
         segment = module.open(str(path))
@@ -100,13 +133,13 @@ def verify_segment(path: str | Path) -> Tuple[Dict[str, str], Any]:
             raise ValueError("it holds only a slice of gram space")
         return segment
 
-    entry = {"path": str(path), "sha256": file_sha256(path)}
+    entry = {"path": str(path), "sha256": digest, "size": size}
     return entry, s2py(f"verify of {path}", check)
 
 
 def parse_manifest(raw: Any) -> List[SegmentSpec]:
     """The segments of a manifest: {"version": 1, "base_segments": [...],
-    "delta_segments": [...]}, each a {"path", "sha256"} object."""
+    "delta_segments": [...]}, each a {"path", "sha256", "size"} object."""
     if not isinstance(raw, dict) or raw.get("version") != MANIFEST_VERSION:
         raise BackendError("Unsupported generation manifest")
     specs = []
@@ -117,14 +150,23 @@ def parse_manifest(raw: Any) -> List[SegmentSpec]:
         for item in items:
             path = item.get("path") if isinstance(item, dict) else None
             digest = item.get("sha256") if isinstance(item, dict) else None
+            size = item.get("size") if isinstance(item, dict) else None
             if (
                 not isinstance(path, str)
                 or not path
                 or not isinstance(digest, str)
                 or not _SHA256_RE.fullmatch(digest)
+                or (
+                    size is not None
+                    and (
+                        isinstance(size, bool)
+                        or not isinstance(size, int)
+                        or size < 0
+                    )
+                )
             ):
                 raise BackendError(f"Invalid segment in manifest {field}")
-            specs.append(SegmentSpec(path, digest))
+            specs.append(SegmentSpec(path, digest, size))
     return specs
 
 
@@ -144,11 +186,16 @@ def _identity(path: str) -> Tuple[int, ...]:
 def _open_segment(spec: SegmentSpec, progress: Callable[[], None]) -> Any:
     try:
         identity = _identity(spec.path)
+        if spec.size is not None and identity[2] != spec.size:
+            raise BackendError(
+                f"Segment {spec.path!r} size mismatch"
+                f" (expected {spec.size}, got {identity[2]})"
+            )
         with _OPEN_LOCK:
             cached = _OPEN.get(spec.path)
         if cached is not None and cached[:2] == (spec.sha256, identity):
             return cached[2]
-        if file_sha256(spec.path, progress) != spec.sha256:
+        if file_sha256(spec.path, progress, limit=spec.size) != spec.sha256:
             raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
         segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
         if _identity(spec.path) != identity:
@@ -178,6 +225,20 @@ def open_segments(
                 pass
             del _OPEN[path]
     return [_open_segment(spec, progress) for spec in specs]
+
+
+def open_trusted(spec: SegmentSpec) -> Any:
+    """Open a segment of a published generation without hashing it
+    again, which publishing a generation that keeps it can skip."""
+    try:
+        size = os.stat(fs_path(spec.path)).st_size
+    except OSError as exc:
+        raise BackendError(
+            f"Cannot read segment {spec.path!r}: {exc}"
+        ) from exc
+    if size != spec.size:
+        raise BackendError(f"Segment {spec.path!r} size mismatch")
+    return s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
 
 
 def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:

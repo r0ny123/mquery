@@ -738,3 +738,52 @@ def test_index_generations_up_and_down(tmp_path):
 
     alembic(tmp_path, "upgrade", "head")
     assert {"catalogfile", "indexgeneration"}.issubset(tables())
+
+
+GENERATION_FILE_COUNT = "9b4d2e7c1a30"
+
+
+def test_indexgeneration_file_count_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", INDEX_GENERATIONS)
+
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into catalogfile (id, agent_group, path) values "
+                "(1, 'default', '\\x61'), (2, 'default', '\\x62'), "
+                "(3, 'default', '\\x63')"
+            )
+        )
+        c.execute(
+            text(
+                "insert into indexgeneration "
+                "(agent_group, generation, watermark, manifest, current) "
+                "values ('default', 1, 2, '{}', true)"
+            )
+        )
+
+    alembic(tmp_path, "upgrade", GENERATION_FILE_COUNT)
+    with engine.connect() as c:
+        assert (
+            c.execute(text("select file_count from indexgeneration")).scalar()
+            == 2
+        )
+
+    alembic(tmp_path, "downgrade", INDEX_GENERATIONS)
+    with engine.connect() as c:
+        cols = {
+            row[0]
+            for row in c.execute(
+                text(
+                    "select column_name from information_schema.columns "
+                    "where table_name = 'indexgeneration'"
+                )
+            ).all()
+        }
+        assert not {"file_count", "previous"} & cols
+
+    alembic(tmp_path, "upgrade", "head")

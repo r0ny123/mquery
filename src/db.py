@@ -3,6 +3,7 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import zip_longest
 from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
 from time import time, time_ns
 import base64
@@ -55,13 +56,14 @@ from .schema import (
 )
 from .config import app_config
 from .lib import indexbackend
-from .lib.indexbackend import PinnedScope
+from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.ursadb import (
     QuarantinedDatasetsError,
     UrsaDb,
     display_path,
     encode_path,
     encodable,
+    fs_path,
 )
 from . import jobqueue, lanes
 
@@ -291,6 +293,20 @@ class UserModelConfig:
     @property
     def openid_secret(self) -> str | None:
         return self.db.get_mquery_config_key("openid_secret")
+
+
+def _make_read_only(path: str | Path) -> None:
+    """Segments are written by atomic rename and never modified after,
+    and workers mmap them: keep them read-only."""
+    raw = fs_path(os.fspath(path))
+    try:
+        mode = os.stat(raw).st_mode
+        if mode & 0o222:
+            os.chmod(raw, mode & ~0o222)
+    except OSError as exc:
+        raise indexbackend.BackendError(
+            f"Cannot make segment {str(path)!r} read-only: {exc}"
+        ) from exc
 
 
 class Database:
@@ -2098,13 +2114,11 @@ class Database:
         with self.session() as session:
             rows = session.execute(
                 text(
-                    "SELECT g.agent_group, g.generation, (SELECT count(*)"
-                    " FROM catalogfile c WHERE c.agent_group = g.agent_group"
-                    " AND c.id <= g.watermark)"
-                    " FROM indexgeneration g WHERE g.current"
+                    "SELECT agent_group, generation, file_count"
+                    " FROM indexgeneration WHERE current"
                 )
             ).all()
-        return {f"{group}:gen:{gen}": files for group, gen, files in rows}
+        return {f"{group}:gen:{gen}": int(files) for group, gen, files in rows}
 
     def register_catalog_files(
         self, agent_group: str, entries: List[Tuple[str, List[str]]]
@@ -2127,34 +2141,82 @@ class Database:
             session.commit()
         return ids
 
+    @staticmethod
+    def catalog_mismatch(
+        session: Session, agent_group: str, watermark: int, ids: Any
+    ) -> Optional[int]:
+        """The first id where sorted `ids` and the group's catalog ids up
+        to `watermark` differ, or None when they are equal. Streams the
+        catalog in id order."""
+        rows = session.connection().execute(
+            text(
+                "SELECT id FROM catalogfile"
+                " WHERE agent_group = :group AND id <= :watermark"
+                " ORDER BY id"
+            ).execution_options(
+                stream_results=True, max_row_buffer=indexbackend.ID_CHUNK
+            ),
+            {"group": agent_group, "watermark": watermark},
+        )
+        try:
+            for held, known in zip_longest(ids, (row[0] for row in rows)):
+                if held != known:
+                    return min(i for i in (held, known) if i is not None)
+        finally:
+            rows.close()
+        return None
+
     def publish_generation(
         self,
         agent_group: str,
         watermark: int,
-        base_segments: Sequence[str | Path],
-        delta_segments: Sequence[str | Path] = (),
+        base_segments: Sequence[str | Path | SegmentSpec],
+        delta_segments: Sequence[str | Path | SegmentSpec] = (),
+        expected: Optional[int] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
         segment is verified here, once; workers only check its sha256.
         Refuses segments that do not hold exactly the group's catalog ids
         up to `watermark`, each once, and a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
-        it."""
+        it. With `expected` (a generation id, or 0 for none), refuses
+        unless that generation is still current, and trusts a segment
+        given as the same SegmentSpec as in its manifest without hashing
+        it again."""
+        trusted = set()
+        if expected:
+            with self.session() as session:
+                prior = session.get(IndexGeneration, expected)
+                if prior is not None:
+                    specs = indexbackend.parse_manifest(prior.manifest)
+                    trusted = {s for s in specs if s.size is not None}
         manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
         segments, held = [], 0
-        for field, paths in (
+        for field, items in (
             ("base_segments", base_segments),
             ("delta_segments", delta_segments),
         ):
             manifest[field] = []
-            for path in paths:
-                # Segments are written by atomic rename and never modified
-                # after, and workers mmap them: keep them read-only.
-                os.chmod(path, os.stat(path).st_mode & ~0o222)
-                entry, segment = indexbackend.verify_segment(path)
+            for item in items:
+                if isinstance(item, SegmentSpec) and item in trusted:
+                    entry = item._asdict()
+                    segment = indexbackend.open_trusted(item)
+                else:
+                    path = item.path if isinstance(item, SegmentSpec) else item
+                    _make_read_only(path)
+                    entry, segment = indexbackend.verify_segment(path)
                 manifest[field].append(entry)
                 segments.append(segment)
                 held += segment.file_count
+        # Segments are immutable, so select all ids before taking the
+        # global catalog lock to avoid stalling catalog inserts.
+        ids, complete = indexbackend.s2py(
+            "select", lambda m: m.select(segments, '"all"')
+        )
+        if not complete or held != len(ids):
+            raise indexbackend.BackendError(
+                f"The segments hold {held} files, {len(ids)} distinct"
+            )
         with self.session() as session:
             self._synchronous(session)
             session.execute(
@@ -2166,15 +2228,20 @@ class Database:
                 .where(IndexGeneration.agent_group == agent_group)
                 .where(IndexGeneration.current)
             ).one_or_none()
-            last, top, below = session.execute(
+            if expected is not None and expected != (
+                current.id if current is not None else 0
+            ):
+                raise indexbackend.BackendError(
+                    f"The current generation of {agent_group} changed"
+                )
+            last, top = session.execute(
                 text(
                     "SELECT (SELECT max(generation) FROM indexgeneration"
                     " WHERE agent_group = :group),"
-                    " coalesce(max(id), 0),"
-                    " count(*) FILTER (WHERE id <= :watermark)"
+                    " coalesce(max(id), 0)"
                     " FROM catalogfile WHERE agent_group = :group"
                 ),
-                {"group": agent_group, "watermark": watermark},
+                {"group": agent_group},
             ).one()
             if current is not None and watermark < current.watermark:
                 raise indexbackend.BackendError(
@@ -2184,28 +2251,12 @@ class Database:
                 raise indexbackend.BackendError(
                     f"Watermark {watermark} is past the last catalog id {top}"
                 )
-            ids, complete = indexbackend.s2py(
-                "select", lambda m: m.select(segments, '"all"')
-            )
-            known = 0
-            for start in range(0, len(ids), indexbackend.ID_CHUNK):
-                known += session.execute(
-                    text(
-                        "SELECT count(*) FROM catalogfile"
-                        " WHERE agent_group = :group AND id <= :watermark"
-                        " AND id = ANY(:ids)"
-                    ),
-                    {
-                        "group": agent_group,
-                        "watermark": watermark,
-                        "ids": ids[start : start + indexbackend.ID_CHUNK],
-                    },
-                ).scalar_one()
-            if not complete or not held == len(ids) == below == known:
+            first = self.catalog_mismatch(session, agent_group, watermark, ids)
+            if first is not None:
                 raise indexbackend.BackendError(
-                    f"The segments hold {held} files, {len(ids)} distinct"
-                    f" and {known} of the group's catalog up to watermark"
-                    f" {watermark}, which has {below}"
+                    f"The segments hold {held} files, differing from"
+                    f" the group's catalog up to watermark {watermark}"
+                    f" at id {first}"
                 )
             if current is not None:
                 current.current = False
@@ -2215,6 +2266,8 @@ class Database:
                 generation=(last or 0) + 1,
                 watermark=watermark,
                 manifest=manifest,
+                file_count=held,
+                previous=current.generation if current is not None else None,
                 current=True,
             )
             session.add(gen)
