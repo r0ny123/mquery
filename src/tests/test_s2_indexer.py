@@ -16,6 +16,7 @@ import fcntl
 import gzip
 import importlib
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -1206,6 +1207,102 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
     job = s2_env.db.get_job(job_id)
     assert job.status == JobStatus.done
     assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
+
+
+def test_near_on_chunked_segments(s2_env, monkeypatch):
+    """Chunked segments are never compacted, and a near node selects
+    only the file whose string is in one piece."""
+    pytest.importorskip("yx2ursa")
+    fill = random.Random(1).randbytes
+    _, paths = s2_env.add_files(
+        [
+            ("hit", fill(50_000) + b"NEAR_STRING_42" + fill(50_000)),
+            ("decoy", b"NEAR_STRI" + fill(100_000) + b"TRING_42"),
+        ]
+    )
+    opts = s2_env.opts(batch_size=1, min_merge=2, chunk_bytes=1024)
+    assert s2indexer.drain(s2_env.db, "default", opts) == 2
+    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    segments = indexbackend.open_segments(specs, s2_env.db.engine)
+    assert [s.capabilities & indexbackend.CAP_UNITS for s in segments] == [
+        indexbackend.CAP_UNITS
+    ] * 2
+
+    monkeypatch.setenv("YARAX_TRANSLATOR_NEAR", "true")
+    config.app_config.yarax.clear_cache()
+    job_id = s2_env.submit(
+        'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
+    )
+    s2_env.drain_jobs()
+    config.app_config.yarax.clear_cache()
+    job = s2_env.db.get_job(job_id)
+    assert (job.status, job.total_files) == (JobStatus.done, 1)
+    assert s2_env.matched(job_id) == {paths[0]}
+
+
+def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
+    """Unchunked, chunked, unchunked (merged into the tail), chunked,
+    unchunked: every hit is found, decoys in chunked segments are left
+    out, and nothing is dropped or indexed twice."""
+    pytest.importorskip("yx2ursa")
+    fill = random.Random(2).randbytes
+    hits = set()
+
+    def phase(name, chunked):
+        # Three files, as three segments, each larger than the last so
+        # they merge unless chunked; the middle one of a chunked phase
+        # is a decoy.
+        files = [
+            (f"{name}-{i}", fill(n) + b"NEAR_STRING_42" + fill(n))
+            for i, n in enumerate((5_000, 10_000, 20_000))
+        ]
+        if chunked:
+            files[1] = (
+                f"{name}-decoy",
+                b"NEAR_STRI" + fill(20_000) + b"TRING_42",
+            )
+        _, paths = s2_env.add_files(files)
+        hits.update(p for n, p in enumerate(paths) if not chunked or n != 1)
+        opts = s2_env.opts(
+            batch_size=1, min_merge=2, chunk_bytes=1024 if chunked else None
+        )
+        assert s2indexer.drain(s2_env.db, "default", opts) >= 3
+
+    def kinds():
+        specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+        segments = indexbackend.open_segments(specs, s2_env.db.engine)
+        return [
+            bool(s.capabilities & indexbackend.CAP_UNITS) for s in segments
+        ]
+
+    phase("u1", False)
+    phase("c1", True)
+    phase("u2", False)
+    phase("c2", True)
+    phase("u3", False)
+    # Each unchunked phase was merged into one segment, behind the last
+    # chunked one; chunked segments stay as they were built.
+    assert kinds() == [False] + [True] * 3 + [False] + [True] * 3 + [False]
+    check_inventory(s2_env.db)
+
+    monkeypatch.setenv("YARAX_TRANSLATOR_NEAR", "true")
+    config.app_config.yarax.clear_cache()
+    job_id = s2_env.submit(
+        'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
+    )
+    s2_env.drain_jobs()
+    config.app_config.yarax.clear_cache()
+    job = s2_env.db.get_job(job_id)
+    assert job.status == JobStatus.done
+    assert s2_env.matched(job_id) == hits
+    # The decoys in the chunked segments are not even candidates.
+    assert job.total_files == len(hits)
+
+
+def test_chunk_bytes_below_what_s2_accepts_is_refused(capsys):
+    with pytest.raises(SystemExit):
+        s2indexer.main(["run", "--chunk-bytes", "500"])
+    assert "at least 1020" in capsys.readouterr().err
 
 
 def test_an_unpacking_filter_finds_what_the_index_cannot(s2_env, monkeypatch):

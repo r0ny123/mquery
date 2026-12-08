@@ -45,6 +45,8 @@ ALL = json.dumps("all")
 MANIFEST_VERSION = 1
 # s2core's capability bit of a segment built from only part of gram space.
 CAP_SLICE = 16
+# s2core's capability bit of a chunked segment, which can't be compacted.
+CAP_UNITS = 32
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
 # Reads of the current generation an admission makes before giving up.

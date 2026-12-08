@@ -52,6 +52,9 @@ from .models.job import Job
 from .models.jobagent import JobAgent
 from .util import setup_logging
 
+# Segment count above which chunking gets a warning (once per group).
+MANY_SEGMENTS = 64
+_warned_many: Set[str] = set()
 PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 
 
@@ -67,6 +70,9 @@ class Options:
     keep_generations: int = 3
     run_mib: Optional[int] = None
     workers: Optional[int] = None
+    # Build chunked segments, chunks of about this many bytes (None: off).
+    # s2 can't compact them, so they stay as built.
+    chunk_bytes: Optional[int] = None
 
 
 def checkpoint(stage: str) -> None:
@@ -261,7 +267,6 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             specs = []
             if current is not None:
                 specs = indexbackend.parse_manifest(current.manifest)
-            merge = compaction_inputs(specs, opts.min_merge)
             listed = {
                 spec.path
                 for manifest in session.exec(
@@ -271,10 +276,32 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 )
                 for spec in indexbackend.parse_manifest(manifest)
             }
-            batch = (
-                []
-                if merge
-                else session.exec(
+        # A segment whose file changed is read through here, where no
+        # search waits for it.
+        opened = indexbackend.open_segments(specs, db.engine)
+        # Only segments newer than the last chunked one can be merged.
+        chunked = [
+            n + 1
+            for n, segment in enumerate(opened)
+            if segment.capabilities & indexbackend.CAP_UNITS
+        ]
+        merge = compaction_inputs(
+            specs[max(chunked, default=0) :], opts.min_merge
+        )
+        if opts.chunk_bytes is not None and len(specs) >= MANY_SEGMENTS:
+            if agent_group not in _warned_many:
+                _warned_many.add(agent_group)
+                logging.warning(
+                    "%s has %d segments and chunked segments are never "
+                    "compacted: use larger batches (--batch-size, "
+                    "--batch-mib)",
+                    agent_group,
+                    len(specs),
+                )
+        batch: Sequence[Any] = []
+        if not merge:
+            with db.session() as session:
+                batch = session.exec(
                     select(
                         CatalogFile.id,
                         CatalogFile.path,
@@ -286,10 +313,6 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-            )
-        # A segment whose file changed is read through here, where no
-        # search waits for it.
-        indexbackend.open_segments(specs, db.engine)
         batch = bounded(batch, opts.batch_mib)
         key = None
         if merge:
@@ -325,6 +348,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 args += ["--run-mib", str(opts.run_mib)]
             if opts.workers is not None:
                 args += ["--workers", str(opts.workers)]
+            if opts.chunk_bytes is not None:
+                args += ["--chunk-bytes", str(opts.chunk_bytes)]
             watermark, kept = ids[-1], specs
         placed = _make_segment(exe, args, key, ids, dirs, listed)
         # `s2 compact` opened its inputs by path: they are what was
@@ -643,6 +668,21 @@ def positive_int(text: str) -> int:
     return value
 
 
+# s2 needs chunks of at least a quarter of the average to cover its
+# 256-byte window.
+MIN_CHUNK_BYTES = 1020
+
+
+def chunk_bytes(text: str) -> int:
+    value = int(text)
+    if value < MIN_CHUNK_BYTES:
+        raise argparse.ArgumentTypeError(
+            f"must be at least {MIN_CHUNK_BYTES} (s2 needs chunks of "
+            "at least the 256-byte window)"
+        )
+    return value
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     defaults = Options()
     parser = argparse.ArgumentParser(
@@ -694,6 +734,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
     run_p.add_argument("--run-mib", type=int, default=None)
     run_p.add_argument("--workers", type=int, default=None)
+    run_p.add_argument(
+        "--chunk-bytes",
+        type=chunk_bytes,
+        default=None,
+        help="build chunked segments, chunks of about this many bytes "
+        f"(at least {MIN_CHUNK_BYTES}), "
+        "for the translator's near nodes (they are never compacted)",
+    )
     run_p.add_argument("--poll-interval", type=float, default=5.0)
     run_p.add_argument("--once", action="store_true")
     rb_p.add_argument("--generation", type=int, default=None)
@@ -719,6 +767,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             keep_generations=args.keep_generations,
             run_mib=args.run_mib,
             workers=args.workers,
+            chunk_bytes=args.chunk_bytes,
         )
         indexer_main(args.group_id, opts, args.poll_interval, args.once)
     elif args.command == "rollback":
