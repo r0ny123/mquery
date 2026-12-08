@@ -1,4 +1,4 @@
-from typing import List, Type, Optional
+from typing import Any, Iterable, List, Type, Optional
 from importlib import import_module
 import logging
 
@@ -38,6 +38,14 @@ def load_plugins(specs: List[str]) -> List[Type[MetadataPlugin]]:
     return result
 
 
+def changes_bytes(plugins: Iterable[Any]) -> bool:
+    """Do any of these filters (classes or instances) scan other bytes
+    than the index read?"""
+    return any(
+        p.is_filter and not getattr(p, "keeps_bytes", False) for p in plugins
+    )
+
+
 class PluginManager:
     def __init__(self, spec: str, db: Database) -> None:
         self.plugin_classes = load_plugins(parse_plugin_list(spec))
@@ -73,6 +81,11 @@ class PluginManager:
             current_path = new_path
 
         return current_path
+
+    @property
+    def changes_bytes(self) -> bool:
+        """Does a filter scan other bytes than the index read?"""
+        return changes_bytes(self.active_plugins)
 
     def pin(self, pinned_ns: Optional[int]) -> None:
         """Tell the plugins when the search they work for was pinned."""

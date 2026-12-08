@@ -264,6 +264,7 @@ def test_policy_exclusion_gets_separate_credit(hunt):
         SimpleNamespace(
             get_name=lambda: "blacklist",
             is_filter=True,
+            keeps_bytes=True,
             is_extractor=False,
             filter=lambda original, path: (
                 None if original == excluded else path
@@ -1187,6 +1188,7 @@ def test_fetched_candidate_that_changed_is_not_credited(hunt):
         SimpleNamespace(
             get_name=lambda: "s3",
             is_filter=True,
+            keeps_bytes=True,
             is_extractor=False,
             filter=fetch,
             cleanup=lambda: None,
