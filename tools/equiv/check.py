@@ -48,9 +48,11 @@ class Yx2ursaCli:
     with the ``mutate`` feature and does nothing anywhere else.
     """
 
-    def __init__(self, binary, mutate=None, args=()):
+    def __init__(self, binary, mutate=None, args=(), near=None):
         self.binary = binary
         self.args = list(args)
+        if near is not None:
+            self.args += ["--near-span", str(near)]
         self.env = dict(os.environ)
         self.env.pop("YX2URSA_MUTATE", None)
         if mutate:
@@ -93,29 +95,31 @@ class Yx2ursaModule:
 
     name = "yx2ursa module"
 
-    def __init__(self):
+    def __init__(self, near=None):
         import yx2ursa
 
         self.m = yx2ursa
+        self.near = near
 
     def translate_many(self, sources):
         res = []
         for s in sources:
             try:
-                res.append(self.m.translate(s))
+                res.append(self.m.translate(s, near=self.near))
             except Exception as e:
                 res.append({"error": repr(e), "combined": "{}", "rules": []})
         return res
 
 
-def yx2ursa_backend(spec, mutate=None, args=()):
+def yx2ursa_backend(spec, mutate=None, args=(), near=None):
+    """near: the span the translator checks `near` against, None for off."""
     if spec == "module":
         if mutate or args:
             raise SystemExit(
                 "--mutate and translator options need the yx2ursa CLI"
             )
-        return Yx2ursaModule()
-    return Yx2ursaCli(spec, mutate, args)
+        return Yx2ursaModule(near)
+    return Yx2ursaCli(spec, mutate, args, near)
 
 
 def _hex(data, limit=4096):
@@ -126,8 +130,12 @@ def _hex(data, limit=4096):
 class Report:
     """Counters and failures of one run. Anything in ``failures`` fails CI."""
 
-    def __init__(self, label):
+    def __init__(self, label, units=None):
+        """units: the Chunkers (one per segment window) that `near` nodes
+        are evaluated with; a file must be selected under each of them."""
         self.label = label
+        self.units = units
+        self.models = units or [None]
         self.stats = collections.Counter()
         self.failures = []
 
@@ -152,15 +160,18 @@ class Report:
         st = self.stats
         st["pairs"] += 1
         try:
-            c_ir = ev_ir(tr["combined_ir"], data)
-            c_tx = ev_text(tr["combined"], data)
+            irs = [ev_ir(tr["combined_ir"], data, u) for u in self.models]
+            c_ir = all(irs)
+            c_tx = ev_text(tr["combined"], data, self.units is not None)
         except ValueError as e:
             self.fail(
                 "bad query", src, data, tr["combined"], error=str(e), **ctx
             )
             return
-        if c_ir != c_tx:
+        # The text has no `near`: it may select more than the IR, never less.
+        if (any(irs) and not c_tx) or (self.units is None and c_ir != c_tx):
             self.fail("text/IR mismatch", src, data, tr["combined"], **ctx)
+        st["near_narrower"] += c_tx and not c_ir
         if not matched:
             st["negative_rejected"] += not c_tx
             return
@@ -184,7 +195,9 @@ class Report:
                 self.fail("matched rule missing", src, data, matched=n, **ctx)
                 continue
             try:
-                ok = ev_ir(r["ir"], data) and ev_text(r["query"], data)
+                ok = all(
+                    ev_ir(r["ir"], data, u) for u in self.models
+                ) and ev_text(r["query"], data, self.units is not None)
             except ValueError as e:
                 self.fail(
                     "bad query", src, data, r["query"], error=str(e), **ctx
@@ -207,6 +220,7 @@ class Report:
             return False
         self.stats["sources"] += 1
         self.stats["sources_everything"] += tr["combined"] == "{}"
+        self.stats["sources_near"] += '"near"' in json.dumps(tr["combined_ir"])
         return True
 
     def n_false_negatives(self):
