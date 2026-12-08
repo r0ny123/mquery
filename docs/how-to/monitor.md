@@ -20,6 +20,11 @@ daemon exits and Docker restarts it. To see how often that happened:
 docker inspect -f '{{.RestartCount}}' $(docker compose ps -q daemon)
 ```
 
+The Status page (`/status`, for admins) shows the version, each worker group and the
+current index generation with its file count:
+
+![The Status page: mquery version, index backend, worker groups and the current index generation with 601 files](../img/status-page.png)
+
 ## Metrics
 
 `GET /metrics` serves Prometheus metrics: candidate and scanned files and

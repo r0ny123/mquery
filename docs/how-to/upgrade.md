@@ -31,6 +31,13 @@ step whose worker stopped is picked up again by the new workers.
 
 ## Roll back
 
+```mermaid
+flowchart TD
+    A[Upgrade went wrong] --> B{Did the new version<br/>add a migration?}
+    B -->|no| C[Set MQUERY_TAG back<br/>docker compose up -d --wait]
+    B -->|yes| D[Restore the pre-upgrade backup<br/>into a fresh install with the old tag]
+```
+
 If the new version has not run any migration (compare `src/migrations` of
 the two versions), set `MQUERY_TAG` back to the old tag and run
 `docker compose up -d --wait`.

@@ -25,6 +25,25 @@ is `account`, which Keycloak sets by default.
     relied on that, give your admins the `admin` client role in Keycloak
     before you upgrade.
 
+## How login works
+
+```mermaid
+sequenceDiagram
+    actor U as Browser
+    participant M as mquery
+    participant K as Keycloak
+    U->>K: log in (redirect from mquery)
+    K-->>U: back to /auth with a code
+    U->>K: exchange the code for a token
+    K-->>U: signed token with the user's roles
+    U->>M: API calls with "Authorization: Bearer token"
+    M->>M: check signature, expiry, audience, roles
+```
+
+The browser talks to Keycloak directly, so users must be able to reach
+`openid_url`. mquery only checks the token's signature with the public key
+you give it; it never calls Keycloak itself.
+
 ## Set up Keycloak
 
 These steps assume mquery at `http://localhost` and Keycloak at
@@ -43,7 +62,10 @@ one: `docker compose -f compose.yaml -f compose.dev.yaml --profile auth up -d ke
 
 ## Configure mquery
 
-On the Config page, set these keys, in this order:
+On the Config page (`/config`), set these keys, in this order:
+
+![The Config page, with the authentication keys and an edit button for each](../img/config-page.png)
+
 
 | Key | Value |
 |---|---|

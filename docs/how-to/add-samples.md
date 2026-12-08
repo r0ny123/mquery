@@ -6,6 +6,15 @@ run`) indexes everything new in the background. Commands on this page run
 inside the `indexer` container; see the [CLI reference](../reference/cli.md)
 for every flag.
 
+```mermaid
+flowchart LR
+    F[files on disk] -->|mquery-s2-indexer add| C[(catalog in Postgres)]
+    C -->|indexer run picks up new ids| B[build a segment]
+    B --> P[publish generation N]
+    P --> S[searchable]
+    P -.->|small segments| M[merge] -.-> P
+```
+
 ## Register files where they are
 
 ```sh
