@@ -52,6 +52,12 @@ class YaraxRuleset(SQLModel, table=True):
     compiled_sha256: Optional[str] = None
     compile_seconds: float = 0.0
     created: int = Field(default_factory=_now)
+    sweep_sample: Optional[str] = None
+    """Fingerprint of the files (lanes.sweep_samples) the rules were last
+    timed on before a shared sweep, "" when none could be read."""
+    sweep_cost: Optional[float] = None
+    """CPU seconds per GB those rules took over an empty ruleset, None
+    when they could not be timed."""
 
 
 class YaraxJob(SQLModel, table=True):

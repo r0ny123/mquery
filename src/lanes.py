@@ -8,7 +8,9 @@ A search goes to one of three lanes when it is submitted:
 - sweep: broad enough to wait for the shared sweep, which reads every
   file once and scans it for all the waiting rules together. A sweep
   starts once the waiting rules would together read as much as the whole
-  index, or the first of them has waited lanes.sweep_interval.
+  index, or the first of them has waited lanes.sweep_interval. Searches
+  whose rules are slow to scan wait for a sweep of their own kind (see
+  sweep_members), so they don't slow the shared one down.
 
 The cost guard measures the candidates' bytes on the pinned s2 index, as
 a share of the indexed bytes within the taints the search asks for. The
@@ -21,7 +23,10 @@ reuse an earlier search, as does any search past the batch boundary.
 """
 
 import logging
+import re
+from bisect import bisect_right
 from functools import partial
+from itertools import accumulate
 from time import monotonic
 from typing import (
     TYPE_CHECKING,
@@ -45,6 +50,8 @@ from .models.generation import CatalogFile, IndexGeneration
 
 if TYPE_CHECKING:
     from .models.agentgroup import AgentGroup
+    from .models.job import Job
+    from .models.yarax import YaraxRuleset
 
 INTERACTIVE = "interactive"
 BATCH = "batch"
@@ -63,6 +70,8 @@ NEXT_LANE = {INTERACTIVE: BATCH, BATCH: SWEEP}
 S2_ESTIMATE_SECONDS = 2
 
 EVERY_FILE = "{}"
+RULE = re.compile(r"\brule\s+\w+\s*(?::[\w\s]*)?\{")
+SLOW_REASON = "Its rules are slow to scan: a sweep of such searches"
 T = TypeVar("T")
 
 
@@ -90,6 +99,67 @@ def lane_for(share: float) -> str:
     if share < app_config.lanes.batch:
         return BATCH
     return SWEEP
+
+
+def sweep_samples() -> List[str]:
+    paths = app_config.lanes.sweep_samples.split(",")
+    return [path.strip() for path in paths if path.strip()]
+
+
+def rule_count(source: str) -> int:
+    return max(1, len(RULE.findall(source)))
+
+
+def sweep_members(
+    waiting: List[Tuple["Job", Optional["YaraxRuleset"]]],
+    now: int,
+) -> Tuple[List["Job"], bool]:
+    """The searches of the next shared sweep, if one is ready, and whether
+    it is the slow one, from those waiting with their rulesets (oldest
+    first). A sweep takes the taints of the oldest; others wait.
+
+    With lanes.sweep_samples, a search over sweep_max_rules rules, or
+    over sweep_rule_budget per rule (Database.measure_sweeps), is slow.
+    Slow searches share a sweep of their own, of up to sweep_max_rules
+    rules (or one search). A search waits until its rules are timed; if
+    they could not be, it is not slow. Either sweep starts once its
+    searches would read the whole index together, or the first waited
+    lanes.sweep_interval; if both can, the one with the oldest search."""
+    config, interval = app_config.lanes, app_config.lanes.sweep_interval
+    timed = bool(sweep_samples())
+    taints = sorted(waiting[0][0].taints or []) if waiting else []
+    waiting = [row for row in waiting if sorted(row[0].taints or []) == taints]
+    kinds: Dict[bool, List["Job"]] = {False: [], True: []}
+    for job, ruleset in waiting:
+        if not timed or ruleset is None:
+            kinds[False].append(job)
+        elif ruleset.sweep_sample is not None:
+            rules, cost = rule_count(job.raw_yara), ruleset.sweep_cost
+            kinds[
+                rules > config.sweep_max_rules
+                or (cost or 0) > config.sweep_rule_budget * rules
+            ].append(job)
+    # A search with no estimate (one the index can't narrow) reads
+    # everything anyway.
+    ready = [
+        jobs
+        for jobs in kinds.values()
+        if jobs
+        and (
+            sum((job.estimate or {}).get("share", 1.0) for job in jobs) >= 1
+            or now >= min(job.last_progress or 0 for job in jobs) + interval
+        )
+    ]
+    if not ready:
+        return [], False
+    members = min(ready, key=lambda jobs: jobs[0].internal_id)
+    slow = members is kinds[True]
+    if slow:
+        rules = list(accumulate(rule_count(job.raw_yara) for job in members))
+        members = members[
+            : max(1, bisect_right(rules, config.sweep_max_rules))
+        ]
+    return members, slow
 
 
 def budget(lane: str, corpus_bytes: Optional[int]) -> int:

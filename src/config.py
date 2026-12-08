@@ -21,6 +21,13 @@ def share(value: str) -> float:
     return number
 
 
+def non_negative_float(value: str) -> float:
+    number = float(value)
+    if not 0 <= number < float("inf"):
+        raise ValueError(f"Must be a number, not negative: {value!r}")
+    return number
+
+
 def non_negative_int(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -145,6 +152,15 @@ class LanesConfig(Config):
     # starts sooner once the searches waiting for it would together read
     # as much as the whole index (or one of them can't be narrowed down).
     sweep_interval = key(cast=non_negative_int, required=False, default=3600)
+    # Comma-separated paths of indexed files that the rules of a search
+    # are timed on before its sweep (empty: off). Over the CPU seconds per
+    # GB per rule budget, or the rule cap, it waits for a sweep of such
+    # searches (see lanes.sweep_members).
+    sweep_samples = key(cast=str, required=False, default="")
+    sweep_rule_budget = key(
+        cast=non_negative_float, required=False, default=0.1
+    )
+    sweep_max_rules = key(cast=positive_int, required=False, default=1000)
     # Workers of each mquery-daemon process (out of its --scale) that
     # take interactive steps only, so a selective search does not wait
     # for a worker to finish a step of a broad one. -1 (the default)

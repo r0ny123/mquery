@@ -46,7 +46,12 @@ from .models.jobdataset import (
     JobDataset,
 )
 from .models.match import Match
-from .models.yarax import YaraxFilePath, YaraxFileRecord, YaraxJob
+from .models.yarax import (
+    YaraxFilePath,
+    YaraxFileRecord,
+    YaraxJob,
+    YaraxRuleset,
+)
 from .schema import (
     HuntAccounting,
     JobDetail,
@@ -54,7 +59,7 @@ from .schema import (
     ConfigSchema,
 )
 from .config import app_config, database_connect_args
-from .lib import indexbackend, samples
+from .lib import indexbackend, samples, yarax
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
     display_path,
@@ -1522,8 +1527,8 @@ class Database:
         """Start a shared sweep for the searches waiting for one, unless
         one is running (or due to be retried). It starts once the waiting
         searches would together read as much as the whole index, or the
-        first of them has waited lanes.sweep_interval. Searches with other
-        taints than the oldest waiting one wait for a later sweep."""
+        first of them has waited lanes.sweep_interval (see
+        lanes.sweep_members)."""
         with self.engine.connect() as lock:
             if not lock.execute(
                 text("SELECT pg_try_advisory_lock(:key)"),
@@ -1550,37 +1555,42 @@ class Database:
             is not None
         )
 
+    @staticmethod
+    def _waiting_for_sweep():
+        """The searches waiting for a shared sweep, oldest first, each
+        with the ruleset it was admitted with (if any)."""
+        return (
+            select(Job, YaraxRuleset)
+            .outerjoin(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
+            .outerjoin(
+                YaraxRuleset, col(YaraxRuleset.id) == YaraxJob.ruleset_id
+            )
+            .where(Job.lane == lanes.SWEEP)
+            .where(not_(Job.shared_sweep))
+            .where(Job.status == JobStatus.processing)
+            .where(col(Job.sweep_id).is_(None))
+            .order_by(col(Job.internal_id))
+        )
+
     def _start_sweep_locked(self, now: int) -> None:
-        interval = app_config.lanes.sweep_interval
         with self.session() as session:
             if self._sweep_busy(session):
                 return
-            waiting = session.exec(
-                select(Job)
-                .where(Job.lane == lanes.SWEEP)
-                .where(not_(Job.shared_sweep))
-                .where(Job.status == JobStatus.processing)
-                .where(col(Job.sweep_id).is_(None))
-                .order_by(col(Job.internal_id))
-            ).all()
+            waiting = session.exec(self._waiting_for_sweep()).all()
             if not waiting:
                 return
-            taints = sorted(waiting[0].taints or [])
-            members = [
-                job for job in waiting if sorted(job.taints or []) == taints
-            ]
-            # A search with no estimate (one the index can't narrow)
-            # reads everything anyway.
-            share = sum(
-                (job.estimate or {}).get("share", 1.0) for job in members
-            )
-            oldest = min(job.last_progress or 0 for job in members)
-            if share < 1.0 and now < oldest + interval:
+            members, slow = lanes.sweep_members(waiting, now)
+            if not members:
                 return
+            taints = sorted(members[0].taints or [])
             member_ids = [job.id for job in members]
             plugins = sorted(
                 {name for job in members for name in job.required_plugins}
             )
+            if slow:
+                for job in members:
+                    job.lane_reason = lanes.SLOW_REASON
+                session.commit()
         try:
             self.create_search_task(
                 "shared sweep",
@@ -1598,6 +1608,51 @@ class Database:
             )
         except SearchTopologyError:
             logging.exception("Cannot start a shared sweep now")
+
+    # The fingerprint of the files this process last timed rules on.
+    sweep_sample: Optional[str] = None
+
+    def measure_sweeps(self) -> None:
+        """Time the rules of the searches waiting for a shared sweep on
+        the files of lanes.sweep_samples, one ruleset at a time, and keep
+        the cost with the ruleset for lanes.sweep_members. A ruleset is
+        timed again once those files change. Nothing is locked meanwhile."""
+        paths, config = lanes.sweep_samples(), app_config.yarax
+        while paths:
+            known = col(YaraxRuleset.sweep_sample)
+            with self.session() as session:
+                found = session.exec(
+                    self._waiting_for_sweep()
+                    .where(col(YaraxRuleset.id).is_not(None))
+                    .where(
+                        func.coalesce(known, "-") != (self.sweep_sample or "")
+                    )
+                    .limit(1)
+                ).first()
+            if found is None:
+                return
+            job, ruleset = found
+            try:
+                stored = self.stored_sources(paths)
+                sample = [(p, stored.get(p, p), p in stored) for p in paths]
+                fingerprint, ruleset.sweep_cost = yarax.measure_isolated(
+                    job.raw_yara,
+                    sample,
+                    yarax.Options.from_key(ruleset.options),
+                    config.compile_timeout + config.scan_timeout,
+                    config.compile_memory,
+                    config.max_file_size,
+                )
+            except Exception:
+                # Untimed rules join the shared sweep: never stall on them.
+                logging.exception("Cannot time the rules of %s", job.id)
+                fingerprint, ruleset.sweep_cost = None, None
+            if fingerprint is not None:
+                self.sweep_sample = fingerprint
+            ruleset.sweep_sample = self.sweep_sample or ""
+            with self.session() as session:
+                session.add(ruleset)
+                session.commit()
 
     def fail_attempt(
         self,

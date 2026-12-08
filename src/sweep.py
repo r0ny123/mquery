@@ -203,9 +203,12 @@ class SharedScanner:
         members = [m for m in self.members if m.internal_id not in skip]
         shared = self.together.scan(data, externals)
         if not shared.is_verdict:
+            # A member alone in the shared scan would get the same again.
             for member in members:
-                outcomes[member.internal_id] = self._alone(member).scan(
-                    data, externals
+                outcomes[member.internal_id] = (
+                    shared
+                    if len(self.members) == 1
+                    else self._alone(member).scan(data, externals)
                 )
             return outcomes
         for member in members:
