@@ -362,9 +362,10 @@ def scan_file(
         with candidate(agent.plugins, job_pin(sweep), name) as opened:
             if opened is None:
                 return None, 0, None, None
-            path, handle, _ = opened
-            data = yarax.read_file(
-                handle,
+            path, _, fd, info = opened
+            data, _ = yarax.read_open(
+                fd,
+                info,
                 app_config.yarax.max_file_size,
                 stored=source is not None,
             )

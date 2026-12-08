@@ -93,14 +93,15 @@ def hunt(database_url, monkeypatch, tmp_path):
 
     monkeypatch.setattr(indexbackend, "select_dataset", select_dataset)
 
-    def scan(process, scanner, handle, name, *rest):
-        path = os.readlink(handle)  # The open file that is scanned.
+    def scan(process, scanner, fd, info, name, *rest):
+        path = os.readlink(f"/proc/self/fd/{fd}")  # The open file scanned.
         with lock:
             scanned.append(path)
         if path == state.bad_scan:
             raise OSError("scan failed")
-        size = os.stat(handle).st_size
-        match = yarax.Outcome(yarax.MATCH, rules=("r",), context={}, size=size)
+        match = yarax.Outcome(
+            yarax.MATCH, rules=("r",), context={}, size=info.st_size
+        )
         return match, b""
 
     # Samples are written right before the search is submitted, which the
@@ -1063,10 +1064,10 @@ def test_file_without_a_verdict_is_not_credited(hunt, monkeypatch, outcome):
     first = hunt.datasets["a"][0]
     real = scanworker.scan  # The fixture's
 
-    def scan(state, scanner, handle, name, *rest):
+    def scan(state, scanner, fd, info, name, *rest):
         if name == first:
             return outcome, b""
-        return real(state, scanner, handle, name, *rest)
+        return real(state, scanner, fd, info, name, *rest)
 
     monkeypatch.setattr(scanworker, "scan", scan)
     job_id = hunt.submit()
@@ -1135,11 +1136,11 @@ def test_file_replaced_during_its_scan_is_not_credited(hunt, monkeypatch):
     (path,) = hunt.datasets["a"]
     seen = []
 
-    def scan(state, scanner, handle, *rest):
+    def scan(state, scanner, fd, *rest):
         with open(path + ".new", "wb") as file:
             file.write(b"other bytes")
         os.replace(path + ".new", path)
-        with open(handle, "rb") as file:
+        with open(f"/proc/self/fd/{fd}", "rb") as file:
             seen.append(file.read())
         return yarax.Outcome(yarax.MATCH, rules=("r",), size=9), b""
 

@@ -17,18 +17,16 @@ import importlib
 import logging
 import os
 import re
-import stat
 import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, NamedTuple
 
 import yara_x
 import zstandard
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.descriptor import FieldDescriptor
 
-from .paths import fs_path
 from . import yarax
 from .yarax import engine_version
 
@@ -104,23 +102,6 @@ def stamp(info: os.stat_result) -> str:
             info.st_ctime_ns,
         )
     )
-
-
-def current_stamp(path: str) -> Optional[str]:
-    """The stamp of the regular file `path` opens now, None for anything
-    else."""
-    try:
-        fd = os.open(
-            fs_path(path),
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
-        )
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-    finally:
-        os.close(fd)
-    return stamp(info) if stat.S_ISREG(info.st_mode) else None
 
 
 @lru_cache(maxsize=None)

@@ -701,8 +701,20 @@ def read_file_stat(
     error, never a shorter file. `max_size` then bounds the decoded
     length, and `expected_size` the file itself.
     """
-    with _open_read(path, max_size, expected_size, stored) as (fd, before):
-        data, after = _read_checked(fd, before)
+    with _open_read(path) as (fd, before):
+        return read_open(fd, before, max_size, expected_size, stored)
+
+
+def read_open(
+    fd: int,
+    before: os.stat_result,
+    max_size: int = 0,
+    expected_size: Optional[int] = None,
+    stored: bool = False,
+) -> Tuple[bytes, os.stat_result]:
+    """read_file_stat for the file open at `fd`, whose fstat is `before`."""
+    _check_open(before, max_size, expected_size, stored)
+    data, after = _read_checked(fd, before)
     if stored:
         try:
             data = samples.decode(data, max_size)
@@ -716,12 +728,7 @@ def read_file_stat(
 
 
 @contextmanager
-def _open_read(
-    path: str,
-    max_size: int,
-    expected_size: Optional[int] = None,
-    stored: bool = False,
-) -> Generator[Tuple[int, os.stat_result], None, None]:
+def _open_read(path: str) -> Generator[Tuple[int, os.stat_result], None, None]:
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
         # makes no difference for a regular file.
@@ -734,17 +741,24 @@ def _open_read(
     except OSError as exc:
         raise ReadFailed(Outcome(ERROR, f"open_failed:{exc.errno}")) from None
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise ReadFailed(Outcome(ERROR, "not_a_regular_file"))
-        size = before.st_size
-        if expected_size is not None and size != expected_size:
-            raise ReadFailed(Outcome(ERROR, "size_mismatch", size=size))
-        if max_size and size > max_size and not stored:
-            raise ReadFailed(Outcome(INCOMPLETE, "size_budget", size=size))
-        yield fd, before
+        yield fd, os.fstat(fd)
     finally:
         os.close(fd)
+
+
+def _check_open(
+    before: os.stat_result,
+    max_size: int,
+    expected_size: Optional[int] = None,
+    stored: bool = False,
+) -> None:
+    if not stat.S_ISREG(before.st_mode):
+        raise ReadFailed(Outcome(ERROR, "not_a_regular_file"))
+    size = before.st_size
+    if expected_size is not None and size != expected_size:
+        raise ReadFailed(Outcome(ERROR, "size_mismatch", size=size))
+    if max_size and size > max_size and not stored:
+        raise ReadFailed(Outcome(INCOMPLETE, "size_budget", size=size))
 
 
 def _read_checked(
@@ -785,31 +799,46 @@ def _check_read_stat(before: os.stat_result, after: os.stat_result) -> None:
         )
 
 
-@contextmanager
-def scan_file(
-    path: str, max_size: int = 0, stored: bool = False
-) -> Generator[Union[bytes, memoryview], None, None]:
-    """Borrow a read-only buffer for one scan in the supervised process."""
-    if stored:
-        yield read_file(path, max_size, stored=True)
-        return
+# Up to this size a read costs less than a mapping (measured on files in
+# the page cache).
+SMALL_FILE = 1 << 16
 
-    with _open_read(path, max_size) as (fd, before):
-        if before.st_size:
-            try:
-                mapping = mmap(fd, before.st_size, access=ACCESS_READ)
-            except (OSError, ValueError, OverflowError, MemoryError):
-                # Some filesystems can't map every regular file.
-                pass
-            else:
-                with mapping, memoryview(mapping) as view:
-                    _check_read_stat(before, os.fstat(fd))
-                    # A truncate while the engine reads the mapping raises
-                    # SIGBUS and kills the scan process: see ScanProcess._wait.
-                    yield view
-                    _check_read_stat(before, os.fstat(fd))
-                return
+
+@contextmanager
+def scan_open(
+    fd: int, before: os.stat_result, max_size: int = 0, stored: bool = False
+) -> Generator[Union[bytes, memoryview], None, None]:
+    """Borrow a read-only buffer of the file open at `fd`, whose fstat is
+    `before`, for one scan in the supervised process."""
+    if stored:
+        yield read_open(fd, before, max_size, stored=True)[0]
+        return
+    _check_open(before, max_size)
+    size = before.st_size
+    if size <= SMALL_FILE:
+        # One pread, one byte past the end to see a file that grew.
+        try:
+            data: Optional[bytes] = os.pread(fd, size + 1, 0)
+        except OSError:
+            data = None  # The checked read below reports why.
+        if data is not None and len(data) == size:
+            _check_read_stat(before, os.fstat(fd))
+        else:
+            data = _read_checked(fd, before)[0]
+        yield data
+        return
+    try:
+        mapping = mmap(fd, size, access=ACCESS_READ)
+    except (OSError, ValueError, OverflowError, MemoryError):
+        # Some filesystems can't map every regular file.
         yield _read_checked(fd, before)[0]
+        return
+    with mapping, memoryview(mapping) as view:
+        _check_read_stat(before, os.fstat(fd))
+        # A truncate while the engine reads the mapping raises SIGBUS and
+        # kills the scan process: see ScanProcess._wait.
+        yield view
+        _check_read_stat(before, os.fstat(fd))
 
 
 def _is_binding_panic(exc: BaseException) -> bool:

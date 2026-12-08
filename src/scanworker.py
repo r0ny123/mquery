@@ -336,7 +336,7 @@ def replay(
     scanner: yarax.FileScanner,
     found: Found,
     modules: frozenset,
-    handle: str,
+    info: os.stat_result,
     name: str,
     settings: Settings,
     deadline: float,
@@ -347,7 +347,7 @@ def replay(
         # Same file, same version, as far as fstat can tell. Records assume
         # write-once samples: a write through a shared mapping keeps the
         # stamp, and is not caught here.
-        if found.stamp != filerecord.current_stamp(handle):
+        if found.stamp != filerecord.stamp(info):
             return None
         record = filerecord.unpack(found.sha256, found.size, found.record)
         if settings.max_file_size and record.size > settings.max_file_size:
@@ -371,7 +371,8 @@ def replay(
 def scan(
     state: ProcessState,
     scanner: yarax.FileScanner,
-    handle: str,
+    fd: int,
+    info: os.stat_result,
     name: str,
     settings: Settings,
     deadline: float,
@@ -380,7 +381,7 @@ def scan(
     """Scan the open file and hash the decoded bytes of a stored match."""
     state.slot.stage("read")
     try:
-        with yarax.scan_file(handle, settings.max_file_size, stored) as data:
+        with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
             if time.monotonic() > deadline:
                 return yarax.Outcome(
                     yarax.TIMEOUT, "deadline:read", size=len(data)
@@ -417,14 +418,14 @@ def verify_file(
         with candidate(state.plugins, job.pin, name) as opened:
             if opened is None:
                 return None, None
-            path, handle, _ = opened
+            path, handle, fd, info = opened
             outcome, digest = None, None
             source = job.stored.get(name)
             found = records.get(name)
             if modules is not None and found is not None and source is None:
                 state.slot.stage("scan")
                 outcome = replay(
-                    scanner, found, modules, handle, name, settings, deadline
+                    scanner, found, modules, info, name, settings, deadline
                 )
                 if outcome is None and time.monotonic() > deadline:
                     outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
@@ -432,7 +433,8 @@ def verify_file(
                 outcome, digest = scan(
                     state,
                     scanner,
-                    handle,
+                    fd,
+                    info,
                     source or name,
                     settings,
                     deadline,

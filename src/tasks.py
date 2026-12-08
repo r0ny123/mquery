@@ -3,6 +3,7 @@ from typing import Callable, Dict, List, Optional
 from time import monotonic, monotonic_ns
 import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from sqlalchemy.exc import DBAPIError
 
 from .db import (
@@ -60,6 +61,11 @@ def file_state(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+@lru_cache(maxsize=1)
+def _proc_fds() -> bool:
+    return os.path.isdir("/proc/self/fd")
+
+
 @contextmanager
 def opened_once(path: str):
     """Open a file and give a name for that very open file, so that the
@@ -67,8 +73,7 @@ def opened_once(path: str):
     same bytes even if the path is pointed at something else meanwhile."""
     fd = os.open(fs_path(path), os.O_RDONLY)
     try:
-        handle = f"/proc/self/fd/{fd}"
-        yield fd, handle if os.path.exists(handle) else path
+        yield fd, f"/proc/self/fd/{fd}" if _proc_fds() else path
     finally:
         os.close(fd)
 
@@ -76,10 +81,10 @@ def opened_once(path: str):
 @contextmanager
 def candidate(plugins: PluginManager, pin: int, name: str):
     """Fetch a candidate through the filter plugins and open it once.
-    Gives (path, handle, size), or None when a plugin left the file out.
-    Raises CandidateChanged when the file is not what the search was
-    pinned to (at `pin`, see job_pin), or changes while the caller reads
-    it."""
+    Gives (path, handle, fd, fstat of fd), or None when a plugin left
+    the file out. Raises CandidateChanged when the file is not what the
+    search was pinned to (at `pin`, see job_pin), or changes while the
+    caller reads it."""
     path = plugins.filter(name)
     if path is None:
         yield None
@@ -92,7 +97,7 @@ def candidate(plugins: PluginManager, pin: int, name: str):
         before = os.fstat(fd)
         if pin and path == name:
             check_not_changed(before, pin, name)
-        yield path, handle, before.st_size
+        yield path, handle, fd, before
         if file_state(os.fstat(fd)) != file_state(before):
             raise CandidateChanged(f"{name!r} changed while it was scanned")
 
