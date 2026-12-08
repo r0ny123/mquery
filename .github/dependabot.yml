@@ -58,3 +58,13 @@ updates:
     groups:
       images:
         patterns: ["*"]
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      compose:
+        patterns: ["*"]

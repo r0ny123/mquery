@@ -52,7 +52,7 @@ from .schema import (
     MatchesSchema,
     ConfigSchema,
 )
-from .config import app_config
+from .config import app_config, database_connect_args
 from .lib import indexbackend, samples
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
@@ -291,7 +291,13 @@ def _make_read_only(path: str | Path) -> None:
 
 class Database:
     def __init__(self) -> None:
-        self.engine = create_engine(app_config.database.url)
+        # pre_ping: a Postgres restart leaves dead pooled connections,
+        # which would fail one request each without it.
+        self.engine = create_engine(
+            app_config.database.url,
+            connect_args=database_connect_args(),
+            pool_pre_ping=True,
+        )
 
     @property
     def config(self):
@@ -2074,9 +2080,16 @@ class Database:
             session.add(entry)
             session.commit()
 
+    def ping(self) -> None:
+        with self.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+
     def alembic_upgrade(self) -> None:
         config_file = Path(__file__).parent / "alembic.ini"
         alembic_cfg = Config(str(config_file))
+        # alembic.ini's logging setup is for the command line; here it
+        # would silence the server's own loggers.
+        alembic_cfg.attributes["configure_logger"] = False
         command.upgrade(alembic_cfg, "head")
 
     def save_file_record(

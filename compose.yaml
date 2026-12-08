@@ -1,0 +1,118 @@
+# mquery on one machine:
+#   install -d -m 700 secrets
+#   openssl rand -hex 24 > secrets/postgres_password
+#   chmod 644 secrets/postgres_password   # the app reads it as uid 10001
+#   cp .env.example .env                  # paths, memory limits
+#   docker compose up -d
+# Register samples for indexing with
+#   docker compose exec indexer mquery-s2-indexer add default /mnt/samples/FILE...
+
+x-logging: &logging
+  # The default json-file driver never rotates, so logs can fill the disk.
+  # "local" keeps 5 compressed files of 20 MB per container.
+  driver: local
+
+x-mquery: &mquery
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  image: mquery:${MQUERY_TAG:-local}
+  build:
+    context: .
+    dockerfile: deploy/docker/Dockerfile
+  restart: unless-stopped
+  init: true
+  logging: *logging
+  secrets: [postgres_password]
+  environment:
+    DATABASE_URL: postgresql://postgres@postgres:5432/mquery
+    DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
+    MQUERY_PLUGINS: ${MQUERY_PLUGINS:-}
+  depends_on: &mquery-deps
+    postgres:
+      condition: service_healthy
+    volume-init:
+      condition: service_completed_successfully
+
+services:
+  web:
+    <<: *mquery
+    ports:
+      # Only this machine can reach it by default: authentication is off
+      # until you turn it on. Put a TLS reverse proxy in front (or set
+      # MQUERY_BIND=0.0.0.0) only once it is on.
+      - ${MQUERY_BIND:-127.0.0.1}:${MQUERY_PORT:-80}:5000
+    volumes:
+      - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
+      - ${S2_DIR:-./s2}:/var/lib/mquery/s2:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/api/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    mem_limit: ${WEB_MEMORY:-3g}
+
+  daemon:
+    <<: *mquery
+    command: ["mquery-daemon", "--scale", "${MQUERY_WORKERS:-4}"]
+    volumes:
+      - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
+      - ${S2_DIR:-./s2}:/var/lib/mquery/s2:ro
+    depends_on:
+      <<: *mquery-deps
+      web:
+        condition: service_healthy
+    # Workers hand back the step they hold on SIGTERM; give them time.
+    stop_grace_period: 30s
+    mem_limit: ${DAEMON_MEMORY:-6g}
+
+  indexer:
+    <<: *mquery
+    command: ["mquery-s2-indexer", "run"]
+    volumes:
+      - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
+      - ${S2_DIR:-./s2}:/var/lib/mquery/s2
+    depends_on:
+      <<: *mquery-deps
+      web:
+        condition: service_healthy
+    mem_limit: ${INDEXER_MEMORY:-4g}
+
+  postgres:
+    image: postgres:17-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    restart: unless-stopped
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+    command: ["postgres", "-c", "shared_buffers=${PG_SHARED_BUFFERS:-1GB}"]
+    # Docker's default 64 MB /dev/shm breaks parallel queries.
+    shm_size: 1g
+    secrets: [postgres_password]
+    environment:
+      POSTGRES_DB: mquery
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      - ${POSTGRES_DIR:-./postgres}:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the socket answers during first-start initialization too.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d mquery"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: ${POSTGRES_MEMORY:-3g}
+
+  # Bind-mounted directories are created root-owned; hand the index one
+  # to the user the services run as, before anything starts.
+  volume-init:
+    image: mquery:${MQUERY_TAG:-local}
+    user: "0:0"
+    entrypoint: ["chown", "-R", "10001:0", "/var/lib/mquery/s2"]
+    volumes:
+      - ${S2_DIR:-./s2}:/var/lib/mquery/s2
+    network_mode: none
+    logging: *logging
+
+secrets:
+  postgres_password:
+    file: ${POSTGRES_PASSWORD_FILE:-./secrets/postgres_password}

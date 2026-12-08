@@ -66,10 +66,9 @@ from .schema import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    try:
-        db.alembic_upgrade()
-    except Exception:
-        logging.exception("Failed to apply migrations. Trying to continue...")
+    # A server on a schema it doesn't know would fail in odd ways later,
+    # so a failed migration stops it here.
+    db.alembic_upgrade()
     problem = translator.unavailable()
     if problem:
         logging.warning(
@@ -312,6 +311,18 @@ def config_edit(data: RequestConfigEdit = Body(...)) -> StatusSchema:
 def metrics_access(authorization: Optional[str] = Header(None)) -> None:
     if not app_config.mquery.metrics_public:
         is_admin(current_user(authorization))
+
+
+@app.get("/api/health", include_in_schema=False)
+def health() -> Response:
+    """For container healthchecks and load balancers, without a login:
+    200 while the database answers, 503 when it doesn't."""
+    try:
+        db.ping()
+    except Exception as exc:
+        logging.warning("Health check failed: %s", exc)
+        return Response("database unreachable\n", status_code=503)
+    return Response("ok\n", media_type="text/plain")
 
 
 @app.get(

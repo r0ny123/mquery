@@ -146,15 +146,15 @@ jobs:
           cache-to: type=gha,mode=max,scope=e2e
       - name: Build Compose images
         run: >-
-          docker buildx bake -f docker-compose.yml --load
-          --set '*.contexts.yara_x=.ci-yara-x'
-          --set web.tags=mquery-web --set daemon.tags=mquery-daemon
-      - name: Start web
-        run: docker compose up --no-build -d web --wait
-      - name: Migrate the database
-        run: docker compose exec -w /usr/src/app/src/ web alembic upgrade head
-      - name: Start the rest
-        run: docker compose up --no-build -d
+          docker buildx bake -f compose.yaml --load
+          --set 'web.contexts.yara_x=.ci-yara-x' web
+      # The tests connect with this password too (src/e2etests/test_api.py).
+      # The web server applies migrations before it reports healthy.
+      - name: Start
+        run: |
+          mkdir -p secrets
+          echo password > secrets/postgres_password
+          docker compose up --no-build -d --wait
       - name: Run
         run: >-
           docker run --rm --net mquery_default
