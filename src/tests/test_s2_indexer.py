@@ -61,6 +61,8 @@ def _find_s2() -> str:
     try:
         return s2indexer.resolve_s2_bin()
     except FileNotFoundError:
+        if conftest.REQUIRE_S2:
+            raise
         pytest.skip("s2 CLI binary not found")
         raise
 
@@ -131,7 +133,7 @@ def pg_database_url(request):
 @pytest.fixture
 def s2_env(pg_database_url, monkeypatch, tmp_path):
     s2_bin = _find_s2()
-    pytest.importorskip("s2py")
+    conftest.s2py_or_skip()
     db = dbmodule.Database()
     db.engine = create_engine(pg_database_url, pool_size=20)
     with db.engine.begin() as conn:
@@ -286,7 +288,7 @@ def test_compaction_inputs_keep_write_amplification_logarithmic():
 
 def test_s2_build_resumes_after_sigkill(tmp_path):
     s2_bin = _find_s2()
-    s2py = pytest.importorskip("s2py")
+    s2py = conftest.s2py_or_skip()
     # Enough unique 4-grams so `--run-mib 1` spills runs during shingle.
     payload = os.urandom(96 * 1024)
     files = []
@@ -325,7 +327,7 @@ def test_s2_build_resumes_after_sigkill(tmp_path):
 
 def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
     s2_bin = _find_s2()
-    s2py = pytest.importorskip("s2py")
+    s2py = conftest.s2py_or_skip()
     sample = tmp_path / "sample"
     sample.write_bytes(b"hello world")
     manifest = tmp_path / "m.manifest"
