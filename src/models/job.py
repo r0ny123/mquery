@@ -127,12 +127,14 @@ class Job(JobView, table=True):
     its time before the search was queued."""
     scan_timeouts: int = _counter()
     bytes_read: int = _counter()
+    index_bytes: int = _counter()
     scan_cpu_ns: int = _counter()
     scan_ns: int = _counter()
     lookup_ns: int = _counter()
     """Running totals of the current attempt, kept by the steps'
-    acknowledgements: timed-out files, bytes read from disk, scan process
-    CPU time, scan and index lookup wall time."""
+    acknowledgements: timed-out files, bytes read from disk, index bytes
+    the selects read, scan process CPU time, scan and index lookup wall
+    time."""
 
     attempt_no: int = 0
     last_progress: Optional[int] = Field(
