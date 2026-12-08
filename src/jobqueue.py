@@ -119,7 +119,7 @@ class Waiter:
         if self.connection is None:
             connection = self.engine.raw_connection()
             try:
-                dbapi = connection.dbapi_connection  # type: ignore
+                dbapi: Any = connection.dbapi_connection
                 dbapi.autocommit = True
                 with dbapi.cursor() as cursor:
                     cursor.execute(f"LISTEN {CHANNEL}")

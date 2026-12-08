@@ -433,7 +433,7 @@ def _selected(
         # since then shows in the count.
         held = session.execute(
             sa_select(func.count()).where(
-                CatalogFile.agent_group == group,
+                col(CatalogFile.agent_group) == group,
                 col(CatalogFile.id) <= gen.watermark,
             )
         ).scalar_one()
@@ -524,7 +524,7 @@ def candidate_count(
     _selected(session, group, generation_id, ALL, remaining_ms)
     return session.execute(
         sa_select(func.count()).where(
-            CatalogFile.agent_group == group,
+            col(CatalogFile.agent_group) == group,
             col(CatalogFile.id) <= tail_watermark,
             to_scan(taints, floor),
         )
@@ -546,7 +546,7 @@ def rescanned_count(
         session.connection()
         .execute(
             sa_select(func.count()).where(
-                CatalogFile.agent_group == group,
+                col(CatalogFile.agent_group) == group,
                 col(CatalogFile.id) <= min(floor, tail_watermark),
                 to_scan(taints, floor),
             )
@@ -580,7 +580,7 @@ def candidate_bytes(
         func.coalesce(
             func.sum(CatalogFile.size).filter(to_scan(taints, floor)), 0
         ),
-    ).where(CatalogFile.agent_group == group)
+    ).where(col(CatalogFile.agent_group) == group)
     scopes: List[Tuple[Any, Optional[List[int]]]] = [
         (col(CatalogFile.id) == any_(literal(chunk, ARRAY(BigInteger))), chunk)
         for chunk in (

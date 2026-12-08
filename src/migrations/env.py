@@ -38,9 +38,9 @@ def run_migrations_online() -> None:
         # makes a second one wait for the first and then find nothing to
         # do. It is a session lock because some migrations commit midway.
         connection.execute(text("SELECT pg_advisory_lock(4823190)"))
-        # SQLAlchemy 2 would open a transaction here, and Alembic would then
-        # never commit the migrations. Fail loudly if that day comes.
-        assert not connection.in_transaction()
+        # SQLAlchemy 2 opened a transaction for that, and Alembic would
+        # then never commit the migrations. The lock outlives it.
+        connection.commit()
         context.configure(
             connection=connection, target_metadata=target_metadata
         )

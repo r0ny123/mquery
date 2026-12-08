@@ -408,7 +408,7 @@ def test_postgres_queue_both_ways_with_live_searches(tmp_path):
         files = c.execute(text("select file from match order by file")).all()
         assert [row[0] for row in files] == ["/a", "/b"]
         with pytest.raises(Exception, match="duplicate key"):
-            with c.begin():
+            with c.begin_nested():
                 c.execute(
                     text(
                         "insert into match (job_id, file, meta, matches, "

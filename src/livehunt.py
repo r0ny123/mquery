@@ -85,7 +85,7 @@ def _new_job(
             rule_author=owner,
             submitted=0,
             reference=name,
-            **{k: 0 for k in _ZERO_COLS},
+            **{k: 0 for k in _ZERO_COLS},  # type: ignore
         ),
     )
 
@@ -110,6 +110,7 @@ def _ensure_group(
     job = _new_job(
         session, f"livehunt:{agent.name}", "mquery", JobStatus.processing
     )
+    assert job.internal_id is not None and agent.id is not None
     binding = _add(
         session,
         JobAgent(
@@ -117,10 +118,12 @@ def _ensure_group(
             agent_id=agent.id,
         ),
     )
+    assert binding.id is not None
     dataset = _add(
         session,
         JobDataset(job_agent_id=binding.id, dataset_id="livehunt", covered=0),
     )
+    assert dataset.id is not None
     return _add(
         session,
         Livehunt(
@@ -241,6 +244,7 @@ def save_rule(
             if latest is not None and rules == latest.rules:
                 return entry, _number(latest)
             job = _new_job(session, "livehunt-version", actor, JobStatus.done)
+            assert job.internal_id is not None
             version = _add(
                 session,
                 LivehuntVersion(
@@ -390,6 +394,7 @@ def fill(session: Session, group: str, now: int) -> None:
     if not rows:
         return
     lh.high_water = int(rows[-1][0])
+    assert agent.id is not None
     session.add(
         JobDelivery(
             dataset_id=lh.dataset_id,

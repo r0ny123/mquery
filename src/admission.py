@@ -205,7 +205,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
             warnings=compiled.warnings,
             compiled_sha256=compiled.sha256,
             compile_seconds=compiled.seconds,
-            **key,
+            **key,  # type: ignore
         )
     except yarax.RuleRejected as exc:
         translation = None

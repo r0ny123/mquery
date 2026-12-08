@@ -13,6 +13,9 @@ from fastapi import (
     Depends,
     Header,
 )  # type: ignore
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
 from starlette.concurrency import run_in_threadpool  # type: ignore
@@ -82,6 +85,21 @@ async def lifespan(app: FastAPI):
 
 db = Database()
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """What was wrong with the request, without the input FastAPI echoes
+    by default: a rule can be a megabyte, or text JSON can't encode."""
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422, content={"detail": jsonable_encoder(errors)}
+    )
 
 
 def with_plugins() -> Iterable[PluginManager]:

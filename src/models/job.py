@@ -50,7 +50,7 @@ class JobView(SQLModel):
         sa_column=Column(postgresql.ENUM(JobStatus, name="jobstatus"))
     )  # type: ignore
 
-    error: Optional[str]
+    error: Optional[str] = None
     """For incomplete or failed historical jobs, this contains the reason."""
 
     rule_name: str
@@ -65,7 +65,9 @@ class JobView(SQLModel):
     submitted: int = _bigint()
     """Unix timestamp with the date when the job was submitted."""
 
-    finished: Optional[int] = _bigint(nullable=True)
+    finished: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
     """Unix timestamp with the date when the job has finished."""
 
     files_limit: int = _bigint()
@@ -104,9 +106,6 @@ class JobView(SQLModel):
     )
     """Candidates the earlier searches verified, whose outcomes this one
     took over from `reused_from` instead of scanning them."""
-
-    class Config:
-        arbitrary_types_allowed = True
 
 
 class Job(JobView, table=True):
