@@ -224,7 +224,7 @@ def test_stored_explanation_is_bounded():
 def test_compile_and_translation_come_from_one_child(monkeypatch):
     calls = count_children(monkeypatch)
     done = yarax.compile_isolated(RULE, translate=yarax.TranslateRequest())
-    assert len(calls) == 1 and calls[0]["translate"]["filesize"] is False
+    assert len(calls) == 1 and calls[0]["translate"]["filesize"] is True
     assert done.translation.result["combined"] == MARKER
     assert done.translation.error is None
     assert done.translation.elapsed_ns > 0

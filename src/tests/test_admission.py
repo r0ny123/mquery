@@ -327,6 +327,49 @@ def test_rule_without_a_plan_needs_a_slow_query(env, monkeypatch):
     assert env.db.get_job(response.query_hash).ursadb_query == "{}"
 
 
+def test_rule_with_only_size_bounds_needs_a_slow_query(env, monkeypatch):
+    # A size bound narrows nothing by content: nearly every file is read.
+    sized = "rule sized { condition: filesize > 0 }\n" + RULE
+    error = refused(env, monkeypatch, sized)
+    assert "Slow rules: sized." in error.detail
+    error = refused(env, monkeypatch, "rule sized { condition: filesize > 0 }")
+    assert "Slow rules: sized." in error.detail
+    # Bounds next to a literal, or a size-only private rule, are fine.
+    gated = (
+        "private rule p { condition: filesize > 0 }\n"
+        'rule r { strings: $a = "MARKER_ABC" condition: $a and p }'
+    )
+    assert submit(env, monkeypatch, gated).query_hash
+
+
+def test_unused_import_is_a_warning_not_a_refusal(env, monkeypatch):
+    source = 'import "pe"\nimport "elf"\n' + RULE.replace(
+        "condition: $a", "condition: $a and pe.is_pe"
+    )
+    response = submit(env, monkeypatch, source)
+    assert response.query_hash
+    assert len(response.warnings) == 1 and '"elf"' in response.warnings[0]
+    assert submit(env, monkeypatch, RULE).warnings == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import "math"\nrule a { condition: math /* c */ . entropy(0, 1) > 1 }',
+        '/* import "elf" */\nrule a { condition: true }',
+        'rule a { condition: true }\nimport "elf"',
+        'import "pe"\nrule a { strings: $a = "pe.x" condition: $a }',
+    ],
+)
+def test_import_lint_stays_silent_when_in_doubt(source):
+    assert admission.unused_imports(source) == []
+
+
+def test_import_lint_is_linear_on_unclosed_comments():
+    source = 'import "pe"\nrule a { condition: true }' + "/*a" * 200_000
+    assert len(admission.unused_imports(source)) == 1
+
+
 def test_parse_shows_the_translators_plan_and_starts_nothing(env, monkeypatch):
     source = (
         "private rule p { condition: filesize > 0 }\n"
