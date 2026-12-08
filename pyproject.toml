@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mquery"
 version = "1.6.0"
-description = "Blazingly fast Yara queries for malware analysts"
+description = "Search large file collections with YARA rules, narrowed by an n-gram index"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [

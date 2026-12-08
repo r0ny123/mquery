@@ -1,0 +1,119 @@
+# Configuration
+
+This page lists every mquery setting: the ones read from environment variables or an ini file at startup, and the ones stored in the database and edited on the Config page of the web UI.
+
+## Where settings come from
+
+The web server, `mquery-daemon` and `mquery-s2-indexer` read the same settings. Each setting belongs to a section and has a key. mquery looks for it in these places, in this order, and uses the first value it finds:
+
+1. The environment variable `SECTION_KEY`, in upper case. For example, `yarax.scan_timeout` is `YARAX_SCAN_TIMEOUT`.
+2. `mquery.ini` in the current working directory.
+3. `~/.config/mquery/mquery.ini`.
+4. `/etc/mquery/mquery.ini`.
+
+None of the files has to exist. In the container image the working directory is `/var/lib/mquery` and `HOME` is `/tmp`. An ini file uses the section names below:
+
+```ini
+[database]
+url = postgresql://mquery@db.example.org:5432/mquery
+
+[yarax]
+scan_timeout = 120
+hard_timeout = 300
+
+[lanes]
+enabled = true
+```
+
+Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax` and `lanes` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
+
+## database
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `url` | `DATABASE_URL` | string | `postgresql://localhost:5432/mquery` | SQLAlchemy URL of the Postgres database. |
+| `password_file` | `DATABASE_PASSWORD_FILE` | path | empty | File holding the database password, for a `url` without one (a Docker secret, for example). A trailing line break is ignored. |
+
+## queue
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `job_timeout` | `QUEUE_JOB_TIMEOUT` | integer, more than 0 | `300` | Seconds one search step (a dataset select or a batch scan) may run. |
+| `wait` | `QUEUE_WAIT` | integer | `86400` | Seconds a search may sit in the queue with no worker touching it before it is given up as incomplete. `0` waits forever. |
+| `lease` | `QUEUE_LEASE` | integer, more than 0 | `30` | Seconds a worker holds a step without a heartbeat. A step of a worker that died is run again after this. |
+
+## mquery
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `metrics_public` | `MQUERY_METRICS_PUBLIC` | boolean | `false` | Serve `/metrics` without authentication. See [Metrics](metrics.md). |
+| `plugins` | `MQUERY_PLUGINS` | string | empty | Comma-separated plugin specifications, `module:Class`, for example `mquery.plugins.archive:GzipPlugin`. |
+| `yara_limit` | `MQUERY_YARA_LIMIT` | integer | `0` | Most files one search may scan with YARA-X. A search that goes over it stops and ends incomplete. `0` means no limit. |
+| `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
+| `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
+
+## yarax
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `legacy_regex` | `YARAX_LEGACY_REGEX` | boolean | `false` | Compile rules with YARA-X's relaxed regex syntax, for rules written for classic YARA. |
+| `externals` | `YARAX_EXTERNALS` | string | empty | Comma-separated externals to declare and set for every file. Allowed: `filename`, `filepath`, `extension`. |
+| `scan_timeout` | `YARAX_SCAN_TIMEOUT` | integer | `60` | Seconds YARA-X may spend on one file before it gives up. |
+| `hard_timeout` | `YARAX_HARD_TIMEOUT` | integer | `180` | Seconds one file may take from fetch to verdict before the worker kills its scan process. Must be larger than `scan_timeout`, or `mquery-daemon` refuses to start. |
+| `max_file_size` | `YARAX_MAX_FILE_SIZE` | integer, bytes | `1073741824` (1 GiB) | Files larger than this are not read into memory. `0` means no limit. |
+| `match_cap_limit` | `YARAX_MATCH_CAP_LIMIT` | integer | `0` | Upper bound for the per-pattern match cap. A file whose size plus 2 is above it can't be certified and is left incomplete. `0` means no bound. |
+| `rules_cache` | `YARAX_RULES_CACHE` | integer | `8` | Compiled rulesets each scan process keeps loaded. |
+| `compile_timeout` | `YARAX_COMPILE_TIMEOUT` | integer, seconds | `30` | Time the child process that compiles a rule may take. A rule that needs more is rejected. |
+| `compile_memory` | `YARAX_COMPILE_MEMORY` | integer, bytes | `2147483648` (2 GiB) | Memory the compiling child process may use. A rule that needs more is rejected. |
+| `compile_concurrency` | `YARAX_COMPILE_CONCURRENCY` | integer | `2` | Compiles that may run at once in one web process. When all are busy, a new submission is told to try again. |
+| `compile_retry_after` | `YARAX_COMPILE_RETRY_AFTER` | integer, seconds | `600` | How long to remember that the translator gave no answer for a rule, so the same rule doesn't keep taking compile slots. |
+| `worker_memory` | `YARAX_WORKER_MEMORY` | integer, bytes | `0` | Address space limit of each worker's scan process. `0` means no limit. |
+| `translator_max_query` | `YARAX_TRANSLATOR_MAX_QUERY` | integer, bytes | `1048576` (1 MiB) | Longest index query the translator may produce. A rule whose query is longer gets no index plan, so it counts as a slow rule (see `query_allow_slow`). |
+| `file_records` | `YARAX_FILE_RECORDS` | boolean | `false` | Keep a record of every file indexed from now on (YARA-X's `pe`, `elf`, `dotnet` and `macho` output, the first 4 KiB and the size), and answer a search from those records instead of reading files when its rules need nothing else. Records assume samples are never changed in place. Needs the yx2ursa package. |
+
+## lanes
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `enabled` | `LANES_ENABLED` | boolean | `false` | Put every search in a lane when it is submitted: `interactive`, `batch`, or the shared `sweep` that scans every file once for all broad rules waiting for it. Workers take interactive steps first. When `false`, every search is in the batch lane, first come first served. |
+| `interactive` | `LANES_INTERACTIVE` | number from 0 to 1 | `0.001` | A search whose candidates take less than this share of the indexed bytes is interactive. It is also the lane's byte budget: a search that scans more moves down a lane. Must not be above `batch`. |
+| `batch` | `LANES_BATCH` | number from 0 to 1 | `0.025` | Below this share a search is batch, from here on it goes to the sweep. Also the batch lane's byte budget. |
+| `sweep_interval` | `LANES_SWEEP_INTERVAL` | integer, 0 or more | `3600` | Longest time, in seconds, a search waits for a shared sweep. A sweep starts sooner once the searches waiting for it would together read as much as the whole index. |
+| `sweep_samples` | `LANES_SWEEP_SAMPLES` | string | empty | Comma-separated paths of indexed files that a search's rules are timed on before its sweep. Empty turns timing off. |
+| `sweep_rule_budget` | `LANES_SWEEP_RULE_BUDGET` | number, 0 or more | `0.1` | CPU seconds per GB per rule. A search timed above it waits for a sweep of such slow searches. |
+| `sweep_max_rules` | `LANES_SWEEP_MAX_RULES` | integer, more than 0 | `1000` | A search with more rules than this is treated as slow, and a sweep of slow searches holds at most this many rules. |
+| `reserved_workers` | `LANES_RESERVED_WORKERS` | integer | `-1` | Workers of each `mquery-daemon` process (out of its `--scale`) that take interactive steps only. `-1` means half, rounded down. One worker of each process always takes every lane. Only used when `enabled` is `true`. |
+
+## Other environment variables
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `MQUERY_S2_BIN` | `mquery-s2-indexer run` | Path of the `s2` program, when `--s2-bin` is not given. Without either, `s2` is looked up on `PATH`. |
+
+For the variables that `compose.yaml` reads, see [Compose](compose.md).
+
+## Settings stored in the database
+
+These settings live in the database and are edited on the Config page of the web UI, by an admin. They are not read from the environment.
+
+| Key | Default when unset | Meaning |
+| --- | --- | --- |
+| `auth_enabled` | off | `true` turns authentication on for all users. |
+| `auth_default_roles` | `admin` | Comma-separated roles every logged-in user gets, on top of the roles in their token. With authentication off, role checks are skipped; this then only decides whether users can list and cancel each other's searches. Roles: `admin`, `user`, `nobody`. |
+| `openid_url` | none | OpenID Connect base URL. |
+| `openid_client_id` | none | OpenID client ID. Roles are read from this client in the token. |
+| `openid_secret` | none | Public key used to verify tokens (base64 DER). Required once `auth_enabled` is `true`. |
+| `query_allow_slow` | off | `true` lets users run searches that end up scanning the whole sample collection. |
+
+Unlike the settings above, `auth_enabled` and `query_allow_slow` are on only for the exact lowercase value `true`. `True` or `1` count as off.
+
+See [Enable authentication](../how-to/enable-auth.md) before turning on `auth_enabled`.
+
+Each active plugin can add its own keys, listed on the Config page under the plugin's class name once a daemon that loads the plugin has started. The bundled plugins use these:
+
+| Plugin | Keys |
+| --- | --- |
+| `RegexBlacklistPlugin` | `blacklist_pattern` |
+| `CuckooAnalysisMetadata` | `path` |
+| `MalwarecageUploadsMetadata` | `mwdb_url`, `mwdb_api_url`, `mwdb_api_token` |
+| `ExampleTagPlugin` | `tag`, `tag_url` |

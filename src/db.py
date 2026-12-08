@@ -82,7 +82,7 @@ from . import jobqueue, lanes, reuse
 MQUERY_PLUGIN_NAME = "Mquery"
 
 
-# See docs/users.md for documentation on the permission model.
+# See docs/how-to/enable-auth.md for the permission model.
 # Enum values are meaningless and may change. Make sure to not store them
 # anywhere (for storing/transfer use role names instead).
 class UserRole(Enum):
