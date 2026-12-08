@@ -41,6 +41,17 @@ class JobDataset(SQLModel, table=True):
     covered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
     )
+    stream_next: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """For a select of every file: the catalog id its next batch starts
+    after. Batches are read from the catalog as the window moves on, not
+    all at the select (see Database.open_stream). None once they all
+    are, and for any other select."""
+    stream_floor: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """The reuse floor the streamed batches are read with."""
 
 
 SELECT_PART = -1

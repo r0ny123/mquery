@@ -34,6 +34,10 @@ from ..schema import QueryRequestSchema
 from .conftest import reset_database
 from .test_auth import parse_metrics, request
 
+# Every sample holds "candidate". A rule that needs it narrows: its select
+# lists its candidates and stages them, while one of every file only
+# counts them and reads its batches from the catalog as they are taken.
+NARROW = 'rule r { strings: $a = "candidate" condition: $a }'
 REAL_SCAN = scanworker.scan
 REAL_RUN = scanworker.run
 WORKER = "worker"
@@ -128,11 +132,11 @@ def hunt(database_url, monkeypatch, tmp_path):
 
     monkeypatch.setattr(tasks.PluginManager, "__init__", plugins)
 
-    def submit(**kwargs):
+    def submit(raw_yara="rule r { condition: true }", **kwargs):
         sync()
         data = QueryRequestSchema(
             method="query",
-            raw_yara="rule r { condition: true }",
+            raw_yara=raw_yara,
             force_slow_queries=True,
             **kwargs,
         )
@@ -327,7 +331,7 @@ def test_cancel_during_scan_fences_results(hunt, monkeypatch):
 def test_cancelled_search_has_nothing_to_lease(hunt, monkeypatch):
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
     hunt.files("a", 120)
-    job_id = hunt.submit()
+    job_id = hunt.submit(NARROW)
     hunt.run_one()
     assert len(hunt.steps(job_id, "waiting")) == 2
     claim = hunt.lease()
@@ -533,7 +537,7 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
     them and starts over on a new iterator."""
     monkeypatch.setattr(tasks, "POP_SIZE", 50)
     hunt.files("a", 101)
-    job_id = hunt.submit()
+    job_id = hunt.submit(NARROW)
     stage = hunt.db.stage_batches
     calls = []
 
@@ -749,14 +753,17 @@ def test_select_queues_every_batch(hunt):
     assert hunt.scanned == hunt.datasets["a"] + hunt.datasets["b"]
 
 
-def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch):
+@pytest.mark.parametrize("narrow", [True, False])
+def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch, narrow):
+    """A search of every file does not even write the batches behind
+    the window: each one done reads the next from the catalog."""
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
     hunt.files("a", 201)
-    job_id = hunt.submit()
+    job_id = hunt.submit(**({"raw_yara": NARROW} if narrow else {}))
     hunt.run_one()
     queued = hunt.steps(job_id, "queued")
     assert sorted(step.part for step in queued) == [0, 1]
-    assert len(hunt.steps(job_id, "waiting")) == 3
+    assert len(hunt.steps(job_id, "waiting")) == (3 if narrow else 0)
     hunt.run_one()
     # One done, the next one queued in its place.
     queued = hunt.steps(job_id, "queued")
@@ -1255,10 +1262,12 @@ def lose_answer(real):
     return commit_then_disconnect
 
 
-@pytest.mark.parametrize("step", ["record_select", "acknowledge_batch"])
+@pytest.mark.parametrize(
+    "step", ["record_select", "open_stream", "acknowledge_batch"]
+)
 def test_lost_commit_answer_does_not_spend_a_retry(hunt, monkeypatch, step):
     hunt.files("a", 51)
-    job_id = hunt.submit()
+    job_id = hunt.submit(NARROW) if step == "record_select" else hunt.submit()
     with monkeypatch.context() as overrides:
         overrides.setattr(hunt.db, step, lose_answer(getattr(hunt.db, step)))
         if step == "acknowledge_batch":
@@ -1332,7 +1341,7 @@ def test_persistent_select_failure_exhausts_retries(hunt, monkeypatch):
     def broken(*args, **kwargs):
         raise indexbackend.BackendError("segment unreadable")
 
-    monkeypatch.setattr(indexbackend, "candidate_rows", broken)
+    monkeypatch.setattr(indexbackend, "candidate_count", broken)
     job_id = hunt.submit()
     for attempt in (1, 2, 3):
         hunt.drain()
@@ -1442,7 +1451,7 @@ def test_result_after_the_lease_ran_out_does_not_count(
     if step == "batch":
         hunt.run_one()
     late = tasks.app_config.queue.job_timeout + dbmodule.CLAIM_MARGIN + 2
-    real = indexbackend.candidate_rows
+    real = indexbackend.candidate_count
     execute_yara = tasks.Agent.execute_yara
 
     def slow(*args, **kwargs):
@@ -1456,7 +1465,7 @@ def test_result_after_the_lease_ran_out_does_not_count(
         return outcome
 
     with monkeypatch.context() as overrides:
-        overrides.setattr(indexbackend, "candidate_rows", slow)
+        overrides.setattr(indexbackend, "candidate_count", slow)
         overrides.setattr(tasks.Agent, "execute_yara", slow_scan)
         hunt.run_one()
     job = hunt.db.get_job(job_id)
@@ -1555,7 +1564,7 @@ def test_retry_is_timed_by_the_database_clock(hunt, monkeypatch):
     def broken(*args, **kwargs):
         raise indexbackend.BackendError("segment unreadable")
 
-    monkeypatch.setattr(indexbackend, "candidate_rows", broken)
+    monkeypatch.setattr(indexbackend, "candidate_count", broken)
     hunt.clock_ahead = 5000
     job_id = hunt.submit()
     hunt.drain()

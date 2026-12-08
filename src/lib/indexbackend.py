@@ -32,6 +32,8 @@ from .paths import fs_path
 
 S2 = "s2"
 EVERY_FILE = "{}"
+# The IR of a search that selects every file.
+ALL = json.dumps("all")
 MANIFEST_VERSION = 1
 # s2core's capability bit of a segment built from only part of gram space.
 CAP_SLICE = 16
@@ -238,7 +240,7 @@ def query_ir(query: Optional[str], translation: Any) -> str:
         or translation.get("combined_ir") is None
     ):
         # Soundness: never narrow without a stored IR.
-        return json.dumps("all")
+        return ALL
     return json.dumps(translation["combined_ir"])
 
 
@@ -317,14 +319,31 @@ def _selected(
     generation_id: Optional[int],
     ir: str,
     remaining_ms: Callable[[], Optional[int]],
-) -> Tuple[int, List[int]]:
-    """The pinned generation's watermark and the ids it selects."""
+) -> Tuple[int, Optional[List[int]]]:
+    """The pinned generation's watermark and the ids it selects: None
+    for every catalog id up to the watermark, which a search of every
+    file reads from the catalog in id order instead of from s2."""
     if generation_id is None:
         return 0, []
     gen = session.get(IndexGeneration, generation_id)
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
     segments = open_segments(parse_manifest(gen.manifest))
+    if ir == ALL:
+        # Its segments hold exactly the catalog ids up to the watermark,
+        # each once (see Database.publish_generation): a row missing
+        # since then shows in the count.
+        held = session.execute(
+            sa_select(func.count()).where(
+                CatalogFile.agent_group == group,
+                col(CatalogFile.id) <= gen.watermark,
+            )
+        ).scalar_one()
+        if held != gen.file_count:
+            raise BackendError(
+                f"s2 catalog is missing {gen.file_count - held} file(s)"
+            )
+        return gen.watermark, None
     deadline_ms = remaining_ms()
     ids, complete = s2py(
         "select", lambda m: m.select(segments, ir, deadline_ms)
@@ -349,6 +368,7 @@ def candidate_rows(
     """Read one catalog column for each candidate in the pinned scope
     that the search it reuses, up to catalog id `floor`, left open."""
     watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    assert ids is not None, "a search of every file is counted, not listed"
     files = (
         select(CatalogFile.id, value, to_scan(taints, floor))
         .where(CatalogFile.agent_group == group)
@@ -377,6 +397,32 @@ def set_statement_timeout(session: Session, ms: int) -> None:
     session.execute(text("SET LOCAL statement_timeout = :ms"), {"ms": ms})
 
 
+def candidate_count(
+    session: Session,
+    group: str,
+    generation_id: Optional[int],
+    tail_watermark: int,
+    taints: List[str],
+    remaining_ms: Callable[[], Optional[int]] = lambda: None,
+    floor: int = 0,
+) -> int:
+    """How many files a search of every file scans: the catalog files of
+    the pinned scope with `taints` that the search it reuses, up to
+    catalog id `floor`, left open. Counted in the database, so nothing
+    is listed before the first batch is queued."""
+    ms = remaining_ms()
+    if ms is not None:
+        set_statement_timeout(session, ms)
+    _selected(session, group, generation_id, ALL, remaining_ms)
+    return session.execute(
+        sa_select(func.count()).where(
+            CatalogFile.agent_group == group,
+            col(CatalogFile.id) <= tail_watermark,
+            to_scan(taints, floor),
+        )
+    ).scalar_one()
+
+
 def candidate_bytes(
     session: Session,
     group: str,
@@ -390,6 +436,8 @@ def candidate_bytes(
     """The total size of the files `candidate_rows` would list, summed in
     the database. None when any of them has no recorded size."""
     watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    if ids is None:
+        ids, watermark = [], 0  # Every file is in the range below.
     ids = sorted(set(ids))
     carried = to_scan(taints, floor)
     totals = sa_select(
@@ -429,7 +477,9 @@ def select_dataset(
     them in batches. Stored samples up to the search's reuse floor have
     their outcome already, from the search it reused, and are left out.
     A worker whose filters scan other bytes than the index read selects
-    every file: the index can't narrow what it never saw."""
+    every file: the index can't narrow what it never saw. A search of
+    every file only counts them here; its batches are read from the
+    catalog, in id order, as the queue takes them."""
     job = claim.job
     if claim.part != SELECT_PART:
         raise RuntimeError("Not a dataset select")
@@ -463,19 +513,34 @@ def select_dataset(
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).first()
-        candidates = candidate_rows(
-            session,
-            group,
-            claim.generation_id,
-            claim.tail_watermark,
-            json.dumps("all") if blind else resolve_s2_ir(job, yarax_job),
-            job.taints,
-            CatalogFile.path,
-            progress,
-            remaining_ms,
-            floor,
-        )
+        ir = ALL if blind else resolve_s2_ir(job, yarax_job)
+        if ir == ALL:
+            expected = candidate_count(
+                session,
+                group,
+                claim.generation_id,
+                claim.tail_watermark,
+                job.taints,
+                remaining_ms,
+                floor,
+            )
+        else:
+            candidates = candidate_rows(
+                session,
+                group,
+                claim.generation_id,
+                claim.tail_watermark,
+                ir,
+                job.taints,
+                CatalogFile.path,
+                progress,
+                remaining_ms,
+                floor,
+            )
     lookup_ns = monotonic_ns() - started
+    if ir == ALL:
+        agent.db.open_stream(job.id, claim.token, expected, floor, lookup_ns)
+        return
     expected = len(candidates)
     for position in range(0, expected, pop_size):
         chunk = candidates[position : position + pop_size]
