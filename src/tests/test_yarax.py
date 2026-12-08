@@ -802,7 +802,7 @@ def test_sweep_sends_paths_for_local_samples(
     assert outcomes[1].kind == yarax.MATCH and outcomes[1].rules == ("a",)
     assert outcomes[2].kind == yarax.NO_MATCH
     assert (size, disk, scanned_path) == (len(data), len(blob), path)
-    assert digest == (sha256(data).hexdigest() if stored else None)
+    assert digest == sha256(data).hexdigest()
 
 
 def test_sweep_child_checks_candidate_after_handoff(

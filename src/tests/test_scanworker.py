@@ -205,7 +205,7 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
     except yarax.ReadFailed as failed:
         expected = failed.outcome
 
-    with opened_once(str(path)) as (fd, _):
+    with opened_once(str(path)) as fd:
         actual, _ = scanworker.scan(
             SimpleNamespace(slot=scanworker.Slot()),
             scanner,
@@ -246,7 +246,7 @@ def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     monkeypatch.setattr(yarax, "mmap", truncate_and_map, raising=False)
     if when == "after_scan":
         monkeypatch.setattr(scanner, "scan", truncate_after_scan)
-    with opened_once(str(path)) as (fd, _):
+    with opened_once(str(path)) as fd:
         outcome, _ = scanworker.scan(
             SimpleNamespace(slot=scanworker.Slot()),
             scanner,
@@ -274,7 +274,7 @@ def test_worker_reports_small_file_that_grows_while_read(
         return pread(*args)
 
     monkeypatch.setattr(os, "pread", grow_then_read)
-    with opened_once(str(path)) as (fd, _):
+    with opened_once(str(path)) as fd:
         with pytest.raises(yarax.ReadFailed) as failed:
             with yarax.scan_open(fd, os.fstat(fd)):
                 pass

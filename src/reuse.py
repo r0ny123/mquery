@@ -19,7 +19,7 @@ import hashlib
 import json
 from typing import AbstractSet, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import text
+from sqlalchemy import ARRAY, String, bindparam, text
 from sqlmodel import Session, col, select
 
 from . import lanes
@@ -151,8 +151,8 @@ def take_over(
     # A stored sample is written once (the index relies on that too): it
     # keeps its bytes as long as it keeps its id, so the earlier outcome
     # for an id still holds. A raw path, or a path added again under a
-    # newer id, is scanned again by this search: its old match is not
-    # copied.
+    # newer id that this search scans (see indexbackend.to_scan), is
+    # scanned again: its old match is not copied.
     job.candidates_reused = earlier.total_files + earlier.candidates_reused
     session.flush()
     copied = session.connection().execute(
@@ -166,11 +166,16 @@ def take_over(
                 JOIN catalogfile c ON c.agent_group = g.name
                     AND (c.id > b.reuse_floor OR c.source IS NULL)
                     AND c.id <= b.tail_watermark
+                    AND c.taints @> :taints
                 WHERE b.job_id = :job AND c.path = m.file
             )
             ON CONFLICT (job_id, md5(file)) DO NOTHING
             """
-        ),
-        {"job": job.internal_id, "earlier": earlier.internal_id},
+        ).bindparams(bindparam("taints", type_=ARRAY(String))),
+        {
+            "job": job.internal_id,
+            "earlier": earlier.internal_id,
+            "taints": job.taints or [],
+        },
     )
     job.files_matched += copied.rowcount

@@ -3,6 +3,7 @@ paths without Docker."""
 
 import json
 import os
+from hashlib import sha256
 import threading
 import time
 from asyncio import run
@@ -102,7 +103,7 @@ def hunt(database_url, monkeypatch, tmp_path):
         match = yarax.Outcome(
             yarax.MATCH, rules=("r",), context={}, size=info.st_size
         )
-        return match, b""
+        return match, sha256(os.pread(fd, info.st_size, 0)).hexdigest()
 
     # Samples are written right before the search is submitted, which the
     # slack for rounded timestamps would take for "changed".
