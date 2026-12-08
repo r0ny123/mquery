@@ -20,10 +20,11 @@ docker compose exec indexer sh -c \
   'find /mnt/samples -type f -exec mquery-s2-indexer add default {} +'
 ```
 
-Files are indexed in place. Each `add` of a path registers it again, which
-is how you tell mquery that a file changed, so add only new or changed
-files. If you change a file without adding it again, searches can miss
-the new content.
+Files are indexed in place. `add` skips a file it already registered if
+its device, inode, size and times are unchanged, so running the same
+`find` again only picks up new and changed files. `--force` registers
+them all again. If you change a file without adding it again, searches
+can miss the new content.
 
 ## Keep samples compressed
 
