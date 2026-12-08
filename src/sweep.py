@@ -44,6 +44,7 @@ from typing import (
     Set,
     Tuple,
     Union,
+    overload,
 )
 
 import yara_x
@@ -64,6 +65,25 @@ class Member(NamedTuple):
     id: str
     raw_yara: str
     timeouts: int = 0  # Job.sweep_timeouts when the batch started
+
+
+Externals = Mapping[str, str | bytes]
+Outcomes = dict[int, yarax.Outcome]
+
+
+class ScanPath(NamedTuple):
+    path: str
+    name: str
+    pin: int
+    max_size: int
+    stored: bool
+
+
+class ScanResult(NamedTuple):
+    outcomes: Outcomes
+    size: int = 0
+    disk: int = 0
+    digest: Optional[str] = None
 
 
 def namespace(member: Member) -> str:
@@ -105,7 +125,7 @@ def compile_together(
 
 
 class SharedScanner:
-    """Scan bytes for several searches at once, with the outcome for
+    """Scan a buffer for several searches at once, with the outcome for
     each the same as a scan for it alone."""
 
     def __init__(
@@ -165,10 +185,10 @@ class SharedScanner:
 
     def scan(
         self,
-        data: bytes,
-        externals: Mapping[str, Union[str, bytes]],
+        data: bytes | memoryview,
+        externals: Externals,
         skip: AbstractSet[int] = frozenset(),
-    ) -> Dict[int, yarax.Outcome]:
+    ) -> Outcomes:
         """The outcome of the scan of `data` for each member, but those
         in `skip`."""
         outcomes = {
@@ -211,6 +231,14 @@ class SharedScanner:
         return outcomes
 
 
+def _stored_digest(
+    stored: bool, data: bytes | memoryview, outcomes: Outcomes
+) -> Optional[str]:
+    if stored and any(o.kind == yarax.MATCH for o in outcomes.values()):
+        return hashlib.sha256(data).hexdigest()
+    return None
+
+
 class Patched:
     """A full build with a few searches changed since: those that are
     new or changed scan in a small build of their own, beside the full
@@ -225,10 +253,11 @@ class Patched:
         self.delta = SharedScanner(
             changed, base.options, base.timeout, base.cap_limit
         )
+        self.searches = [
+            m for m in base.searches if m.internal_id not in drop
+        ] + self.delta.searches
 
-    def scan(
-        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
-    ) -> Dict[int, yarax.Outcome]:
+    def scan(self, data: bytes | memoryview, externals: Externals) -> Outcomes:
         outcomes = self.base.scan(data, externals, self.drop)
         outcomes.update(self.delta.scan(data, externals))
         return outcomes
@@ -260,20 +289,48 @@ def patch(
     return Patched(base, changed, {key for key, _ in old - new})
 
 
+def scan_path(
+    scanner: Union[SharedScanner, Patched],
+    request: ScanPath,
+    externals: Externals,
+) -> ScanResult:
+    """Check, read and scan the local file `request` names with
+    `scanner`. A file that can't be opened or read is an error for every
+    search."""
+    from .tasks import open_candidate
+
+    path, name, pin, max_size, stored = request
+    try:
+        with open_candidate(pin, name, path) as (_, _, fd, info):
+            with yarax.scan_open(fd, info, max_size, stored) as data:
+                outcomes = scanner.scan(data, externals)
+                digest = _stored_digest(stored, data, outcomes)
+                return ScanResult(outcomes, len(data), info.st_size, digest)
+    except yarax.ReadFailed as exc:
+        outcome = exc.outcome
+    except CandidateChanged as exc:
+        outcome = yarax.Outcome(yarax.ERROR, str(exc)[:200])
+    except OSError as exc:
+        outcome = yarax.Outcome(yarax.ERROR, f"open_failed:{exc.errno}")
+    except ValueError as exc:  # a path the OS can't take, e.g. a NUL
+        outcome = yarax.Outcome(yarax.ERROR, f"fetch_failed:{exc}"[:200])
+    return ScanResult({m.internal_id: outcome for m in scanner.searches})
+
+
 def _engine_main(conn) -> None:
     """Body of the engine process: compile the rules it is sent, then
     scan what it is sent, one file at a time, until the pipe closes. A
-    message without data brings other rules: a small change is patched
+    message without a file brings other rules: a small change is patched
     onto the last full build, anything else is compiled in full. The
     reply says whether the rules are patched."""
     base = scanner = SharedScanner(*conn.recv())
     conn.send(False)  # ready
     while True:
         try:
-            data, externals = conn.recv()
+            request, externals = conn.recv()
         except EOFError:
             return
-        if data is None:
+        if request is None:
             limit, load = externals
             scanner = patch(base, limit, *load) if limit else None
             if scanner is None:
@@ -281,8 +338,12 @@ def _engine_main(conn) -> None:
             conn.send(scanner is not base)
             continue
         started = time.process_time_ns()
-        outcomes = scanner.scan(data, externals)
-        conn.send((outcomes, time.process_time_ns() - started))
+        result = (
+            scan_path(scanner, request, externals)
+            if isinstance(request, ScanPath)
+            else scanner.scan(request, externals)
+        )
+        conn.send((result, time.process_time_ns() - started))
 
 
 def _send(conn, message) -> None:
@@ -298,9 +359,8 @@ class EngineError(RuntimeError):
 
 class Engine:
     """A child process that holds a sweep's compiled rules and scans for
-    it. YARA-X keeps the GIL for as long as a scan takes, so a scan in
-    the worker itself would stop its heartbeat, and a slow file would
-    cost the worker its lease. Waiting on a pipe does not.
+    it. The worker can renew its lease while the child reads and scans,
+    and can stop a child that gets stuck.
 
     One request is in the pipe at a time. Anything that interrupts the
     wait for its reply (a step timeout, a hang, a dead child) stops the
@@ -446,9 +506,15 @@ class Engine:
             app_config.yarax.scan_timeout * (len(self.searches) + shared) + 60
         )
 
+    @overload
+    def scan(self, data: ScanPath, externals: Externals) -> ScanResult: ...
+
+    @overload
+    def scan(self, data: bytes, externals: Externals) -> Outcomes: ...
+
     def scan(
-        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
-    ) -> Dict[int, yarax.Outcome]:
+        self, data: ScanPath | bytes, externals: Externals
+    ) -> ScanResult | Outcomes:
         """The outcome per member. A scan that outlasts every timeout it
         could have, or a child that dies, is a timeout or an error for
         everyone on this file."""
@@ -459,9 +525,9 @@ class Engine:
         try:
             self.conn.send((data, externals))
             if self.conn.poll(self.limit()):
-                outcomes, cpu_ns = self.conn.recv()
+                result, cpu_ns = self.conn.recv()
                 self.cpu_ns += cpu_ns
-                return outcomes
+                return result
             outcome = yarax.Outcome(yarax.TIMEOUT, "hard_timeout")
         except (EOFError, OSError):
             outcome = yarax.Outcome(yarax.ERROR, "engine_died")
@@ -469,7 +535,10 @@ class Engine:
             self.stop()
             raise
         self.stop()
-        return {m.internal_id: outcome for m in self.searches}
+        outcomes = {m.internal_id: outcome for m in self.searches}
+        if isinstance(data, ScanPath):
+            return ScanResult(outcomes)
+        return outcomes
 
 
 _engine = Engine()
@@ -488,16 +557,18 @@ def engine(sweep: Job, searches: List[Member]) -> Engine:
 
 
 def scan_file(
-    agent, sweep: Job, scanner: Engine, name: str, source: Optional[str] = None
-) -> Tuple[
-    Optional[Dict[int, yarax.Outcome]], int, int, Optional[str], Optional[str]
-]:
+    agent,
+    sweep: Job,
+    scanner: Engine | SharedScanner | Patched,
+    name: str,
+    source: Optional[str] = None,
+) -> Tuple[Optional[Outcomes], int, int, Optional[str], Optional[str]]:
     """Fetch, read and scan one file, a stored sample added from `source`
     when there is one. Returns the outcome per member, the bytes scanned,
-    the bytes read from disk, the path the file was scanned from and, for a stored sample that
-    matched, the sha256 of its bytes. No outcomes means a filter plugin
-    left the file out."""
-    from .tasks import candidate, job_pin
+    the bytes read from disk, the scanned path and, for a stored sample
+    that matched, the sha256 of its bytes. No outcomes means a filter
+    plugin left the file out."""
+    from .tasks import job_pin, open_candidate
 
     def failed(outcome: yarax.Outcome):
         return (
@@ -510,19 +581,30 @@ def scan_file(
 
     path = None
     try:
-        with candidate(agent.plugins, job_pin(sweep), name) as opened:
-            if opened is None:
-                return None, 0, 0, None, None
-            path, _, fd, info = opened
-            data, _ = yarax.read_open(
-                fd,
-                info,
-                app_config.yarax.max_file_size,
-                stored=source is not None,
+        path = agent.plugins.filter(name)
+        if path is None:
+            return None, 0, 0, None, None
+        pin = job_pin(sweep)
+        max_size = app_config.yarax.max_file_size
+        stored = source is not None
+        externals = yarax.externals_for(source or name, admission.options())
+        if not name.startswith("s3://"):
+            request = ScanPath(path, name, pin, max_size, stored)
+            result = (
+                scanner.scan(request, externals)
+                if isinstance(scanner, Engine)
+                else scan_path(scanner, request, externals)
             )
-            outcomes = scanner.scan(
-                data, yarax.externals_for(source or name, admission.options())
+            return (
+                result.outcomes,
+                result.size,
+                result.disk,
+                path,
+                result.digest,
             )
+        with open_candidate(pin, name, path) as (_, _, fd, info):
+            data, _ = yarax.read_open(fd, info, max_size, stored=stored)
+            outcomes = scanner.scan(data, externals)
     except (StepTimeout, EngineError):
         raise
     except yarax.ReadFailed as exc:
@@ -534,9 +616,7 @@ def scan_file(
     except Exception:
         logging.exception("Could not fetch %s", name)
         return failed(yarax.Outcome(yarax.ERROR, "fetch_failed"))
-    digest = None
-    if source and any(o.kind == yarax.MATCH for o in outcomes.values()):
-        digest = hashlib.sha256(data).hexdigest()
+    digest = _stored_digest(stored, data, outcomes)
     return outcomes, len(data), info.st_size, path, digest
 
 
