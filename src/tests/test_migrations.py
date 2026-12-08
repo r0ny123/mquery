@@ -826,6 +826,47 @@ def test_catalogfile_source_up_and_down(tmp_path):
     alembic(tmp_path, "upgrade", "head")
 
 
+def test_raw_catalog_stamp_migration_keeps_old_registrations(tmp_path):
+    before = "c4e9b1d7a3f2"
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", before)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into catalogfile (agent_group, path) values ('g', :p)"
+            ),
+            {"p": b"old"},
+        )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.begin() as c:
+        assert c.execute(text("select raw_stamp from catalogfile")).one() == (
+            None,
+        )
+        # Long raw paths must still fit in the lookup index.
+        c.execute(
+            text(
+                "insert into catalogfile (agent_group, path, raw_stamp) "
+                "values ('g', :p, 'stamp')"
+            ),
+            {"p": os.urandom(3500)},
+        )
+    alembic(tmp_path, "downgrade", before)
+    with engine.connect() as c:
+        assert (
+            c.execute(text("select count(*) from catalogfile")).scalar_one()
+            == 2
+        )
+        assert (
+            c.execute(
+                text("select to_regclass('ix_catalogfile_raw_path')")
+            ).scalar_one()
+            is None
+        )
+
+
 CATALOG_SOURCE = "4e7a2c9d1b63"
 LIVEHUNT = "d4a9e2b1c8f0"
 

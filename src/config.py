@@ -71,7 +71,7 @@ class MqueryConfig(Config):
     # Serve Prometheus metrics without API authentication.
     metrics_public = key(cast=strict_bool, required=False, default=False)
     # List of plugin specifications separated by comma, for example
-    # "plugins.archive:GzipPlugin, plugins.custom:CustomPlugin"
+    # "mquery.plugins.archive:GzipPlugin"
     plugins = key(cast=str, required=False, default="")
     # Maximum number of yara-scanned files per query (0 means no limit).
     yara_limit = key(cast=int, required=False, default=0)
@@ -201,9 +201,9 @@ def database_connect_args() -> dict:
         return {"password": f.read().rstrip("\r\n")}
 
 
-# Read these settings once now, so that a typo like strict_submit=flase
-# or lanes.batch=2 stops the web server and the daemon at startup
-# instead of failing a request later.
+# Reject invalid settings before the web server or daemon starts.
 app_config.mquery.read()
 app_config.yarax.read()
 app_config.lanes.read()
+if app_config.lanes.interactive > app_config.lanes.batch:
+    raise ValueError("lanes.interactive must not be above lanes.batch")

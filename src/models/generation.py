@@ -32,6 +32,12 @@ class CatalogFile(SQLModel, table=True):
             "path",
             postgresql_where=text("source IS NOT NULL"),
         ),
+        Index(
+            "ix_catalogfile_raw_path",
+            "path",
+            postgresql_using="hash",
+            postgresql_where=text("source IS NULL"),
+        ),
     )
 
     id: Optional[int] = Field(
@@ -51,6 +57,8 @@ class CatalogFile(SQLModel, table=True):
     )
     # The decoded length for stored samples. Older rows may have no size.
     size: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
+    # The raw file's stamp at registration. Older rows have none.
+    raw_stamp: Optional[str] = Field(default=None)
 
 
 class IndexGeneration(SQLModel, table=True):

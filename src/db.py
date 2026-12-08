@@ -4,6 +4,7 @@ from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
+from functools import lru_cache
 from itertools import zip_longest
 from typing import (
     Any,
@@ -67,8 +68,8 @@ from .schema import (
     MatchesSchema,
     ConfigSchema,
 )
-from .config import app_config, database_connect_args
-from .lib import indexbackend, samples, yarax
+from .config import app_config, database_connect_args, strict_bool
+from .lib import filerecord, indexbackend, samples, yarax
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
     display_path,
@@ -302,16 +303,54 @@ class UserModelConfig:
     def __init__(self, db_instance):
         self.db = db_instance
 
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _parse_roles(value: str) -> tuple[UserRole, ...]:
+        try:
+            return tuple(
+                UserRole[role]
+                for role in map(str.strip, value.split(","))
+                if role
+            )
+        except KeyError as exc:
+            raise ValueError(
+                f"auth_default_roles contains unknown role {exc}"
+            ) from exc
+
+    @staticmethod
+    def _parse_bool(key: str, value: str) -> bool:
+        try:
+            return strict_bool(value)
+        except ValueError as exc:
+            raise ValueError(f"{key}: {exc}") from exc
+
+    @classmethod
+    def validate_value(cls, key: str, value: str) -> None:
+        if key == "auth_default_roles":
+            cls._parse_roles(value)
+        elif key in ("auth_enabled", "query_allow_slow"):
+            cls._parse_bool(key, value)
+
+    def validate(self) -> None:
+        roles = self.db.get_mquery_config_key("auth_default_roles")
+        if roles is not None:
+            self._parse_roles(roles)
+        if self.auth_enabled and roles is None:
+            logging.warning(
+                "auth_default_roles is unset; signed-in users get permissions "
+                "only from their OpenID roles"
+            )
+        self._get_bool("query_allow_slow")
+
     @property
     def auth_default_roles(self) -> List[UserRole]:
-        auth_default_roles = self.db.get_mquery_config_key(
-            "auth_default_roles"
-        )
-        if auth_default_roles is None:
-            auth_default_roles = "admin"
-        return [
-            UserRole[role.strip()] for role in auth_default_roles.split(",")
-        ]
+        roles = self.db.get_mquery_config_key("auth_default_roles")
+        if roles is None:
+            return [UserRole.nobody if self.auth_enabled else UserRole.admin]
+        return list(self._parse_roles(roles))
+
+    def _get_bool(self, key: str) -> bool:
+        return self._parse_bool(key, self.db.get_mquery_config_key(key) or "")
 
     @property
     def openid_client_id(self) -> str | None:
@@ -319,11 +358,11 @@ class UserModelConfig:
 
     @property
     def query_allow_slow(self) -> bool:
-        return self.db.get_mquery_config_key("query_allow_slow") == "true"
+        return self._get_bool("query_allow_slow")
 
     @property
     def auth_enabled(self) -> bool:
-        return self.db.get_mquery_config_key("auth_enabled") == "true"
+        return self._get_bool("auth_enabled")
 
     @property
     def openid_url(self) -> str | None:
@@ -2392,6 +2431,8 @@ class Database:
             return entry.value if entry else None
 
     def set_config_key(self, plugin_name: str, key: str, value: str) -> None:
+        if plugin_name == MQUERY_PLUGIN_NAME:
+            UserModelConfig.validate_value(key, value)
         with self.session() as session:
             entry = session.exec(
                 select(ConfigEntry).where(
@@ -2481,33 +2522,75 @@ class Database:
         agent_group: str,
         entries: List[Tuple[str, List[str]]],
         sources: Optional[Dict[str, str]] = None,
+        *,
+        skip_unchanged: bool = False,
     ) -> List[int]:
         """Add (path, taints) files to the group's s2 catalog; `sources`
         maps the paths that are stored samples to the paths they were
         added from. Gives their catalog ids, which commit in the order
-        they are handed out."""
+        they are handed out. With `skip_unchanged`, leave out raw files
+        whose latest registration has the same file stamp."""
         sources = sources or {}
-        rows = [
-            CatalogFile(
-                agent_group=agent_group,
-                path=path,
-                taints=taints,
-                source=sources.get(path),
-                size=samples.scan_size(fs_path(path), path in sources),
+        rows = []
+        for path, taints in entries:
+            source = sources.get(path)
+            size, stamp = None, None
+            if source is not None:
+                size = samples.scan_size(fs_path(path), stored=True)
+            else:
+                try:
+                    info = os.stat(fs_path(path))
+                except OSError:
+                    pass  # Still register the path so the scan reports a failure.
+                else:
+                    size, stamp = info.st_size, filerecord.stamp(info)
+            rows.append(
+                CatalogFile(
+                    agent_group=agent_group,
+                    path=path,
+                    taints=taints,
+                    source=source,
+                    size=size,
+                    raw_stamp=stamp,
+                )
             )
-            for path, taints in entries
-        ]
+        if not rows:
+            return []
         with self.session() as session:
             self._synchronous(session)
             session.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": indexbackend.CATALOG_LOCK},
             )
+            paths = [row.path for row in rows if row.raw_stamp is not None]
+            if skip_unchanged and paths:
+                path_col = col(CatalogFile.path)
+                # Pairs, not the result itself: dict() would treat a result's keys() as a mapping.
+                latest = dict(
+                    (path, stamp)
+                    for path, stamp in session.exec(
+                        select(CatalogFile.path, CatalogFile.raw_stamp)
+                        .where(
+                            CatalogFile.agent_group == agent_group,
+                            col(CatalogFile.source).is_(None),
+                            path_col.in_(paths),
+                        )
+                        .distinct(path_col)
+                        .order_by(path_col, col(CatalogFile.id).desc())
+                    )
+                )
+                rows = [
+                    row
+                    for row in rows
+                    if row.raw_stamp is None
+                    or row.raw_stamp != latest.get(row.path)
+                ]
+            if not rows:
+                return []
             session.add_all(rows)
             session.flush()
             ids = [int(row.id) for row in rows if row.id is not None]
-            if rows:
-                self._notify(session)
+            self._notify(session)
             session.commit()
         return ids
 

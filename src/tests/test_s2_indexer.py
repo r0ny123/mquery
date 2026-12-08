@@ -11,6 +11,7 @@ and skip cleanly otherwise. The Malpedia drill runs only when
 
 import errno
 from collections import Counter
+from contextlib import nullcontext
 import hashlib
 import fcntl
 import gzip
@@ -1255,6 +1256,65 @@ def test_store_sample_is_written_once(tmp_path):
     assert sorted(os.listdir(store / digest[:2])) == sorted(
         [Path(path).name, Path(second).name]
     )
+
+
+def test_add_command_skips_a_registered_raw_file(
+    tmp_path, monkeypatch, capsys
+):
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"first")
+    db = dbmodule.Database()
+    session = MagicMock()
+    session.exec.return_value = []
+    monkeypatch.setattr(db, "session", lambda: nullcontext(session))
+    monkeypatch.setattr(s2indexer, "Database", lambda: db)
+    monkeypatch.setattr(db, "stored_sources", lambda paths: {})
+
+    def assign_id():
+        (row,) = session.add_all.call_args.args[0]
+        row.id = 1
+
+    session.flush.side_effect = assign_id
+    args = ["add", "default", str(raw)]
+    s2indexer.main(args)
+    assert capsys.readouterr().out == "group=default added=1\n"
+    (row,) = session.add_all.call_args.args[0]
+    session.exec.return_value = [(row.path, getattr(row, "raw_stamp", None))]
+    session.add_all.reset_mock()
+    s2indexer.main(args)
+    assert capsys.readouterr().out == "group=default added=0\n"
+    session.add_all.assert_not_called()
+
+    s2indexer.main([*args, "--force"])
+    assert capsys.readouterr().out == "group=default added=1\n"
+
+
+def test_raw_add_registers_changes_per_group(s2_env, tmp_path):
+    db = s2_env.db
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"first")
+    path = str(raw)
+    first = s2indexer.add_files(db, "default", [path, path])
+    assert len(first) == 1
+    assert s2indexer.add_files(db, "default", [path]) == []
+    assert len(s2indexer.add_files(db, "other", [path])) == 1
+
+    # A replacement can have the same size and mtime.
+    info = raw.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+    replacement.replace(raw)
+    second = s2indexer.add_files(db, "default", [path])
+    assert len(second) == 1 and second > first
+    assert s2indexer.add_files(db, "default", [path]) == []
+
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    assert len(s2indexer.add_files(db, "default", [path])) == 1
+    assert len(s2indexer.add_files(db, "default", [path], force=True)) == 1
+
+    raw.write_bytes(b"changed size")
+    assert len(s2indexer.add_files(db, "default", [path])) == 1
 
 
 def test_sample_placement_uses_available_bytes(monkeypatch):

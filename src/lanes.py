@@ -363,8 +363,6 @@ def route(
     """
     if not enabled():
         return Route(BATCH, None, 0, None)
-    if app_config.lanes.interactive > app_config.lanes.batch:
-        raise ValueError("lanes.interactive must not be above lanes.batch")
     limited = bool(files_limit or app_config.mquery.yara_limit)
     record: Dict[str, Any] = {"sweepable": not limited}
     from .plugins import changes_bytes, load_plugins, parse_plugin_list
