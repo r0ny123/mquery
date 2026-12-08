@@ -300,7 +300,13 @@ def route(
         raise ValueError("lanes.interactive must not be above lanes.batch")
     limited = bool(files_limit or app_config.mquery.yara_limit)
     record: Dict[str, Any] = {"sweepable": not limited}
-    if query.strip() == EVERY_FILE and not s2.reuse_floors:
+    from .plugins import changes_bytes, load_plugins, parse_plugin_list
+
+    # A filter that changes bytes makes the worker scan every file.
+    blind = changes_bytes(
+        load_plugins(parse_plugin_list(app_config.mquery.plugins))
+    )
+    if (query.strip() == EVERY_FILE or blind) and not s2.reuse_floors:
         lane: str = SWEEP
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"

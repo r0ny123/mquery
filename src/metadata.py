@@ -42,9 +42,8 @@ class MetadataPlugin(ABC):
     config_fields: Dict[str, str] = {}
     # can this plugin be used for prefiltering mwdb results?
     is_filter = False
-    # Does filter() hand the scanner the very bytes the index read (or
-    # drop the file)? A filter that doesn't, like one that unpacks, makes
-    # the index blind to what is scanned, so its group is never narrowed.
+    # Promises that filter() returns the very bytes the index read, or
+    # drops the file. Without it the group is never narrowed or reused.
     keeps_bytes = False
     # can this plugin be used for extracting metadata?
     is_extractor = False
