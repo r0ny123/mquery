@@ -22,7 +22,7 @@ from unittest.mock import ANY, MagicMock
 import pytest
 from sqlalchemy import create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel, col, select
+from sqlmodel import Session, SQLModel, col, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -37,7 +37,8 @@ lanes = importlib.import_module(f"{_pkg}.lanes")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
-s2py_or_skip = importlib.import_module(f"{_pkg}.tests.conftest").s2py_or_skip
+conftest = importlib.import_module(f"{_pkg}.tests.conftest")
+s2py_or_skip = conftest.s2py_or_skip
 
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
@@ -205,61 +206,144 @@ def test_resolve_s2_ir():
     assert indexbackend.resolve_s2_ir(every, yx) == '"all"'
 
 
+@pytest.fixture
+def engine(database_url):
+    """A database with only the record of verified segment files."""
+    engine = create_engine(database_url)
+    conftest.reset_database(engine)
+    SQLModel.metadata.create_all(
+        engine, [SQLModel.metadata.tables["verifiedsegment"]]
+    )
+    yield engine
+    engine.dispose()
+
+
 def _count_opens(fake_s2py, monkeypatch):
-    """Record each s2py open, and fail if anything hashes a segment."""
-    opened = []
+    """Record each s2py open and each time a segment is read through."""
+    opened, hashed = [], []
+    real_hash = indexbackend.file_sha256
 
     def counting_open(path):
         opened.append(path)
         return FakeSegment(path)
 
-    def no_hash(*args, **kwargs):
-        raise AssertionError("a segment was read through on open")
+    def counting_hash(path, *args, **kwargs):
+        hashed.append(path)
+        return real_hash(path, *args, **kwargs)
 
     fake_s2py.open = counting_open
-    monkeypatch.setattr(indexbackend, "file_sha256", no_hash)
-    return opened
+    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
+    return opened, hashed
 
 
-def test_open_segments_trusts_the_manifest_and_reopens_changes(
-    fake_s2py, tmp_path, monkeypatch
+def test_open_segments_reads_through_only_a_file_that_changed(
+    fake_s2py, tmp_path, monkeypatch, engine
 ):
-    opened = _count_opens(fake_s2py, monkeypatch)
     with pytest.raises(BackendError, match="Cannot read segment"):
         indexbackend.open_segments(
-            [SegmentSpec(str(tmp_path / "missing"), "0" * 64)]
+            [SegmentSpec(str(tmp_path / "missing"), "0" * 64)], engine
         )
     path = tmp_path / "seg"
     path.write_text("[1, 2]")
+    spec, _, _ = indexbackend.verify_segment(path)
+    opened, hashed = _count_opens(fake_s2py, monkeypatch)
     with pytest.raises(BackendError, match="size mismatch"):
-        indexbackend.open_segments([SegmentSpec(str(path), "f" * 64, 1)])
+        indexbackend.open_segments([spec._replace(size=1)], engine)
 
-    spec = SegmentSpec(str(path), "f" * 64)
-    (segment,) = indexbackend.open_segments([spec])
-    assert indexbackend.open_segments([spec]) == [segment]
-    assert opened == [str(path)]
+    def put(content):
+        new = tmp_path / "new"
+        new.write_bytes(content)
+        os.replace(new, path)
 
-    # A new file at the same path, or a new mtime, is opened again.
-    new = tmp_path / "new"
-    new.write_text("[1, 2, 3]")
-    os.replace(new, path)
-    (segment,) = indexbackend.open_segments([spec])
-    assert segment.ids == [1, 2, 3] and len(opened) == 2
+    def cold_open():
+        # As a process that has not opened the segment yet.
+        indexbackend._OPEN.clear()
+        return indexbackend.open_segments([spec], engine)
+
+    # A file nothing remembers is read through once, by one process.
+    (segment,) = cold_open()
+    assert indexbackend.open_segments([spec], engine) == [segment]
+    cold_open()
+    assert len(opened) == 2 and len(hashed) == 1
+
+    # Another file of the same size at the path is refused, every time.
+    put(b"[1, 3]")
+    for _ in range(2):
+        with pytest.raises(BackendError, match="sha256 mismatch"):
+            indexbackend.open_segments([spec], engine)
+    assert len(opened) == 2 and len(hashed) == 3
+
+    # The published bytes back, as a new file or with a new mtime, are
+    # read through once again.
+    put(b"[1, 2]")
+    (segment,) = indexbackend.open_segments([spec], engine)
+    assert segment.ids == [1, 2]
+    cold_open()
+    assert len(opened) == 4 and len(hashed) == 4
     os.utime(path, ns=(1, 1))
-    indexbackend.open_segments([spec])
-    assert len(opened) == 3
+    indexbackend.open_segments([spec], engine)
+    cold_open()
+    assert len(opened) == 6 and len(hashed) == 5
+
+    # A rollback reads it through whatever is remembered.
+    indexbackend.check_segment(engine, spec, reread=True)
+    assert len(hashed) == 6
 
     path.unlink()
-    indexbackend.open_segments([])
+    indexbackend.open_segments([], engine)
     assert str(path) not in indexbackend._OPEN
 
 
-def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
+def test_a_check_keeps_to_its_deadline(
+    fake_s2py, tmp_path, monkeypatch, engine
+):
+    path = tmp_path / "seg"
+    path.write_text("[1, 2]")
+    spec, _, _ = indexbackend.verify_segment(path)
+    opened, hashed = _count_opens(fake_s2py, monkeypatch)
+
+    # It does not wait past it for a process that reads the file.
+    with Session(engine) as reader:
+        reader.execute(
+            text("SELECT pg_advisory_xact_lock(:key, hashtext(:path))"),
+            {"key": indexbackend.VERIFY_LOCK, "path": spec.path},
+        )
+        started = time.monotonic()
+        with pytest.raises(BackendError, match="still being verified"):
+            indexbackend.open_segments(
+                [spec], engine, remaining_ms=lambda: 100
+            )
+        assert time.monotonic() - started < 2
+
+    # Nor does it read on once its own time is up.
+    budget = iter([1000])
+
+    def remaining_ms():
+        for ms in budget:
+            return ms
+        raise BackendError("No time left")
+
+    with pytest.raises(BackendError, match="No time left"):
+        indexbackend.open_segments([spec], engine, remaining_ms=remaining_ms)
+    assert len(hashed) == 1
+
+    # Neither left the file verified, or open.
+    with pytest.raises(BackendError, match="not verified yet"):
+        indexbackend.open_segments([spec], engine, read=False)
+    assert not opened and len(hashed) == 1
+
+
+def test_admission_and_worker_share_one_open(
+    fake_s2py, tmp_path, monkeypatch, engine
+):
     path = tmp_path / "base"
     path.write_text("[1]")
-    entry, _ = indexbackend.verify_segment(path)
-    opened = _count_opens(fake_s2py, monkeypatch)
+    spec, _, _ = indexbackend.verify_segment(path)
+    indexbackend.check_segment(engine, spec)
+    entry = spec._asdict()
+    opened, hashed = _count_opens(fake_s2py, monkeypatch)
     session = MagicMock()
+    session.get_bind.return_value = engine
     session.get.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
@@ -290,22 +374,22 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
     )
     indexbackend.select_dataset(agent, claim, lambda: None, 10)
     agent.db.open_stream.assert_called_once_with(claim.job.id, "t", 1, 0, ANY)
-    assert opened == [str(path)]
+    assert opened == [str(path)] and not hashed
 
 
-def test_real_s2py_segment(tmp_path):
+def test_real_s2py_segment(tmp_path, engine):
     s2py = s2py_or_skip()
     path = write_golden_segment(tmp_path / "v1.s2seg")
-    entry, verified = indexbackend.verify_segment(path)
+    spec, verified, _ = indexbackend.verify_segment(path)
     assert verified.file_count == 4 and verified.capabilities == 15
-    (segment,) = indexbackend.open_segments([SegmentSpec(**entry)])
+    (segment,) = indexbackend.open_segments([spec], engine)
     assert s2py.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
 
     data = bytearray(path.read_bytes())
     data[64] ^= 0xFF
     path.write_bytes(bytes(data))
     with pytest.raises(BackendError, match="sha256 mismatch"):
-        indexbackend.check_sha256(SegmentSpec(**entry))
+        indexbackend.check_segment(engine, spec, reread=True)
     # A publish verifies the contents, whatever their sha256.
     with pytest.raises(BackendError, match="verify"):
         indexbackend.verify_segment(path)
@@ -313,20 +397,14 @@ def test_real_s2py_segment(tmp_path):
     # A file that grew past the manifest size fails immediately and
     # file_sha256 stops at the recorded size limit.
     original = write_golden_segment(tmp_path / "grow.s2seg")
-    grown_entry, _ = indexbackend.verify_segment(original)
-    assert grown_entry["size"] == original.stat().st_size
-    assert (
-        indexbackend.file_sha256(original, limit=grown_entry["size"])
-        == grown_entry["sha256"]
-    )
+    grown, _, _ = indexbackend.verify_segment(original)
+    assert grown.size == original.stat().st_size
+    assert indexbackend.file_sha256(original, limit=grown.size) == grown.sha256
     with open(original, "ab") as fh:
         fh.write(b"trailing")
-    assert (
-        indexbackend.file_sha256(original, limit=grown_entry["size"])
-        == grown_entry["sha256"]
-    )
+    assert indexbackend.file_sha256(original, limit=grown.size) == grown.sha256
     with pytest.raises(BackendError, match="size mismatch"):
-        indexbackend.open_segments([SegmentSpec(**grown_entry)])
+        indexbackend.open_segments([grown], engine)
 
 
 @pytest.fixture
@@ -849,6 +927,100 @@ def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
     db.publish_generation(
         "default", later[0], [s2_hunt.segment("both", [early, *later])]
     )
+
+
+def test_a_segment_replaced_after_publishing_fails_the_search(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    ids, (sample, _) = s2_hunt.add_files(
+        [("sample", b"HIT"), ("other", b"no")]
+    )
+    seg = s2_hunt.segment("seg", ids)
+    s2_hunt.db.publish_generation("default", ids[1], [seg])
+    _, hashed = _count_opens(fake_s2py, monkeypatch)
+
+    def search():
+        # By a process that has not opened the segment yet.
+        indexbackend._OPEN.clear()
+        job_id = s2_hunt.submit()
+        s2_hunt.drain()
+        return job_id
+
+    # Publishing read the file through: a search does not.
+    assert s2_hunt.matched(search()) == {str(sample)}
+    assert not hashed
+
+    # As long and as valid as the published one, without the sample.
+    new = s2_hunt.segment("new", [ids[1], ids[1]])
+    assert new.stat().st_size == seg.stat().st_size
+    os.replace(new, seg)
+    job_id = search()
+    job = s2_hunt.db.get_job(job_id)
+    assert job.status == JobStatus.incomplete
+    assert "sha256 mismatch" in job.error
+
+
+def test_an_estimate_leaves_reading_a_segment_through_to_the_worker(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    ids, (sample,) = s2_hunt.add_files([("sample", b"HIT")])
+    s2_hunt.db.publish_generation(
+        "default", ids[0], [s2_hunt.segment("seg", ids)]
+    )
+    # As after an upgrade, or in a process that finds the file changed.
+    with s2_hunt.db.session() as session:
+        session.execute(text("DELETE FROM verifiedsegment"))
+        session.commit()
+    indexbackend._OPEN.clear()
+    _, hashed = _count_opens(fake_s2py, monkeypatch)
+    with s2_hunt.db.session() as session:
+        pin = indexbackend.pin(session, "default")
+        with pytest.raises(BackendError, match="not verified yet"):
+            indexbackend.candidate_bytes(
+                session,
+                "default",
+                pin.generation_id,
+                pin.tail_watermark,
+                '{"lit":"484954"}',
+                [],
+                lambda: 2000,
+            )
+    assert not hashed
+
+    job_id = s2_hunt.submit()
+    s2_hunt.drain()
+    assert s2_hunt.matched(job_id) == {str(sample)}
+    assert len(hashed) == 1
+
+
+def test_publish_and_a_check_can_record_a_segment_at_once(s2_hunt, fake_s2py):
+    ids, _ = s2_hunt.add_files([("sample", b"HIT")])
+    seg = s2_hunt.segment("seg", ids)
+    raced = []
+
+    def record_first(conn, cursor, statement, params, context, many):
+        # What a search that checked the file would commit just now.
+        if statement.startswith("INSERT INTO verifiedsegment") and not raced:
+            raced.append(statement)
+            other = s2_hunt.db.engine.raw_connection()
+            other.cursor().execute(
+                "INSERT INTO verifiedsegment VALUES (%s, 'other', 'other')",
+                (str(seg),),
+            )
+            other.commit()
+            other.close()
+
+    event.listen(s2_hunt.db.engine, "before_cursor_execute", record_first)
+    try:
+        gen = s2_hunt.db.publish_generation("default", ids[0], [seg])
+    finally:
+        event.remove(s2_hunt.db.engine, "before_cursor_execute", record_first)
+    assert raced
+    (spec,) = indexbackend.parse_manifest(gen.manifest)
+    with s2_hunt.db.session() as session:
+        assert session.execute(
+            text("SELECT path, sha256 FROM verifiedsegment")
+        ).all() == [(spec.path, spec.sha256)]
 
 
 def test_real_s2py_end_to_end(s2_hunt, tmp_path):

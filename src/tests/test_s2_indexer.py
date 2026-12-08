@@ -87,7 +87,7 @@ def check_inventory(db, group="default"):
         if current is not None:
             watermark = current.watermark
             specs = indexbackend.parse_manifest(current.manifest)
-            segments = indexbackend.open_segments(specs)
+            segments = indexbackend.open_segments(specs, db.engine)
             ids, complete = indexbackend.s2py(
                 "select", lambda m: m.select(segments, '"all"')
             )
@@ -903,6 +903,59 @@ def test_staging_leftovers_and_finished_output_are_reused(s2_env, tmp_path):
     assert specs[-1].path == str(placed)
 
 
+def test_the_indexer_reads_through_what_no_search_should_wait_for(
+    s2_env, monkeypatch
+):
+    s2_env.add_files([(f"v{i}", f"VERIFY_{i}".encode()) for i in range(2)])
+    opts = s2_env.opts(batch_size=1, min_merge=100)
+    s2indexer.drain(s2_env.db, "default", opts)
+    # As after an upgrade: nothing remembers the files, and no process
+    # has them open.
+    with s2_env.db.session() as session:
+        session.execute(delete(generation.VerifiedSegment))
+        session.commit()
+    indexbackend._OPEN.clear()
+    hashed = []
+    real_hash = indexbackend.file_sha256
+
+    def counting_hash(path, *args, **kwargs):
+        hashed.append(path)
+        return real_hash(path, *args, **kwargs)
+
+    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
+    assert not s2indexer.step(s2_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert hashed == [spec.path for spec in specs]
+    indexbackend._OPEN.clear()
+    indexbackend.open_segments(specs, s2_env.db.engine, read=False)
+
+
+def test_a_compaction_whose_input_changed_is_not_published(
+    s2_env, monkeypatch
+):
+    s2_env.add_files([(f"m{i}", f"MERGE_{i}".encode()) for i in range(2)])
+    opts = s2_env.opts(batch_size=1, min_merge=2)
+    real_make = s2indexer._make_segment
+    placed = []
+
+    def swap_an_input(exe, args, *rest):
+        placed.append(real_make(exe, args, *rest))
+        if args[0] == "compact":
+            # The same bytes even, but not the file that was verified.
+            copy = Path(args[1] + ".copy")
+            shutil.copy(args[1], copy)
+            os.replace(copy, args[1])
+        return placed[-1]
+
+    monkeypatch.setattr(s2indexer, "_make_segment", swap_an_input)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    with pytest.raises(BackendError, match="changed while it was merged"):
+        s2indexer.step(s2_env.db, "default", opts)
+    assert not placed[-1].exists()
+    assert _current(s2_env.db).generation == 2
+
+
 def test_live_segments_keep_their_identity(s2_env):
     s2_env.add_files([(f"i{i}", f"IDENT_{i}".encode()) for i in range(3)])
     opts = s2_env.opts(batch_size=1, min_merge=100, keep_generations=1)
@@ -1105,6 +1158,10 @@ def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(s2_env):
     deleted = s2indexer.gc_generations(s2_env.db, "default", segments, 2)
     assert 1 in deleted
     assert all(not p.exists() for p in gen1_paths)
+    # Only the segment files that are left are remembered as verified.
+    with s2_env.db.session() as session:
+        remembered = session.exec(select(generation.VerifiedSegment.path))
+        assert {Path(p) for p in remembered} == set(segments.iterdir())
 
 
 def test_gc_with_the_data_dir_spelled_differently(s2_env, tmp_path):

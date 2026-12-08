@@ -2,6 +2,12 @@
 in-process with s2py, plus a direct scan of the catalog files above the
 generation's watermark (the tail).
 
+A segment's contents are checked against its manifest digest when it is
+published, and again whenever the file at its path is not the one that
+was checked: replaced, restored from a backup, written over. The
+database remembers which file that was, so nothing is read through
+while the files stay as they are.
+
 Soundness rule: any binding error, deadline, manifest defect or checksum
 failure raises `BackendError`, which fails the step; a search without a
 stored IR widens to a full scan. Never fewer candidates than the index
@@ -22,9 +28,11 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from sqlalchemy import BigInteger, String, and_, any_, func, literal, or_, text
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
-from ..models.generation import CatalogFile, IndexGeneration
+from ..models.generation import CatalogFile, IndexGeneration, VerifiedSegment
 from ..models.job import Job
 from ..models.jobdataset import SELECT_PART
 from ..models.yarax import YaraxJob
@@ -45,10 +53,13 @@ PIN_ATTEMPTS = 3
 # catalog ids commit in the order they are handed out: a watermark never
 # passes an id that is not committed yet.
 CATALOG_LOCK = 0x5332CA7A
+# With a segment's path: held while its file is read through, so the
+# processes that find it changed read it once between them.
+VERIFY_LOCK = 0x53325646
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPEN_LOCK = threading.Lock()
-# Segment path -> (stat identity, open segment).
-_OPEN: Dict[str, Tuple[Tuple[int, ...], Any]] = {}
+# Segment path -> (stat identity, sha256, open segment).
+_OPEN: Dict[str, Tuple[Tuple[int, ...], str, Any]] = {}
 
 
 class BackendError(RuntimeError):
@@ -82,9 +93,14 @@ def s2py(what: str, call: Callable[[Any], Any]) -> Any:
         raise BackendError(f"s2py panicked in {what}") from None
 
 
-def file_sha256(path: str | Path, limit: Optional[int] = None) -> str:
+def file_sha256(
+    path: str | Path,
+    limit: Optional[int] = None,
+    remaining_ms: Callable[[], Any] = lambda: None,
+) -> str:
     """The sha256 of a file. When `limit` is given, hashing stops at
-    `limit` bytes, which the file must have."""
+    `limit` bytes, which the file must have. `remaining_ms` is called
+    all along, and ends the read by raising when time is up."""
     digest = hashlib.sha256()
     total = 0
     with open(fs_path(os.fspath(path)), "rb") as handle:
@@ -94,6 +110,7 @@ def file_sha256(path: str | Path, limit: Optional[int] = None) -> str:
                 step = min(step, limit - total)
                 if step <= 0:
                     break
+            remaining_ms()
             chunk = handle.read(step)
             if not chunk:
                 break
@@ -106,15 +123,16 @@ def file_sha256(path: str | Path, limit: Optional[int] = None) -> str:
     return digest.hexdigest()
 
 
-def verify_segment(path: str | Path) -> Tuple[Dict[str, Any], Any]:
-    """Check a segment's contents through. Gives its manifest entry and
-    the open segment. Refuses a slice, which cannot answer every query."""
-    raw = fs_path(os.fspath(path))
+def verify_segment(
+    path: str | Path,
+) -> Tuple[SegmentSpec, Any, str]:
+    """Check a segment's contents through. Gives its manifest entry, the
+    open segment and the stamp of the file that was verified, to
+    `remember` when the segment is published. Refuses a slice, which
+    cannot answer every query."""
+    identity = _identity(str(path))
     try:
-        size = os.stat(raw).st_size
-        digest = file_sha256(path, limit=size)
-        if os.stat(raw).st_size != size:
-            raise BackendError(f"Segment {str(path)!r} changed while verified")
+        digest = file_sha256(path, limit=identity[2])
     except OSError as exc:
         raise BackendError(
             f"Cannot read segment {str(path)!r}: {exc}"
@@ -127,8 +145,11 @@ def verify_segment(path: str | Path) -> Tuple[Dict[str, Any], Any]:
             raise ValueError("it holds only a slice of gram space")
         return segment
 
-    entry = {"path": str(path), "sha256": digest, "size": size}
-    return entry, s2py(f"verify of {path}", check)
+    segment = s2py(f"verify of {path}", check)
+    if _identity(str(path)) != identity:
+        raise BackendError(f"Segment {str(path)!r} changed while verified")
+    spec = SegmentSpec(str(path), digest, identity[2])
+    return spec, segment, _stamp(identity)
 
 
 def parse_manifest(raw: Any) -> List[SegmentSpec]:
@@ -165,7 +186,10 @@ def parse_manifest(raw: Any) -> List[SegmentSpec]:
 
 
 def _identity(path: str) -> Tuple[int, ...]:
-    info = os.stat(fs_path(path))
+    try:
+        info = os.stat(fs_path(path))
+    except OSError as exc:
+        raise BackendError(f"Cannot read segment {path!r}: {exc}") from exc
     if not stat.S_ISREG(info.st_mode):
         raise BackendError(f"Segment {path!r} is not a regular file")
     return (
@@ -177,58 +201,121 @@ def _identity(path: str) -> Tuple[int, ...]:
     )
 
 
-def open_segment(spec: SegmentSpec) -> Any:
-    """Open a segment of a published generation, once per process while
-    its file stays the same. Publishing verified its contents, so a
-    search or an admission estimate never reads it through again."""
-    try:
-        identity = _identity(spec.path)
-        if spec.size is not None and identity[2] != spec.size:
-            raise BackendError(
-                f"Segment {spec.path!r} size mismatch"
-                f" (expected {spec.size}, got {identity[2]})"
-            )
-        with _OPEN_LOCK:
-            cached = _OPEN.get(spec.path)
-        if cached is not None and cached[0] == identity:
-            return cached[1]
-        segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
-        if _identity(spec.path) != identity:
-            raise BackendError(f"Segment {spec.path!r} changed while opened")
-    except OSError as exc:
+def _stamp(identity: Tuple[int, ...]) -> str:
+    # Without the device number, which a reboot may change.
+    return ":".join(map(str, identity[1:]))
+
+
+def remember(session: Session, spec: SegmentSpec, stamp: str) -> None:
+    """Record the file a segment was verified as, over any record of
+    its path, one written at the same moment included."""
+    values = {"sha256": spec.sha256, "stamp": stamp}
+    session.execute(
+        pg_insert(VerifiedSegment.__table__)  # type: ignore
+        .values(path=spec.path, **values)
+        .on_conflict_do_update(index_elements=["path"], set_=values)
+    )
+
+
+def check_segment(
+    bind: Any,
+    spec: SegmentSpec,
+    reread: bool = False,
+    remaining_ms: Callable[[], Optional[int]] = lambda: None,
+    read: bool = True,
+) -> None:
+    """Make sure a segment's file has the digest of its manifest entry.
+    The file is read through only if it is not the one that was read
+    last, or with `reread`. A process that asks meanwhile waits for the
+    answer instead of reading the file too, as long as `remaining_ms`
+    allows; the read ends when that runs out as well. With `read` false
+    the file is never read: one that would need it fails the check."""
+    identity = _identity(spec.path)
+    if spec.size is not None and identity[2] != spec.size:
         raise BackendError(
-            f"Cannot read segment {spec.path!r}: {exc}"
-        ) from exc
+            f"Segment {spec.path!r} size mismatch"
+            f" (expected {spec.size}, got {identity[2]})"
+        )
+    stamp = _stamp(identity)
+    with Session(bind) as session:
+        try:
+            ms = remaining_ms()
+            if ms is not None:
+                session.execute(
+                    text("SET LOCAL lock_timeout = :ms"), {"ms": ms}
+                )
+            # One that may not read the file has no reason to wait.
+            lock = (
+                "pg_advisory_xact_lock"
+                if read
+                else "pg_try_advisory_xact_lock"
+            )
+            got = session.execute(
+                text(f"SELECT {lock}(:key, hashtext(:path))"),
+                {"key": VERIFY_LOCK, "path": spec.path},
+            ).scalar()
+        except OperationalError as exc:
+            raise BackendError(
+                f"Segment {spec.path!r} is still being verified: {exc}"
+            ) from exc
+        if got is False:
+            raise BackendError(
+                f"Segment {spec.path!r} is still being verified"
+            )
+        seen = session.get(VerifiedSegment, spec.path)
+        same = seen is not None and seen.stamp == stamp
+        if same and seen.sha256 == spec.sha256 and not reread:
+            return
+        if not read:
+            raise BackendError(f"Segment {spec.path!r} is not verified yet")
+        try:
+            digest = file_sha256(spec.path, spec.size, remaining_ms)
+        except OSError as exc:
+            raise BackendError(
+                f"Cannot read segment {spec.path!r}: {exc}"
+            ) from exc
+        if digest != spec.sha256:
+            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+        if _identity(spec.path) != identity:
+            raise BackendError(f"Segment {spec.path!r} changed while read")
+        remember(session, spec, stamp)
+        session.commit()
+
+
+def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
+    """Open a segment of a published generation, once per process while
+    its file stays the same. Publishing verified its contents, so they
+    are checked again (see `check_segment`, which gets `check`) only if
+    the file is not the one that was verified."""
+    identity = _identity(spec.path)
     with _OPEN_LOCK:
-        _OPEN[spec.path] = (identity, segment)
+        cached = _OPEN.get(spec.path)
+    if cached is not None and cached[:2] == (identity, spec.sha256):
+        return cached[2]
+    check_segment(bind, spec, **check)
+    segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
+    if _identity(spec.path) != identity:
+        raise BackendError(f"Segment {spec.path!r} changed while opened")
+    with _OPEN_LOCK:
+        _OPEN[spec.path] = (identity, spec.sha256, segment)
     return segment
 
 
-def open_segments(specs: List[SegmentSpec]) -> List[Any]:
+def open_segments(
+    specs: List[SegmentSpec], bind: Any, **check: Any
+) -> List[Any]:
     """Open a generation's segments. Open segments whose file is gone or
     changed are dropped first, so a deleted generation does not keep its
     disk."""
     with _OPEN_LOCK:
-        for path, (identity, _) in list(_OPEN.items()):
+        for path, (identity, _, _) in list(_OPEN.items()):
             try:
                 if _identity(path) == identity:
                     continue
-            except (OSError, BackendError):
+            except BackendError:
                 pass
             del _OPEN[path]
-    return [open_segment(spec) for spec in specs]
-
-
-def check_sha256(spec: SegmentSpec) -> None:
-    """Read a segment through and compare it with its manifest entry."""
-    try:
-        digest = file_sha256(spec.path, limit=spec.size)
-    except OSError as exc:
-        raise BackendError(
-            f"Cannot read segment {spec.path!r}: {exc}"
-        ) from exc
-    if digest != spec.sha256:
-        raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+    return [open_segment(spec, bind, **check) for spec in specs]
 
 
 def query_ir(query: Optional[str], translation: Any) -> str:
@@ -319,16 +406,23 @@ def _selected(
     generation_id: Optional[int],
     ir: str,
     remaining_ms: Callable[[], Optional[int]],
+    read: bool = True,
 ) -> Tuple[int, Optional[List[int]]]:
     """The pinned generation's watermark and the ids it selects: None
     for every catalog id up to the watermark, which a search of every
-    file reads from the catalog in id order instead of from s2."""
+    file reads from the catalog in id order instead of from s2. Without
+    `read`, fails if a segment has to be read through first."""
     if generation_id is None:
         return 0, []
     gen = session.get(IndexGeneration, generation_id)
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
-    segments = open_segments(parse_manifest(gen.manifest))
+    segments = open_segments(
+        parse_manifest(gen.manifest),
+        session.get_bind(),
+        remaining_ms=remaining_ms,
+        read=read,
+    )
     if ir == ALL:
         # Its segments hold exactly the catalog ids up to the watermark,
         # each once (see Database.publish_generation): a row missing
@@ -435,8 +529,11 @@ def candidate_bytes(
     enough: Callable[[int], bool] = lambda total: False,
 ) -> int:
     """The total size of the files `candidate_rows` would list, summed in
-    the database, or as much of it as it took for `enough` to hold."""
-    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    the database, or as much of it as it took for `enough` to hold. An
+    estimate has no time to read a segment through: it fails instead."""
+    watermark, ids = _selected(
+        session, group, generation_id, ir, remaining_ms, read=False
+    )
     if ids is None:
         ids, watermark = [], 0  # Every file is in the range below.
     ids = sorted(set(ids))

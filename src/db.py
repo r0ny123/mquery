@@ -2376,7 +2376,8 @@ class Database:
         expected: Optional[int] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
-        segment is verified here, once; searches trust it after that.
+        segment is verified here, once; searches trust it after that for
+        as long as its file stays the one that was verified.
         Refuses segments that do not hold exactly the group's catalog ids
         up to `watermark`, each once, and a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
@@ -2403,7 +2404,7 @@ class Database:
                     specs = indexbackend.parse_manifest(prior.manifest)
                     trusted = {s: 0 for s in specs if s.size is not None}
         manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
-        segments, fresh, held = [], [], 0
+        segments, fresh, verified, held = [], [], [], 0
         for field, items in (
             ("base_segments", base_segments),
             ("delta_segments", delta_segments),
@@ -2412,14 +2413,15 @@ class Database:
             for item in items:
                 if isinstance(item, SegmentSpec) and item in trusted:
                     trusted[item] += 1
-                    entry = item._asdict()
-                    segment = indexbackend.open_segment(item)
+                    spec = item
+                    segment = indexbackend.open_segment(item, self.engine)
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
-                    entry, segment = indexbackend.verify_segment(path)
+                    spec, segment, stamp = indexbackend.verify_segment(path)
                     fresh.append(segment)
-                manifest[field].append(entry)
+                    verified.append((spec, stamp))
+                manifest[field].append(spec._asdict())
                 segments.append(segment)
                 held += segment.file_count
         # The ids before the expected generation's watermark that the new
@@ -2431,7 +2433,9 @@ class Database:
                 for spec in indexbackend.parse_manifest(prior.manifest)
                 if not trusted.get(spec)
             ]
-            opened = [indexbackend.open_segment(spec) for spec in gone]
+            opened = [
+                indexbackend.open_segment(spec, self.engine) for spec in gone
+            ]
             replaced, complete = indexbackend.s2py(
                 "select", lambda m: m.select(opened, '"all"')
             )
@@ -2517,6 +2521,8 @@ class Database:
                 current=True,
             )
             session.add(gen)
+            for spec, stamp in verified:
+                indexbackend.remember(session, spec, stamp)
             session.commit()
             session.refresh(gen)
             return gen
