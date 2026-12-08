@@ -1675,3 +1675,25 @@ def test_every_file_search_ends_when_the_catalog_changes_under_it(
     job = db.get_job(job_id)
     assert job.status == JobStatus.incomplete
     assert "catalog changed" in job.error
+
+
+def test_a_streamed_select_refills_its_window_until_the_end(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
+    _, paths = s2_hunt.add_files([(f"f{i}", b"x") for i in range(40)])
+    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, 40)
+    assert s2_hunt.matched(job_id) == set(paths)
+
+
+def test_a_step_deadline_is_written_once_a_budget():
+    written, timer = [], []
+    db = SimpleNamespace(renew_deadline=lambda token, s: written.append(s))
+    keep = dbmodule.Database.deadline_keeper(db, "t", 10, timer.append)
+    for _ in range(100):
+        keep(30)
+    assert timer == [30] * 100 and written == [60]

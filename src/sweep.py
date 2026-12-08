@@ -215,18 +215,19 @@ class SharedScanner:
                     else self._alone(member).scan(data, externals)
                 )
             return outcomes
+        # Most files match for few members, if any: those that did not
+        # share one outcome, which also pickles once.
+        no_match = yarax.Outcome(yarax.NO_MATCH, size=shared.size)
+        matched: Dict[str, List[str]] = {}
+        for rule in shared.rules:
+            space, _, name = rule.partition(":")
+            matched.setdefault(space, []).append(name)
         for member in members:
-            prefix = namespace(member) + ":"
-            rules = tuple(
-                rule[len(prefix) :]
-                for rule in shared.rules
-                if rule.startswith(prefix)
-            )
+            rules = tuple(matched.get(namespace(member), ()))
             if not rules:
-                outcomes[member.internal_id] = yarax.Outcome(
-                    yarax.NO_MATCH, size=shared.size
-                )
+                outcomes[member.internal_id] = no_match
                 continue
+            prefix = namespace(member) + ":"
             context = {
                 rule[len(prefix) :]: value
                 for rule, value in (shared.context or {}).items()
@@ -715,19 +716,12 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     # file, [name, outcome, search] for a file without a verdict for one
     # search.
     exceptions: List[List[str]] = []
-    deadline = time.monotonic() + claim.timeout
     stored = agent.db.stored_sources(files, agent.group_id)
+    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     def next_file() -> None:
         # The engine gives up on a file first, so the step never does.
-        # The deadline moves two budgets ahead, so a database write is
-        # needed once a budget, not for every file.
-        nonlocal deadline
-        budget = scanner.limit() + claim.timeout
-        renew(budget)
-        if time.monotonic() + budget > deadline:
-            agent.db.renew_deadline(claim.token, 2 * budget)
-            deadline = time.monotonic() + 2 * budget
+        keep(scanner.limit() + claim.timeout)
 
     position = 0
     slow: List[Member] = []
