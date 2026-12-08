@@ -1098,9 +1098,11 @@ class Database:
         expected: int,
         lookup_ns: int = 0,
         index_bytes: int = 0,
+        rescanned: int = 0,
     ) -> bool:
         """The select has read its iterator to the end and staged every
-        candidate, reading `index_bytes` of index: queue its first
+        candidate, reading `index_bytes` of index, `rescanned` of them raw
+        paths of the reused search that are scanned again: queue its first
         BATCH_WINDOW batches (the rest wait behind them), and the group's
         next select."""
         with self.session() as session:
@@ -1142,7 +1144,13 @@ class Database:
                 .execution_options(synchronize_session=False)
             )
             self._select_done(
-                session, claimed, expected, lookup_ns, now, index_bytes
+                session,
+                claimed,
+                expected,
+                lookup_ns,
+                now,
+                index_bytes,
+                rescanned,
             )
             session.commit()
         return True
@@ -1154,6 +1162,7 @@ class Database:
         expected: int,
         floor: int,
         lookup_ns: int = 0,
+        rescanned: int = 0,
     ) -> bool:
         """The select of every file of the pinned scope, `expected` of
         them, scanned from reuse floor `floor` on: queue its first
@@ -1172,7 +1181,14 @@ class Database:
             if self._stream(
                 session, job, dataset, BATCH_WINDOW, step.timeout, now
             ):
-                self._select_done(session, claimed, expected, lookup_ns, now)
+                self._select_done(
+                    session,
+                    claimed,
+                    expected,
+                    lookup_ns,
+                    now,
+                    rescanned=rescanned,
+                )
             session.commit()
         return True
 
@@ -1184,12 +1200,14 @@ class Database:
         lookup_ns: int,
         now: int,
         index_bytes: int = 0,
+        rescanned: int = 0,
     ) -> None:
         """A select is done and its first batches queued: count its
         candidates and the index it read, and queue the group's next
-        select."""
+        select. A candidate scanned again is not also a reused one."""
         job, step, dataset = claimed
         job.total_files += expected
+        job.candidates_reused -= rescanned
         job.last_progress = now
         dataset.expected = expected
         job.lookup_ns += lookup_ns

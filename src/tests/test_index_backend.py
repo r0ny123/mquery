@@ -397,7 +397,9 @@ def test_admission_and_worker_share_one_open(
         reuse_floor=0,
     )
     indexbackend.select_dataset(agent, claim, lambda: None, 10)
-    agent.db.open_stream.assert_called_once_with(claim.job.id, "t", 1, 0, ANY)
+    agent.db.open_stream.assert_called_once_with(
+        claim.job.id, "t", 1, 0, ANY, 0
+    )
     assert opened == [str(path)] and not hashed
 
 
@@ -1654,7 +1656,67 @@ def test_every_file_search_reuses_stored_samples_only(s2_hunt, fake_s2py):
     assert job.status == JobStatus.done and job.reused_from == first
     # The raw path may have been written over: it is scanned again.
     assert job.total_files == 2
+    assert job.candidates_reused == 2
     assert s2_hunt.matched(rerun) == set(kept + raw_paths + newer)
+
+
+def test_a_rerun_on_an_unchanged_corpus_counts_reused_files_once(
+    s2_hunt, fake_s2py
+):
+    ids, kept = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"HIT c")], stored=True
+    )
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g1", ids)]
+    )
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    assert s2_hunt.db.get_job(first).total_files == 3
+
+    # Nothing changed: every candidate is reused, none is new.
+    again = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(again)
+    assert (job.reused_from, job.candidates_reused) == (first, 3)
+    assert (job.total_files, job.files_processed, job.files_matched) == (
+        0,
+        0,
+        2,
+    )
+
+    # A partly changed corpus: one new candidate, the rest reused.
+    _, more = s2_hunt.add_files([("d", b"HIT d")], stored=True)
+    third = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(third)
+    assert (job.reused_from, job.candidates_reused) == (again, 3)
+    assert (job.total_files, job.files_processed, job.files_matched) == (
+        1,
+        1,
+        3,
+    )
+    assert s2_hunt.matched(third) == {kept[0], kept[2], more[0]}
+
+
+def test_a_rescanned_raw_path_is_not_counted_as_reused(s2_hunt, fake_s2py):
+    stored, kept = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+    )
+    raw, raw_paths = s2_hunt.add_files([("c", b"HIT c")])
+    s2_hunt.db.publish_generation(
+        "default", raw[0], [s2_hunt.segment("g", stored + raw)]
+    )
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    assert s2_hunt.db.get_job(first).total_files == 3
+    again = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(again)
+    # The raw path may have been written over: it is scanned again, so it
+    # is a candidate and not a reused one.
+    assert (job.reused_from, job.total_files) == (first, 1)
+    assert job.candidates_reused == 2
+    assert s2_hunt.matched(again) == {kept[0], raw_paths[0]}
 
 
 def test_a_path_added_again_under_other_taints_keeps_its_match(

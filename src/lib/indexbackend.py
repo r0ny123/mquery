@@ -463,10 +463,13 @@ def candidate_rows(
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     floor: int = 0,
     index_read: Callable[[int], None] = lambda size: None,
+    rescanned: Callable[[int], None] = lambda count: None,
 ) -> List[Any]:
     """Read one catalog column for each candidate in the pinned scope
     that the search it reuses, up to catalog id `floor`, left open. The
-    bytes of index the select read go to `index_read`."""
+    bytes of index the select read go to `index_read`, and the number of
+    candidates at or below `floor` (raw paths, scanned again) to
+    `rescanned`."""
     watermark, ids = _selected(
         session, group, generation_id, ir, remaining_ms, index_read=index_read
     )
@@ -492,6 +495,7 @@ def candidate_rows(
     rows += session.exec(
         files.where(col(CatalogFile.id).between(watermark + 1, tail_watermark))
     ).all()
+    rescanned(sum(1 for id, _, carried in rows if carried and id <= floor))
     return [value for _, value, carried in rows if carried]
 
 
@@ -523,6 +527,30 @@ def candidate_count(
             to_scan(taints, floor),
         )
     ).scalar_one()
+
+
+def rescanned_count(
+    session: Session,
+    group: str,
+    tail_watermark: int,
+    taints: List[str],
+    floor: int,
+) -> int:
+    """How many of the files `candidate_count` counts are at or below the
+    reuse `floor`: raw paths, which a search scans again."""
+    if not floor:
+        return 0
+    return (
+        session.connection()
+        .execute(
+            sa_select(func.count()).where(
+                CatalogFile.agent_group == group,
+                col(CatalogFile.id) <= min(floor, tail_watermark),
+                to_scan(taints, floor),
+            )
+        )
+        .scalar_one()
+    )
 
 
 def candidate_bytes(
@@ -612,6 +640,7 @@ def select_dataset(
 
     started = monotonic_ns()
     index_bytes: List[int] = []
+    rescanned: List[int] = []
     progress()
     group = agent.group_id
     blind = agent.plugins.changes_bytes
@@ -631,6 +660,9 @@ def select_dataset(
                 remaining_ms,
                 floor,
             )
+            rescan = rescanned_count(
+                session, group, claim.tail_watermark, job.taints, floor
+            )
         else:
             candidates = candidate_rows(
                 session,
@@ -644,10 +676,13 @@ def select_dataset(
                 remaining_ms,
                 floor,
                 index_bytes.append,
+                rescanned.append,
             )
     lookup_ns = monotonic_ns() - started
     if ir == ALL:
-        agent.db.open_stream(job.id, claim.token, expected, floor, lookup_ns)
+        agent.db.open_stream(
+            job.id, claim.token, expected, floor, lookup_ns, rescan
+        )
         return
     expected = len(candidates)
     for position in range(0, expected, pop_size):
@@ -658,5 +693,10 @@ def select_dataset(
             return
         renew()
     agent.db.record_select(
-        job.id, claim.token, expected, lookup_ns, sum(index_bytes)
+        job.id,
+        claim.token,
+        expected,
+        lookup_ns,
+        sum(index_bytes),
+        sum(rescanned),
     )
