@@ -4,6 +4,7 @@ gets wiped), or have Postgres installed (initdb and pg_ctl) and a
 throwaway server is started for the run."""
 
 import glob
+import importlib
 import os
 import shutil
 import subprocess
@@ -13,6 +14,16 @@ import pytest
 from sqlalchemy import create_engine, text
 
 URL_VARIABLE = "MQUERY_TEST_DATABASE_URL"
+# The test image builds the s2 engine in, so there a missing engine is a
+# failure, not a reason to skip.
+REQUIRE_S2 = bool(os.environ.get("MQUERY_REQUIRE_S2"))
+
+
+def s2py_or_skip():
+    """The s2py binding, or a skip when it isn't installed."""
+    if REQUIRE_S2:
+        return importlib.import_module("s2py")
+    return pytest.importorskip("s2py")
 
 
 def _postgres_tool(name):

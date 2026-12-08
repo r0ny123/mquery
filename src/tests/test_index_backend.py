@@ -37,6 +37,7 @@ lanes = importlib.import_module(f"{_pkg}.lanes")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
+s2py_or_skip = importlib.import_module(f"{_pkg}.tests.conftest").s2py_or_skip
 
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
@@ -281,7 +282,7 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
 
 
 def test_real_s2py_segment(tmp_path):
-    s2py = pytest.importorskip("s2py")
+    s2py = s2py_or_skip()
     path = write_golden_segment(tmp_path / "v1.s2seg")
     entry, verified = indexbackend.verify_segment(path)
     assert verified.file_count == 4 and verified.capabilities == 15
@@ -839,7 +840,7 @@ def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
 
 
 def test_real_s2py_end_to_end(s2_hunt, tmp_path):
-    pytest.importorskip("s2py")
+    s2py_or_skip()
     files = {**GOLDEN_FILES, 1004: b"hello from tail"}
     with s2_hunt.db.session() as session:
         for cid, data in files.items():
