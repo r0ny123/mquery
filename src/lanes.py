@@ -21,15 +21,27 @@ reuse an earlier search, as does any search past the batch boundary.
 """
 
 import logging
+from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeVar,
+)
 
 from sqlalchemy import func, select as sa_select
 from sqlmodel import Session, col
 
 from .config import app_config
 from .lib import indexbackend
-from .models.generation import CatalogFile
+from .models.generation import CatalogFile, IndexGeneration
 
 if TYPE_CHECKING:
     from .models.agentgroup import AgentGroup
@@ -51,6 +63,7 @@ NEXT_LANE = {INTERACTIVE: BATCH, BATCH: SWEEP}
 S2_ESTIMATE_SECONDS = 2
 
 EVERY_FILE = "{}"
+T = TypeVar("T")
 
 
 def enabled() -> bool:
@@ -90,7 +103,11 @@ class Estimate(NamedTuple):
     """The expected cost of one query."""
 
     share: float
-    """Estimated share of the indexed bytes that are candidates."""
+    """Estimated share of the indexed bytes that are candidates. Past the
+    batch boundary only a lower bound: pricing stops there, as the search
+    goes to the sweep either way. The sweep adds these shares up to start
+    at once, so it may start later than an exact count would let it, at
+    most lanes.sweep_interval later."""
     candidate_bytes: int
     """The same, in bytes of the whole index."""
     corpus_bytes: int
@@ -111,59 +128,73 @@ class S2Scope(NamedTuple):
     reuse_floors: Optional[Dict[int, int]] = None
 
 
-def estimate(
-    agents: Dict[str, "AgentGroup"], taints: List[str], s2: S2Scope
-) -> Optional[Estimate]:
-    """Estimate the query across every worker group with coverage."""
-    found = []
-    for group, agent in agents.items():
-        try:
-            floor = 0
-            if s2.reuse_floors and agent.id is not None:
-                floor = s2.reuse_floors.get(agent.id, 0)
-            with s2.session.begin_nested() as attempt:
-                one = estimate_s2(
-                    s2.session,
-                    group,
-                    s2.pins[group],
-                    s2.ir,
-                    taints,
-                    floor=floor,
-                )
-                # Restore the outer transaction's statement timeout.
-                attempt.rollback()
-        except Exception:
-            logging.exception(
-                "Cost guard: no estimate from s2 group %s", group
-            )
-            return None
-        if one is None:
-            return None
-        found.append(one)
-    if not found:
-        return None
-    corpus = sum(one.corpus_bytes for one in found)
-    candidates = sum(one.candidate_bytes for one in found)
-    return Estimate(
-        share=candidates / corpus if corpus else 0.0,
-        candidate_bytes=candidates,
-        corpus_bytes=corpus,
-    )
+# Per (group, taints), the eligible catalog files up to a generation
+# watermark: (watermark, files with no recorded size, their bytes).
+# Catalog rows up to a published watermark never change (see
+# Database.publish_generation), so each process counts them once and a
+# later watermark only adds the rows above the one counted. Emptied when
+# it reaches CORPUS_ENTRIES, as taint sets come from the searches.
+_corpus: Dict[Tuple[str, FrozenSet[str]], Tuple[int, int, int]] = {}
+CORPUS_ENTRIES = 64
 
 
-def estimate_s2(
+def _sizes(
+    session: Session, group: str, taints: List[str], after: int, upto: int
+) -> Tuple[int, int]:
+    """Files with no recorded size, and the bytes of the rest, of the
+    catalog files with `taints` and an id in (after, upto]."""
+    if upto <= after:
+        return 0, 0
+    total, sized, size = session.execute(
+        sa_select(
+            func.count(),
+            func.count(CatalogFile.size),
+            func.coalesce(func.sum(CatalogFile.size), 0),
+        )
+        .where(CatalogFile.agent_group == group)
+        .where(col(CatalogFile.id) > after)
+        .where(col(CatalogFile.id) <= upto)
+        .where(indexbackend.carries(taints))
+    ).one()
+    return total - sized, int(size)
+
+
+def eligible_bytes(
     session: Session,
     group: str,
     pin: indexbackend.PinnedScope,
-    ir: str,
     taints: List[str],
-    floor: int = 0,
-) -> Optional[Estimate]:
-    """Measure candidate bytes against the eligible, pinned catalog,
-    within S2_ESTIMATE_SECONDS."""
+) -> Optional[int]:
+    """Bytes of the files with `taints` in the pinned scope, or None when
+    one of them has no recorded size."""
     if pin.tail_watermark is None:
-        return Estimate(0.0, 0, 0)
-    deadline = monotonic() + S2_ESTIMATE_SECONDS
+        return 0
+    watermark = 0
+    if pin.generation_id is not None:
+        gen = session.get(IndexGeneration, pin.generation_id)
+        watermark = gen.watermark if gen is not None else 0
+    key = (group, frozenset(taints))
+    cached = _corpus.get(key)
+    # A pin on an older generation than the one counted counts afresh.
+    seen, unsized, size = (
+        cached if cached and cached[0] <= watermark else (0, 0, 0)
+    )
+    if seen < watermark:
+        more = _sizes(session, group, taints, seen, watermark)
+        unsized, size = unsized + more[0], size + more[1]
+        if cached is None or cached[0] < watermark:
+            if len(_corpus) >= CORPUS_ENTRIES:
+                _corpus.clear()
+            _corpus[key] = (watermark, unsized, size)
+    tail = _sizes(session, group, taints, watermark, pin.tail_watermark)
+    if unsized or tail[0]:
+        return None
+    return size + tail[1]
+
+
+def _time_left(seconds: float) -> Callable[[], int]:
+    """Milliseconds left of `seconds` from now, raising when none are."""
+    deadline = monotonic() + seconds
 
     def remaining_ms() -> int:
         ms = int((deadline - monotonic()) * 1000)
@@ -171,36 +202,83 @@ def estimate_s2(
             raise indexbackend.BackendError("No time left for the estimate")
         return ms
 
-    indexbackend.set_statement_timeout(session, remaining_ms())
-    total, sized, corpus_bytes = session.execute(
-        sa_select(
-            func.count(),
-            func.count(CatalogFile.size),
-            func.coalesce(func.sum(CatalogFile.size), 0),
+    return remaining_ms
+
+
+def _bounded(
+    session: Session, remaining_ms: Callable[[], int], call: Callable[[], T]
+) -> Optional[T]:
+    """`call()` in a savepoint, its statements cut off when no time is
+    left. None when it fails."""
+    try:
+        with session.begin_nested() as attempt:
+            indexbackend.set_statement_timeout(session, remaining_ms())
+            result = call()
+            # Restore the outer transaction's statement timeout.
+            attempt.rollback()
+        return result
+    except Exception:
+        logging.exception("Cost guard: no estimate from s2")
+        return None
+
+
+def estimate(
+    agents: Dict[str, "AgentGroup"], taints: List[str], s2: S2Scope
+) -> Tuple[Optional[int], Optional[Estimate]]:
+    """The eligible bytes across every worker group with coverage, and
+    the estimate of the query on them, all within one window of
+    S2_ESTIMATE_SECONDS. The bytes are None when a file has no recorded
+    size or they can't be counted, the estimate when the candidates
+    can't be priced. Pricing stops once the search is past the batch
+    boundary, as more candidates can't change its lane."""
+    left = _time_left(S2_ESTIMATE_SECONDS)
+    total = 0
+    for group in agents:
+        if s2.pins[group].tail_watermark is None:
+            continue
+        size = _bounded(
+            s2.session,
+            left,
+            partial(eligible_bytes, s2.session, group, s2.pins[group], taints),
         )
-        .where(CatalogFile.agent_group == group)
-        .where(col(CatalogFile.id) <= pin.tail_watermark)
-        .where(indexbackend.carries(taints))
-    ).one()
-    if total != sized:
-        return None
-    corpus_bytes = int(corpus_bytes)
-    candidates = indexbackend.candidate_bytes(
-        session,
-        group,
-        pin.generation_id,
-        pin.tail_watermark,
-        ir,
-        taints,
-        remaining_ms,
-        floor,
-    )
-    if candidates is None:
-        return None
-    return Estimate(
-        candidates / corpus_bytes if corpus_bytes else 0.0,
-        candidates,
-        corpus_bytes,
+        if size is None:
+            return None, None
+        total += size
+    candidates = 0
+
+    def settled(more: int) -> bool:
+        return bool(total) and lane_for((candidates + more) / total) == SWEEP
+
+    for group, agent in agents.items():
+        pin = s2.pins[group]
+        if pin.tail_watermark is None:
+            continue
+        if settled(0):
+            break
+        floor = 0
+        if s2.reuse_floors and agent.id is not None:
+            floor = s2.reuse_floors.get(agent.id, 0)
+        found = _bounded(
+            s2.session,
+            left,
+            partial(
+                indexbackend.candidate_bytes,
+                s2.session,
+                group,
+                pin.generation_id,
+                pin.tail_watermark,
+                s2.ir,
+                taints,
+                left,
+                floor,
+                settled,
+            ),
+        )
+        if found is None:
+            return total, None
+        candidates += found
+    return total, Estimate(
+        candidates / total if total else 0.0, candidates, total
     )
 
 
@@ -227,14 +305,26 @@ def route(
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"
         )
-        found = None
+        corpus = None
     else:
-        found = estimate(agents, taints, s2)
+        corpus, found = estimate(agents, taints, s2)
         if found is None:
-            return Route(BATCH, "Candidate bytes are unavailable", 0, record)
+            # Unpriced, a search still gets the batch lane's budget when
+            # the corpus is known, so a broad one moves on to the sweep.
+            record["corpus_bytes"] = corpus
+            return Route(
+                BATCH,
+                "Candidate bytes are unavailable",
+                budget(BATCH, corpus),
+                record,
+            )
         record.update(found._asdict())
         lane = lane_for(found.share)
-        reason = f"Candidates cover {found.share:.4%} of the indexed bytes"
+        # Past the batch boundary the share is a lower bound.
+        least = "at least " if lane == SWEEP else ""
+        reason = (
+            f"Candidates cover {least}{found.share:.4%} of the indexed bytes"
+        )
     if lane == SWEEP and limited:
         return Route(
             BATCH,
@@ -243,5 +333,4 @@ def route(
             0,
             record,
         )
-    corpus = found.corpus_bytes if found is not None else None
     return Route(lane, reason, budget(lane, corpus), record)
