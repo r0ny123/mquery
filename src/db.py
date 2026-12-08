@@ -3,6 +3,7 @@ from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
+from bisect import bisect_right
 from itertools import zip_longest
 from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
 from time import monotonic_ns, time, time_ns
@@ -287,6 +288,14 @@ def _make_read_only(path: str | Path) -> None:
         raise indexbackend.BackendError(
             f"Cannot make segment {str(path)!r} read-only: {exc}"
         ) from exc
+
+
+def _first_difference(ids: Any, known: Any) -> Optional[int]:
+    """The first id where two sorted id sequences differ, or None."""
+    for held, want in zip_longest(ids, known):
+        if held != want:
+            return min(i for i in (held, want) if i is not None)
+    return None
 
 
 class Database:
@@ -2189,28 +2198,30 @@ class Database:
 
     @staticmethod
     def catalog_mismatch(
-        session: Session, agent_group: str, watermark: int, ids: Any
+        session: Session,
+        agent_group: str,
+        watermark: int,
+        ids: Any,
+        after: int = 0,
     ) -> Optional[int]:
-        """The first id where sorted `ids` and the group's catalog ids up
-        to `watermark` differ, or None when they are equal. Streams the
-        catalog in id order."""
+        """The first id where sorted `ids` and the group's catalog ids
+        above `after` up to `watermark` differ, or None when they are
+        equal. Streams the catalog in id order."""
         rows = session.connection().execute(
             text(
                 "SELECT id FROM catalogfile"
-                " WHERE agent_group = :group AND id <= :watermark"
+                " WHERE agent_group = :group"
+                " AND id > :after AND id <= :watermark"
                 " ORDER BY id"
             ).execution_options(
                 stream_results=True, max_row_buffer=indexbackend.ID_CHUNK
             ),
-            {"group": agent_group, "watermark": watermark},
+            {"group": agent_group, "after": after, "watermark": watermark},
         )
         try:
-            for held, known in zip_longest(ids, (row[0] for row in rows)):
-                if held != known:
-                    return min(i for i in (held, known) if i is not None)
+            return _first_difference(ids, (row[0] for row in rows))
         finally:
             rows.close()
-        return None
 
     def publish_generation(
         self,
@@ -2228,16 +2239,27 @@ class Database:
         it. With `expected` (a generation id, or 0 for none), refuses
         unless that generation is still current, and trusts a segment
         given as the same SegmentSpec as in its manifest without hashing
-        it again."""
-        trusted = set()
+        it again.
+
+        Without `expected` (an import or a recovery), every id is checked
+        against the catalog. With it, the expected generation was checked
+        when it was published, so only the change is: the new segments
+        must hold exactly the ids of the expected generation's segments
+        they replace (a compaction) and the catalog ids appended above its
+        watermark. That keeps the work under the catalog lock in
+        proportion to the batch, not to the catalog. It relies on catalog
+        rows at or below a published watermark never changing; to check a
+        whole generation again, publish its segments without `expected`."""
+        trusted: Dict[SegmentSpec, int] = {}
+        prior: Optional[IndexGeneration] = None
         if expected:
             with self.session() as session:
                 prior = session.get(IndexGeneration, expected)
                 if prior is not None:
                     specs = indexbackend.parse_manifest(prior.manifest)
-                    trusted = {s for s in specs if s.size is not None}
+                    trusted = {s: 0 for s in specs if s.size is not None}
         manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
-        segments, held = [], 0
+        segments, fresh, held = [], [], 0
         for field, items in (
             ("base_segments", base_segments),
             ("delta_segments", delta_segments),
@@ -2245,24 +2267,56 @@ class Database:
             manifest[field] = []
             for item in items:
                 if isinstance(item, SegmentSpec) and item in trusted:
+                    trusted[item] += 1
                     entry = item._asdict()
                     segment = indexbackend.open_segment(item)
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
                     entry, segment = indexbackend.verify_segment(path)
+                    fresh.append(segment)
                 manifest[field].append(entry)
                 segments.append(segment)
                 held += segment.file_count
-        # Segments are immutable, so select all ids before taking the
-        # global catalog lock to avoid stalling catalog inserts.
-        ids, complete = indexbackend.s2py(
-            "select", lambda m: m.select(segments, '"all"')
-        )
-        if not complete or held != len(ids):
-            raise indexbackend.BackendError(
-                f"The segments hold {held} files, {len(ids)} distinct"
+        # The ids before the expected generation's watermark that the new
+        # segments must hold: those of the segments they replace.
+        replaced: Optional[List[int]] = None
+        if prior is not None and all(n <= 1 for n in trusted.values()):
+            gone = [
+                spec
+                for spec in indexbackend.parse_manifest(prior.manifest)
+                if not trusted.get(spec)
+            ]
+            opened = [indexbackend.open_segment(spec) for spec in gone]
+            replaced, complete = indexbackend.s2py(
+                "select", lambda m: m.select(opened, '"all"')
             )
+            if not complete:
+                raise indexbackend.BackendError(
+                    f"Cannot read the segments replaced in {agent_group}"
+                )
+        # Segments are immutable, so select ids before taking the global
+        # catalog lock to avoid stalling catalog inserts.
+        checked = segments if replaced is None else fresh
+        ids, complete = indexbackend.s2py(
+            "select", lambda m: m.select(checked, '"all"')
+        )
+        repeated = sum(s.file_count for s in checked) - len(ids)
+        if not complete or repeated:
+            raise indexbackend.BackendError(
+                f"The segments hold {held} files, {held - repeated} distinct"
+            )
+        after = 0
+        if replaced is not None and prior is not None:
+            after = prior.watermark
+            split = bisect_right(ids, after)
+            first = _first_difference(ids[:split], replaced)
+            if first is not None:
+                raise indexbackend.BackendError(
+                    f"The segments hold {held} files, differing from"
+                    f" the segments they replace at id {first}"
+                )
+            ids = ids[split:]
         with self.session() as session:
             self._synchronous(session)
             session.execute(
@@ -2297,7 +2351,9 @@ class Database:
                 raise indexbackend.BackendError(
                     f"Watermark {watermark} is past the last catalog id {top}"
                 )
-            first = self.catalog_mismatch(session, agent_group, watermark, ids)
+            first = self.catalog_mismatch(
+                session, agent_group, watermark, ids, after
+            )
             if first is not None:
                 raise indexbackend.BackendError(
                     f"The segments hold {held} files, differing from"

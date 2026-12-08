@@ -288,6 +288,19 @@ def test_compaction_inputs_keep_write_amplification_logarithmic():
         assert peak <= 12 + min_merge
 
 
+def test_batches_end_at_a_byte_bound():
+    mib = 1 << 20
+    rows = [
+        (i, f"f{i}", None, size) for i, size in enumerate([mib, None, mib])
+    ]
+    assert s2indexer.bounded(rows, None) == rows
+    assert s2indexer.bounded(rows, 3) == rows
+    assert s2indexer.bounded(rows, 2) == rows
+    assert s2indexer.bounded(rows, 1) == rows[:1]
+    assert s2indexer.bounded(rows[1:2], 1) == rows[1:2]
+    assert s2indexer.bounded([], 1) == []
+
+
 def test_s2_build_resumes_after_sigkill(tmp_path):
     s2_bin = _find_s2()
     s2py = conftest.s2py_or_skip()
@@ -439,6 +452,79 @@ def test_publish_merge_compare_and_file_count(s2_env, tmp_path):
     assert _current(s2_env.db).file_count == 3
     report = check_inventory(s2_env.db)
     assert report["total_files"] == 3 and report["tail_files"] == 0
+
+
+def _segment(s2_env, tmp_path, name, ids):
+    """A segment of catalog `ids`, all of the same tiny file."""
+    manifest = tmp_path / f"{name}.manifest"
+    manifest.write_text(
+        "".join(f"{i}\t{s2_env.corpus_dir / 'a'}\n" for i in ids)
+    )
+    segment = tmp_path / f"{name}.s2seg"
+    _build(s2_env.s2_bin, segment, manifest)
+    return segment
+
+
+def test_publish_checks_the_appended_ids(s2_env, tmp_path):
+    opts = s2_env.opts(batch_size=2, min_merge=100)
+    old, _ = s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    s2indexer.drain(s2_env.db, "default", opts)
+    gen = _current(s2_env.db)
+    specs = indexbackend.parse_manifest(gen.manifest)
+    new, _ = s2_env.add_files([("c", b"3"), ("d", b"4"), ("e", b"5")])
+    (foreign,) = s2_env.db.register_catalog_files(
+        "other", [(str(s2_env.corpus_dir / "a"), [])]
+    )
+
+    def publish(name, ids):
+        segment = _segment(s2_env, tmp_path, name, ids)
+        s2_env.db.publish_generation(
+            "default", new[-1], [*specs, segment], expected=gen.id
+        )
+
+    # A gap, an id the kept segments already hold, another group's id.
+    with pytest.raises(BackendError, match=f"at id {new[1]}"):
+        publish("gap", [new[0], new[2]])
+    with pytest.raises(BackendError, match=f"replace at id {old[0]}"):
+        publish("again", [old[0], *new])
+    with pytest.raises(BackendError, match=f"at id {foreign}"):
+        publish("foreign", [*new, foreign])
+    # Kept segments listed twice get the full check.
+    with pytest.raises(BackendError, match="distinct"):
+        s2_env.db.publish_generation(
+            "default", old[-1], [*specs, *specs], expected=gen.id
+        )
+    assert _current(s2_env.db).id == gen.id
+
+    publish("ok", new)
+    assert _current(s2_env.db).file_count == 5
+    assert check_inventory(s2_env.db)["tail_files"] == 0
+
+
+def test_publish_checks_a_compaction_against_its_inputs(s2_env, tmp_path):
+    opts = s2_env.opts(batch_size=1, min_merge=100)
+    ids, _ = s2_env.add_files([("a", b"ONE"), ("b", b"TWO"), ("c", b"3")])
+    s2indexer.drain(s2_env.db, "default", opts)
+    gen = _current(s2_env.db)
+    specs = indexbackend.parse_manifest(gen.manifest)
+    assert len(specs) == 3
+
+    def compact(name, held):
+        segment = _segment(s2_env, tmp_path, name, held)
+        s2_env.db.publish_generation(
+            "default", gen.watermark, [specs[0], segment], expected=gen.id
+        )
+
+    # A missing input id, and an id that a kept segment holds.
+    with pytest.raises(BackendError, match=f"replace at id {ids[2]}"):
+        compact("short", ids[1:2])
+    with pytest.raises(BackendError, match=f"replace at id {ids[0]}"):
+        compact("overlap", ids)
+    assert _current(s2_env.db).id == gen.id
+
+    compact("ok", ids[1:])
+    assert _current(s2_env.db).file_count == 3
+    assert check_inventory(s2_env.db)["tail_files"] == 0
 
 
 def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
