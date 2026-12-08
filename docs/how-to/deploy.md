@@ -8,6 +8,12 @@ runs as root, to hand the index folder to that user. This page covers what to de
 
 ## Disks
 
+![One machine: web, daemon, indexer and Postgres containers; the index and Postgres on a fast disk, the samples on large disks](../img/one-box.svg)
+
+The arrows show the heavy traffic. The web service also reads the index
+and the samples (for planning and downloads), and the indexer reads each
+new sample once.
+
 | Data | Variable | Disk | Size |
 |---|---|---|---|
 | Index | `S2_DIR` | Fastest you have (NVMe) | A fraction of the sample size, plus room to build the next segment |

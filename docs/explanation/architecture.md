@@ -71,6 +71,11 @@ With lanes on, broad rules wait in the sweep lane. A sweep reads every file
 once and scans it for all the waiting rules together, instead of reading
 the collection once per rule.
 
+Each search page shows its plan under **How this search runs**: the lane,
+and the index query each rule was turned into.
+
+![A search page: the rule on the left; on the right the lane, the index query for the rule and the matches](../img/search-plan.png)
+
 ## Why the index never hides a match
 
 The index only decides which files to skip. A file is skipped only when it
