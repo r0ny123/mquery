@@ -61,7 +61,7 @@ The services read the file as uid 10001, so it must be readable by that user (se
 
 | Service | Check | Interval | Timeout | Start period | Retries |
 | --- | --- | --- | --- | --- | --- |
-| `web` | HTTP GET `http://127.0.0.1:5000/api/health`, which answers 200 while the database answers and 503 otherwise | 10s | 5s | 60s | 3 |
+| `web` | HTTP GET `http://127.0.0.1:5000/api/health`, which answers 200 while the database answers and no index segment failed its scrub, and 503 otherwise | 10s | 5s | 60s | 3 |
 | `postgres` | `pg_isready -h 127.0.0.1 -U postgres -d mquery` | 5s | 5s | none | 10 |
 
 ## Variables

@@ -32,7 +32,7 @@ mquery-daemon --scale 4
 Manages the catalog of samples and the stage-2 (`s2`) index generations built from it. Each command works on one agent group.
 
 ```text
-usage: mquery-s2-indexer [-h] {add,retire,place,run,rollback,gc} ...
+usage: mquery-s2-indexer [-h] {add,retire,place,run,rollback,gc,scrub} ...
 ```
 
 ### add
@@ -104,7 +104,9 @@ usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
                              [--s2-bin S2_BIN] [--batch-size BATCH_SIZE]
                              [--batch-mib BATCH_MIB] [--min-merge MIN_MERGE]
                              [--run-mib RUN_MIB] [--workers WORKERS]
-                             [--poll-interval POLL_INTERVAL] [--once]
+                             [--poll-interval POLL_INTERVAL]
+                             [--scrub-days SCRUB_DAYS]
+                             [--scrub-interval SCRUB_INTERVAL] [--once]
                              [group_id]
 ```
 
@@ -114,12 +116,14 @@ usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
 | `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. Each group gets a subdirectory. It must be on a local filesystem, since the group lock is an `flock`. |
 | `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. |
 | `--s2-bin S2_BIN` | `$MQUERY_S2_BIN`, else `s2` on `PATH` | Path of the `s2` program. |
-| `--batch-size N` | `10000` | Most files in one batch. |
-| `--batch-mib N` | `1024` | End a batch once its files hold this many MiB. At least 1. |
-| `--min-merge N` | `4` | Merge segments only when at least this many would merge. |
+| `--batch-size N` | `100000` | Most files in one batch. |
+| `--batch-mib N` | `32768` (32 GiB) | End a batch once its files hold this many MiB. At least 1. |
+| `--min-merge N` | `32` | Merge this many segments of one size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
 | `--run-mib N` | not passed | Passed to `s2 build --run-mib`. |
 | `--workers N` | not passed | Passed to `s2 build --workers`. |
 | `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
+| `--scrub-days N` | `scrub_days` setting, `30` | Days between full verifications of each segment. |
+| `--scrub-interval SECONDS` | `600` | Least time between two scrubs. Each scrub verifies one segment. |
 | `--once` | off | Index everything that is waiting, then exit. |
 
 ```sh
@@ -161,4 +165,26 @@ usage: mquery-s2-indexer gc [-h] [--data-dir DATA_DIR]
 
 ```sh
 mquery-s2-indexer gc default --keep-generations 2
+```
+
+### scrub
+
+Verifies segments in full: every section checksum and the segment's SHA-256. A new segment gets only a quick check when it is published, and `run` scrubs each segment once every `--scrub-days` in a separate process that holds no lock. This command does the same on demand.
+
+```text
+usage: mquery-s2-indexer scrub [-h] [--data-dir DATA_DIR]
+                               [--scrub-days SCRUB_DAYS] [--all] [--status]
+                               [group_id]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | `default` | Agent group. |
+| `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. |
+| `--scrub-days N` | `scrub_days` setting, `30` | A segment is due once its last scrub is this many days old. |
+| `--all` | off | Scrub every segment now, due or not. |
+| `--status` | off | Scrub nothing. Print the failed and overdue segments of every group as JSON, and exit with status 1 if any segment failed. |
+
+```sh
+mquery-s2-indexer scrub default --status
 ```

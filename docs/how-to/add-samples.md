@@ -12,7 +12,7 @@ flowchart TD
     C -->|indexer run picks up new ids| B[build a segment]
     B --> P[publish generation N]
     P --> S[searchable]
-    P -.->|4 or more small segments| M[merge into one]
+    P -.->|32 of a size, or 4 small ones| M[merge into one]
     M -.-> P
 ```
 
@@ -81,8 +81,9 @@ docker compose exec indexer sh -c \
 docker compose logs -f indexer
 ```
 
-The indexer builds a segment from each batch of new files (up to 10,000
-files or 1024 MiB), merges small segments, and publishes each result as a
+The indexer builds a segment from each batch of new files (up to 100,000
+files or 32 GiB), merges segments of a similar size 32 at a time (small
+ones 4 at a time), and publishes each result as a
 new index generation. `Published default generation N` means the files in
 it are searchable. A running search keeps the generation it started with.
 
