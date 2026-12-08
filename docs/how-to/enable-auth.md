@@ -19,9 +19,11 @@ is `account`, which Keycloak sets by default.
 `auth_default_roles` adds roles to every signed-in user on top of those.
 
 !!! warning
-    If `auth_default_roles` is not set, every signed-in user gets `admin`.
-    Set it to `nobody` (roles only from the token) or `user` before turning
-    authentication on.
+    If `auth_default_roles` is not set, signed-in users get only the roles
+    in their token, and a user with none gets `403`. Versions before
+    December 2026 gave every signed-in user `admin` in that case: if you
+    relied on that, give your admins the `admin` client role in Keycloak
+    before you upgrade.
 
 ## Set up Keycloak
 
@@ -48,7 +50,7 @@ On the Config page, set these keys, in this order:
 | `openid_url` | `http://localhost:8080/realms/myrealm/protocol/openid-connect` |
 | `openid_client_id` | `mquery` |
 | `openid_secret` | The RS256 public key from step 5 (base64, without the PEM header). |
-| `auth_default_roles` | `nobody` or `user` |
+| `auth_default_roles` | `user` to let every signed-in user search, or leave it unset |
 | `auth_enabled` | `true` (last, so you don't lock yourself out half way) |
 
 Reload the page. You are sent to the Keycloak login, and come back signed

@@ -99,13 +99,13 @@ These settings live in the database and are edited on the Config page of the web
 | Key | Default when unset | Meaning |
 | --- | --- | --- |
 | `auth_enabled` | off | `true` turns authentication on for all users. |
-| `auth_default_roles` | `admin` | Comma-separated roles every logged-in user gets, on top of the roles in their token. With authentication off, role checks are skipped; this then only decides whether users can list and cancel each other's searches. Roles: `admin`, `user`, `nobody`. |
+| `auth_default_roles` | none: signed-in users get only their token's roles | Comma-separated roles every logged-in user gets, on top of the roles in their token. An unknown role name is refused when you save it. With authentication off, role checks are skipped; this then only decides whether users can list and cancel each other's searches. Roles: `admin`, `user`, `nobody`. |
 | `openid_url` | none | OpenID Connect base URL. |
 | `openid_client_id` | none | OpenID client ID. Roles are read from this client in the token. |
 | `openid_secret` | none | Public key used to verify tokens (base64 DER). Required once `auth_enabled` is `true`. |
 | `query_allow_slow` | off | `true` lets users run searches that end up scanning the whole sample collection. |
 
-Unlike the settings above, `auth_enabled` and `query_allow_slow` are on only for the exact lowercase value `true`. `True` or `1` count as off.
+`auth_enabled` and `query_allow_slow` take the same boolean values as the environment settings (`true`, `1`, `yes`, `on`, or `false`, `0`, `no`, `off`). Any other value is refused when you save it.
 
 See [Enable authentication](../how-to/enable-auth.md) before turning on `auth_enabled`.
 

@@ -40,7 +40,8 @@ usage: mquery-s2-indexer [-h] {add,place,run,rollback,gc} ...
 Adds files to the group's catalog. The next `run` indexes them.
 
 ```text
-usage: mquery-s2-indexer add [-h] [--store STORE] group_id paths [paths ...]
+usage: mquery-s2-indexer add [-h] [--store STORE | --force]
+                             group_id paths [paths ...]
 ```
 
 | Argument | Default | Meaning |
@@ -48,8 +49,9 @@ usage: mquery-s2-indexer add [-h] [--store STORE] group_id paths [paths ...]
 | `group_id` | required | Agent group to add the files to. |
 | `paths` | required | Files to add. Directories are not walked. |
 | `--store STORE` | none | Copy the files into this directory, zstd-compressed, and index the copies. |
+| `--force` | off | Register raw files again even if they are unchanged. Not with `--store`. |
 
-Without `--store`, files are indexed where they are. If you change a file after adding it, searches can miss it until you add it again.
+Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. If you change a file without adding it again, searches can miss it.
 
 ```sh
 find /mnt/samples -type f -print0 | xargs -0 mquery-s2-indexer add default
