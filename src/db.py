@@ -415,6 +415,7 @@ class Database:
                     files_scanned=work.files_processed,
                     bytes_scanned=work.bytes_scanned,
                     bytes_read=work.bytes_read,
+                    index_bytes=work.index_bytes,
                     timeouts=job.sweep_timeouts
                     if job.sweep_id
                     else job.scan_timeouts,
@@ -983,10 +984,12 @@ class Database:
         token: str,
         expected: int,
         lookup_ns: int = 0,
+        index_bytes: int = 0,
     ) -> bool:
         """The select has read its iterator to the end and staged every
-        candidate: queue its first BATCH_WINDOW batches (the rest wait
-        behind them), and the group's next select."""
+        candidate, reading `index_bytes` of index: queue its first
+        BATCH_WINDOW batches (the rest wait behind them), and the group's
+        next select."""
         with self.session() as session:
             claimed = self._claimed_select(session, job_id, token, expected)
             if claimed is None:
@@ -1025,7 +1028,9 @@ class Database:
                 )
                 .execution_options(synchronize_session=False)
             )
-            self._select_done(session, claimed, expected, lookup_ns, now)
+            self._select_done(
+                session, claimed, expected, lookup_ns, now, index_bytes
+            )
             session.commit()
         return True
 
@@ -1065,14 +1070,17 @@ class Database:
         expected: int,
         lookup_ns: int,
         now: int,
+        index_bytes: int = 0,
     ) -> None:
         """A select is done and its first batches queued: count its
-        candidates and queue the group's next select."""
+        candidates and the index it read, and queue the group's next
+        select."""
         job, step, dataset = claimed
         job.total_files += expected
         job.last_progress = now
         dataset.expected = expected
         job.lookup_ns += lookup_ns
+        job.index_bytes += index_bytes
         step.state = DONE
         step.lease_until = step.deadline = None
         if expected == 0:
@@ -1752,7 +1760,7 @@ class Database:
         job.files_processed = job.files_filtered = job.files_matched = 0
         job.files_errored = job.total_files = 0
         job.bytes_scanned = job.bytes_read = job.scan_timeouts = 0
-        job.scan_cpu_ns = 0
+        job.index_bytes = job.scan_cpu_ns = 0
         job.scan_ns = job.lookup_ns = 0
         job.datasets_left = job.total_datasets = total
         job.agents_left = sum(bool(ids) for ids in pins.values())

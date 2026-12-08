@@ -125,12 +125,36 @@ class PanicException(BaseException):
     """Named like the exception a Rust panic raises through pyo3."""
 
 
+FAKE_PAGE = 4096
+"""The index bytes the fake says a select read, per segment."""
+
+
+class FakeS2py(SimpleNamespace):
+    """A `select` a test sets answers `(ids, complete)`; the fake takes
+    `with_bytes` as s2py does and then adds FAKE_PAGE per segment."""
+
+    def __setattr__(self, name, value):
+        if name == "select":
+            value = _counting(value)
+        super().__setattr__(name, value)
+
+
+def _counting(answer):
+    def select(segments, ir, deadline_ms=None, *, with_bytes=False):
+        ids, complete = answer(segments, ir, deadline_ms)
+        if not with_bytes:
+            return ids, complete
+        return ids, complete, FAKE_PAGE * len(segments)
+
+    return select
+
+
 @pytest.fixture
 def fake_s2py(monkeypatch):
     """A fake s2py. `select` returns every id its segments hold, unless
     a test sets `fake.select` to something else; `seen` records the
     segment ids and IR of each call."""
-    fake = SimpleNamespace(open=FakeSegment, seen=[])
+    fake = FakeS2py(open=FakeSegment, seen=[])
 
     def select_all(segments, ir, deadline_ms=None):
         fake.seen.append(([s.ids for s in segments], json.loads(ir)))
@@ -384,6 +408,10 @@ def test_real_s2py_segment(tmp_path, engine):
     assert verified.file_count == 4 and verified.capabilities == 15
     (segment,) = indexbackend.open_segments([spec], engine)
     assert s2py.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
+    ids, complete, touched = s2py.select(
+        [segment], '{"lit":"68656c6c"}', with_bytes=True
+    )
+    assert (ids, complete) == ([1000], True) and touched > 0
 
     data = bytearray(path.read_bytes())
     data[64] ^= 0xFF
@@ -619,6 +647,21 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(s2_hunt, fake_s2py):
     assert detail.accounting.bytes_read == on_disk
     assert detail.accounting.bytes_scanned == 2 * len(b"HIT a" + padding)
     assert detail.accounting.bytes_read < detail.accounting.bytes_scanned
+
+
+def test_a_hunt_records_the_index_bytes_its_selects_read(s2_hunt, fake_s2py):
+    """Each select adds the index bytes s2 says it read."""
+    ids, _ = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
+    base = s2_hunt.segment("base", ids[:1])
+    delta = s2_hunt.segment("delta", ids[1:])
+    s2_hunt.db.publish_generation("default", ids[-1], [base], [delta])
+    job_id = s2_hunt.submit()
+    s2_hunt.drain()
+    detail = s2_hunt.db.get_job_detail(job_id)
+    assert detail.status == JobStatus.done and detail.files_matched == 2
+    selects = [call for call in fake_s2py.seen if call[1] != "all"]
+    assert len(selects) == 1
+    assert detail.accounting.index_bytes == 2 * FAKE_PAGE
 
 
 def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):

@@ -407,11 +407,13 @@ def _selected(
     ir: str,
     remaining_ms: Callable[[], Optional[int]],
     read: bool = True,
+    index_read: Callable[[int], None] = lambda size: None,
 ) -> Tuple[int, Optional[List[int]]]:
     """The pinned generation's watermark and the ids it selects: None
     for every catalog id up to the watermark, which a search of every
     file reads from the catalog in id order instead of from s2. Without
-    `read`, fails if a segment has to be read through first."""
+    `read`, fails if a segment has to be read through first. The bytes
+    of index the select read go to `index_read`."""
     if generation_id is None:
         return 0, []
     gen = session.get(IndexGeneration, generation_id)
@@ -439,9 +441,11 @@ def _selected(
             )
         return gen.watermark, None
     deadline_ms = remaining_ms()
-    ids, complete = s2py(
-        "select", lambda m: m.select(segments, ir, deadline_ms)
+    ids, complete, touched = s2py(
+        "select",
+        lambda m: m.select(segments, ir, deadline_ms, with_bytes=True),
     )
+    index_read(touched)
     if not complete:
         raise BackendError("s2 select ran out of time")
     return gen.watermark, ids
@@ -458,10 +462,14 @@ def candidate_rows(
     progress: Callable[[], None] = lambda: None,
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     floor: int = 0,
+    index_read: Callable[[int], None] = lambda size: None,
 ) -> List[Any]:
     """Read one catalog column for each candidate in the pinned scope
-    that the search it reuses, up to catalog id `floor`, left open."""
-    watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
+    that the search it reuses, up to catalog id `floor`, left open. The
+    bytes of index the select read go to `index_read`."""
+    watermark, ids = _selected(
+        session, group, generation_id, ir, remaining_ms, index_read=index_read
+    )
     assert ids is not None, "a search of every file is counted, not listed"
     files = (
         select(CatalogFile.id, value, to_scan(taints, floor))
@@ -603,6 +611,7 @@ def select_dataset(
         return ms
 
     started = monotonic_ns()
+    index_bytes: List[int] = []
     progress()
     group = agent.group_id
     blind = agent.plugins.changes_bytes
@@ -634,6 +643,7 @@ def select_dataset(
                 progress,
                 remaining_ms,
                 floor,
+                index_bytes.append,
             )
     lookup_ns = monotonic_ns() - started
     if ir == ALL:
@@ -647,4 +657,6 @@ def select_dataset(
         ):
             return
         renew()
-    agent.db.record_select(job.id, claim.token, expected, lookup_ns)
+    agent.db.record_select(
+        job.id, claim.token, expected, lookup_ns, sum(index_bytes)
+    )
