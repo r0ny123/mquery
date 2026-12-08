@@ -7,12 +7,13 @@ inside the `indexer` container; see the [CLI reference](../reference/cli.md)
 for every flag.
 
 ```mermaid
-flowchart LR
+flowchart TD
     F[files on disk] -->|mquery-s2-indexer add| C[(catalog in Postgres)]
     C -->|indexer run picks up new ids| B[build a segment]
     B --> P[publish generation N]
     P --> S[searchable]
-    P -.->|4 or more small segments| M[merge into one] -.-> P
+    P -.->|4 or more small segments| M[merge into one]
+    M -.-> P
 ```
 
 ## Register files where they are
