@@ -83,16 +83,15 @@ def test_translation_has_a_query_per_rule_and_says_where_it_comes_from():
     ]
 
 
-def test_filesize_is_only_used_when_asked_for():
-    assert "filesize" not in yarax.translate_rules(SIZED)["combined"]
-    sized = yarax.translate_rules(SIZED, yarax.TranslateRequest(filesize=True))
+def test_submission_translation_includes_filesize():
+    sized = yarax.translate_rules(SIZED, translator.request(yarax.Options()))
     assert sized["combined"] == f"({MARKER} & filesize < 1048576)"
 
 
 def test_size_only_range_is_usable_by_ursadb():
     result = yarax.translate_rules(
         "rule r { condition: filesize > 1 and filesize <= 64 }",
-        yarax.TranslateRequest(filesize=True),
+        translator.request(yarax.Options()),
     )
     assert translator.usable_query(yarax.Translation(result=result)) == (
         "(filesize > 1 & filesize <= 64)"
@@ -322,7 +321,6 @@ def test_panic_in_the_child_is_no_translation(tmp_path, monkeypatch):
 def test_submission_stores_the_translation_and_sends_its_query(
     env, monkeypatch
 ):
-    configure(monkeypatch, translator_filesize="true")
     calls = count_children(monkeypatch)
     job = submit(env, monkeypatch, SIZED).query_hash
     assert len(calls) == 1
@@ -338,15 +336,6 @@ def test_submission_stores_the_translation_and_sends_its_query(
     assert report["query"] == sized and report["note"] is None
     assert report["rules"][0]["rule"] == "r"
     assert report["options"]["build"] == yarax.translator_build()
-    # The job keeps the query it was admitted with.
-    configure(monkeypatch, translator_filesize="false")
-    assert sent_to_ursadb(env, job) == sized
-
-
-def test_without_filesize_by_default(env, monkeypatch):
-    job = submit(env, monkeypatch, SIZED).query_hash
-    assert sent_to_ursadb(env, job) == MARKER
-    assert '"filesize": false' in link(env).translator_key
 
 
 def unplanned(env, monkeypatch, raw_yara=RULE):
@@ -450,16 +439,24 @@ def test_known_rule_reuses_the_translation_of_an_earlier_job(env, monkeypatch):
     assert sent_to_ursadb(env, job) == MARKER
 
 
-def test_known_rule_is_translated_again_when_the_options_change(
+def test_known_rule_is_translated_again_if_sizes_were_disabled(
     env, monkeypatch
 ):
-    submit(env, monkeypatch, SIZED)
-    configure(monkeypatch, translator_filesize="true")
+    request = translator.request
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            translator,
+            "request",
+            lambda opts: request(opts)._replace(filesize=False),
+        )
+        old_job = submit(env, legacy, SIZED).query_hash
+
     calls = count_children(monkeypatch)
     job = submit(env, monkeypatch, SIZED).query_hash
     assert len(calls) == 1 and calls[0]["compile"] is False
     assert len(env.rows(YaraxRuleset)) == 1
-    assert "filesize" in sent_to_ursadb(env, job)
+    assert sent_to_ursadb(env, job) == f"({MARKER} & filesize < 1048576)"
+    assert sent_to_ursadb(env, old_job) == MARKER
 
 
 def test_known_rejected_rule_is_not_translated(env, monkeypatch):

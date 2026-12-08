@@ -292,7 +292,7 @@ def test_one_sweep_scans_for_all_waiting_searches(tmp):
     jobs = {
         "all": "rule s { condition: true }",
         "none": "rule s { condition: false }",
-        "some": "rule s { condition: filesize > 50 }",
+        "some": "rule s { condition: uint8(50) >= 0 }",
     }
     ids = {key: lane_hunt.submit(raw_yara=rule) for key, rule in jobs.items()}
     lane_hunt.db.watch_searches(lane_hunt.db.now())
@@ -604,7 +604,7 @@ def test_a_lost_step_does_not_shift_verdicts_onto_other_files(
         path.write_bytes(b"zzz" if index == 0 else b"clean")
         tmp.datasets["a"].append(str(path))
     monkeypatch.setattr(sweep, "_engine", sweep.Engine())
-    job_id = tmp.submit(raw_yara="rule z { condition: filesize == 3 }")
+    job_id = tmp.submit(raw_yara="rule z { condition: uint8(0) == 0x7a }")
     tmp.db.watch_searches(tmp.db.now())
     real = sweep.Engine.scan
     calls = []

@@ -110,9 +110,6 @@ class YaraxConfig(Config):
     # in (0: none).
     worker_memory = key(cast=int, required=False, default=0)
 
-    # Let the translator (yx2ursa) use ursadb's filesize filter. Leave off
-    # until every ursadb this server talks to understands `filesize < N`.
-    translator_filesize = key(cast=strict_bool, required=False, default=False)
     # Longest query, in bytes, the translator may hand to ursadb. A rule
     # whose query is longer has no plan and needs a full scan (a file with
     # thousands of rules can translate to megabytes).

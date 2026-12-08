@@ -48,7 +48,7 @@ def request(options: yarax.Options) -> yarax.TranslateRequest:
     """What to ask the translator for a rule compiled with `options`."""
     return yarax.TranslateRequest(
         relaxed_re=options.legacy_regex,
-        filesize=app_config.yarax.translator_filesize,
+        filesize=True,
         max_query=max(0, app_config.yarax.translator_max_query),
         build=yarax.translator_build(),
     )
