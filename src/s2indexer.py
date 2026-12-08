@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 from time import sleep
 from typing import (
+    Any,
     Collection,
     Iterator,
     List,
@@ -58,7 +59,9 @@ PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 class Options:
     data_dir: str | Path = "/var/lib/mquery/s2"
     s2_bin: Optional[str] = None
-    batch_size: int = 1000
+    # A batch ends at this many files or once it holds batch_mib MiB.
+    batch_size: int = 10_000
+    batch_mib: Optional[int] = 1024
     # Merge segments only when at least this many would merge.
     min_merge: int = 4
     keep_generations: int = 3
@@ -196,6 +199,20 @@ def compaction_inputs(
     return specs[first:] if len(specs) - first >= max(min_merge, 2) else []
 
 
+def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
+    """The first rows of `batch`, (id, path, source, size) rows, up to
+    the one that brings it to `mib` MiB; at least one. Sizes not known
+    count as nothing."""
+    if mib is None:
+        return list(batch)
+    total, limit = 0, mib << 20
+    for n, row in enumerate(batch):
+        total += row[3] or 0
+        if total >= limit:
+            return list(batch[: n + 1])
+    return list(batch)
+
+
 def _make_segment(
     exe: str,
     args: List[str],
@@ -259,7 +276,10 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 if merge
                 else session.exec(
                     select(
-                        CatalogFile.id, CatalogFile.path, CatalogFile.source
+                        CatalogFile.id,
+                        CatalogFile.path,
+                        CatalogFile.source,
+                        CatalogFile.size,
                     )
                     .where(CatalogFile.agent_group == agent_group)
                     .where(col(CatalogFile.id) > prev)
@@ -267,6 +287,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .limit(opts.batch_size)
                 ).all()
             )
+        batch = bounded(batch, opts.batch_mib)
         key = None
         if merge:
             digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
@@ -289,10 +310,10 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             watermark, kept = prev, specs[: -len(merge)]
         else:
             manifest = staging / f"{key}.manifest"
-            ids = [int(i) for i, _, _ in batch]
-            stored = {int(i) for i, _, source in batch if source is not None}
+            ids = [int(row[0]) for row in batch]
+            stored = {int(r[0]) for r in batch if r[2] is not None}
             _write_manifest(
-                manifest, [(int(i), str(p)) for i, p, _ in batch], stored
+                manifest, [(int(i), str(p)) for i, p, _, _ in batch], stored
             )
             args = ["build", str(manifest)]
             if opts.run_mib is not None:
@@ -589,6 +610,13 @@ def indexer_main(
         sleep(delay)
 
 
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     defaults = Options()
     parser = argparse.ArgumentParser(
@@ -631,6 +659,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
     run_p.add_argument("--s2-bin", default=None)
     run_p.add_argument("--batch-size", type=int, default=defaults.batch_size)
+    run_p.add_argument(
+        "--batch-mib",
+        type=positive_int,
+        default=defaults.batch_mib,
+        help="end a batch once its files hold this many MiB",
+    )
     run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
     run_p.add_argument("--run-mib", type=int, default=None)
     run_p.add_argument("--workers", type=int, default=None)
@@ -654,6 +688,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             data_dir=args.data_dir,
             s2_bin=args.s2_bin,
             batch_size=args.batch_size,
+            batch_mib=args.batch_mib,
             min_merge=args.min_merge,
             keep_generations=args.keep_generations,
             run_mib=args.run_mib,
