@@ -5,6 +5,8 @@ repository, and lists the files that match. An n-gram index narrows each
 search down to the files that could match, and [YARA-X](https://virustotal.github.io/yara-x/)
 scans only those. The result is the same as scanning every file.
 
+![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](docs/img/interface.gif)
+
 ![mquery components: web UI and API, daemon workers, indexer, Postgres, the s2 index and the samples](docs/img/architecture.svg)
 
 It is built to run on one ordinary machine: a few cores, 16 to 64 GB of

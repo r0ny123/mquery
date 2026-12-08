@@ -5,6 +5,8 @@ repository, and lists the files that match. It keeps an n-gram index of the
 collection, so a search only reads and scans the files that could match,
 not every file.
 
+![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](img/interface.gif)
+
 ![mquery components: web UI and API, daemon workers, indexer, Postgres, the s2 index and the sample storage](img/architecture.svg)
 
 You write a rule in the web UI, or send it to the HTTP API (interactive

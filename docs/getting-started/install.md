@@ -82,6 +82,12 @@ rule upx_packed {
 }
 ```
 
+![Search results: 127 matches out of 127 candidates, each with its file name, hash and matching rule](../img/search-results.png)
+
+Every search is listed under **Recent jobs**:
+
+![Recent jobs: each search with its author, progress, match count and duration](../img/recent-jobs.png)
+
 A search that ends as **done** found exactly what scanning every file with
 YARA-X would find. One that ends as **incomplete** could not scan some
 files (a timeout, a read error): its matches are real, but there may be
