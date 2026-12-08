@@ -14,7 +14,7 @@
 
 # ursadb commit the s2 tools come from. Build against a local checkout with
 #   --build-context ursadb=../ursadb
-ARG URSADB_REF=eb68b1bd05d83702e0391c87f1ec7e26d4e60681
+ARG URSADB_REF=23142ef631b773ad25b32f52623643b141571c00
 
 FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
 WORKDIR /app

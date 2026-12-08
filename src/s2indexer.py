@@ -20,14 +20,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
-from time import sleep
+from time import sleep, time
 from typing import (
     Any,
     Collection,
@@ -57,6 +59,9 @@ from .util import setup_logging
 MANY_SEGMENTS = 64
 _warned_many: Set[str] = set()
 PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
+# Exit code of the scrub child when the segment is corrupt. Any other
+# exit or signal means the check did not run to the end.
+SCRUB_FAILED = 3
 
 
 @dataclass(frozen=True)
@@ -64,16 +69,20 @@ class Options:
     data_dir: str | Path = "/var/lib/mquery/s2"
     s2_bin: Optional[str] = None
     # A batch ends at this many files or once it holds batch_mib MiB.
-    batch_size: int = 10_000
-    batch_mib: Optional[int] = 1024
-    # Merge segments only when at least this many would merge.
-    min_merge: int = 4
+    batch_size: int = 100_000
+    batch_mib: Optional[int] = 32 * 1024
+    # Merge this many segments of the same size class at once.
+    min_merge: int = 32
     keep_generations: int = 3
     run_mib: Optional[int] = None
     workers: Optional[int] = None
     # Build chunked segments, chunks of about this many bytes (None: off).
     # s2 can't compact them, so they stay as built.
     chunk_bytes: Optional[int] = None
+    # Every segment is scrubbed (verified in full) this often, one at a
+    # time, at least scrub_interval seconds apart.
+    scrub_days: int = app_config.mquery.scrub_days
+    scrub_interval: float = 600.0
 
 
 def checkpoint(stage: str) -> None:
@@ -191,14 +200,19 @@ def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
 
 
 def _holds(segment: Path, ids: List[int]) -> bool:
-    """Whether `segment` opens and holds exactly `ids`."""
+    """Whether a recovered segment verifies and holds exactly `ids`."""
+
+    def check(module: Any) -> bool:
+        opened = module.open(str(segment))
+        if module.select([opened], '"all"') != (ids, True):
+            return False
+        opened.verify()
+        return True
+
     try:
-        held = indexbackend.s2py(
-            "select", lambda m: m.select([str(segment)], '"all"')
-        )
+        return indexbackend.s2py("verify recovered segment", check)
     except BackendError:
         return False
-    return held == (ids, True)
 
 
 def _remove(path: Path) -> None:
@@ -216,21 +230,39 @@ def _clean_staging(staging: Path, key: Optional[str] = None) -> None:
             _remove(entry)
 
 
+# A size class with this many segments is merged early while they total
+# less than SMALL_MERGE_BYTES: a slow trickle of files would otherwise
+# leave hundreds of tiny segments, each with its own fixed overhead.
+SMALL_MERGE_COUNT = 4
+SMALL_MERGE_BYTES = 1 << 30
+
+
 def compaction_inputs(
     specs: List[SegmentSpec], min_merge: int
 ) -> List[SegmentSpec]:
-    """The newest segments (`specs` lists the oldest first) to merge into
-    one, or none. The newest segments merge, together with the next older
-    one, once they outweigh it. That keeps sizes geometric, so a
-    generation holds O(log n) segments and each byte is rewritten
-    O(log n) times; `min_merge` makes merges less frequent."""
-    first, newer = len(specs), 0
-    for i in range(len(specs) - 1, -1, -1):
-        size = specs[i].size or 0
-        if newer >= size:
-            first = i
-        newer += size
-    return specs[first:] if len(specs) - first >= max(min_merge, 2) else []
+    """Pick the first full size class in manifest order. Each class
+    covers a factor of two in on-disk bytes. With none full, pick the
+    smallest class that holds SMALL_MERGE_COUNT segments of under
+    SMALL_MERGE_BYTES in all."""
+    classes: dict[int, list[SegmentSpec]] = {}
+    sizes: dict[str, int] = {}
+    for spec in specs:
+        size = spec.size
+        if size is None:
+            size = os.stat(fs_path(spec.path)).st_size
+        sizes[spec.path] = size
+        group = classes.setdefault(size.bit_length(), [])
+        group.append(spec)
+        if len(group) == max(min_merge, 2):
+            return group
+    early = min(SMALL_MERGE_COUNT, max(min_merge, 2))
+    for _, group in sorted(classes.items()):
+        if (
+            len(group) >= early
+            and sum(sizes[spec.path] for spec in group) < SMALL_MERGE_BYTES
+        ):
+            return group
+    return []
 
 
 def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
@@ -254,14 +286,15 @@ def _make_segment(
     ids: List[int],
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
-) -> Path:
+) -> Tuple[Path, bool]:
     """Run `s2 <args[0]> <staged> <args[1:]>` and move its output into
     the segments dir, reusing what a killed run of `key` finished. Never
-    reuses a segment a generation lists: it may be one rolled back."""
+    reuses a segment a generation lists: it may be one rolled back.
+    Returns the path and whether `s2` built it during this step."""
     segments_dir, staging_dir, lock_fd = dirs
     for placed in sorted(segments_dir.glob(f"{key}-*.s2seg")):
         if str(placed) not in listed and _holds(placed, ids):
-            return placed
+            return placed, False
     staged = staging_dir / f"{key}.s2seg"
     if staged.exists():
         # s2 renames its output into place, so it is complete; a killed
@@ -269,14 +302,15 @@ def _make_segment(
         if not _holds(staged, ids):
             staged.unlink()
         _remove(staging_dir / f"s2-{args[0]}-{staged.name}")
-    if not staged.exists():
+    built = not staged.exists()
+    if built:
         cmd = [exe, args[0], str(staged), *args[1:]]
         _run_s2([*cmd, "--scratch", str(staging_dir)], lock_fd)
     # One filesystem: the rename is atomic and leaves the file unchanged.
     placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
     os.rename(fs_path(str(staged)), fs_path(str(placed)))
     _fsync_dir(segments_dir)
-    return placed
+    return placed, built
 
 
 def _build_batch(
@@ -286,7 +320,7 @@ def _build_batch(
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
     opts: Options,
-) -> Tuple[Optional[Path], List[int]]:
+) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
     for cid, path, source, _, retired_ns in batch:
@@ -320,7 +354,7 @@ def _build_batch(
             if value is not None:
                 args += [flag, str(value)]
         try:
-            placed = _make_segment(
+            placed, built = _make_segment(
                 exe, args, build_key, list(inputs), dirs, listed
             )
         except _S2CommandError as exc:
@@ -339,9 +373,9 @@ def _build_batch(
             skipped.extend(bad)
             logging.warning("Skipping index input ids %s: %s", bad, exc)
         else:
-            return placed, sorted(skipped)
+            return placed, built, sorted(skipped)
     _clean_staging(staging)
-    return None, sorted(skipped)
+    return None, False, sorted(skipped)
 
 
 def step(db: Database, agent_group: str, opts: Options) -> bool:
@@ -420,8 +454,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 "select", lambda m: m.select(inputs, '"all"')
             )
             args = ["compact", *(s.path for s in merge)]
-            watermark, kept = prev, specs[: -len(merge)]
-            placed = _make_segment(exe, args, key, ids, dirs, listed)
+            merged = set(merge)
+            watermark, kept = prev, [s for s in specs if s not in merged]
+            placed, built = _make_segment(exe, args, key, ids, dirs, listed)
             # Check that compact opened the same inputs we verified.
             try:
                 same = indexbackend.open_segments(merge, db.engine) == inputs
@@ -433,7 +468,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
         else:
             watermark, kept = batch[-1][0], specs
             key = f"delta-{prev}-{watermark}"
-            placed, skipped = _build_batch(exe, key, batch, dirs, listed, opts)
+            placed, built, skipped = _build_batch(
+                exe, key, batch, dirs, listed, opts
+            )
         checkpoint("before_publish")
         gen = db.publish_generation(
             agent_group,
@@ -441,6 +478,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             kept if placed is None else [*kept, placed],
             expected=current.id if current is not None else 0,
             not_indexed=skipped,
+            built_segment=placed if built else None,
         )
         checkpoint("after_publish")
         logging.info(
@@ -459,6 +497,204 @@ def drain(db: Database, agent_group: str, opts: Options) -> int:
     while step(db, agent_group, opts):
         steps += 1
     return steps
+
+
+def _retained_specs(db: Database, agent_group: str) -> List[SegmentSpec]:
+    """The segments of every retained generation, once each."""
+    with db.session() as session:
+        found = {
+            spec
+            for manifest in session.exec(
+                select(IndexGeneration.manifest).where(
+                    IndexGeneration.agent_group == agent_group
+                )
+            )
+            for spec in indexbackend.parse_manifest(manifest)
+        }
+    return sorted(found, key=lambda spec: spec.path)
+
+
+def due_for_scrub(
+    specs: Collection[SegmentSpec],
+    scrub_days: float,
+    now: float,
+    exclude: Collection[str] = (),
+) -> Optional[SegmentSpec]:
+    """The segment scrubbed longest ago, if it is past its period."""
+    oldest = None
+    for spec in specs:
+        if spec.path in exclude:
+            continue
+        last = indexbackend.scrub_state(spec.path).last
+        if last <= now - scrub_days * 86400 and (
+            oldest is None or (last, spec.path) < oldest[:2]
+        ):
+            oldest = (last, spec.path, spec)
+    return oldest[2] if oldest else None
+
+
+def verify_for_scrub(spec: SegmentSpec) -> Optional[str]:
+    """Verify one segment in full (this is what the scrub child runs).
+    Needs no lock: a segment is never changed after it is published.
+    Gives the failure, None when it passed."""
+    try:
+        checked, _, _ = indexbackend.verify_segment(spec.path)
+        if checked.sha256 != spec.sha256:
+            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+    except (BackendError, OSError) as exc:
+        return str(exc) or type(exc).__name__
+    return None
+
+
+def record_scrub(
+    db: Database,
+    agent_group: str,
+    opts: Options,
+    spec: SegmentSpec,
+    failure: Optional[str],
+    stamp: str,
+) -> bool:
+    """Write the result of a scrub of the file `stamp` describes. Takes
+    the group lock only for this, and drops the result of a segment that
+    went away or changed meanwhile. Gives whether it was recorded."""
+    with group_lock(opts.data_dir, agent_group):
+        if spec not in _retained_specs(db, agent_group):
+            return False
+        try:
+            now_stamp = indexbackend._stamp(indexbackend._identity(spec.path))
+        except OSError:
+            return False
+        if stamp != now_stamp:
+            return False  # Not the file that was checked.
+        if failure is not None:
+            logging.error("Scrubbing %s failed: %s", spec.path, failure)
+        indexbackend.write_scrub_receipt(
+            spec.path, None if failure is None else (stamp, failure)
+        )
+    return True
+
+
+class Scrubber:
+    """Scrubs in a child process, at most once per `opts.scrub_interval`
+    seconds however busy the indexer is. Neither the verification nor the
+    wait for it holds the group lock or stops indexing. This is the one
+    way a segment is verified for a scrub."""
+
+    def __init__(self, db: Database, agent_group: str, opts: Options):
+        self.db, self.group, self.opts = db, agent_group, opts
+        self.next_at = 0.0
+        self.running: Optional[Tuple[Any, SegmentSpec, str]] = None
+        # Segments whose verifier died; tried again after the others.
+        self.unfinished: Set[str] = set()
+
+    def _launch(self, spec: SegmentSpec) -> Any:
+        # By module name with the package's parent on the path, so that
+        # neither the working directory nor how this process was started
+        # (`-m`, a script) matters.
+        module = __spec__.name if __spec__ else __name__
+        root = Path(__file__).resolve().parents[module.count(".")]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(root), env.get("PYTHONPATH")])
+        )
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                module,
+                "scrub-verify",
+                spec.path,
+                "--sha256",
+                spec.sha256,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+    def start(self, spec: SegmentSpec) -> bool:
+        """Start verifying `spec`. The file is stamped before the child
+        reads it, so the result is held to the file that was checked."""
+        try:
+            stamp = indexbackend._stamp(indexbackend._identity(spec.path))
+            self.running = (self._launch(spec), spec, stamp)
+        except OSError as exc:
+            logging.warning("Cannot scrub %s: %s", spec.path, exc)
+            self.unfinished.add(spec.path)
+            return False
+        return True
+
+    def _finish(self) -> None:
+        assert self.running is not None
+        proc, spec, stamp = self.running
+        self.running = None
+        _, err = proc.communicate()
+        failure = None
+        if proc.returncode == SCRUB_FAILED:
+            failure = (err or "").strip()[-1000:] or "verification failed"
+        elif proc.returncode != 0:
+            # Killed, out of memory, could not start: that says nothing
+            # of the segment. No receipt; it is tried again.
+            logging.warning(
+                "Scrub of %s did not finish (verifier exited with %s): %s",
+                spec.path,
+                proc.returncode,
+                (err or "").strip()[-300:],
+            )
+            self.unfinished.add(spec.path)
+            return
+        record_scrub(self.db, self.group, self.opts, spec, failure, stamp)
+
+    def tick(self, now: Optional[float] = None) -> None:
+        now = time() if now is None else now
+        if self.running is not None:
+            if self.running[0].poll() is None:
+                return
+            self._finish()
+        if now < self.next_at:
+            return
+        self.next_at = now + self.opts.scrub_interval
+        specs = _retained_specs(self.db, self.group)
+        overdue = indexbackend.scrub_overdue(specs, self.opts.scrub_days, now)
+        if overdue:
+            logging.warning(
+                "%s: %s segments are overdue for a scrub (more than twice "
+                "every %s days)",
+                self.group,
+                len(overdue),
+                self.opts.scrub_days,
+            )
+        spec = due_for_scrub(specs, self.opts.scrub_days, now, self.unfinished)
+        if spec is None and self.unfinished:
+            self.unfinished.clear()
+            spec = due_for_scrub(specs, self.opts.scrub_days, now)
+        if spec is not None:
+            self.start(spec)
+
+
+def scrub_all(
+    db: Database, agent_group: str, opts: Options, force: bool = False
+) -> int:
+    """Scrub every segment that is due (or every one with `force`), the
+    most overdue first, one child at a time. Gives how many finished."""
+    now = time()
+    scrubber = Scrubber(db, agent_group, opts)
+    todo = sorted(
+        (
+            (indexbackend.scrub_state(spec.path).last, spec.path, spec)
+            for spec in _retained_specs(db, agent_group)
+        ),
+        key=lambda row: row[:2],
+    )
+    done = 0
+    for last, _, spec in todo:
+        if not force and last > now - opts.scrub_days * 86400:
+            continue
+        if scrubber.start(spec):
+            scrubber._finish()
+            done += spec.path not in scrubber.unfinished
+    return done
 
 
 def rollback_generation(
@@ -592,6 +828,7 @@ def gc_generations(
         return deleted
     for found, path in listing.items():
         if found not in live:
+            indexbackend.scrub_receipt(path).unlink(missing_ok=True)
             path.unlink(missing_ok=True)
     with db.session() as session:
         session.execute(
@@ -739,8 +976,13 @@ def indexer_main(
     if once:
         drain(db, group_id, opts)
         return
+    scrubber = Scrubber(db, group_id, opts)
     delay = poll_interval
     while True:
+        try:
+            scrubber.tick()
+        except Exception:
+            logging.exception("Scrubbing %s failed", group_id)
         try:
             did_work = step(db, group_id, opts)
             delay = poll_interval
@@ -846,7 +1088,41 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "for the translator's near nodes (they are never compacted)",
     )
     run_p.add_argument("--poll-interval", type=float, default=5.0)
+    run_p.add_argument(
+        "--scrub-days",
+        type=positive_int,
+        default=defaults.scrub_days,
+        help="days between full verification passes in idle time",
+    )
+    run_p.add_argument(
+        "--scrub-interval",
+        type=float,
+        default=defaults.scrub_interval,
+        help="seconds between scrubs of one segment each, busy or idle",
+    )
     run_p.add_argument("--once", action="store_true")
+    scrub_p = sub.add_parser(
+        "scrub",
+        help="Verify due segments in full, or report scrub status.",
+        description="Verify the segments that are due in full, without "
+        "holding the group lock while it reads them.",
+    )
+    scrub_p.add_argument("group_id", nargs="?", default="default")
+    scrub_p.add_argument("--data-dir", default=defaults.data_dir)
+    scrub_p.add_argument(
+        "--scrub-days", type=positive_int, default=defaults.scrub_days
+    )
+    scrub_p.add_argument(
+        "--all", action="store_true", help="scrub every segment now"
+    )
+    scrub_p.add_argument(
+        "--status",
+        action="store_true",
+        help="print failed and overdue segments, and exit 1 on a failure",
+    )
+    verify_p = sub.add_parser("scrub-verify", help=argparse.SUPPRESS)
+    verify_p.add_argument("path")
+    verify_p.add_argument("--sha256", required=True)
     rb_p.add_argument("--generation", type=int, default=None)
 
     args = parser.parse_args(argv)
@@ -886,8 +1162,26 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             run_mib=args.run_mib,
             workers=args.workers,
             chunk_bytes=args.chunk_bytes,
+            scrub_days=args.scrub_days,
+            scrub_interval=args.scrub_interval,
         )
         indexer_main(args.group_id, opts, args.poll_interval, args.once)
+    elif args.command == "scrub-verify":
+        failure = verify_for_scrub(SegmentSpec(args.path, args.sha256))
+        if failure is not None:
+            print(failure, file=sys.stderr)
+            sys.exit(SCRUB_FAILED)
+    elif args.command == "scrub":
+        db = Database()
+        scrub_opts = Options(
+            data_dir=args.data_dir, scrub_days=args.scrub_days
+        )
+        if args.status:
+            report = indexbackend.scrub_report(db, args.scrub_days)
+            print(json.dumps(report, indent=2))
+            sys.exit(1 if report["failed"] else 0)
+        done = scrub_all(db, args.group_id, scrub_opts, args.all)
+        print(f"group={args.group_id} scrubbed={done}")
     elif args.command == "rollback":
         gen = rollback_generation(Database(), args.group_id, args.generation)
         print(f"group={args.group_id} current_generation={gen.generation}")

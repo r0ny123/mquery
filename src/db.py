@@ -2716,6 +2716,7 @@ class Database:
         expected: Optional[int] = None,
         *,
         not_indexed: Sequence[int] = (),
+        built_segment: Optional[Path] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
         segment is verified here, once; searches trust it after that for
@@ -2723,7 +2724,9 @@ class Database:
         The segments and `not_indexed` must cover the group's catalog ids
         up to `watermark` exactly once. Refuses a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
-        it. With `expected` (a generation id, or 0 for none), refuses
+        it. The indexer may pass its fresh `built_segment` for checksum
+        verification before a full idle scrub. With `expected` (a
+        generation id, or 0 for none), refuses
         unless that generation is still current, and trusts a segment
         given as the same SegmentSpec as in its manifest without hashing
         it again.
@@ -2759,7 +2762,9 @@ class Database:
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
-                    spec, segment, stamp = indexbackend.verify_segment(path)
+                    spec, segment, stamp = indexbackend.verify_segment(
+                        path, checksums_only=path == built_segment
+                    )
                     fresh.append(segment)
                     verified.append((spec, stamp))
                 manifest[field].append(spec._asdict())
