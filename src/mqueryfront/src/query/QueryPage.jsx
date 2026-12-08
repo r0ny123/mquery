@@ -3,7 +3,7 @@ import api, { errorText } from "../api";
 import { isStatusFinished } from "../utils";
 import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
-import { useParams, useLocation, useNavigate } from "react-router-dom";
+import { useParams, useLocation, useNavigate } from "react-router";
 
 const INITIAL_STATE = {
     isCollapsed: false,
