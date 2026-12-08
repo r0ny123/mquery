@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from .. import translator
+from ..config import app_config
 from ..lib import yarax
 from ..models.yarax import YaraxJob, YaraxRuleset
 from . import test_admission
@@ -41,7 +42,7 @@ def fake_translator(tmp_path, monkeypatch, body, version=None):
         f"PARSER_VERSION = {version!r}\n"
         f"BUILD_ID = {yarax.translator_build()!r}\n"
         "def translate(source, relaxed_re=False, limits=None, *, "
-        f"filesize=True):\n    {body}\n"
+        f"filesize=True, near=None):\n    {body}\n"
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "fake"))
 
@@ -86,6 +87,46 @@ def test_translation_has_a_query_per_rule_and_says_where_it_comes_from():
 def test_submission_translation_includes_filesize():
     sized = yarax.translate_rules(SIZED, translator.request(yarax.Options()))
     assert sized["combined"] == f"({MARKER} & filesize < 1048576)"
+
+
+@pytest.fixture
+def config(monkeypatch, request):
+    request.addfinalizer(app_config.yarax.clear_cache)
+    return lambda **values: configure(monkeypatch, **values)
+
+
+def test_near_nodes_only_when_configured(config):
+    off = translator.request(yarax.Options())
+    module = importlib.import_module("yx2ursa")
+    today = module.translate(RULE, relaxed_re=False, filesize=True)
+    plain = yarax.translate_rules(RULE, off)
+    assert json.dumps(plain) == json.dumps(
+        yarax.slim_translation(today, off.max_query)
+    )
+    assert '"near"' not in json.dumps(plain["combined_ir"])
+
+    config(translator_near="true")
+    on = translator.request(yarax.Options())
+    assert on.near == 256
+    near = yarax.translate_rules(RULE, on)
+    assert near["combined_ir"]["near"] == plain["combined_ir"]
+    assert near["combined"] == plain["combined"]
+    assert translator.request_key(on) != translator.request_key(off)
+
+
+@pytest.mark.parametrize(
+    "value, span", [("false", 0), ("on", 256), ("0", 0), ("512", 512)]
+)
+def test_near_setting_is_a_switch_or_a_span(config, value, span):
+    config(translator_near=value)
+    assert app_config.yarax.translator_near == span
+
+
+@pytest.mark.parametrize("value", ["2", "7"])
+def test_near_setting_rejects_tiny_spans(config, value):
+    config(translator_near=value)
+    with pytest.raises(ValueError, match="use true"):
+        _ = app_config.yarax.translator_near
 
 
 def test_size_only_range_is_usable_by_ursadb():
@@ -501,6 +542,18 @@ def test_known_rule_is_translated_again_if_sizes_were_disabled(
     assert len(env.rows(YaraxRuleset)) == 1
     assert sent_to_ursadb(env, job) == f"({MARKER} & filesize < 1048576)"
     assert sent_to_ursadb(env, old_job) == MARKER
+
+
+def test_known_rule_is_translated_again_when_near_is_turned_on(
+    env, monkeypatch
+):
+    old_job = submit(env, monkeypatch, RULE).query_hash
+    configure(monkeypatch, translator_near="true")
+    calls = count_children(monkeypatch)
+    job = submit(env, monkeypatch, RULE).query_hash
+    assert len(calls) == 1 and calls[0]["compile"] is False
+    assert sent_to_ursadb(env, job) == sent_to_ursadb(env, old_job)
+    assert "near" in link(env).translation["combined_ir"]
 
 
 def test_known_rejected_rule_is_not_translated(env, monkeypatch):
