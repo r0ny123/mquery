@@ -33,9 +33,9 @@ jobs:
       - name: Prepare
         run: mkdir -p third_party/yara-x/dist
       - name: Check
-        run: uv run --locked --only-group lint ruff check --output-format=github src tools
+        run: uv run --locked --only-group lint ruff check --output-format=github src tools sdk
       - name: Format
-        run: uv run --locked --only-group lint ruff format --check --diff src tools
+        run: uv run --locked --only-group lint ruff format --check --diff src tools sdk
 
   ty:
     name: ty
@@ -60,11 +60,12 @@ jobs:
       - name: App
         run: >-
           uv run --locked ty check --output-format=github --exit-zero-on-warning
-          --exclude src/tests --exclude src/utils src
+          --extra-search-path sdk --exclude src/tests --exclude src/utils
+          src sdk/mquery_client
       - name: Tests and utils
         run: >-
           uv run --locked ty check --output-format=github --exit-zero-on-warning
-          --extra-search-path src src/tests src/utils
+          --extra-search-path src --extra-search-path sdk src/tests src/utils
 
   frontend:
     name: frontend

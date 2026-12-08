@@ -3,7 +3,7 @@
 import logging
 import string
 import time
-import pytest  # type: ignore
+import pytest
 import requests
 import random
 import os
@@ -146,6 +146,23 @@ def test_translator_query_is_the_one_sent(add_files_to_index):
         translation["note"]
     )
     assert translation["rules"][0]["rule"] == "nymaim"
+
+
+@pytest.mark.timeout(30)
+def test_client_hunt(add_files_to_index):
+    word = add_files_to_index["clue_words"][0]
+    rule = f'rule sdk_hunt {{ strings: $a = "{word}" condition: $a }}'
+    url = "http://web:5000"
+
+    from mquery_client import Client
+
+    with Client(url) as client:
+        job = client.wait(client.submit(rule))
+        matches = list(client.matches(job["id"], page_size=1))
+
+    assert job["status"] == "done", job
+    assert len({match["id"] for match in matches}) == len(matches) == 2
+    assert all("sdk_hunt" in match["matches"] for match in matches)
 
 
 @pytest.mark.timeout(30)

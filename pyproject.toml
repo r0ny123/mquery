@@ -30,13 +30,16 @@ dependencies = [
 mwdb = ["mwdblib==3.2.1"]
 
 [dependency-groups]
-test = ["pytest", "pytest-timeout"]
+test = ["mquery-client", "pytest", "pytest-timeout"]
 lint = ["ruff==0.17.6", "ty==1.2.0", "types-requests"]
 dev = [{ include-group = "test" }, { include-group = "lint" }]
 
 [tool.uv]
 default-groups = ["dev"]
 find-links = ["third_party/yara-x/dist"]
+
+[tool.uv.sources]
+mquery-client = { path = "sdk", editable = true }
 
 [tool.setuptools]
 package-dir = { mquery = "src" }

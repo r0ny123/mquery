@@ -1,167 +1,103 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
+"""Compatibility entry point for the original mquery script."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
+import sys
 import time
-import requests
-import os
+from pathlib import Path
+from typing import cast
+
+from mquery_client import Client, Match
+from mquery_client.client import is_finished
 
 
+@dataclass
 class OutputSettings:
-    def __init__(self):
-        self.print_hash = True
-        self.print_matches = False
-        self.print_filenames = False
-        self.save_to_directory = None
+    print_hash: bool = True
+    print_matches: bool = False
+    print_filenames: bool = False
+    save_to_directory: str | None = None
 
 
-def query(mquery_server: str, yara_rule: str) -> str:
-    """Queries mquery server and returns a new job ID."""
-    res = requests.post(
-        f"{mquery_server}/api/query",
-        json={
-            "method": "query",
-            "raw_yara": yara_rule,
-            "taint": None,
-        },
-    ).json()
-    if "error" in res:
-        raise RuntimeError("Query error: " + res["error"])
-
-    return res["query_hash"]
+def _sha256(match: Match) -> str:
+    return cast(dict[str, str], match["meta"]["sha256"])["display_text"]
 
 
-def is_legacy_missing_parameter(r: requests.Response) -> bool:
-    """Whether a 422 is an old server saying `file_path` is required."""
-    try:
-        detail = r.json()["detail"]
-        return any(
-            "missing" in str(d["type"]) and d["loc"][-1] == "file_path"
-            for d in detail
-        )
-    except (ValueError, KeyError, TypeError, IndexError):
-        return False
-
-
-def download_match(
-    mquery_server: str, job_id: str, offset: int, match: dict
-) -> bytes:
-    sha256 = match["meta"]["sha256"]["display_text"]
-    r = None
-    if "id" in match:
-        r = requests.get(
-            f"{mquery_server}/api/download",
-            {"job_id": job_id, "match_id": match["id"]},
-        )
-    if r is None or (r.status_code == 422 and is_legacy_missing_parameter(r)):
-        r = requests.get(
-            f"{mquery_server}/api/download",
-            {
-                "job_id": job_id,
-                "ordinal": offset,
-                "file_path": match["file"],
-            },
-        )
-    r.raise_for_status()
-    if hashlib.sha256(r.content).hexdigest() != sha256:
+def _download(client: Client, job_id: str, match: Match) -> bytes:
+    data = client.download(job_id, match["id"])
+    sha256 = _sha256(match)
+    if hashlib.sha256(data).hexdigest() != sha256:
         raise RuntimeError(f"Downloaded file does not match {sha256}")
-    return r.content
+    return data
 
 
-def process_job(
-    mquery_server: str, job_id: str, output: OutputSettings
-) -> None:
-    offset = 0
-
-    while True:
-        MAX_SAMPLES = 50
-        out = requests.get(
-            f"{mquery_server}/api/matches/{job_id}",
-            {"offset": offset, "limit": MAX_SAMPLES},
-        ).json()
-
-        if "error" in out:
-            raise RuntimeError(out["error"])
-
-        matches = out["matches"]
-        for match in matches:
-            sha256 = match["meta"]["sha256"]["display_text"]
-            line = sha256
-
-            file_path = match["file"]
-            if output.print_filenames:
-                line += f" {file_path}"
-
-            if output.print_matches:
-                for matched_rule in match["matches"]:
-                    line += f" {matched_rule}"
-
-            print(line)
-
-            if output.save_to_directory is not None:
-                data = download_match(mquery_server, job_id, offset, match)
-                with open(
-                    f"{output.save_to_directory}/{sha256}", "wb"
-                ) as outf:
-                    outf.write(data)
-
-            offset += 1
-
-        FINISHED_STATES = ["cancelled", "done"]
-        if not matches:
-            if out["job"]["status"] in FINISHED_STATES:
-                break
-
-            time.sleep(1.0)
+def download_match(server: str, job_id: str, match: Match) -> bytes:
+    with Client(server) as client:
+        return _download(client, job_id, match)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="")
+def query(server: str, yara_rule: str) -> str:
+    with Client(server) as client:
+        return client.submit(yara_rule)
 
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--yara", help="Yara rule to use for query")
-    group.add_argument("--job", help="Job ID to print or download")
 
+def process_job(server: str, job_id: str, output: OutputSettings) -> str:
+    """Print matches as they arrive and return the final job status."""
+    after = None
+    with Client(server) as client:
+        while True:
+            page = client.match_page(job_id, limit=50, after=after)
+            for match in page["matches"]:
+                sha256 = _sha256(match)
+                fields = [sha256]
+                if output.print_filenames:
+                    fields.append(match["file"])
+                if output.print_matches:
+                    fields.extend(match["matches"])
+                print(" ".join(fields), flush=True)
+
+                if output.save_to_directory is not None:
+                    data = _download(client, job_id, match)
+                    (Path(output.save_to_directory) / sha256).write_bytes(data)
+            if page["next_cursor"] is not None:
+                after = page["next_cursor"]
+            elif is_finished(page["job"]):
+                return page["job"]["status"]
+            else:
+                time.sleep(1.0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--yara", type=Path, help="YARA rule file")
+    source.add_argument("--job", help="job ID to print or download")
     parser.add_argument(
-        "--mquery",
-        default="http://localhost",
-        help="Change mquery server address",
+        "--mquery", default="http://localhost", help="server URL"
     )
-    parser.add_argument(
-        "--print-filenames",
-        default=False,
-        action="store_true",
-        help="Print matched filenames",
-    )
-    parser.add_argument(
-        "--print-matches",
-        default=False,
-        action="store_true",
-        help="Print matched rules",
-    )
-    parser.add_argument(
-        "--save",
-        default=None,
-        help="Download matched samples to the provided directory",
-    )
-
+    parser.add_argument("--print-filenames", action="store_true")
+    parser.add_argument("--print-matches", action="store_true")
+    parser.add_argument("--save", help="directory for downloaded samples")
     args = parser.parse_args()
-    output = OutputSettings()
-    output.print_filenames = args.print_filenames
-    output.print_matches = args.print_matches
-    output.save_to_directory = args.save
 
+    output = OutputSettings(
+        print_matches=args.print_matches,
+        print_filenames=args.print_filenames,
+        save_to_directory=args.save,
+    )
     if args.save is not None:
-        os.makedirs(args.save, exist_ok=True)
-
-    if args.yara:
-        with open(args.yara, "r") as f:
-            yara_rule = f.read()
-        job_id = query(args.mquery, yara_rule)
-    else:
-        job_id = args.job
-
-    process_job(args.mquery, job_id, output)
+        Path(args.save).mkdir(parents=True, exist_ok=True)
+    job_id = (
+        query(args.mquery, args.yara.read_text(encoding="utf-8"))
+        if args.yara
+        else args.job
+    )
+    status = process_job(args.mquery, job_id, output)
+    if status != "done":
+        print(f"mquery: job {job_id} is {status}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

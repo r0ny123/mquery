@@ -3,9 +3,12 @@
 import hashlib
 import os
 import time
-from types import SimpleNamespace
+from functools import partial
 
+import httpx
 import pytest
+
+from mquery_client import Client
 
 from .. import scanworker, tasks
 from ..lib import yarax
@@ -71,45 +74,27 @@ def test_filesystem_boundary_handles_mixed_utf8_without_locale(
         assert os.pread(fd, len(payload) + 1, 0) == payload
 
 
-LEGACY_422 = {
-    "detail": [
-        {
-            "loc": ["query", "file_path"],
-            "msg": "field required",
-            "type": "value_error.missing",
-        }
-    ]
-}
+def cli_server(monkeypatch, content, listing=()):
+    """Fake mquery server serving `listing` and downloading `content`."""
+    job = {"status": "done", "retry_at": None}
 
-
-def cli_server(monkeypatch, by_id, by_path, listing=None):
-    """Fake mquery server: `by_id` and `by_path` are (status, body, json)."""
-    calls = []
-
-    def fake_get(url, params):
-        if "/api/matches/" in url:
-            return SimpleNamespace(
-                json=lambda: (
-                    {"matches": listing, "job": {"status": "done"}}
-                    if params["offset"] == 0
-                    else {"matches": [], "job": {"status": "done"}}
-                )
+    def handle(request):
+        if request.url.path == "/api/matches/j1":
+            matches = [] if request.url.params.get("after") else listing
+            cursor = matches[-1]["id"] if matches else None
+            return httpx.Response(
+                200,
+                json={"job": job, "matches": matches, "next_cursor": cursor},
             )
-        calls.append(params)
-        status, content, detail = by_id if "match_id" in params else by_path
-        return SimpleNamespace(
-            status_code=status,
-            content=content,
-            json=lambda: detail,
-            raise_for_status=lambda: (
-                None
-                if status < 400
-                else (_ for _ in ()).throw(RuntimeError(f"HTTP {status}"))
-            ),
-        )
+        assert request.url.path == "/api/download"
+        assert dict(request.url.params) == {"job_id": "j1", "match_id": "7"}
+        return httpx.Response(200, content=content)
 
-    monkeypatch.setattr(mquery_cli.requests, "get", fake_get)
-    return calls
+    monkeypatch.setattr(
+        mquery_cli,
+        "Client",
+        partial(Client, transport=httpx.MockTransport(handle)),
+    )
 
 
 def cli_match(content):
@@ -119,51 +104,66 @@ def cli_match(content):
         "meta": {
             "sha256": {"display_text": hashlib.sha256(content).hexdigest()}
         },
+        "matches": ["rule"],
     }
 
 
-def test_cli_download_falls_back_only_on_legacy_missing_parameter(monkeypatch):
+def test_cli_downloads_by_match_id(monkeypatch):
     data = b"sample-bytes"
-    calls = cli_server(monkeypatch, (422, b"", LEGACY_422), (200, data, None))
-    assert (
-        mquery_cli.download_match("http://m", "j1", 3, cli_match(data)) == data
-    )
-    assert calls[1] == {
-        "job_id": "j1",
-        "ordinal": 3,
-        "file_path": "/tmp/sample\ufffd",
-    }
-
-    # Any other 422 is a real refusal, not an old server.
-    calls = cli_server(
-        monkeypatch, (422, b"", {"detail": "bad id"}), (200, data, None)
-    )
-    with pytest.raises(RuntimeError, match="HTTP 422"):
-        mquery_cli.download_match("http://m", "j1", 3, cli_match(data))
-    assert len(calls) == 1
-
-    cli_server(monkeypatch, (422, b"", LEGACY_422), (404, b"", None))
-    with pytest.raises(RuntimeError, match="HTTP 404"):
-        mquery_cli.download_match("http://m", "j1", 3, cli_match(data))
+    cli_server(monkeypatch, data)
+    assert mquery_cli.download_match("http://m", "j1", cli_match(data)) == data
 
 
 def test_cli_refuses_bytes_with_the_wrong_sha256(tmp_path, monkeypatch):
-    # An old server maps U+FFFD to some other file with the same display name.
-    cli_server(
-        monkeypatch, (422, b"", LEGACY_422), (200, b"another file", None)
-    )
     match = cli_match(b"wanted file")
+    cli_server(monkeypatch, b"another file", [match])
     with pytest.raises(RuntimeError, match="does not match"):
-        mquery_cli.download_match("http://m", "j1", 0, match)
+        mquery_cli.download_match("http://m", "j1", match)
 
-    cli_server(
-        monkeypatch,
-        (200, b"another file", None),
-        (200, b"another file", None),
-        listing=[match],
-    )
     settings = mquery_cli.OutputSettings()
     settings.save_to_directory = str(tmp_path)
     with pytest.raises(RuntimeError, match="does not match"):
         mquery_cli.process_job("http://m", "j1", settings)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_process_job_streams_and_returns_status(monkeypatch, capsys):
+    cli_server(monkeypatch, b"", [cli_match(b"x")])
+    assert (
+        mquery_cli.process_job("http://m", "j1", mquery_cli.OutputSettings())
+        == "done"
+    )
+    assert len(capsys.readouterr().out.split()) == 1
+
+
+@pytest.mark.parametrize("status, code", [("done", None), ("cancelled", 2)])
+def test_cli_script_exit_code_follows_final_status(
+    monkeypatch, capsys, status, code
+):
+    replies = iter(
+        [
+            {"status": "processing", "retry_at": None},
+            {"status": status, "retry_at": None},
+        ]
+    )
+
+    def handle(request):
+        return httpx.Response(
+            200,
+            json={"job": next(replies), "matches": [], "next_cursor": None},
+        )
+
+    monkeypatch.setattr(
+        mquery_cli,
+        "Client",
+        partial(Client, transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(mquery_cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr("sys.argv", ["mquery", "--job", "j1"])
+    if code is None:
+        mquery_cli.main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            mquery_cli.main()
+        assert exc.value.code == code
+        assert status in capsys.readouterr().err

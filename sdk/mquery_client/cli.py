@@ -1,0 +1,114 @@
+"""Command-line interface for mquery hunts and livehunt rules."""
+
+import argparse
+from collections.abc import Sequence
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import sys
+from typing import NoReturn
+
+import httpx
+
+from .client import Client, WaitTimeout
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
+def _seconds(value: str) -> float:
+    seconds = float(value)
+    if not isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(
+            "expected nonnegative, finite seconds"
+        )
+    return seconds
+
+
+def _hunt(client: Client, args: argparse.Namespace) -> int:
+    job_id = client.submit(
+        args.rule.read_text(encoding="utf-8"),
+        taints=args.taint,
+        options={
+            "force_slow_queries": args.force_slow_queries,
+            "full_run": args.full_run,
+        },
+    )
+    result: dict[str, object] = {"id": job_id, "status": "submitted"}
+    if args.wait:
+        try:
+            result.update(client.wait(job_id, timeout=args.timeout))
+        except WaitTimeout as exc:
+            result.update(exc.job or {})
+            print(exc, file=sys.stderr)
+    print(json.dumps(result) if args.json else job_id)
+    return 2 if args.wait and result["status"] != "done" else 0
+
+
+def _matches(client: Client, job_id: str) -> int:
+    for match in client.matches(job_id):
+        print(json.dumps(match), flush=True)
+    # Read the status last: a job finishing mid-way must not look incomplete.
+    return 0 if client.job(job_id)["status"] == "done" else 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _Parser(prog="mquery", description=__doc__)
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("MQUERY_URL", "http://localhost"),
+        help="server URL (defaults to MQUERY_URL or http://localhost)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    hunt = commands.add_parser("hunt", help="submit a YARA hunt")
+    hunt.add_argument("rule", type=Path)
+    hunt.add_argument("--wait", action="store_true")
+    hunt.add_argument(
+        "--timeout", type=_seconds, help="polling limit in seconds"
+    )
+    hunt.add_argument("--json", action="store_true")
+    hunt.add_argument(
+        "--taint", action="append", help="taint to search; repeatable"
+    )
+    hunt.add_argument("--force-slow-queries", action="store_true")
+    hunt.add_argument("--full-run", action="store_true")
+
+    matches = commands.add_parser("matches", help="list matches as JSON lines")
+    matches.add_argument("job_id")
+
+    live = commands.add_parser("live", help="manage livehunt rules")
+    live_commands = live.add_subparsers(dest="action", required=True)
+    add = live_commands.add_parser("add", help="add a livehunt rule")
+    add.add_argument("rule", type=Path)
+    add.add_argument(
+        "--name", help="rule set name (defaults to the file stem)"
+    )
+    live_commands.add_parser("ls", help="list livehunt rules as JSON")
+    args = parser.parse_args(argv)
+    if args.command == "hunt" and args.timeout is not None and not args.wait:
+        parser.error("--timeout requires --wait")
+
+    try:
+        with Client(args.url, token=os.environ.get("MQUERY_TOKEN")) as client:
+            if args.command == "hunt":
+                return _hunt(client, args)
+            if args.command == "matches":
+                return _matches(client, args.job_id)
+            if args.action == "add":
+                rule = client.live_add(
+                    args.rule.read_text(encoding="utf-8"),
+                    name=args.name or args.rule.stem,
+                )
+                print(rule["id"])
+            else:
+                print(json.dumps(client.live_list()))
+    except KeyboardInterrupt:
+        return 130
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+        print(f"mquery: {exc}", file=sys.stderr)
+        return 1
+    return 0
