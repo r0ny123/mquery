@@ -217,7 +217,7 @@ test("a submission's answer is shown only beside the text it was for", async () 
         "../utils": {},
         "./QueryLayoutManager": "layout",
         "../components/ErrorBoundary": "boundary",
-        "react-router-dom": {
+        "react-router": {
             useParams: () => ({}),
             useLocation: () => ({}),
             useNavigate: () => () => {},

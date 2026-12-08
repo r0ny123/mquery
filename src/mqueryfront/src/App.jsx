@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Routes, Route } from "react-router-dom";
+import { Routes, Route } from "react-router";
 import Navigation from "./Navigation";
 import QueryPage from "./query/QueryPage";
 import RecentPage from "./recent/RecentPage";

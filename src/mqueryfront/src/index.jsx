@@ -2,7 +2,7 @@ import "bootstrap/dist/css/bootstrap.min.css";
 import "bootstrap/dist/js/bootstrap.bundle.min";
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
+import { BrowserRouter } from "react-router";
 // Vite turns a ?worker import into a worker constructor.
 // eslint-disable-next-line import/default
 import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
