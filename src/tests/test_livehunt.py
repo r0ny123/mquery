@@ -161,10 +161,10 @@ def test_a_match_and_a_failure_on_one_file_stay_apart(lh_env, monkeypatch):
     real = sweep.scan_file
 
     def scan_file(*args, **kwargs):
-        found, size, path, digest = real(*args, **kwargs)
+        found, *rest = real(*args, **kwargs)
         slow = max(found)  # the second rule set
         found[slow] = yarax.Outcome(yarax.TIMEOUT, "engine")
-        return found, size, path, digest
+        return found, *rest
 
     monkeypatch.setattr(sweep, "scan_file", scan_file)
     lh_env.drain()

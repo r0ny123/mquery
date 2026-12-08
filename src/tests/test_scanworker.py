@@ -215,7 +215,8 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
             settings,
             float("inf"),
         )
-    assert actual == expected
+    # The worker also notes what it read from disk.
+    assert actual._replace(disk=0) == expected
 
 
 @pytest.mark.parametrize("when", ["after_mapping", "after_scan"])

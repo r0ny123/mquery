@@ -600,6 +600,27 @@ def test_s2_taints(s2_hunt, fake_s2py):
     assert s2_hunt.matched(job_id) == {paths[0], paths[2], paths[4]}
 
 
+def test_a_hunt_records_the_bytes_it_read_from_disk(s2_hunt, fake_s2py):
+    """What a search reads is the files' size on disk (a stored sample
+    compressed), apart from the bytes it scans (decoded)."""
+    padding = b"x" * 5000
+    ids, paths = s2_hunt.add_files([("a", b"HIT a" + padding)])
+    more, stored = s2_hunt.add_files([("b", b"HIT b" + padding)], stored=True)
+    s2_hunt.db.publish_generation(
+        "default", more[-1], [s2_hunt.segment("g1", ids + more)]
+    )
+    job_id = s2_hunt.submit()
+    s2_hunt.drain()
+    detail = s2_hunt.db.get_job_detail(job_id)
+    assert detail.status == JobStatus.done and detail.files_matched == 2
+    compressed = Path(stored[0]).stat().st_size
+    on_disk = Path(paths[0]).stat().st_size + compressed
+    assert compressed < 1000
+    assert detail.accounting.bytes_read == on_disk
+    assert detail.accounting.bytes_scanned == 2 * len(b"HIT a" + padding)
+    assert detail.accounting.bytes_read < detail.accounting.bytes_scanned
+
+
 def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
     """A rerun of a rule takes over the outcomes of the last finished run
     for the files it covered and scans only newer ones, and ends up with

@@ -340,11 +340,11 @@ def engine(sweep: Job, searches: List[Member]) -> Engine:
 def scan_file(
     agent, sweep: Job, scanner: Engine, name: str, source: Optional[str] = None
 ) -> Tuple[
-    Optional[Dict[int, yarax.Outcome]], int, Optional[str], Optional[str]
+    Optional[Dict[int, yarax.Outcome]], int, int, Optional[str], Optional[str]
 ]:
     """Fetch, read and scan one file, a stored sample added from `source`
     when there is one. Returns the outcome per member, the bytes scanned,
-    the path the file was scanned from and, for a stored sample that
+    the bytes read from disk, the path the file was scanned from and, for a stored sample that
     matched, the sha256 of its bytes. No outcomes means a filter plugin
     left the file out."""
     from .tasks import candidate, job_pin
@@ -352,6 +352,7 @@ def scan_file(
     def failed(outcome: yarax.Outcome):
         return (
             {m.internal_id: outcome for m in scanner.searches},
+            0,
             0,
             path,
             None,
@@ -361,7 +362,7 @@ def scan_file(
     try:
         with candidate(agent.plugins, job_pin(sweep), name) as opened:
             if opened is None:
-                return None, 0, None, None
+                return None, 0, 0, None, None
             path, _, fd, info = opened
             data, _ = yarax.read_open(
                 fd,
@@ -386,7 +387,7 @@ def scan_file(
     digest = None
     if source and any(o.kind == yarax.MATCH for o in outcomes.values()):
         digest = hashlib.sha256(data).hexdigest()
-    return outcomes, len(data), path, digest
+    return outcomes, len(data), info.st_size, path, digest
 
 
 def scan_batch(agent, claim: Claim, renew) -> None:
@@ -408,7 +409,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     found: Dict[int, List[Match]] = {m.internal_id: [] for m in searches}
     errored = dict.fromkeys(found, 0)
     timeouts = dict.fromkeys(found, 0)
-    filtered = scanned_bytes = timed_out = 0
+    filtered = scanned_bytes = read_bytes = timed_out = 0
     by_id = {m.internal_id: m for m in searches}
     # Files that were not plainly scanned: [name, outcome] for a filtered
     # file, [name, outcome, search] for a file without a verdict for one
@@ -424,7 +425,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             if time.monotonic() + budget > deadline:
                 agent.db.renew_deadline(claim.token, budget)
                 deadline = time.monotonic() + budget
-            outcomes, size, path, digest = scan_file(
+            outcomes, size, disk, path, digest = scan_file(
                 agent, sweep, scanner, name, stored.get(name)
             )
             if outcomes is None:
@@ -432,6 +433,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                 exceptions.append([name, FILTERED])
                 continue
             scanned_bytes += size
+            read_bytes += disk
             before = sum(timeouts.values())
             for member_id, outcome in outcomes.items():
                 if outcome.kind == yarax.MATCH:
@@ -484,6 +486,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         timeouts=timed_out,
         scan_cpu_ns=scanner.cpu_ns - cpu_ns,
         scan_ns=time.monotonic_ns() - started,
+        read_bytes=read_bytes,
         fan_out={
             member_id: (
                 found[member_id],

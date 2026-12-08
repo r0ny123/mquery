@@ -409,6 +409,7 @@ class Database:
                     candidates=work.total_files,
                     files_scanned=work.files_processed,
                     bytes_scanned=work.bytes_scanned,
+                    bytes_read=work.bytes_read,
                     timeouts=job.sweep_timeouts
                     if job.sweep_id
                     else job.scan_timeouts,
@@ -1193,6 +1194,7 @@ class Database:
                 files_errored = files_errored + :errored,
                 files_matched = files_matched + (SELECT count(*) FROM added),
                 bytes_scanned = bytes_scanned + :bytes,
+                bytes_read = bytes_read + :read_bytes,
                 scan_timeouts = scan_timeouts + :timeouts,
                 scan_cpu_ns = scan_cpu_ns + :scan_cpu_ns,
                 scan_ns = scan_ns + :scan_ns,
@@ -1220,6 +1222,7 @@ class Database:
         timeouts: int = 0,
         scan_cpu_ns: int = 0,
         scan_ns: int = 0,
+        read_bytes: int = 0,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
@@ -1282,6 +1285,7 @@ class Database:
                     matches=match_rows(matches),
                     exceptions=json.dumps(exceptions) if exceptions else None,
                     bytes=scanned_bytes,
+                    read_bytes=read_bytes,
                     errored=errored,
                     timeouts=timeouts,
                     scan_cpu_ns=scan_cpu_ns,
@@ -1692,7 +1696,8 @@ class Database:
         job.retry_at = job.finished = job.error = None
         job.files_processed = job.files_filtered = job.files_matched = 0
         job.files_errored = job.total_files = 0
-        job.bytes_scanned = job.scan_timeouts = job.scan_cpu_ns = 0
+        job.bytes_scanned = job.bytes_read = job.scan_timeouts = 0
+        job.scan_cpu_ns = 0
         job.scan_ns = job.lookup_ns = 0
         job.datasets_left = job.total_datasets = total
         job.agents_left = sum(bool(ids) for ids in pins.values())
