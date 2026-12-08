@@ -212,10 +212,34 @@ def test_stored_explanation_is_bounded():
     assert kept["combined"] is None
     assert len(kept["rules"]) == 400
     assert "patterns" in kept["rules"][0]
-    assert kept["rules"][-1] == {"rule": "r399", "all": False, "omitted": True}
+    assert kept["rules"][-1] == {
+        "rule": "r399",
+        "all": False,
+        "private": False,
+        "has_literal": True,
+        "omitted": True,
+    }
     # Whole entries or none: a query that is listed is the real one.
     for rule in kept["rules"]:
         assert rule.get("omitted") or rule["query"].startswith("{4d41")
+
+
+def test_omitted_rule_details_do_not_change_slow_query_admission():
+    source = "\n".join(
+        f'private rule p{i} {{ strings: $a = "MARKER_{i:05}" condition: $a }}'
+        for i in range(300)
+    )
+    source += "\nrule sized { condition: filesize > 0 }\n" + RULE
+    source += "\nprivate rule spare { condition: filesize > 0 }"
+    wanted = yarax.TranslateRequest(max_query=2000, filesize=True)
+    kept = yarax.translate_rules(source, wanted)
+    assert all(rule["omitted"] for rule in kept["rules"][-3:])
+    admitted = SimpleNamespace(
+        translation=yarax.Translation(result=kept), translator_key=None
+    )
+    plan = translator.plan(admitted)
+    assert plan.query == f"(filesize > 0 | {MARKER})"
+    assert plan.slow_rules() == ["sized"]
 
 
 # The child process
@@ -436,6 +460,26 @@ def test_known_rule_reuses_the_translation_of_an_earlier_job(env, monkeypatch):
     submit(env, monkeypatch, RULE)
     job = submit(env, monkeypatch, RULE).query_hash
     assert len(calls) == 1 and len(env.rows(YaraxRuleset)) == 1
+    assert sent_to_ursadb(env, job) == MARKER
+
+
+def test_known_rule_is_translated_again_if_omitted_details_are_old(
+    env, monkeypatch
+):
+    submit(env, monkeypatch, RULE)
+    row = link(env)
+    assert row.translation is not None and "combined_ir" in row.translation
+    with env.db.session() as session:
+        row.translation = {
+            **row.translation,
+            "rules": [{"rule": "marker", "all": False, "omitted": True}],
+        }
+        session.add(row)
+        session.commit()
+
+    calls = count_children(monkeypatch)
+    job = submit(env, monkeypatch, RULE).query_hash
+    assert len(calls) == 1 and calls[0]["compile"] is False
     assert sent_to_ursadb(env, job) == MARKER
 
 

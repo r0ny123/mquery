@@ -33,9 +33,6 @@ EVERY_FILE = "{}"
 # ursadb command as it is, so anything else (a quote, a semicolon) means
 # it is not one of ours and it is not sent.
 _QUERY_TEXT = re.compile(r"[0-9a-z{}()&|,<>= ]+")
-# A byte literal in a query, the only kind of leaf that narrows the
-# candidates by content. Size leaves alone still select nearly every file.
-_LITERAL = re.compile(r"\{[0-9a-f]")
 
 
 def unavailable() -> Optional[str]:
@@ -108,12 +105,12 @@ class Plan(NamedTuple):
         reported rule whose query has no byte literal, size bounds only
         or nothing, selects nearly every file."""
         public = [rule for rule in self.rules if not rule.get("private")]
-        if self.query != EVERY_FILE and _LITERAL.search(self.query):
-            # A rule left out of a long translation has no query here.
+        if yarax.has_literal(self.query):
             return [
                 rule["rule"]
                 for rule in public
-                if "query" in rule and not _LITERAL.search(str(rule["query"]))
+                if not rule.get("has_literal")
+                and not yarax.has_literal(rule.get("query"))
             ]
         slow = [rule["rule"] for rule in public if rule.get("all")]
         return slow or [rule["rule"] for rule in public] or ["all of them"]

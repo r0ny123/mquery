@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -321,6 +322,14 @@ def parser_mismatch(module: Any) -> Optional[str]:
     )
 
 
+# Size bounds alone do not narrow the candidates by content.
+_LITERAL = re.compile(r"\{[0-9a-f]")
+
+
+def has_literal(query: object) -> bool:
+    return isinstance(query, str) and bool(_LITERAL.search(query))
+
+
 def _slim_rule(rule: Dict[str, Any], patterns: bool) -> Dict[str, Any]:
     slim = {
         key: rule.get(key)
@@ -372,8 +381,13 @@ def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
                 budget -= size
                 break
         else:
-            entry = {"rule": rule.get("rule"), "all": rule.get("all")}
-            entry["omitted"] = True
+            entry = {
+                "rule": rule.get("rule"),
+                "all": rule.get("all"),
+                "private": rule.get("private"),
+                "has_literal": has_literal(rule.get("query")),
+                "omitted": True,
+            }
         kept["rules"].append(entry)
     return kept
 

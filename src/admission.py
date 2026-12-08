@@ -282,9 +282,16 @@ def translate_known(
             .where(col(YaraxJob.translation).is_not(None))
             .order_by(col(YaraxJob.job_id).desc())
         ).first()
-    if earlier is not None and (
-        earlier.translation.get("combined") is None
-        or "combined_ir" in earlier.translation
+    if (
+        earlier is not None
+        and (
+            earlier.translation.get("combined") is None
+            or "combined_ir" in earlier.translation
+        )
+        and all(
+            not rule.get("omitted") or "has_literal" in rule
+            for rule in earlier.translation.get("rules", [])
+        )
     ):
         return yarax.Translation(result=earlier.translation)
     key = dict(
