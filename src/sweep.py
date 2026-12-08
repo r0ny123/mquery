@@ -28,7 +28,6 @@ the worker's heartbeat. A child that dies or hangs costs the file it was
 on, and the next file gets a new one.
 """
 
-import hashlib
 import logging
 import multiprocessing
 import threading
@@ -239,11 +238,14 @@ class SharedScanner:
         return outcomes
 
 
-def _stored_digest(
-    stored: bool, data: bytes | memoryview, outcomes: Outcomes
+def _digest(
+    fd: int, info, data: bytes | memoryview, outcomes: Outcomes
 ) -> Optional[str]:
-    if stored and any(o.kind == yarax.MATCH for o in outcomes.values()):
-        return hashlib.sha256(data).hexdigest()
+    """The sha256 of the bytes scanned, when they matched for anyone:
+    from the buffer, as the file may be gone or another by the time the
+    match is recorded."""
+    if any(o.kind == yarax.MATCH for o in outcomes.values()):
+        return yarax.digest(fd, info, data)
     return None
 
 
@@ -309,10 +311,10 @@ def scan_path(
 
     path, name, pin, max_size, stored = request
     try:
-        with open_candidate(pin, name, path) as (_, _, fd, info):
+        with open_candidate(pin, name, path) as (_, fd, info):
             with yarax.scan_open(fd, info, max_size, stored) as data:
                 outcomes = scanner.scan(data, externals)
-                digest = _stored_digest(stored, data, outcomes)
+                digest = _digest(fd, info, data, outcomes)
                 return ScanResult(outcomes, len(data), info.st_size, digest)
     except yarax.ReadFailed as exc:
         outcome = exc.outcome
@@ -599,8 +601,8 @@ def scan_file(
 ) -> Scanned:
     """Fetch, read and scan one file, a stored sample added from `source`
     when there is one. Returns the outcome per member, the bytes scanned,
-    the bytes read from disk, the scanned path and, for a stored sample
-    that matched, the sha256 of its bytes. No outcomes means a filter
+    the bytes read from disk, the scanned path and, for a file that
+    matched, the sha256 of the bytes scanned. No outcomes means a filter
     plugin left the file out."""
     stored = {name: source} if source is not None else {}
     return next(scan_files(agent, sweep, scanner, [name], stored))[1]
@@ -661,12 +663,12 @@ def scan_files(
                     entries.append(None)
                     requests.append((request, externals))
                     continue
-                with open_candidate(pin, name, path) as (_, _, fd, info):
+                with open_candidate(pin, name, path) as (_, fd, info):
                     data, _ = yarax.read_open(
                         fd, info, max_size, stored=request.stored
                     )
                     outcomes = scanner.scan(data, externals)
-                digest = _stored_digest(request.stored, data, outcomes)
+                    digest = _digest(fd, info, data, outcomes)
                 entries.append(
                     (outcomes, len(data), info.st_size, path, digest)
                 )
@@ -745,6 +747,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                     before = sum(timeouts.values())
                     for member_id, outcome in outcomes.items():
                         if outcome.kind == yarax.MATCH:
+                            assert digest is not None
                             found[member_id].append(
                                 agent.make_match(
                                     by_id[member_id].id,

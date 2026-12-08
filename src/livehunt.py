@@ -530,6 +530,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
             out = _merge(found, names)
             outcomes.append((cid, out.kind, out.reason[:200] or None))
             if out.rules:
+                assert digest is not None
                 matches.append(
                     agent.make_match(
                         claim.job.id,

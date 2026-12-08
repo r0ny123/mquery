@@ -116,7 +116,7 @@ def sweep_members(
 ) -> Tuple[List["Job"], bool]:
     """The searches of the next shared sweep, if one is ready, and whether
     it is the slow one, from those waiting with their rulesets (oldest
-    first). A sweep takes the taints of the oldest; others wait.
+    first). A sweep is for one set of taints; searches with others wait.
 
     With lanes.sweep_samples, a search over sweep_max_rules rules, or
     over sweep_rule_budget per rule (Database.measure_sweeps), is slow.
@@ -124,36 +124,33 @@ def sweep_members(
     rules (or one search). A search waits until its rules are timed; if
     they could not be, it is not slow. Either sweep starts once its
     searches would read the whole index together, or the first waited
-    lanes.sweep_interval; if both can, the one with the oldest search."""
+    lanes.sweep_interval. Of the sweeps that can start, the one with the
+    oldest search goes first."""
     config, interval = app_config.lanes, app_config.lanes.sweep_interval
     timed = bool(sweep_samples())
-    taints = sorted(waiting[0][0].taints or []) if waiting else []
-    waiting = [row for row in waiting if sorted(row[0].taints or []) == taints]
-    kinds: Dict[bool, List["Job"]] = {False: [], True: []}
+    kinds: Dict[Tuple[Tuple[str, ...], bool], List["Job"]] = {}
     for job, ruleset in waiting:
+        taints = tuple(sorted(job.taints or []))
         if not timed or ruleset is None:
-            kinds[False].append(job)
+            kinds.setdefault((taints, False), []).append(job)
         elif ruleset.sweep_sample is not None:
             rules, cost = rule_count(job.raw_yara), ruleset.sweep_cost
-            kinds[
+            slow = (
                 rules > config.sweep_max_rules
                 or (cost or 0) > config.sweep_rule_budget * rules
-            ].append(job)
+            )
+            kinds.setdefault((taints, slow), []).append(job)
     # A search with no estimate (one the index can't narrow) reads
     # everything anyway.
     ready = [
-        jobs
-        for jobs in kinds.values()
-        if jobs
-        and (
-            sum((job.estimate or {}).get("share", 1.0) for job in jobs) >= 1
-            or now >= min(job.last_progress or 0 for job in jobs) + interval
-        )
+        (kind, jobs)
+        for kind, jobs in kinds.items()
+        if sum((job.estimate or {}).get("share", 1.0) for job in jobs) >= 1
+        or now >= min(job.last_progress or 0 for job in jobs) + interval
     ]
     if not ready:
         return [], False
-    members = min(ready, key=lambda jobs: jobs[0].internal_id)
-    slow = members is kinds[True]
+    (_, slow), members = min(ready, key=lambda kind: kind[1][0].internal_id)
     if slow:
         rules = list(accumulate(rule_count(job.raw_yara) for job in members))
         members = members[

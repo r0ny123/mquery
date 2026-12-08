@@ -626,14 +626,15 @@ class Database:
         ).scalar_one()
         if dataset_count != job.total_datasets:
             return
-        if job.files_errored:
-            if not job.shared_sweep:
-                self._end_incomplete(
-                    job,
-                    f"{job.files_errored} files have no verdict from YARA-X, "
-                    f"for one {self._no_verdict(session, job)}"[:1000],
-                    int(time()),
-                )
+        # A shared sweep's files without a verdict count for its members
+        # (see _close_sweep).
+        if job.files_errored and not job.shared_sweep:
+            self._end_incomplete(
+                job,
+                f"{job.files_errored} files have no verdict from YARA-X, "
+                f"for one {self._no_verdict(session, job)}"[:1000],
+                int(time()),
+            )
         else:
             job.status = JobStatus.done
             job.finished = int(time())
@@ -1938,12 +1939,18 @@ class Database:
         no worker has touched for queue.wait is given up for this
         attempt, and a due retry is started here, on the datasets it was
         pinned to. A search waiting for a shared sweep has lanes.
-        sweep_interval more, and none while a sweep runs.
+        sweep_interval more, and none while a sweep runs. A sweep that can
+        start does so first, so a search that waited through a sweep for
+        other taints is not given up as soon as it ends.
 
         A sweep step that waited lanes.LANE_AGE moves up to the batch
         lane, so steady batch work can't starve the sweep. It goes no
         higher: interactive steps always go first.
         """
+        try:
+            self._start_sweep(now)
+        except Exception:
+            logging.exception("Cannot start a shared sweep")
         with self.session() as session:
             retries = session.exec(
                 select(Job.id).where(
@@ -2043,11 +2050,6 @@ class Database:
 
         for job_id in retries:
             self._retry(job_id, now)
-
-        try:
-            self._start_sweep(now)
-        except Exception:
-            logging.exception("Cannot start a shared sweep")
 
     def create_search_task(
         self,

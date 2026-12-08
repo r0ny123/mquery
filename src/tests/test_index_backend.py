@@ -1657,6 +1657,26 @@ def test_every_file_search_reuses_stored_samples_only(s2_hunt, fake_s2py):
     assert s2_hunt.matched(rerun) == set(kept + raw_paths + newer)
 
 
+def test_a_path_added_again_under_other_taints_keeps_its_match(
+    s2_hunt, fake_s2py
+):
+    ids, kept = s2_hunt.add_files([("a", b"HIT a", ["t1"])], stored=True)
+    s2_hunt.db.publish_generation(
+        "default", ids[0], [s2_hunt.segment("g", ids)]
+    )
+    first = s2_hunt.submit(taints=["t1"])
+    s2_hunt.drain()
+    # The same sample comes in again, for other taints only: a search
+    # for t1 neither scans it again nor may it drop the earlier match.
+    s2_hunt.add_files([("a", b"HIT a", ["t2"])], stored=True)
+    rerun = s2_hunt.submit(taints=["t1"])
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(rerun)
+    assert job.status == JobStatus.done and job.reused_from == first
+    assert job.total_files == 0
+    assert s2_hunt.matched(rerun) == set(kept)
+
+
 def test_every_file_search_ends_when_the_catalog_changes_under_it(
     s2_hunt, fake_s2py, monkeypatch
 ):

@@ -24,7 +24,6 @@ incomplete (see Database._finalize).
 """
 
 import ctypes
-import hashlib
 import json
 import logging
 import mmap
@@ -378,7 +377,7 @@ def scan(
     deadline: float,
     stored: bool = False,
 ) -> Tuple[yarax.Outcome, Optional[str]]:
-    """Scan the open file and hash the decoded bytes of a stored match."""
+    """Scan the open file and hash the bytes of a match."""
     state.slot.stage("read")
     try:
         with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
@@ -393,8 +392,8 @@ def scan(
             externals = yarax.externals_for(name, settings.options)
             outcome = scanner.scan(data, externals, deadline)
             digest = None
-            if stored and outcome.kind == yarax.MATCH:
-                digest = hashlib.sha256(data).hexdigest()
+            if outcome.kind == yarax.MATCH:
+                digest = yarax.digest(fd, info, data)
             return outcome._replace(disk=info.st_size), digest
     except yarax.ReadFailed as failed:
         return failed.outcome, None
@@ -421,7 +420,7 @@ def verify_file(
         with candidate(state.plugins, job.pin, name) as opened:
             if opened is None:
                 return None, None
-            path, handle, fd, info = opened
+            path, fd, info = opened
             outcome, digest = None, None
             source = job.stored.get(name)
             found = records.get(name)
@@ -432,6 +431,7 @@ def verify_file(
                 )
                 if outcome is None and time.monotonic() > deadline:
                     outcome = yarax.Outcome(yarax.TIMEOUT, "deadline:record")
+                digest = found.sha256  # The bytes the record was made of.
             if outcome is None:
                 outcome, digest = scan(
                     state,
@@ -445,8 +445,9 @@ def verify_file(
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
+                assert digest is not None
                 meta = match_metadata(
-                    state.plugins, job.id, name, path, handle, digest
+                    state.plugins, job.id, name, path, digest
                 )
         return outcome, meta
     except (CandidateChanged, StepTimeout):

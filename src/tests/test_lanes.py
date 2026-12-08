@@ -4,6 +4,8 @@ real queue as test_completion."""
 import os
 import signal
 import threading
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -402,6 +404,24 @@ def test_a_slow_sweep_waits_like_any_other(monkeypatch):
         app_config.lanes.clear_cache()
 
 
+def test_a_sweep_not_ready_does_not_hold_up_one_of_other_taints(monkeypatch):
+    monkeypatch.setenv("LANES_SWEEP_INTERVAL", "100")
+    app_config.lanes.clear_cache()
+    oldest, other = (
+        Job(internal_id=i, raw_yara=MATCHING, taints=taints, last_progress=t)
+        for i, taints, t in ((1, ["a"], 150), (2, ["b"], 100))
+    )
+    oldest.estimate = other.estimate = {"share": 0.1}
+    try:
+        # The oldest search has waited too little, the other long enough.
+        members, slow = lanes.sweep_members(
+            [(oldest, None), (other, None)], 200
+        )
+        assert ([job.internal_id for job in members], slow) == ([2], False)
+    finally:
+        app_config.lanes.clear_cache()
+
+
 def test_rules_are_timed_on_the_sample_content(tmp_path):
     raw, stored = tmp_path / "raw", tmp_path / "stored"
     raw.write_bytes(b"candidate" * 4096)
@@ -467,6 +487,36 @@ def test_a_member_that_times_out_ends_incomplete_the_others_done(
     assert listed == [[tmp.datasets["a"][0], "timeout:engine", slow]]
 
 
+@pytest.mark.parametrize("change", ["unlinked", "replaced"])
+def test_a_sweep_match_keeps_the_hash_of_the_bytes_it_scanned(
+    tmp, monkeypatch, change
+):
+    big_files(tmp, "a", 1, 10)
+    path = tmp.datasets["a"][0]
+    scanned = sha256(Path(path).read_bytes()).hexdigest()
+    job_id = tmp.submit()
+    real = sweep.scan_files
+
+    def then_change(*args, **kwargs):
+        # The file changes after the engine scanned it, before the worker
+        # records the match.
+        for name, entry in real(*args, **kwargs):
+            if change == "unlinked":
+                os.unlink(name)
+            else:
+                Path(name).write_bytes(b"candidate, but other bytes")
+            yield name, entry
+
+    monkeypatch.setattr(sweep, "scan_files", then_change)
+    tmp.db.watch_searches(tmp.db.now())
+    tmp.drain()
+    job = tmp.db.get_job(job_id)
+    assert job.sweep_id is not None
+    assert (job.status, job.files_matched) == (JobStatus.done, 1)
+    [match] = tmp.db.get_job_matches(job_id).matches
+    assert match["meta"]["sha256"]["display_text"] == scanned
+
+
 @pytest.mark.parametrize("ending", ["cancelled", "failed"])
 def test_a_sweep_that_ends_early_puts_its_searches_back_in_line(
     lane_hunt, ending
@@ -495,6 +545,25 @@ def test_a_sweep_that_ends_early_puts_its_searches_back_in_line(
     )
     lane_hunt.db.watch_searches(lane_hunt.db.now())
     lane_hunt.drain()
+    assert lane_hunt.db.get_job(job_id).status == JobStatus.done
+
+
+def test_a_sweep_with_errored_files_still_ends(lane_hunt):
+    lane_hunt.files("a", 3)
+    job_id = lane_hunt.submit()
+    lane_hunt.db.watch_searches(lane_hunt.db.now())
+    sweep_id = lane_hunt.db.get_job(job_id).sweep_id
+    with lane_hunt.db.session() as session:
+        session.exec(
+            update(Job)
+            .where(Job.internal_id == sweep_id)
+            .values(files_errored=1)
+        )
+        session.commit()
+    lane_hunt.drain()
+    with lane_hunt.db.session() as session:
+        assert session.get(Job, sweep_id).status == JobStatus.done
+    # The member's own files all got a verdict.
     assert lane_hunt.db.get_job(job_id).status == JobStatus.done
 
 
@@ -1052,6 +1121,29 @@ def test_a_search_waits_as_long_as_a_sweep_runs(tmp, monkeypatch):
         app_config.queue.clear_cache()
     job = tmp.db.get_job(job_id)
     assert (job.status, job.sweep_id) == (JobStatus.processing, None)
+
+
+def test_a_search_of_other_taints_gets_the_next_sweep(tmp, monkeypatch):
+    monkeypatch.setenv("QUEUE_WAIT", "100")
+    app_config.queue.clear_cache()
+    try:
+        tmp.taints["a"] = ["t"]
+        big_files(tmp, "a", 3, 10)
+        first = tmp.submit(
+            raw_yara="rule tainted { condition: true }", taints=["t"]
+        )
+        other = tmp.submit(raw_yara="rule other { condition: true }")
+        tmp.db.watch_searches(tmp.db.now())
+        assert tmp.db.get_job(other).sweep_id is None
+        tmp.drain()
+        assert tmp.db.get_job(first).status == JobStatus.done
+        # It waited all along the first sweep: it gets the next one.
+        tmp.db.watch_searches(tmp.db.now() + 101)
+        job = tmp.db.get_job(other)
+        assert (job.status, job.error) == (JobStatus.processing, None)
+        assert job.sweep_id is not None
+    finally:
+        app_config.queue.clear_cache()
 
 
 def test_sweep_batches_shrink_towards_the_end_of_the_pass():

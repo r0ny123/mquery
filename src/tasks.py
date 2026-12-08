@@ -3,7 +3,6 @@ from typing import Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
-from functools import lru_cache
 from sqlalchemy.exc import DBAPIError
 
 from .db import (
@@ -17,7 +16,6 @@ from .db import (
     manifest_digest,
 )
 from .jobqueue import StepTimeout
-from .util import make_sha256_tag
 from .config import app_config
 from .plugins import PluginManager
 from .models.job import Job
@@ -61,19 +59,14 @@ def file_state(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-@lru_cache(maxsize=1)
-def _proc_fds() -> bool:
-    return os.path.isdir("/proc/self/fd")
-
-
 @contextmanager
 def opened_once(path: str):
-    """Open a file and give a name for that very open file, so that the
-    checks, the scan and the read for the match context all look at the
-    same bytes even if the path is pointed at something else meanwhile."""
+    """Open a file once, so that the checks, the scan and the hash all
+    look at the same bytes even if the path is pointed at something else
+    meanwhile."""
     fd = os.open(fs_path(path), os.O_RDONLY)
     try:
-        yield fd, f"/proc/self/fd/{fd}" if _proc_fds() else path
+        yield fd
     finally:
         os.close(fd)
 
@@ -81,7 +74,7 @@ def opened_once(path: str):
 @contextmanager
 def candidate(plugins: PluginManager, pin: int, name: str):
     """Fetch a candidate through the filter plugins and open it once.
-    Gives (path, handle, fd, fstat of fd), or None when a plugin left
+    Gives (path, fd, fstat of fd), or None when a plugin left
     the file out. Raises CandidateChanged when the file is not what the
     search was pinned to (at `pin`, see job_pin), or changes while the
     caller reads it."""
@@ -100,11 +93,11 @@ def open_candidate(pin: int, name: str, path: str):
     if pin and path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
         check_not_changed(os.stat(raw_name), pin, name)
-    with opened_once(path) as (fd, handle):
+    with opened_once(path) as fd:
         before = os.fstat(fd)
         if pin and path == name:
             check_not_changed(before, pin, name)
-        yield path, handle, fd, before
+        yield path, fd, before
         if file_state(os.fstat(fd)) != file_state(before):
             raise CandidateChanged(f"{name!r} changed while it was scanned")
 
@@ -144,10 +137,10 @@ class Agent:
         path: str,
         matches: List[str],
         context: Dict[str, Dict[str, Dict[str, str]]],
-        sha256: Optional[str] = None,
+        sha256: str,
     ) -> Match:
         """Collect the match and its metadata for the batch acknowledgement."""
-        meta = match_metadata(self.plugins, job, orig_name, path, None, sha256)
+        meta = match_metadata(self.plugins, job, orig_name, path, sha256)
         return Match(
             file=orig_name,
             meta=meta,
@@ -199,21 +192,15 @@ def match_metadata(
     job: JobId,
     orig_name: str,
     path: str,
-    handle: Optional[str] = None,
-    sha256: Optional[str] = None,
+    sha256: str,
 ) -> Metadata:
-    """The metadata of a match, from the extractor plugins. `handle`
-    names the open file that was scanned, when it is not simply `path`;
-    `sha256` is the file's hash when the caller already has it."""
+    """The metadata of a match, from the extractor plugins. `sha256` is
+    the hash of the bytes that were scanned."""
     # Initialise default values in the metadata.
     metadata: Metadata = {
         "job": job,
         "path": path,
-        "sha256": (
-            {"display_text": sha256, "hidden": True}
-            if sha256
-            else make_sha256_tag(handle or path)
-        ),
+        "sha256": {"display_text": sha256, "hidden": True},
     }
     # Run all the plugins in configured order.
     for plugin in plugins.active_plugins:

@@ -875,6 +875,14 @@ def _check_read_stat(before: os.stat_result, after: os.stat_result) -> None:
         )
 
 
+def digest(fd: int, before: os.stat_result, data: bytes | memoryview) -> str:
+    """The sha256 of a buffer of the file open at `fd`, whose fstat is
+    `before`. The file is checked first: hashing a mapping of a file
+    truncated since would raise SIGBUS."""
+    _check_read_stat(before, os.fstat(fd))
+    return hashlib.sha256(data).hexdigest()
+
+
 # Up to this size a read costs less than a mapping (measured on files in
 # the page cache).
 SMALL_FILE = 1 << 16
