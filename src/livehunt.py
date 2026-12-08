@@ -33,7 +33,9 @@ _ZERO_COLS = (
     "files_errored total_files agents_left datasets_left total_datasets"
 ).split()
 # The worker's own engine, so that sweeps and livehunt don't evict each other.
-_engine = sweep.Engine()
+# An edit of up to this much rule source goes live in a fraction of a second,
+# while the full ruleset compiles in the background.
+_engine = sweep.Engine(patch_limit=512 * 1024)
 
 
 class DuplicateRuleError(RuntimeError):
