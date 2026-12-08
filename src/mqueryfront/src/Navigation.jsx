@@ -1,7 +1,7 @@
 import React from "react";
 import { Link } from "react-router";
 import Logo from "./logo.svg?react";
-import { isAuthEnabled, openidLoginUrl } from "./utils";
+import { isAuthEnabled } from "./utils";
 
 function Navigation(props) {
     const authEnabled = isAuthEnabled(props.config);
@@ -34,9 +34,9 @@ function Navigation(props) {
     } else {
         loginElm = (
             <li className="nav-item nav-right">
-                <a className="nav-link" href={openidLoginUrl(props.config)}>
+                <Link className="nav-link" to="/auth">
                     Login
-                </a>
+                </Link>
             </li>
         );
     }
