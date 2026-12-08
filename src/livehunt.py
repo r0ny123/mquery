@@ -77,7 +77,6 @@ def _new_job(
             attempt_no=1,
             required_plugins=[],
             raw_yara="",
-            taints=[],
             lane=lanes.INTERACTIVE,
             livehunt=True,
             last_progress=0,
@@ -375,6 +374,7 @@ def fill(session: Session, group: str, now: int) -> None:
     new = (
         select(CatalogFile.id, CatalogFile.path)
         .where(CatalogFile.agent_group == group)
+        .where(col(CatalogFile.retired_ns).is_(None))
         .order_by(col(CatalogFile.id))
     )
     if (

@@ -6,7 +6,6 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Index,
-    String,
     UniqueConstraint,
     text,
 )
@@ -38,6 +37,12 @@ class CatalogFile(SQLModel, table=True):
             postgresql_using="hash",
             postgresql_where=text("source IS NULL"),
         ),
+        Index(
+            "ix_catalogfile_retired",
+            "agent_group",
+            "id",
+            postgresql_where=text("retired_ns IS NOT NULL"),
+        ),
     )
 
     id: Optional[int] = Field(
@@ -46,10 +51,6 @@ class CatalogFile(SQLModel, table=True):
     )
     agent_group: str = Field(nullable=False)
     path: str = Field(sa_column=Column(FsPath, nullable=False))
-    taints: List[str] = Field(
-        default_factory=list,
-        sa_column=Column(ARRAY(String), nullable=False, server_default="{}"),
-    )
     # Set for a sample kept in the store (see lib/samples.py), and only
     # for one: the path it was added from, the name rules see.
     source: Optional[str] = Field(
@@ -59,14 +60,16 @@ class CatalogFile(SQLModel, table=True):
     size: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     # The raw file's stamp at registration. Older rows have none.
     raw_stamp: Optional[str] = Field(default=None)
+    retired_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
 
 
 class IndexGeneration(SQLModel, table=True):
     """A published stage-2 index generation for one agent group.
 
-    Its segments, listed in `manifest`, hold every catalog file up to
-    `watermark`. A search pins the generation current at its start, so
-    it finishes on generation N even after N+1 is published.
+    The segments and `not_indexed` together cover every catalog file up
+    to `watermark`. A search pins the generation current at its start.
     """
 
     __table_args__ = (
@@ -88,6 +91,12 @@ class IndexGeneration(SQLModel, table=True):
         default=0, sa_column=Column(BigInteger, nullable=False)
     )
     manifest: Dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
+    not_indexed: List[int] = Field(
+        default_factory=list,
+        sa_column=Column(
+            ARRAY(BigInteger), nullable=False, server_default="{}"
+        ),
+    )
     file_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, server_default="0"),

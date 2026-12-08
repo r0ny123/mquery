@@ -285,7 +285,7 @@ def lh_env(database_url, monkeypatch, tmp_path):
         for name, content in specs:
             p = corpus / name
             p.write_bytes(content)
-            entries.append((str(p), []))
+            entries.append(str(p))
         return db.register_catalog_files(group, entries)
 
     def drain(group="default"):
@@ -466,7 +466,7 @@ def test_livehunt_stale_lease_is_fenced(lh_env):
     db = lh_env.db
     create()
     missing = str(lh_env.corpus / "missing.bin")
-    db.register_catalog_files("default", [(missing, [])])
+    db.register_catalog_files("default", [missing])
     lh_env.add_files([("good.bin", b"HIT")])
 
     c1 = db.lease("default")
@@ -690,7 +690,7 @@ def test_livehunt_stored_sample_is_scanned_decompressed(lh_env):
         p.write_bytes(blob)
     db.register_catalog_files(
         "default",
-        [(str(stored), []), (str(plain), []), (str(bare), [])],
+        [str(stored), str(plain), str(bare)],
         {str(stored): "/orig/a.exe", str(bare): "/orig/b.exe"},
     )
     lh_env.drain()

@@ -25,7 +25,7 @@ import threading
 from time import monotonic, monotonic_ns
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import BigInteger, String, and_, any_, func, literal, or_, text
+from sqlalchemy import BigInteger, and_, any_, func, literal, or_, text
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -55,6 +55,8 @@ PIN_ATTEMPTS = 3
 # catalog ids commit in the order they are handed out: a watermark never
 # passes an id that is not committed yet.
 CATALOG_LOCK = 0x5332CA7A
+# Serialize retirements with the search pins that decide when they apply.
+RETIRE_LOCK = 0x53325245
 # With a segment's path: held while its file is read through, so the
 # processes that find it changed read it once between them.
 VERIFY_LOCK = 0x53325646
@@ -387,19 +389,32 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     return PinnedScope([label], generation, int(top))
 
 
-def carries(taints: List[str]) -> Any:
-    """SQL condition: the catalog file carries every one of `taints`."""
-    has = col(CatalogFile.taints).op("@>", is_comparison=True)
-    return has(literal(taints, ARRAY(String)))
+def retired_at(pinned_ns: Optional[int]) -> Any:
+    retired = col(CatalogFile.retired_ns)
+    if pinned_ns is None:
+        return retired.is_not(None)
+    return and_(retired.is_not(None), retired <= pinned_ns)
 
 
-def to_scan(taints: List[str], floor: int) -> Any:
-    """SQL condition: the catalog file carries every one of `taints` and
-    has no outcome yet below the reuse `floor`. Only a stored sample has
+def retired_count(
+    session: Session, group: str, tail_watermark: int, pinned_ns: int
+) -> int:
+    return session.execute(
+        sa_select(func.count()).where(
+            col(CatalogFile.agent_group) == group,
+            col(CatalogFile.id) <= tail_watermark,
+            retired_at(pinned_ns),
+        )
+    ).scalar_one()
+
+
+def to_scan(pinned_ns: Optional[int], floor: int) -> Any:
+    """SQL condition: the file is active at the pin and has no outcome
+    yet below the reuse `floor`. Only a stored sample has
     one there: its bytes can't change, while a raw path can be written
     over, so it is scanned again whatever the search it reuses said."""
     fresh = or_(col(CatalogFile.id) > floor, col(CatalogFile.source).is_(None))
-    return and_(carries(taints), fresh)
+    return and_(~retired_at(pinned_ns), fresh)
 
 
 def _selected(
@@ -428,18 +443,17 @@ def _selected(
         read=read,
     )
     if ir == ALL:
-        # Its segments hold exactly the catalog ids up to the watermark,
-        # each once (see Database.publish_generation): a row missing
-        # since then shows in the count.
+        # The segments and omitted IDs cover the catalog up to the watermark.
         held = session.execute(
             sa_select(func.count()).where(
                 col(CatalogFile.agent_group) == group,
                 col(CatalogFile.id) <= gen.watermark,
             )
         ).scalar_one()
-        if held != gen.file_count:
+        expected = gen.file_count + len(gen.not_indexed)
+        if held != expected:
             raise BackendError(
-                f"s2 catalog is missing {gen.file_count - held} file(s)"
+                f"s2 catalog is missing {expected - held} file(s)"
             )
         return gen.watermark, None
     deadline_ms = remaining_ms()
@@ -450,6 +464,8 @@ def _selected(
     index_read(touched)
     if not complete:
         raise BackendError("s2 select ran out of time")
+    if gen.not_indexed:
+        ids = sorted(set(ids).union(gen.not_indexed))
     return gen.watermark, ids
 
 
@@ -459,7 +475,7 @@ def candidate_rows(
     generation_id: Optional[int],
     tail_watermark: int,
     ir: str,
-    taints: List[str],
+    pinned_ns: Optional[int],
     value: Any,
     progress: Callable[[], None] = lambda: None,
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
@@ -477,7 +493,7 @@ def candidate_rows(
     )
     assert ids is not None, "a search of every file is counted, not listed"
     files = (
-        select(CatalogFile.id, value, to_scan(taints, floor))
+        select(CatalogFile.id, value, to_scan(pinned_ns, floor))
         .where(CatalogFile.agent_group == group)
         .order_by(col(CatalogFile.id))
     )
@@ -497,8 +513,8 @@ def candidate_rows(
     rows += session.exec(
         files.where(col(CatalogFile.id).between(watermark + 1, tail_watermark))
     ).all()
-    rescanned(sum(1 for id, _, carried in rows if carried and id <= floor))
-    return [value for _, value, carried in rows if carried]
+    rescanned(sum(1 for id, _, scan in rows if scan and id <= floor))
+    return [value for _, value, scan in rows if scan]
 
 
 def set_statement_timeout(session: Session, ms: int) -> None:
@@ -510,12 +526,12 @@ def candidate_count(
     group: str,
     generation_id: Optional[int],
     tail_watermark: int,
-    taints: List[str],
+    pinned_ns: Optional[int],
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     floor: int = 0,
 ) -> int:
     """How many files a search of every file scans: the catalog files of
-    the pinned scope with `taints` that the search it reuses, up to
+    the active pinned scope that the search it reuses, up to
     catalog id `floor`, left open. Counted in the database, so nothing
     is listed before the first batch is queued."""
     ms = remaining_ms()
@@ -526,7 +542,7 @@ def candidate_count(
         sa_select(func.count()).where(
             col(CatalogFile.agent_group) == group,
             col(CatalogFile.id) <= tail_watermark,
-            to_scan(taints, floor),
+            to_scan(pinned_ns, floor),
         )
     ).scalar_one()
 
@@ -535,7 +551,7 @@ def rescanned_count(
     session: Session,
     group: str,
     tail_watermark: int,
-    taints: List[str],
+    pinned_ns: Optional[int],
     floor: int,
 ) -> int:
     """How many of the files `candidate_count` counts are at or below the
@@ -548,7 +564,7 @@ def rescanned_count(
             sa_select(func.count()).where(
                 col(CatalogFile.agent_group) == group,
                 col(CatalogFile.id) <= min(floor, tail_watermark),
-                to_scan(taints, floor),
+                to_scan(pinned_ns, floor),
             )
         )
         .scalar_one()
@@ -561,7 +577,7 @@ def candidate_bytes(
     generation_id: Optional[int],
     tail_watermark: int,
     ir: str,
-    taints: List[str],
+    pinned_ns: Optional[int],
     remaining_ms: Callable[[], int],
     floor: int = 0,
     enough: Callable[[int], bool] = lambda total: False,
@@ -578,7 +594,7 @@ def candidate_bytes(
     totals = sa_select(
         func.count(),
         func.coalesce(
-            func.sum(CatalogFile.size).filter(to_scan(taints, floor)), 0
+            func.sum(CatalogFile.size).filter(to_scan(pinned_ns, floor)), 0
         ),
     ).where(col(CatalogFile.agent_group) == group)
     scopes: List[Tuple[Any, Optional[List[int]]]] = [
@@ -658,12 +674,12 @@ def select_dataset(
                 group,
                 claim.generation_id,
                 claim.tail_watermark,
-                job.taints,
+                job.pinned_ns,
                 remaining_ms,
                 floor,
             )
             rescan = rescanned_count(
-                session, group, claim.tail_watermark, job.taints, floor
+                session, group, claim.tail_watermark, job.pinned_ns, floor
             )
         else:
             candidates = candidate_rows(
@@ -672,7 +688,7 @@ def select_dataset(
                 claim.generation_id,
                 claim.tail_watermark,
                 ir,
-                job.taints,
+                job.pinned_ns,
                 CatalogFile.path,
                 progress,
                 remaining_ms,

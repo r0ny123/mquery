@@ -78,9 +78,7 @@ def submit(env, monkeypatch, raw_yara, method="query", **kwargs):
         ),
     )
     env.db.register_active_agent("default", {}, [])
-    request = QueryRequestSchema(
-        raw_yara=raw_yara, taints=[], method=method, **kwargs
-    )
+    request = QueryRequestSchema(raw_yara=raw_yara, method=method, **kwargs)
     return app.query(request, app.User(None))
 
 

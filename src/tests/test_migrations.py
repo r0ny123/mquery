@@ -480,10 +480,10 @@ def test_unused_queue_columns_both_ways(tmp_path):
                 "insert into job (id, status, rule_name, rule_author, "
                 "raw_yara, submitted, files_limit, reference, "
                 "files_processed, files_matched, files_in_progress, "
-                "total_files, files_errored, taints, datasets_left, "
+                "total_files, files_errored, datasets_left, "
                 "total_datasets, agents_left, attempt_no) "
                 "values ('j', 'processing', 'r', 'a', '', 1, 0, '', "
-                "0, 0, 0, 0, 0, '{}', 1, 1, 1, 1)"
+                "0, 0, 0, 0, 0, 1, 1, 1, 1)"
             )
         )
         c.execute(
@@ -1119,3 +1119,57 @@ def test_stream_full_select_up_and_down(tmp_path):
     alembic(tmp_path, "downgrade", HUNT_ACCOUNTING)
     assert not {"stream_next", "stream_floor"} & columns()
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_catalog_retirement_migration(tmp_path):
+    engine = create_engine(db_url())
+    before = "f1a9c8e2b406"
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", before)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, files_processed, "
+                "files_matched, files_in_progress, total_files, files_errored, "
+                "taints, datasets_left, total_datasets, agents_left, attempt_no) "
+                "values ('filtered', 'processing', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, '{tag}', 1, 1, 1, 1)"
+            )
+        )
+        c.execute(
+            text(
+                "insert into catalogfile (agent_group, path) values ('g', :p)"
+            ),
+            {"p": b"sample"},
+        )
+        c.execute(
+            text(
+                "insert into indexgeneration "
+                "(agent_group, generation, watermark, manifest, file_count, current) "
+                "values ('g', 1, 1, '{}', 1, true)"
+            )
+        )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        assert c.execute(
+            text("select status, files_retired from job")
+        ).one() == (
+            "cancelled",
+            0,
+        )
+        assert (
+            c.execute(text("select retired_ns from catalogfile")).scalar_one()
+            is None
+        )
+        assert (
+            c.execute(
+                text("select not_indexed from indexgeneration")
+            ).scalar_one()
+            == []
+        )
+    assert "taints" not in column_types(engine)
+    alembic(tmp_path, "downgrade", before)
+    assert "taints" in column_types(engine)

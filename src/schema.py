@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import Any, List, Dict, Optional, Sequence
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from .models.job import JobView
 from .models.agentgroup import AgentGroupView
@@ -60,9 +60,15 @@ class RuleCheckSchema(BaseModel):
 
 
 class QueryRequestSchema(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_taints(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "taints" in value:
+            raise ValueError("taints are no longer supported")
+        return value
+
     raw_yara: str
     _raw_yara = _rule_source()
-    taints: Optional[List[str]] = None
     method: str
     files_limit: Optional[int] = None
     reference: Optional[str] = None  # arbitrary data specified by the user

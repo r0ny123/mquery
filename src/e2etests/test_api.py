@@ -241,13 +241,12 @@ def check_operational():
         time.sleep(1)
 
 
-def request_query(log, i, taints=[]):
+def request_query(log, i):
     res = requests.post(
         "http://web:5000/api/query",
         json={
             "method": "query",
             "raw_yara": i,
-            "taints": taints,
         },
     )
     log.info("API response: %s", res.json())

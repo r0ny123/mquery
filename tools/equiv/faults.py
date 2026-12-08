@@ -415,7 +415,7 @@ def _seed_s2_database(work, database_url, paths, s2_segments):
     db = Database.__new__(Database)
     db.engine = sqlalchemy.create_engine(database_url)
     try:
-        ids = db.register_catalog_files("default", [(p, []) for p in paths])
+        ids = db.register_catalog_files("default", paths)
         assert ids == list(range(1, len(paths) + 1))
         db.publish_generation(
             "default",

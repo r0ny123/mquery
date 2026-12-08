@@ -9,9 +9,6 @@ const QueryField = (props) => (
             onSubmitQuery={props.onSubmitQuery}
             onEditQuery={props.onEditQuery}
             onParseQuery={props.onParseQuery}
-            onTaintSelect={props.onTaintSelect}
-            availableTaints={props.availableTaints}
-            selectedTaints={props.selectedTaints}
             forceSlowQueries={props.forceSlowQueries}
         />
         <div className="mt-2 monaco-container">

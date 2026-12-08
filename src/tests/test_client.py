@@ -22,7 +22,6 @@ def api(request: httpx.Request) -> httpx.Response:
         assert json.loads(request.content) == {
             "method": "query",
             "raw_yara": RULE,
-            "taints": ["clean"],
             "files_limit": 12,
             "reference": "ticket",
             "required_plugins": ["archive"],
@@ -82,7 +81,6 @@ def test_sync_client():
     ) as client:
         job_id = client.submit(
             RULE,
-            taints=["clean"],
             options={
                 "files_limit": 12,
                 "reference": "ticket",
@@ -111,7 +109,6 @@ def test_async_client():
         ) as client:
             job_id = await client.submit(
                 RULE,
-                taints=["clean"],
                 options={
                     "files_limit": 12,
                     "reference": "ticket",

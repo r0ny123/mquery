@@ -45,7 +45,7 @@ def lane_hunt(hunt, monkeypatch):  # noqa: F811
                 found = count
         return found
 
-    def eligible_bytes(session, group, pin, taints):
+    def eligible_bytes(session, group, pin, pinned_ns):
         if hunt.thousandths is None:
             return None
         return (pin.tail_watermark or 0) * 1000
@@ -400,24 +400,6 @@ def test_a_slow_sweep_waits_like_any_other(monkeypatch):
         assert pick(150) == ([2, 4], False)
         # Both are ready: the one with the oldest search goes first.
         assert pick(200) == ([1], True)
-    finally:
-        app_config.lanes.clear_cache()
-
-
-def test_a_sweep_not_ready_does_not_hold_up_one_of_other_taints(monkeypatch):
-    monkeypatch.setenv("LANES_SWEEP_INTERVAL", "100")
-    app_config.lanes.clear_cache()
-    oldest, other = (
-        Job(internal_id=i, raw_yara=MATCHING, taints=taints, last_progress=t)
-        for i, taints, t in ((1, ["a"], 150), (2, ["b"], 100))
-    )
-    oldest.estimate = other.estimate = {"share": 0.1}
-    try:
-        # The oldest search has waited too little, the other long enough.
-        members, slow = lanes.sweep_members(
-            [(oldest, None), (other, None)], 200
-        )
-        assert ([job.internal_id for job in members], slow) == ([2], False)
     finally:
         app_config.lanes.clear_cache()
 
@@ -1136,27 +1118,20 @@ def test_a_search_waits_as_long_as_a_sweep_runs(tmp, monkeypatch):
     assert (job.status, job.sweep_id) == (JobStatus.processing, None)
 
 
-def test_a_search_of_other_taints_gets_the_next_sweep(tmp, monkeypatch):
-    monkeypatch.setenv("QUEUE_WAIT", "100")
-    app_config.queue.clear_cache()
-    try:
-        tmp.taints["a"] = ["t"]
-        big_files(tmp, "a", 3, 10)
-        first = tmp.submit(
-            raw_yara="rule tainted { condition: true }", taints=["t"]
-        )
-        other = tmp.submit(raw_yara="rule other { condition: true }")
-        tmp.db.watch_searches(tmp.db.now())
-        assert tmp.db.get_job(other).sweep_id is None
-        tmp.drain()
-        assert tmp.db.get_job(first).status == JobStatus.done
-        # It waited all along the first sweep: it gets the next one.
-        tmp.db.watch_searches(tmp.db.now() + 101)
-        job = tmp.db.get_job(other)
-        assert (job.status, job.error) == (JobStatus.processing, None)
-        assert job.sweep_id is not None
-    finally:
-        app_config.queue.clear_cache()
+def test_a_sweep_excludes_retired_files(tmp):
+    big_files(tmp, "a", 3, 10)
+    tmp.sync()
+    assert tmp.db.retire_catalog_files(tmp.datasets["a"][:1]) == 1
+    job_id = tmp.submit(raw_yara="rule everything { condition: true }")
+    tmp.db.watch_searches(tmp.db.now())
+    run_all(tmp)
+    job = tmp.db.get_job(job_id)
+    assert job.sweep_id is not None
+    assert (job.status, job.files_retired, job.files_matched) == (
+        JobStatus.done,
+        1,
+        2,
+    )
 
 
 def test_sweep_batches_shrink_towards_the_end_of_the_pass():
@@ -1238,4 +1213,4 @@ def test_estimate_on_an_empty_catalog_is_zero():
     pin = indexbackend.PinnedScope(datasets=[])
     scope = lanes.S2Scope(None, {"default": pin}, "{}")
     agents = {"default": SimpleNamespace(id=None)}
-    assert lanes.estimate(agents, [], scope) == (0, lanes.Estimate(0.0, 0, 0))
+    assert lanes.estimate(agents, scope) == (0, lanes.Estimate(0.0, 0, 0))

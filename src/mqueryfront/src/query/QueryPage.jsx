@@ -10,9 +10,7 @@ const INITIAL_STATE = {
     rawYara: "",
     queryPlan: null,
     queryError: null,
-    datasets: {},
     matches: [],
-    selectedTaints: [],
     job: null,
     activePage: 1,
     forceSlowQueries: false,
@@ -34,22 +32,13 @@ class QueryPageInner extends Component {
         this.handleSubmitQuery = this.handleSubmitQuery.bind(this);
         this.handleEditQuery = this.handleEditQuery.bind(this);
         this.handleParseQuery = this.handleParseQuery.bind(this);
-        this.handleTaintsSelection = this.handleTaintsSelection.bind(this);
         this.handleCancelJob = this.handleCancelJob.bind(this);
     }
 
-    async componentDidMount() {
+    componentDidMount() {
         if (this.queryHash) {
             this.fetchJob();
         }
-        api.get("/backend/datasets")
-            .then((response) => {
-                const datasets = response.data.datasets;
-                this.setState({ datasets: datasets });
-            })
-            .catch((error) => {
-                this.setState({ error: error });
-            });
     }
 
     componentWillUnmount() {
@@ -72,7 +61,6 @@ class QueryPageInner extends Component {
             this.cancelJobReload();
             this.setState({
                 ...INITIAL_STATE,
-                datasets: this.state.datasets,
                 rawYara: editMode ? this.state.rawYara : "",
             });
         }
@@ -90,10 +78,6 @@ class QueryPageInner extends Component {
         // Goes to the query mode keeping the original query
         this.props.navigate("/", { editQuery: this.queryHash });
     }
-
-    handleTaintsSelection = (selectedTaintsParam) => {
-        this.setState({ selectedTaints: selectedTaintsParam });
-    };
 
     handleYaraUpdate(value) {
         this.setState({
@@ -128,11 +112,6 @@ class QueryPageInner extends Component {
                 rawYara: response.data.raw_yara,
                 isCollapsed: true,
                 job: response.data,
-                datasets: this.state.datasets,
-                selectedTaints: response.data.taints.map((taint) => ({
-                    label: taint,
-                    value: taint,
-                })),
             },
             () => {
                 this.trackJob();
@@ -171,13 +150,9 @@ class QueryPageInner extends Component {
         const current = () =>
             model === editor?.getModel() && version === model?.getVersionId();
         try {
-            const taints =
-                this.state.selectedTaints.map((obj) => obj.value) || [];
-
             const response = await api.post("/query", {
                 raw_yara: model?.getValue() ?? this.state.rawYara,
                 method: method,
-                taints: taints,
                 force_slow_queries: this.state.forceSlowQueries,
             });
             if (method === "query") {
@@ -206,13 +181,6 @@ class QueryPageInner extends Component {
         }
     }
 
-    get availableTaints() {
-        var taintList = Object.values(this.state.datasets).flatMap(
-            (ds) => ds.taints || [],
-        );
-        return [...new Set(taintList)];
-    }
-
     get queryHash() {
         return this.props.params.hash;
     }
@@ -229,7 +197,7 @@ class QueryPageInner extends Component {
             : null;
 
         return (
-            <ErrorBoundary error={this.state.error}>
+            <ErrorBoundary>
                 <QueryLayoutManager
                     isCollapsed={this.state.isCollapsed}
                     onCollapsePane={this.handleCollapsePane}
@@ -243,12 +211,9 @@ class QueryPageInner extends Component {
                     onSubmitQuery={this.handleSubmitQuery}
                     onEditQuery={this.handleEditQuery}
                     onParseQuery={this.handleParseQuery}
-                    onTaintSelect={this.handleTaintsSelection}
-                    availableTaints={this.availableTaints}
                     rawYara={this.state.rawYara}
                     editorRef={this.editorRef}
                     onYaraUpdate={this.handleYaraUpdate}
-                    selectedTaints={this.state.selectedTaints}
                     forceSlowQueries={this.state.forceSlowQueries}
                 />
             </ErrorBoundary>
