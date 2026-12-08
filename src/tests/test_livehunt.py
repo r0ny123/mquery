@@ -774,3 +774,184 @@ def test_livehunt_chaos_drill(database_url):
     assert_sound(inv)
     assert inv["total_outcomes"] == inv["total_files"] == 200
     assert inv["versions_seen"] == [1, 2]
+
+
+# Rule sets with global and private rules, and the same rule names in
+# several of them.
+PATCH_BASE = {
+    1: "global rule small { condition: filesize < 64 }\n"
+    'rule a { strings: $x = "abc" condition: $x }',
+    2: 'private rule p { strings: $x = "abc" condition: $x }\n'
+    "rule a { condition: p and filesize < 100 }",
+    3: 'rule a { strings: $x = "zzz" condition: $x }',
+    4: 'rule b { strings: $x = "abc" condition: $x }',
+}
+PATCH_FILES = {
+    "x.bin": b"abc",
+    "y.bin": b"abc".ljust(500, b"\0"),
+    "z.bin": b"zzz abc",
+}
+
+
+def _edit(sources):
+    return {
+        **sources,
+        4: "global rule big { condition: filesize > 100 }\n"
+        'rule b { strings: $x = "abc" condition: $x }',
+    }
+
+
+def _add(sources):
+    return {
+        **sources,
+        5: 'rule a { strings: $x = "abc" condition: $x }',
+        6: "rule c { condition: nope }",
+    }
+
+
+def _disable(sources):
+    return {k: v for k, v in sources.items() if k != 3}
+
+
+def _delete(sources):
+    return {k: v for k, v in sources.items() if k != 1}
+
+
+def _members(sources):
+    return [sweep.Member(k, f"r{k}", v) for k, v in sorted(sources.items())]
+
+
+def _scans(scanner, options):
+    return {
+        name: scanner.scan(data, yarax.externals_for(name, options))
+        for name, data in PATCH_FILES.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [[_edit], [_add], [_disable], [_delete], [_edit, _add, _disable, _delete]],
+)
+def test_a_patched_build_scans_as_a_full_build(changes):
+    options = yarax.Options()
+    base = sweep.SharedScanner(_members(PATCH_BASE), options, 5)
+    sources = dict(PATCH_BASE)
+    for change in changes:
+        sources = change(sources)
+    patched = sweep.patch(base, 1 << 20, _members(sources), options, 5)
+    assert isinstance(patched, sweep.Patched)
+    full = sweep.SharedScanner(_members(sources), options, 5)
+    assert _scans(patched, options) == _scans(full, options)
+    if changes in ([_disable], [_delete]):
+        assert patched.delta.together is None  # nothing to compile
+
+
+def test_only_a_small_change_is_patched():
+    options = yarax.Options()
+    base = sweep.SharedScanner(_members(PATCH_BASE), options, 5)
+    edited = _members(_edit(PATCH_BASE))
+    assert sweep.patch(base, 10, edited, options, 5) is None
+    assert sweep.patch(base, 1 << 20, edited, options, 1) is None
+    assert sweep.patch(base, 10, _members(PATCH_BASE), options, 5) is base
+
+
+def _engine_scans(engine):
+    full = sweep.SharedScanner(*engine._load())
+    options = livehunt.admission.options()
+    assert _scans(engine, options) == _scans(full, options)
+
+
+def test_an_edit_is_patched_in_and_the_full_build_swapped_in_later():
+    engine = sweep.Engine(patch_limit=1 << 20)
+    try:
+        engine.load(("v1",), _members(PATCH_BASE))
+        _engine_scans(engine)
+        first = engine.process
+        engine.load(("v2",), _members(_add(_edit(PATCH_BASE))))
+        assert engine.patched and engine.process is first
+        assert engine.next is not None
+        _engine_scans(engine)
+        assert engine.next[1].poll(60)  # the full build is ready
+        engine.load(("v2",), engine.searches)
+        assert not engine.patched and engine.next is None
+        assert engine.process is not first and not first.is_alive()
+        _engine_scans(engine)
+    finally:
+        engine.stop()
+
+
+@pytest.mark.parametrize("dies", ["building", "ready", "scanning"])
+def test_an_engine_death_around_a_swap_costs_no_verdict(dies):
+    engine = sweep.Engine(patch_limit=1 << 20)
+    try:
+        engine.load(("v1",), _members(PATCH_BASE))
+        _engine_scans(engine)
+        engine.load(("v2",), _members(_edit(PATCH_BASE)))
+        assert engine.next is not None
+        if dies == "ready":
+            assert engine.next[1].poll(60)
+        victim = engine.process if dies == "scanning" else engine.next[0]
+        victim.kill()
+        victim.join()
+        if dies == "scanning":  # the next scan starts afresh
+            _engine_scans(engine)
+            assert not engine.patched and engine.next is None
+        engine.load(("v2",), engine.searches)
+        _engine_scans(engine)
+        engine.load(("v3",), _members(_delete(_edit(PATCH_BASE))))
+        _engine_scans(engine)
+    finally:
+        engine.stop()
+
+
+def test_an_edit_does_not_wait_for_the_full_build():
+    big = {
+        k: f'rule r {{ strings: $a = "{k:06}needle" $b = /{k:06}[a-f]+x/ '
+        "condition: any of them }"
+        for k in range(1, 3001)
+    }
+    engine = sweep.Engine(patch_limit=1 << 20)
+    try:
+        started = time.monotonic()
+        engine.load(("v1",), _members(big))
+        engine.scan(b"x", {})
+        cold = time.monotonic() - started
+        started = time.monotonic()
+        engine.load(("v2",), _members({**big, 1: PATCH_BASE[1]}))
+        blocked = time.monotonic() - started
+        assert engine.patched and blocked < cold / 4, (blocked, cold)
+        assert engine.scan(b"abc", {})[1].kind == yarax.MATCH
+        assert engine.scan(b"000002needle", {})[2].kind == yarax.MATCH
+    finally:
+        engine.stop()
+
+
+def test_livehunt_edits_stay_exact_across_a_swap(lh_env):
+    db = lh_env.db
+    ids = [create(name=f"r{i}", raw=V.format(i))["rule"]["id"] for i in (1, 2)]
+    lh_env.add_files([("a.bin", b"V1 V2 V3")])
+    lh_env.drain()
+    try:
+        update(ids[0], raw_yara=V.format(3))
+        lh_env.add_files([("b.bin", b"V1 V2 V3")])
+        lh_env.drain()
+        assert livehunt._engine.patched
+        livehunt._engine.next[0].kill()  # the full build dies mid-swap
+        update(ids[1], enabled=False)
+        lh_env.add_files([("c.bin", b"V1 V2 V3"), ("d.bin", b"V1")])
+        lh_env.drain()
+    finally:
+        livehunt._engine.stop()
+    assert [(c, v, k) for c, v, k, _ in outcomes(db)] == [
+        (1, 2, "match"),
+        (2, 3, "match"),
+        (3, 4, "match"),
+        (4, 4, "no_match"),
+    ]
+    found = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["matches"] for m in found] == [
+        ["r1_r1:v1", "r2_r2:v2"],
+        ["r1_r1:v3", "r2_r2:v2"],
+        ["r1_r1:v3"],
+    ]
+    assert_sound(check_livehunt_invariant(db))

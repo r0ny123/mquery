@@ -31,8 +31,20 @@ on, and the next file gets a new one.
 import hashlib
 import logging
 import multiprocessing
+import threading
 import time
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple, Union
+from typing import (
+    AbstractSet,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import yara_x
 from sqlmodel import col, select
@@ -106,13 +118,13 @@ class SharedScanner:
         self.options = options
         self.timeout = timeout
         self.cap_limit = cap_limit
-        self.members = list(searches)
+        self.searches = self.members = list(searches)
         self.rejected: Dict[int, str] = {}
         # Each member's own scanner, compiled the first time a shared
         # scan gives no verdict.
         self.alone: Dict[int, yarax.FileScanner] = {}
         try:
-            combined = self._together()
+            combined = self._together() if self.members else None
         except yarax.RuleRejected:
             # Members are admitted by YARA-X, so this is rare: find the
             # ones it rejects and leave them out.
@@ -152,25 +164,31 @@ class SharedScanner:
         return self.alone[member.internal_id]
 
     def scan(
-        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
+        self,
+        data: bytes,
+        externals: Mapping[str, Union[str, bytes]],
+        skip: AbstractSet[int] = frozenset(),
     ) -> Dict[int, yarax.Outcome]:
-        """The outcome of the scan of `data` for each member."""
+        """The outcome of the scan of `data` for each member, but those
+        in `skip`."""
         outcomes = {
             member_id: yarax.Outcome(
                 yarax.ERROR, f"rule_rejected:{error}"[:200]
             )
             for member_id, error in self.rejected.items()
+            if member_id not in skip
         }
         if self.together is None:
             return outcomes
+        members = [m for m in self.members if m.internal_id not in skip]
         shared = self.together.scan(data, externals)
         if not shared.is_verdict:
-            for member in self.members:
+            for member in members:
                 outcomes[member.internal_id] = self._alone(member).scan(
                     data, externals
                 )
             return outcomes
-        for member in self.members:
+        for member in members:
             prefix = namespace(member) + ":"
             rules = tuple(
                 rule[len(prefix) :]
@@ -193,24 +211,85 @@ class SharedScanner:
         return outcomes
 
 
-def _engine_main(conn, *load) -> None:
-    """Body of the engine process: compile a sweep's rules, then scan
-    what it is sent, one file at a time, until the pipe closes. A
-    message without data brings other rules to compile instead."""
-    scanner = SharedScanner(*load)
-    conn.send(None)  # ready
+class Patched:
+    """A full build with a few searches changed since: those that are
+    new or changed scan in a small build of their own, beside the full
+    build, which leaves out what changed or went. Each search has a
+    namespace of its own, so this scans exactly as a full build of the
+    searches would."""
+
+    def __init__(
+        self, base: SharedScanner, changed: List[Member], drop: Set[int]
+    ) -> None:
+        self.base, self.drop = base, drop
+        self.delta = SharedScanner(
+            changed, base.options, base.timeout, base.cap_limit
+        )
+
+    def scan(
+        self, data: bytes, externals: Mapping[str, Union[str, bytes]]
+    ) -> Dict[int, yarax.Outcome]:
+        outcomes = self.base.scan(data, externals, self.drop)
+        outcomes.update(self.delta.scan(data, externals))
+        return outcomes
+
+
+def patch(
+    base: SharedScanner,
+    limit: int,
+    searches: List[Member],
+    options: yarax.Options,
+    timeout: int,
+    cap_limit: int = 0,
+) -> Union[SharedScanner, Patched, None]:
+    """`base` patched to scan for `searches`, or None when the new and
+    changed sources come to more than `limit` bytes."""
+    if (options, timeout, cap_limit) != (
+        base.options,
+        base.timeout,
+        base.cap_limit,
+    ):
+        return None
+    old = {(m.internal_id, m.raw_yara) for m in base.searches}
+    new = {(m.internal_id, m.raw_yara) for m in searches}
+    if old == new:
+        return base
+    changed = [m for m in searches if (m.internal_id, m.raw_yara) not in old]
+    if sum(len(m.raw_yara) for m in changed) > limit:
+        return None
+    return Patched(base, changed, {key for key, _ in old - new})
+
+
+def _engine_main(conn) -> None:
+    """Body of the engine process: compile the rules it is sent, then
+    scan what it is sent, one file at a time, until the pipe closes. A
+    message without data brings other rules: a small change is patched
+    onto the last full build, anything else is compiled in full. The
+    reply says whether the rules are patched."""
+    base = scanner = SharedScanner(*conn.recv())
+    conn.send(False)  # ready
     while True:
         try:
             data, externals = conn.recv()
         except EOFError:
             return
         if data is None:
-            scanner = SharedScanner(*externals)
-            conn.send(None)
+            limit, load = externals
+            scanner = patch(base, limit, *load) if limit else None
+            if scanner is None:
+                base = scanner = SharedScanner(*load)
+            conn.send(scanner is not base)
             continue
         started = time.process_time_ns()
         outcomes = scanner.scan(data, externals)
         conn.send((outcomes, time.process_time_ns() - started))
+
+
+def _send(conn, message) -> None:
+    try:
+        conn.send(message)
+    except OSError:
+        pass  # the child was stopped
 
 
 class EngineError(RuntimeError):
@@ -226,12 +305,20 @@ class Engine:
     One request is in the pipe at a time. Anything that interrupts the
     wait for its reply (a step timeout, a hang, a dead child) stops the
     child, so a late reply can never be read as the next file's. The
-    next scan starts a new child."""
+    next scan starts a new child.
 
-    def __init__(self) -> None:
+    With `patch_limit`, a change of up to that many bytes of new or
+    changed rules is patched onto the child's last full build, which
+    takes a moment, and a second child compiles the full build in the
+    background. A later load swaps it in once it is ready."""
+
+    def __init__(self, patch_limit: int = 0) -> None:
         self.cpu_ns = 0  # Scan CPU time of the child, all along.
+        self.patch_limit = patch_limit
         self.process: Optional[multiprocessing.process.BaseProcess] = None
         self.conn: Optional[Any] = None
+        self.patched = False
+        self.next: Optional[tuple] = None  # (process, conn) of a full build
         self.key: Optional[tuple] = None
         self.searches: List[Member] = []
 
@@ -240,17 +327,67 @@ class Engine:
             self.process.kill()
             self.process.join()
         self.process = self.conn = None
+        self.patched = False
+        self._drop_next()
+
+    def _drop_next(self) -> None:
+        if self.next is not None:
+            self.next[0].kill()
+            self.next[0].join()
+        self.next = None
 
     def load(self, key: tuple, searches: List[Member]) -> None:
         """Scan for `searches` from now on. A running child compiles
         them in place, which is much quicker than starting a new one."""
-        if self.key == key:
-            return
+        changed = self.key != key
         self.key, self.searches = key, searches
-        if self.process is None or not self.process.is_alive():
+        try:
+            if self._swap() or not changed:
+                return
+            if self.process is None or not self.process.is_alive():
+                self.stop()
+                return
+            self._reload()
+        except BaseException:
+            # Even a step timeout: a child left with older rules must
+            # not answer under the new key.
             self.stop()
-            return
-        self._ready((None, self._load()))
+            raise
+
+    def _reload(self) -> None:
+        self.patched = self._ready((None, (self.patch_limit, self._load())))
+        if not self.patched:
+            self._drop_next()
+        elif self.next is None:
+            self.next = self._spawn()
+
+    def _swap(self) -> bool:
+        """Put the full build in place of the running child once it is
+        ready, patched to the current searches. A full build that died
+        is dropped, and so is a swap that fails: the next scan starts a
+        new child."""
+        if self.next is None:
+            return False
+        process, conn = self.next
+        if not conn.poll(0) and process.is_alive():
+            return False
+        try:
+            conn.recv()
+        except (EOFError, OSError):
+            self._drop_next()
+            if self.patched:
+                self.next = self._spawn()  # try the full build again
+            return False
+        self.next = None
+        if self.process is not None:
+            self.process.kill()
+            self.process.join()
+        self.process, self.conn = process, conn
+        try:
+            self._reload()
+        except EngineError:
+            pass
+        return True
 
     def _load(self) -> tuple:
         config = app_config.yarax
@@ -261,21 +398,30 @@ class Engine:
             config.match_cap_limit,
         )
 
-    def _start(self) -> None:
+    def _spawn(self) -> tuple:
+        """A new child, compiling the searches. The rules take as long to
+        send as the child takes to start, so a thread sends them."""
         context = multiprocessing.get_context("spawn")
-        self.conn, child = context.Pipe()
+        conn, child = context.Pipe()
         process = context.Process(
-            target=_engine_main, args=(child, *self._load()), daemon=True
+            target=_engine_main, args=(child,), daemon=True
         )
         process.start()  # only a started process is ours to stop
-        self.process = process
         child.close()
+        threading.Thread(
+            target=_send, args=(conn, self._load()), daemon=True
+        ).start()
+        return process, conn
+
+    def _start(self) -> None:
+        self.process, self.conn = self._spawn()
         self._ready()
 
-    def _ready(self, request: Optional[tuple] = None) -> None:
+    def _ready(self, request: Optional[tuple] = None) -> bool:
         """Send the child `request`, if any, and wait for it to compile its
         rules. Anything in between stops the child, so a late "ready" is
-        never read as a scan's reply."""
+        never read as a scan's reply. Gives whether the rules are
+        patched."""
         assert self.conn is not None
         config = app_config.yarax
         limit = config.compile_timeout * (len(self.searches) + 1) + 60
@@ -284,7 +430,7 @@ class Engine:
                 self.conn.send(request)
             if not self.conn.poll(limit):
                 raise EngineError("The sweep's rules did not compile in time")
-            self.conn.recv()
+            return self.conn.recv()
         except BaseException as exc:
             self.stop()
             if isinstance(exc, (EOFError, OSError)):
@@ -292,9 +438,13 @@ class Engine:
             raise
 
     def limit(self) -> int:
-        """The longest one file may take: the shared scan, then each
-        member alone, each with its timeout, and a margin."""
-        return app_config.yarax.scan_timeout * (len(self.searches) + 1) + 60
+        """The longest one file may take: the shared scan (two while
+        patched), then each member alone, each with its timeout, and a
+        margin."""
+        shared = 1 + self.patched
+        return (
+            app_config.yarax.scan_timeout * (len(self.searches) + shared) + 60
+        )
 
     def scan(
         self, data: bytes, externals: Mapping[str, Union[str, bytes]]
