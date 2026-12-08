@@ -10,6 +10,7 @@ import pytest
 
 from .. import scanworker
 from ..lib import yarax
+from ..plugins import PluginManager
 from ..tasks import opened_once
 
 MATCH = yarax.Outcome(yarax.MATCH, rules=("marker",), context={}, size=3)
@@ -176,7 +177,16 @@ def test_scan_process_reports_batch_cpu_time(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "data", [b"xxneedlezz", b"haystack", b"", b"x" * 32, b"x" * 33]
+    "data",
+    [
+        b"xxneedlezz",
+        b"haystack",
+        b"",
+        b"x" * 32,
+        b"x" * 33,
+        b"needle".rjust(yarax.SMALL_FILE, b"x"),
+        b"needle".rjust(yarax.SMALL_FILE + 1, b"x"),
+    ],
 )
 def test_worker_scan_matches_buffered_read(tmp_path, data):
     path = tmp_path / "sample"
@@ -186,7 +196,8 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
         "rule empty { condition: filesize == 0 }"
     ).rules
     scanner = yarax.FileScanner(rules)
-    settings = scanworker.Settings(yarax.Options(), 60, 32)
+    limit = 32 if len(data) <= 33 else 0
+    settings = scanworker.Settings(yarax.Options(), 60, limit)
     try:
         expected = scanner.scan(
             yarax.read_file(str(path), settings.max_file_size)
@@ -194,11 +205,12 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
     except yarax.ReadFailed as failed:
         expected = failed.outcome
 
-    with opened_once(str(path)) as (_, handle):
+    with opened_once(str(path)) as (fd, _):
         actual, _ = scanworker.scan(
             SimpleNamespace(slot=scanworker.Slot()),
             scanner,
-            handle,
+            fd,
+            os.fstat(fd),
             str(path),
             settings,
             float("inf"),
@@ -209,7 +221,8 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
 @pytest.mark.parametrize("when", ["after_mapping", "after_scan"])
 def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     path = tmp_path / "sample"
-    original_size = 8192
+    # Big enough to be mapped.
+    original_size = yarax.SMALL_FILE + 1
     path.write_bytes(b"x" * original_size)
     scanner = yarax.FileScanner(
         yarax.compile_rules("rule hit { condition: true }").rules
@@ -232,11 +245,12 @@ def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     monkeypatch.setattr(yarax, "mmap", truncate_and_map, raising=False)
     if when == "after_scan":
         monkeypatch.setattr(scanner, "scan", truncate_after_scan)
-    with opened_once(str(path)) as (_, handle):
+    with opened_once(str(path)) as (fd, _):
         outcome, _ = scanworker.scan(
             SimpleNamespace(slot=scanworker.Slot()),
             scanner,
-            handle,
+            fd,
+            os.fstat(fd),
             str(path),
             scanworker.Settings(yarax.Options(), 60, 0),
             float("inf"),
@@ -244,3 +258,54 @@ def test_worker_reports_truncation(tmp_path, monkeypatch, when):
     assert outcome.kind == yarax.ERROR
     assert outcome.reason in {"short_read", "changed_while_reading"}
     assert outcome.size == original_size
+
+
+def test_worker_reports_small_file_that_grows_while_read(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "sample"
+    path.write_bytes(b"x" * 100)
+    pread = os.pread
+
+    def grow_then_read(*args):
+        with open(path, "ab") as handle:
+            handle.write(b"y")
+        return pread(*args)
+
+    monkeypatch.setattr(os, "pread", grow_then_read)
+    with opened_once(str(path)) as (fd, _):
+        with pytest.raises(yarax.ReadFailed) as failed:
+            with yarax.scan_open(fd, os.fstat(fd)):
+                pass
+    assert failed.value.outcome.reason == "changed_while_reading"
+
+
+def test_worker_opens_each_file_once(tmp_path, monkeypatch):
+    files = []
+    for size in (0, 100, yarax.SMALL_FILE + 1):
+        path = tmp_path / f"sample{size}"
+        path.write_bytes(b"x" * size)
+        files.append(str(path))
+
+    class NoConfig:
+        def get_plugin_config(self, name):
+            return {}
+
+    state = SimpleNamespace(
+        plugins=PluginManager("", NoConfig()),
+        cache=scanworker.Cache(1),
+        slot=scanworker.Slot(),
+        journal=scanworker.Journal(),
+    )
+    job = scanworker.ScanJob("job", "rule hit { condition: true }", 0)
+    opened = []
+    real_open = os.open
+
+    def counting_open(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    results = scanworker.settle(scanworker.scan_batch(state, job, files, {}))
+    assert [outcome.kind for _, outcome, _ in results] == [yarax.MATCH] * 3
+    assert opened == files

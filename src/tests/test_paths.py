@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from .. import scanworker, tasks, util
-from ..lib import filerecord, yarax
+from ..lib import yarax
 from ..lib.paths import decode_path, encode_path
 from ..models.match import FsPath, Match
 from ..utils import mquery as mquery_cli
@@ -67,7 +67,6 @@ def test_filesystem_boundary_handles_mixed_utf8_without_locale(
     monkeypatch.setattr(os, "fsencode", ascii_locale_fail)
 
     assert yarax.read_file_stat(decoded)[0] == payload
-    assert filerecord.current_stamp(decoded) is not None
     assert util.make_sha256_tag(decoded)["display_text"]
     with tasks.opened_once(decoded) as (fd, handle):
         with open(handle, "rb") as fh:
