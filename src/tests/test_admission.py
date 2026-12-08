@@ -315,7 +315,7 @@ def test_syntax_only_yarax_reads_is_just_accepted(env, monkeypatch):
 
 
 def test_rule_without_a_plan_needs_a_slow_query(env, monkeypatch):
-    every = "rule every { condition: filesize > 0 }\n" + RULE
+    every = "rule every { condition: true }\n" + RULE
     error = refused(env, monkeypatch, every)
     assert error.status_code == 400
     assert "Slow rules: every." in error.detail
@@ -337,10 +337,11 @@ def test_parse_shows_the_translators_plan_and_starts_nothing(env, monkeypatch):
         (row.rule_name, row.is_private, row.is_global, row.is_degenerate)
         for row in rows
     ] == [
-        ("p", True, False, True),
+        ("p", True, False, False),
         ("g", False, True, True),
         ("marker", False, False, False),
     ]
+    assert rows[0].parsed == "filesize > 0"
     assert rows[2].parsed == "{4d41524b45525f414243}"
     assert env.rows(Job) == []
 
