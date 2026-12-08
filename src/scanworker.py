@@ -224,9 +224,9 @@ class Journal:
                 name, fields, meta = json.loads(line)
                 outcome = None
                 if fields is not None:
-                    kind, reason, rules, context, size = fields
+                    kind, reason, rules, context, size, disk = fields
                     outcome = yarax.Outcome(
-                        kind, reason, tuple(rules), context, size
+                        kind, reason, tuple(rules), context, size, disk
                     )
                 done.append((name, outcome, meta))
             return files, done
@@ -384,7 +384,10 @@ def scan(
         with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
             if time.monotonic() > deadline:
                 return yarax.Outcome(
-                    yarax.TIMEOUT, "deadline:read", size=len(data)
+                    yarax.TIMEOUT,
+                    "deadline:read",
+                    size=len(data),
+                    disk=info.st_size,
                 ), None
             state.slot.stage("scan")
             externals = yarax.externals_for(name, settings.options)
@@ -392,7 +395,7 @@ def scan(
             digest = None
             if stored and outcome.kind == yarax.MATCH:
                 digest = hashlib.sha256(data).hexdigest()
-            return outcome, digest
+            return outcome._replace(disk=info.st_size), digest
     except yarax.ReadFailed as failed:
         return failed.outcome, None
 

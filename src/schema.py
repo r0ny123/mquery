@@ -142,6 +142,10 @@ class HuntAccounting(BaseModel):
     files_scanned: int
     """Files given to the scanner: with a verdict or without one."""
     bytes_scanned: int
+    """Bytes of file content scanned, a stored sample decoded."""
+    bytes_read: int
+    """Bytes read from disk for them: a stored sample's compressed size,
+    nothing for a file answered from its record."""
     timeouts: int
     scan_cpu_seconds: float
     index_lookup_seconds: float

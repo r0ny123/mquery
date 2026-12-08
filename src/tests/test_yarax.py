@@ -675,7 +675,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
             submitted=0,
             pinned_ns=int(time.time() * 10**9) + 10**10,
         )
-        outcomes, scanned_bytes, _, _ = sweep.scan_file(
+        outcomes, scanned_bytes, _, _, _ = sweep.scan_file(
             agent, sweep_job, shared, name
         )
         assert scanned_bytes == len(payload)
@@ -733,7 +733,7 @@ def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
         shared = sweep.SharedScanner(members, options, timeout=5)
         agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
         sweep_job = Job(id="s", raw_yara="", submitted=0, pinned_ns=pin)
-        outcomes, size, _, digest = sweep.scan_file(
+        outcomes, size, _, _, digest = sweep.scan_file(
             agent, sweep_job, shared, stored, str(raw)
         )
         assert [outcomes[i].kind for i in (1, 2)] == [MATCH, MATCH]

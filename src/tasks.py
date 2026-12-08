@@ -313,8 +313,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     scan_ns = monotonic_ns() - started
     matches = []
     exceptions: List[List[str]] = []
-    filtered = errored = timeouts = scanned_bytes = 0
+    filtered = errored = timeouts = scanned_bytes = read_bytes = 0
     for name, outcome, meta in results:
+        read_bytes += outcome.disk if outcome else 0
         if outcome is None:
             filtered += 1
             exceptions.append([name, FILTERED])
@@ -344,6 +345,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         timeouts=timeouts,
         scan_cpu_ns=results.cpu_ns,
         scan_ns=scan_ns,
+        read_bytes=read_bytes,
     )
 
 

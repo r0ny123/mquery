@@ -523,7 +523,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
             if time.monotonic() + budget > deadline:
                 agent.db.renew_deadline(claim.token, budget)
                 deadline = time.monotonic() + budget
-            found, _, path, digest = sweep.scan_file(
+            found, _, _, path, digest = sweep.scan_file(
                 agent, claim.job, _engine, name, stored.get(name)
             )
             if found is None:

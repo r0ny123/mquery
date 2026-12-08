@@ -648,6 +648,10 @@ class Outcome(NamedTuple):
     rules: Tuple[str, ...] = ()
     context: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None
     size: int = -1
+    """Bytes of the file's content, as scanned (a stored sample decoded)."""
+    disk: int = 0
+    """Bytes read from disk for the file: a stored sample's compressed
+    size. 0 for a file answered from its record, which is not read."""
 
     @property
     def is_verdict(self) -> bool:
