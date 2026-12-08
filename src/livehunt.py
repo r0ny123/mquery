@@ -8,7 +8,6 @@ import json
 import logging
 import re
 import secrets
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 from sqlalchemy import text
@@ -512,7 +511,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     stored = agent.db.stored_sources(files, agent.group_id)
     outcomes: List[Tuple[int, str, Optional[str]]] = []
     matches: List[Match] = []
-    deadline = 0.0
+    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
     try:
         _engine.load(("livehunt", *members), members)
         for cid, name in zip(ids, files, strict=True):
@@ -520,11 +519,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
                 outcomes.append((cid, yarax.NO_MATCH, "no_rules"))
                 continue
             # Each file gets the time it can take, as in the sweep.
-            budget = _engine.limit() + claim.timeout
-            renew(budget)
-            if time.monotonic() + budget > deadline:
-                agent.db.renew_deadline(claim.token, budget)
-                deadline = time.monotonic() + budget
+            keep(_engine.limit() + claim.timeout)
             found, _, _, path, digest = sweep.scan_file(
                 agent, claim.job, _engine, name, stored.get(name)
             )

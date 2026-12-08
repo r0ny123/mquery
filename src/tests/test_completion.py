@@ -757,8 +757,10 @@ def test_select_queues_every_batch(hunt):
 @pytest.mark.parametrize("narrow", [True, False])
 def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch, narrow):
     """A search of every file does not even write the batches behind
-    the window: each one done reads the next from the catalog."""
+    the window: they are read from the catalog a few at a time, as the
+    ones before are done."""
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     hunt.files("a", 201)
     job_id = hunt.submit(**({"raw_yara": NARROW} if narrow else {}))
     hunt.run_one()
@@ -766,9 +768,11 @@ def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch, narrow):
     assert sorted(step.part for step in queued) == [0, 1]
     assert len(hunt.steps(job_id, "waiting")) == (3 if narrow else 0)
     hunt.run_one()
-    # One done, the next one queued in its place.
+    # The first done, the next two queued behind the window.
     queued = hunt.steps(job_id, "queued")
-    assert sorted(step.part for step in queued) == [1, 2]
+    assert sorted(step.part for step in queued) == (
+        [1, 2] if narrow else [1, 2, 3]
+    )
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.done, 201)

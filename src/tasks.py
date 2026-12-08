@@ -1,6 +1,6 @@
 import os
 from typing import Callable, Dict, List, Optional
-from time import monotonic, monotonic_ns
+from time import monotonic_ns
 import logging
 from contextlib import contextmanager
 from functools import lru_cache
@@ -303,20 +303,12 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         sweep.scan_batch(agent, claim, renew)
         return
     job = claim.job
-    # Each file gets the time it can take, on the step's timer and its
-    # deadline, as in the sweep.
+    # Each file gets the time it can take, as in the sweep.
     budget = app_config.yarax.hard_timeout + claim.timeout
-    deadline = monotonic() + claim.timeout
-
-    def next_file() -> None:
-        nonlocal deadline
-        renew(budget)
-        if monotonic() + budget > deadline:
-            agent.db.renew_deadline(claim.token, budget)
-            deadline = monotonic() + budget
+    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     started = monotonic_ns()
-    results = agent.execute_yara(job, files, next_file)
+    results = agent.execute_yara(job, files, lambda: keep(budget))
     scan_ns = monotonic_ns() - started
     matches = []
     exceptions: List[List[str]] = []

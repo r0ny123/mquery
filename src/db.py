@@ -5,8 +5,17 @@ from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
 from itertools import zip_longest
-from typing import List, NamedTuple, Optional, Dict, Any, Sequence, Tuple
-from time import monotonic_ns, time, time_ns
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
+from time import monotonic, monotonic_ns, time, time_ns
 import base64
 import hashlib
 import json
@@ -134,6 +143,9 @@ BATCH_SIZE = 50
 # them, so a search submitted later gets workers before an earlier,
 # bigger one has drained.
 BATCH_WINDOW = 128
+# A streamed select reads this many batches at a time (BATCH_WINDOW is a
+# multiple, so the batch that reads the next ones always comes).
+STREAM_REFILL = 16
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
 # get smaller, down to SWEEP_MIN_FILES, so the workers finish together
@@ -845,10 +857,11 @@ class Database:
             session.commit()
             return beat.rowcount == 1
 
-    def renew_deadline(self, token: str, seconds: int) -> None:
+    def renew_deadline(self, token: str, seconds: float) -> None:
         """Move the deadline of a step this worker holds to `seconds`
-        from now: a sweep batch renews it as it gets through its files."""
+        from now. Like a heartbeat, it need not wait for the disk."""
         with self.session() as session:
+            self._synchronous(session, on=False)
             now = self._clock(session)
             session.execute(
                 update(JobDelivery)
@@ -858,6 +871,25 @@ class Database:
                 .execution_options(synchronize_session=False)
             )
             session.commit()
+
+    def deadline_keeper(
+        self, token: str, timeout: float, renew: Callable[[float], None]
+    ) -> Callable[[float], None]:
+        """For a step that gives each file the time it can take: a
+        function that gives the next file `budget` seconds, on the step's
+        timer (`renew`) and on its deadline, which starts `timeout` from
+        now. The deadline moves two budgets ahead, so it is written once
+        a budget, not for every file."""
+        deadline = monotonic() + timeout
+
+        def next_file(budget: float) -> None:
+            nonlocal deadline
+            renew(budget)
+            if monotonic() + budget > deadline:
+                self.renew_deadline(token, 2 * budget)
+                deadline = monotonic() + 2 * budget
+
+        return next_file
 
     def _expire(
         self, session: Session, job: Job, step: JobDelivery, now: int
@@ -1372,8 +1404,20 @@ class Database:
                     scan_ns=scan_ns,
                 ),
             ).one()
-            if dataset.stream_next is not None and not self._stream(
-                session, job, dataset, 1, step.timeout, now
+            # A streamed select gets one more batch for each done in a
+            # sweep, whose batches are big. Other batches come STREAM_REFILL
+            # at a time, read when the first of the last ones is done.
+            refill = (
+                1
+                if job.shared_sweep
+                else STREAM_REFILL * (step.part % STREAM_REFILL == 0)
+            )
+            if (
+                dataset.stream_next is not None
+                and refill
+                and not self._stream(
+                    session, job, dataset, refill, step.timeout, now
+                )
             ):
                 session.commit()
                 return True
