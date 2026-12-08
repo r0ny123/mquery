@@ -7,19 +7,21 @@ use std::panic::catch_unwind;
 use yx2ursa_core::{Limits, Options};
 
 #[pyfunction]
-#[pyo3(signature = (source, relaxed_re=false, limits=None, *, filesize=true))]
+#[pyo3(signature = (source, relaxed_re=false, limits=None, *, filesize=true, near=None))]
 fn translate<'py>(
     py: Python<'py>,
     source: &str,
     relaxed_re: bool,
     limits: Option<&Bound<'py, PyDict>>,
     filesize: bool,
+    near: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut opts = Options {
         relaxed_re,
         explain: true,
         limits: Limits::default(),
         filesize,
+        near,
     };
     if let Some(dict) = limits {
         for (key, value) in dict.iter() {
@@ -70,6 +72,7 @@ fn metadata_only<'py>(py: Python<'py>, source: &str, header: u64) -> PyResult<Bo
 fn yx2ursa(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PARSER_VERSION", yx2ursa_core::PARSER_VERSION)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("NEAR_SPAN", yx2ursa_core::NEAR_SPAN)?;
     // Changes with every change to the translator's source, see build.rs.
     m.add("BUILD_ID", env!("YX2URSA_BUILD_ID"))?;
     m.add_function(wrap_pyfunction!(translate, m)?)?;

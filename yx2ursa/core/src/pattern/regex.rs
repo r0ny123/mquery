@@ -177,7 +177,12 @@ fn widen(p: &Pat) -> Pat {
     }
 }
 
-pub fn regexp(p: &ast::RegexpPattern, relaxed: bool, budget: &mut Budget) -> Result<Pat> {
+pub fn regexp(
+    p: &ast::RegexpPattern,
+    relaxed: bool,
+    near: bool,
+    budget: &mut Budget,
+) -> Result<(Pat, Option<usize>)> {
     let m = &p.modifiers;
     let r = &p.regexp;
     let Some((src, mut ast)) = parse_re_ast(r.src, relaxed) else {
@@ -189,7 +194,7 @@ pub fn regexp(p: &ast::RegexpPattern, relaxed: bool, budget: &mut Budget) -> Res
     // narrower than the scanner. Until the pinned scanner has the fix, a regex
     // with any inline flag gives no constraint at all.
     if has_inline_flags(&ast) && !crate::mutate("inline") {
-        return Ok(Pat::gap());
+        return Ok((Pat::gap(), None));
     }
     fix_angles(&mut ast);
     let ci = r.case_insensitive || m.nocase().is_some();
@@ -204,6 +209,11 @@ pub fn regexp(p: &ast::RegexpPattern, relaxed: bool, budget: &mut Budget) -> Res
     };
     let base = hir_pat(&hir, budget, if m.wide().is_some() { 3 } else { 1 })?;
     let (ascii, wide) = variants(m);
+    // Bytes, as the translator above is in byte mode. Wide doubles them.
+    let len = near
+        .then(|| hir.properties().maximum_len())
+        .flatten()
+        .and_then(|n| n.checked_mul(if wide { 2 } else { 1 }));
     let mut alts = Vec::new();
     if wide {
         // The mutation is the deliberate bug "wide ignored for regexes".
@@ -216,5 +226,5 @@ pub fn regexp(p: &ast::RegexpPattern, relaxed: bool, budget: &mut Budget) -> Res
     if ascii {
         alts.push(base);
     }
-    Ok(Pat::Alt(alts))
+    Ok((Pat::Alt(alts), len))
 }

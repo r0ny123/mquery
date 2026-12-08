@@ -1,6 +1,6 @@
 use serde_json::json;
 use std::{env, fs, process::ExitCode};
-use yx2ursa_core::{translate, Options};
+use yx2ursa_core::{translate, Options, NEAR_SPAN};
 
 fn run() -> Result<(), String> {
     let mut options = Options::default();
@@ -11,6 +11,14 @@ fn run() -> Result<(), String> {
             Some("--relaxed-re") => options.relaxed_re = true,
             Some("--explain") => options.explain = true,
             Some("--no-filesize") => options.filesize = false,
+            Some("--near") => options.near = Some(NEAR_SPAN),
+            Some("--near-span") => {
+                let n = args
+                    .next()
+                    .and_then(|a| a.to_str()?.parse().ok())
+                    .ok_or("--near-span requires a nonnegative integer")?;
+                options.near = Some(n);
+            }
             Some("--max-exp") => {
                 let n = args
                     .next()
@@ -30,7 +38,8 @@ fn run() -> Result<(), String> {
     }
     if files.is_empty() {
         return Err(
-            "usage: yx2ursa [--relaxed-re] [--explain] [--no-filesize] [--max-exp N] FILE..."
+            "usage: yx2ursa [--relaxed-re] [--explain] [--no-filesize] [--near] \
+             [--near-span N] [--max-exp N] FILE..."
                 .into(),
         );
     }
