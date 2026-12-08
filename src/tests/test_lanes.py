@@ -1,4 +1,4 @@
-"""Lanes, the cost guard and the shared sweep, on the same fake ursadb and
+"""Lanes, the cost guard and the shared sweep, on the same s2 catalog and
 real queue as test_completion."""
 
 import os
@@ -7,16 +7,14 @@ import threading
 
 import pytest
 import yara_x
-from sqlmodel import delete, select, update
+from sqlmodel import select, update
 
-from .. import app, lanes, pilot, sweep, tasks
+from .. import app, lanes, sweep, tasks
 from ..jobqueue import StepTimeout
 from ..config import app_config
-from ..lib import yarax
-from ..lib.ursadb import PILOT_TAINT, UrsaDb, decode_path, encode_path
+from ..lib import indexbackend, yarax
 from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
-from ..models.pilotfile import PilotFile, PilotName
 from ..schema import QueryRequestSchema
 from .test_completion import WORKER, hunt  # noqa: F401 (fixture)
 
@@ -25,59 +23,43 @@ MATCHING = 'rule r { strings: $a = "candidate" condition: $a }'
 
 @pytest.fixture
 def lane_hunt(hunt, monkeypatch):  # noqa: F811
-    """The hunt fixture with lanes on and a pilot of 1,000 files of 1 kB
-    each (as far as the pilot table says) in a dataset of its own. Each
-    query selects the pilot files named in `hunt.pilot_hits`."""
+    """The hunt fixture with lanes on. The cost guard sees every indexed
+    file as 1 kB, and a query that names a literal of `hunt.thousandths`
+    as reading that many thousandths of them. A literal of
+    `hunt.candidates` selects only that many files."""
     monkeypatch.setenv("LANES_ENABLED", "true")
     # A sweep starts as soon as a search waits for one.
     monkeypatch.setenv("LANES_SWEEP_INTERVAL", "0")
     app_config.lanes.clear_cache()
-    yield_hunt = hunt
-    real_topology = UrsaDb.topology
+    hunt.thousandths = {}
+    hunt.candidates = {}
 
-    def topology(ursa):
-        result = real_topology(ursa)
-        for key in hunt.hidden:
-            result["datasets"].pop(key, None)
-        for key, meta in result["datasets"].items():
-            meta["file_count"] = len(hunt.datasets.get(key, []))
-        return result
+    def named(table, ir):
+        found = None
+        for literal, count in table.items():
+            if literal.encode().hex() in ir:
+                found = count
+        return found
 
-    monkeypatch.setattr(UrsaDb, "topology", topology)
-    pilot = [f"/pilot/{index}" for index in range(1000)]
-    hunt.datasets["pilot"] = pilot
-    hunt.taints["pilot"] = [PILOT_TAINT]
-    with hunt.db.session() as session:
-        session.add_all(
-            PilotFile(backend="fake://ursa", name=name, size=1000)
-            for name in pilot
-        )
-        session.commit()
-    hunt.pilot_hits = {}
-    # Lists of names that fake select replies hand out, not datasets.
-    hunt.hidden = set()
-
-    def on_select(command):
-        if f'"{PILOT_TAINT}"' not in command:
+    def estimate_s2(session, group, pin, ir, taints, floor=0):
+        if hunt.thousandths is None:
             return None
-        query = command.split("into iterator ")[1][:-1]
-        hits = 0
-        for literal, count in hunt.pilot_hits.items():
-            if literal.encode().hex() in query:
-                hits = count
-        hunt.datasets[f"pilothits{hits}"] = pilot[:hits]
-        hunt.hidden.add(f"pilothits{hits}")
-        return {
-            "result": {
-                "mode": "iterator",
-                "iterator": f"pilothits{hits}-{len(hunt.select_calls)}",
-                "file_count": hits,
-            }
-        }
+        share = (named(hunt.thousandths, ir) or 0) / 1000
+        corpus = (pin.tail_watermark or 0) * 1000
+        return lanes.Estimate(share, int(share * corpus), corpus)
 
-    hunt.on_select = on_select
+    monkeypatch.setattr(lanes, "estimate_s2", estimate_s2)
+    real_rows = indexbackend.candidate_rows
+
+    def candidate_rows(session, group, generation, tail, ir, *args, **kw):
+        rows = real_rows(session, group, generation, tail, ir, *args, **kw)
+        count = named(hunt.candidates, ir)
+        return rows if count is None else rows[:count]
+
+    monkeypatch.setattr(indexbackend, "candidate_rows", candidate_rows)
 
     def submit(raw_yara="rule r { condition: true }", **kwargs):
+        hunt.sync()
         data = QueryRequestSchema(
             method="query",
             raw_yara=raw_yara,
@@ -96,7 +78,7 @@ def lane_hunt(hunt, monkeypatch):  # noqa: F811
         return hunt.submit(raw_yara=rule, **kwargs)
 
     hunt.submit_rule = submit_rule
-    yield yield_hunt
+    yield hunt
     app_config.lanes.clear_cache()
 
 
@@ -114,45 +96,35 @@ def tmp(lane_hunt, tmp_path):
 
 
 def test_with_lanes_off_every_search_is_batch(hunt):  # noqa: F811
+    hunt.files("a", 1)
     job = hunt.db.get_job(hunt.submit())
     assert (job.lane, job.byte_budget, job.lane_reason) == ("batch", 0, None)
-
-
-def test_pilot_datasets_are_never_searched(lane_hunt):
-    lane_hunt.files("a", 1)
-    job_id = lane_hunt.submit_rule("xyzw")
-    lane_hunt.drain()
-    selected = [c for c in lane_hunt.select_calls if c != PILOT_TAINT]
-    assert sorted(set(selected)) == ["a", "b"]
-    assert lane_hunt.db.get_job(job_id).status == JobStatus.done
 
 
 @pytest.mark.parametrize(
     "hits, lane",
     [(0, "interactive"), (1, "batch"), (24, "batch"), (25, "sweep")],
 )
-def test_cost_guard_picks_the_lane_from_the_pilot(lane_hunt, hits, lane):
-    # 1,000 pilot files of equal size: one file is 0.1% of the bytes,
-    # 25 are 2.5%.
+def test_cost_guard_picks_the_lane_from_the_estimate(lane_hunt, hits, lane):
+    # Thousandths of the indexed bytes: 1 is 0.1%, 25 are 2.5%.
     lane_hunt.files("a", 10)
-    lane_hunt.pilot_hits["xyzw"] = hits
+    lane_hunt.thousandths["xyzw"] = hits
     job = lane_hunt.db.get_job(lane_hunt.submit_rule("xyzw"))
     assert job.lane == lane
-    assert job.estimate["pilot_candidates"] == hits
-    assert job.estimate["pilot_files"] == 1000
-    assert f"{hits} of 1000 pilot files" in job.lane_reason
-    # The index has 10 files, and pilot files are 1 kB on average.
+    assert job.estimate["share"] == hits / 1000
+    assert f"{hits / 1000:.4%} of the indexed bytes" in job.lane_reason
+    # The index has 10 files of 1 kB each.
     corpus = 10 * 1000
     expected = {"interactive": corpus // 1000, "batch": corpus * 25 // 1000}
     assert job.byte_budget == expected.get(lane, 0)
 
 
-def test_without_a_pilot_searches_go_to_the_batch_lane(lane_hunt):
+def test_without_an_estimate_searches_go_to_the_batch_lane(lane_hunt):
     lane_hunt.files("a", 3)
-    del lane_hunt.datasets["pilot"]
+    lane_hunt.thousandths = None
     job = lane_hunt.db.get_job(lane_hunt.submit_rule("xyzw"))
     assert (job.lane, job.byte_budget) == ("batch", 0)
-    assert "No pilot" in job.lane_reason
+    assert "unavailable" in job.lane_reason
 
 
 def test_rule_without_index_plan_goes_to_the_sweep(lane_hunt):
@@ -166,28 +138,13 @@ def test_rule_without_index_plan_goes_to_the_sweep(lane_hunt):
 
 def test_interactive_steps_are_leased_before_queued_batch_steps(lane_hunt):
     lane_hunt.files("a", 200)
-    pilot_select = lane_hunt.on_select
-
-    def on_select(command):
-        # The narrow search has 3 candidates, the broad one all 200.
-        if "narrow".encode().hex() in command and '"a"' in command:
-            lane_hunt.datasets["few"] = lane_hunt.datasets["a"][:3]
-            lane_hunt.hidden.add("few")
-            return {
-                "result": {
-                    "mode": "iterator",
-                    "iterator": f"few-{len(lane_hunt.select_calls)}",
-                    "file_count": 3,
-                }
-            }
-        return pilot_select(command)
-
-    lane_hunt.on_select = on_select
-    lane_hunt.pilot_hits["broad"] = 10
+    # The narrow search has 3 candidates, the broad one all 200.
+    lane_hunt.candidates["narrow"] = 3
+    lane_hunt.thousandths["broad"] = 10
     broad = lane_hunt.submit_rule("broad")
     while lane_hunt.db.get_job(broad).total_files < 200:
         assert lane_hunt.run_one()  # selects of the broad search
-    lane_hunt.pilot_hits["narrow"] = 0
+    lane_hunt.thousandths["narrow"] = 0
     narrow = lane_hunt.submit_rule("narrow")
     assert lane_hunt.db.get_job(narrow).lane == "interactive"
 
@@ -207,7 +164,7 @@ def test_interactive_steps_are_leased_before_queued_batch_steps(lane_hunt):
 
 def test_a_reserved_worker_takes_interactive_steps_only(lane_hunt):
     lane_hunt.files("a", 20)
-    lane_hunt.pilot_hits["broad"] = 10
+    lane_hunt.thousandths["broad"] = 10
     broad = lane_hunt.submit_rule("broad")
     assert lane_hunt.db.get_job(broad).lane == "batch"
     interactive = lanes.PRIORITY[lanes.INTERACTIVE]
@@ -237,12 +194,12 @@ def test_reserved_workers_leave_one_worker_for_every_lane(monkeypatch):
 
 
 def test_overrun_moves_an_interactive_search_to_batch(tmp, monkeypatch):
-    # The interactive budget is 0.1% of 120 files x 1 kB (the pilot's
+    # The interactive budget is 0.1% of 120 files x 1 kB (the estimate's
     # mean size): 120 bytes. The first batch of 50 scans 5 kB.
     monkeypatch.setenv("LANES_BATCH", "0.5")
     app_config.lanes.clear_cache()
     big_files(tmp, "a", 120, 100)
-    tmp.pilot_hits["xyzw"] = 0
+    tmp.thousandths["xyzw"] = 0
     job_id = tmp.submit_rule("xyzw")
     job = tmp.db.get_job(job_id)
     assert (job.lane, job.byte_budget) == ("interactive", 120)
@@ -270,7 +227,7 @@ def test_overrun_in_batch_goes_to_the_sweep_and_the_preview_never_completes(
     tmp,
 ):
     big_files(tmp, "a", 120, 1000)
-    tmp.pilot_hits["xyzw"] = 10  # 1%: batch, 3,000 bytes of budget
+    tmp.thousandths["xyzw"] = 10  # 1%: batch, 3,000 bytes of budget
     job_id = tmp.submit_rule("xyzw")
     assert tmp.db.get_job(job_id).lane == "batch"
     tmp.drain()
@@ -307,7 +264,7 @@ def test_a_sweep_waits_until_it_is_worth_a_full_read(lane_hunt, monkeypatch):
     lane_hunt.files("a", 3)
     monkeypatch.setenv("LANES_SWEEP_INTERVAL", "3600")
     app_config.lanes.clear_cache()
-    lane_hunt.pilot_hits["xyzw"] = 300  # 30% of the index
+    lane_hunt.thousandths["xyzw"] = 300  # 30% of the index
     first = lane_hunt.submit_rule("xyzw")
     assert lane_hunt.db.get_job(first).lane == "sweep"
     now = lane_hunt.db.now()
@@ -318,7 +275,7 @@ def test_a_sweep_waits_until_it_is_worth_a_full_read(lane_hunt, monkeypatch):
     lane_hunt.drain()
     assert lane_hunt.db.get_job(first).status == JobStatus.done
     # Two that would together read the whole index start one at once.
-    lane_hunt.pilot_hits["abcd"] = 600
+    lane_hunt.thousandths["abcd"] = 600
     pair = [lane_hunt.submit_rule("abcd") for _ in range(2)]
     lane_hunt.db.watch_searches(lane_hunt.db.now())
     assert all(lane_hunt.db.get_job(job).sweep_id for job in pair)
@@ -504,96 +461,6 @@ def test_shared_scan_reports_a_rule_it_cannot_compile_for_that_search():
     )
     assert out[1].kind == yarax.MATCH and out[1].rules == ("a",)
     assert out[2].kind == yarax.ERROR
-
-
-def test_estimate_needs_every_group_to_have_a_pilot(lane_hunt):
-    lane_hunt.files("a", 10)
-    agents = lane_hunt.db.get_active_agents()
-    assert lanes.estimate(lane_hunt.db, agents, "{78797a77}", []) is not None
-    del lane_hunt.datasets["pilot"]
-    assert lanes.estimate(lane_hunt.db, agents, "{78797a77}", []) is None
-
-
-def test_the_estimate_keeps_to_the_taints_asked_for(lane_hunt):
-    # Indexed: 10 files without a taint, 30 with "x". The pilot holds
-    # one file for each part, standing for all of it.
-    lane_hunt.files("a", 10)
-    lane_hunt.files("x", 30)
-    lane_hunt.taints["x"] = ["x"]
-    lane_hunt.datasets["pilot"] = ["/pilot/0"]
-    lane_hunt.datasets["pilotx"] = ["/pilot/x"]
-    lane_hunt.taints["pilotx"] = [PILOT_TAINT, "x"]
-    with lane_hunt.db.session() as session:
-        session.execute(delete(PilotFile))
-        session.add(
-            PilotFile(
-                backend="fake://ursa", name="/pilot/0", size=1000, weight=10
-            )
-        )
-        session.add(
-            PilotFile(
-                backend="fake://ursa",
-                name="/pilot/x",
-                size=1000,
-                weight=30,
-                taints=["x"],
-            )
-        )
-        session.commit()
-    found = lanes.estimate_one(
-        lane_hunt.db, "fake://ursa", "{78797a77}", ["x"]
-    )
-    assert (found.pilot_files, found.corpus_bytes) == (1, 30 * 1000)
-    found = lanes.estimate_one(lane_hunt.db, "fake://ursa", "{78797a77}", [])
-    assert (found.pilot_files, found.corpus_bytes) == (2, 40 * 1000)
-
-
-def test_the_estimate_weighs_each_pilot_file(lane_hunt):
-    # The first pilot file is in the pilot as itself and is as large as
-    # all the others together; each of the others stands for 9 files.
-    lane_hunt.files("a", 10)
-    with lane_hunt.db.session() as session:
-        for row in session.exec(select(PilotFile)).all():
-            if row.name == "/pilot/0":
-                row.size, row.weight = 999 * 1000 * 9, 1.0
-            else:
-                row.weight = 9.0
-            session.add(row)
-        session.commit()
-    lane_hunt.pilot_hits["xyzw"] = 1  # only /pilot/0
-    found = lanes.estimate_one(lane_hunt.db, "fake://ursa", "{78797a77}", [])
-    assert found.share == pytest.approx(0.5)
-    # 10 files indexed, of the mean size of the 8,992 files meant.
-    assert found.corpus_bytes == int(10 * 2 * 999 * 9000 / 8992)
-    lane_hunt.pilot_hits["xyzw"] = 2  # and one sampled file
-    found = lanes.estimate_one(lane_hunt.db, "fake://ursa", "{78797a77}", [])
-    assert found.share == pytest.approx((999 * 9000 + 9000) / (2 * 999 * 9000))
-
-
-def test_the_pilot_takes_large_files_as_themselves():
-    sizes = {f"/small/{index}": 100 for index in range(10_000)}
-    sizes.update({"/large/1": 10**6, "/large/2": 2 * 10**6})
-    chosen = pilot.choose(sizes, 100, seed=1)
-    assert len(chosen) == 100
-    assert chosen["/large/1"] == chosen["/large/2"] == 1.0
-    sampled = [name for name in chosen if name.startswith("/small/")]
-    assert len(sampled) == 98
-    assert {chosen[name] for name in sampled} == {10_000 / 98}
-    assert sum(chosen[n] * sizes[n] for n in chosen) == pytest.approx(
-        sum(sizes.values())
-    )
-    # The same seed picks the same files, another seed others.
-    assert pilot.choose(sizes, 100, seed=1) == chosen
-    assert pilot.choose(sizes, 100, seed=2) != chosen
-    # Large files take at most half of the pilot.
-    many = {f"/large/{index}": 10**6 for index in range(100)}
-    weights = sorted(pilot.choose(many, 10, seed=1).values())
-    assert weights == [1.0] * 5 + [95 / 5] * 5
-    # A small index is all in the pilot, each file as itself.
-    assert pilot.choose({"/a": 1, "/b": 2}, 100, seed=1) == {
-        "/a": 1.0,
-        "/b": 1.0,
-    }
 
 
 def test_lane_for_boundaries():
@@ -881,7 +748,7 @@ def test_a_search_with_a_scan_limit_stays_out_of_the_sweep(
 
 def test_a_search_that_scanned_its_last_file_is_not_demoted(tmp):
     big_files(tmp, "a", 40, 1000)
-    tmp.pilot_hits["xyzw"] = 10  # 1%: batch, with a budget of 1,000 bytes
+    tmp.thousandths["xyzw"] = 10  # 1%: batch, with a budget of 1,000 bytes
     job_id = tmp.submit_rule("xyzw")
     assert tmp.db.get_job(job_id).lane == "batch"
     tmp.drain()
@@ -905,7 +772,7 @@ def test_a_waiting_step_moves_up_a_lane(tmp):
 
     while not sweep_batches():
         tmp.run(tmp.lease())  # the sweep's selects
-    tmp.pilot_hits["mid"] = 10
+    tmp.thousandths["mid"] = 10
     tmp.submit_rule("mid")
     tmp.run(tmp.lease())  # the batch search's select
     assert not tmp.lease().job.shared_sweep  # first come the batch steps
@@ -927,13 +794,13 @@ def wait(state, lane):
 
 def test_a_waiting_step_never_goes_before_an_interactive_one(tmp):
     big_files(tmp, "a", 200, 10)
-    tmp.pilot_hits["broad"] = 10
+    tmp.thousandths["broad"] = 10
     broad = tmp.submit_rule("broad")
     while tmp.db.get_job(broad).total_files < 200:
         assert tmp.run_one()
     wait(tmp, lanes.PRIORITY[lanes.BATCH])
     tmp.db.watch_searches(tmp.db.now())
-    tmp.pilot_hits["narrow"] = 0
+    tmp.thousandths["narrow"] = 0
     narrow = tmp.submit_rule("narrow")
     assert tmp.db.get_job(narrow).lane == "interactive"
     assert tmp.lease().job.id == narrow
@@ -973,7 +840,7 @@ def test_a_search_no_sweep_takes_ends(tmp, monkeypatch):
     app_config.queue.clear_cache()
     try:
         big_files(tmp, "a", 3, 10)
-        tmp.pilot_hits["xyzw"] = 300
+        tmp.thousandths["xyzw"] = 300
         monkeypatch.setenv("LANES_SWEEP_INTERVAL", "3600")
         app_config.lanes.clear_cache()
         job_id = tmp.submit_rule("xyzw")
@@ -1050,75 +917,8 @@ def test_a_search_in_a_sweep_shows_its_progress(tmp):
     )
 
 
-def test_pilot_name_key_is_reversible_and_utf8_safe():
-    import psycopg2.extensions
-
-    col_type = PilotName()
-    samples = [
-        "/tmp/plain",
-        "/tmp/bad\udcffname",
-        "/tmp/bad\\xffname",
-        "b64:literal",
-    ]
-    bound = [col_type.process_bind_param(s, None) for s in samples]
-    assert len(set(bound)) == len(samples)
-    for key in bound:
-        adapted = psycopg2.extensions.adapt(key)
-        adapted.encoding = "utf-8"
-        adapted.getquoted()
-    assert [col_type.process_result_value(k, None) for k in bound] == samples
-
-
-def test_pilot_build_and_estimate_with_non_utf8_name(
-    lane_hunt, tmp_path, monkeypatch
-):
-    raw_path = encode_path(str(tmp_path)) + b"/bad\xff.bin"
-    payload = b"p" * 1234
-    with open(raw_path, "wb") as fh:
-        fh.write(payload)
-    decoded = decode_path(raw_path)
-
-    indexed = []
-    lane_hunt.datasets.clear()
-    lane_hunt.datasets["a"] = [raw_path]
-    lane_hunt.taints.clear()
-    lane_hunt.taints["a"] = []
-
-    def topology(ursa):
-        datasets = {
-            "a": {
-                "taints": [],
-                "indexes": [{"type": "gram3"}],
-                "file_count": 1,
-            }
-        }
-        if indexed:
-            datasets["pilot"] = {"taints": [PILOT_TAINT], "file_count": 1}
-        return {"datasets": datasets}
-
-    monkeypatch.setattr(UrsaDb, "topology", topology)
-
-    def fake_index(ursa, paths, **kwargs):
-        indexed.extend(paths)
-        lane_hunt.datasets["pilot"] = [encode_path(p) for p in paths]
-        return {"result": "ok"}
-
-    monkeypatch.setattr(UrsaDb, "index", fake_index)
-    lane_hunt.on_select = lambda cmd: (
-        {
-            "result": {
-                "mode": "iterator",
-                "iterator": "pilot-1",
-                "file_count": 1,
-            }
-        }
-        if f'"{PILOT_TAINT}"' in cmd
-        else None
+def test_estimate_on_an_empty_catalog_is_zero():
+    pin = indexbackend.PinnedScope(datasets=[])
+    assert lanes.estimate_s2(None, "default", pin, "{}", []) == lanes.Estimate(
+        0.0, 0, 0
     )
-
-    chosen = pilot.build(lane_hunt.db, "fake://ursa", size=10, seed=1)
-    assert chosen == {decoded: 1.0}
-    found = lanes.estimate_one(lane_hunt.db, "fake://ursa", "{a}", [])
-    assert found is not None
-    assert found.pilot_candidates == 1
-    assert found.candidate_bytes == len(payload)

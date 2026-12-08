@@ -3,7 +3,7 @@ import hashlib
 from typing import Dict, Any, Union
 
 
-from .lib.ursadb import fs_path
+from .lib.paths import fs_path
 
 LOG_FORMAT = "[%(asctime)s][%(levelname)s] %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"

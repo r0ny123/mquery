@@ -52,7 +52,7 @@ from .config import app_config
 from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
-from .lib.ursadb import decode_path, encode_path
+from .lib.paths import decode_path, encode_path
 from .metadata import CandidateChanged
 from .plugins import PluginManager
 from .util import setup_logging

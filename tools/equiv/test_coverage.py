@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import ursadb_coverage as coverage
+import s2_coverage as coverage
 import faults
 import plant
 from check import compile_yx, matching
@@ -470,6 +470,7 @@ def fake_rule(name, private=False, glob=False):
     return {
         "rule": name,
         "query": "{bb}",
+        "ir": "all",
         "private": private,
         "global": glob,
         "patterns": [],
@@ -526,41 +527,6 @@ def test_a_planted_bug_must_show_up_as_its_own_misses():
     assert "no known mark" in coverage.mutation_verdict("typo", miss, [SIZED])
 
 
-class Locked:
-    """A client whose iterator never comes free."""
-
-    def query(self, query, dataset=None):
-        return {"iterator": "it", "file_count": 3}
-
-    def pop(self, iterator, count, timeout_ms=0):
-        class Pop:
-            was_locked = True
-
-        return Pop()
-
-
-def test_a_locked_iterator_is_an_error_after_a_while(monkeypatch):
-    monkeypatch.setattr(coverage, "LOCK_PATIENCE", 0.2)
-    ursa = coverage.Ursadb.__new__(coverage.Ursadb)
-    ursa.client = Locked()
-    paths, error = ursa.candidates("{aa}", ["d1"])
-    assert paths == [] and "stayed locked" in error
-
-
-def test_a_daemon_that_keeps_dying_is_given_up_on(tmp_path):
-    pytest.importorskip("zmq")
-    build = tmp_path / "build"
-    build.mkdir()
-    (build / "ursadb_new").write_text("#!/bin/sh\nexit 0\n")
-    (build / "ursadb").write_text("#!/bin/sh\necho started $2\nexit 3\n")
-    for f in build.iterdir():
-        f.chmod(0o755)
-    with pytest.raises(RuntimeError, match="exit 3"):
-        coverage.Ursadb(str(build), str(tmp_path))
-    log = (tmp_path / "ursadb.log").read_text()
-    assert len(set(log.split())) > 2  # more than one port was tried
-
-
 def test_a_ledger_from_an_older_scanner_is_not_reused(tmp_path, monkeypatch):
     src = 'rule a { strings: $a = "needle" condition: $a }'
     units, _, _ = coverage.accept(
@@ -604,33 +570,6 @@ def test_rule_texts_keep_siblings_apart():
     miss = {"MISS (yx2ursa rule)"}
     assert coverage.mutation_verdict("size", miss, [texts["sized"]]) is None
     assert coverage.mutation_verdict("size", miss, [texts["plain"]])
-
-
-class Slow:
-    """A client whose pop never answers in the time it is given."""
-
-    def __init__(self):
-        self.given = []
-
-    def query(self, query, dataset=None):
-        return {"iterator": "it", "file_count": 3}
-
-    def pop(self, iterator, count, timeout_ms=300_000):
-        self.given.append(timeout_ms)
-
-        class Again(Exception):
-            pass
-
-        raise Again("Resource temporarily unavailable")
-
-
-def test_one_slow_pop_counts_against_the_patience(monkeypatch):
-    monkeypatch.setattr(coverage, "LOCK_PATIENCE", 2)
-    ursa = coverage.Ursadb.__new__(coverage.Ursadb)
-    ursa.client = Slow()
-    paths, error = ursa.candidates("{aa}", ["d1"])
-    assert paths == [] and "pop on dataset d1 failed" in error
-    assert len(ursa.client.given) == 1 and 0 < ursa.client.given[0] <= 2000
 
 
 def test_file_names_that_are_not_utf8_can_be_sampled(tmp_path):

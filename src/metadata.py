@@ -86,7 +86,7 @@ class MetadataPlugin(ABC):
     def filter(self, matched_fname: str, file_path: str) -> Optional[str]:
         """Checks if the file is a good candidate for further processing,
         and fix the file path if necessary.
-        :param matched_fname: Original file path coming from ursadb
+        :param matched_fname: Original file path coming from the index
         :param file_path: Current path to the file contents
         :return: New path to a file (may be the same path). None if the file
         should be discarded.

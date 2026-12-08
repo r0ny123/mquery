@@ -168,11 +168,6 @@ jobs:
           name: lighthouse
           path: .lighthouseci
           if-no-files-found: ignore
-      # Compose doesn't start the indexer, so its image is only built here.
-      - name: Build indexer image
-        run: >-
-          docker build --build-context yara_x=.ci-yara-x
-          -f deploy/docker/indexer.Dockerfile .
       - name: Logs
         if: always()
         run: docker compose logs

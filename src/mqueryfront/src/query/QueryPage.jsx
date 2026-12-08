@@ -207,9 +207,9 @@ class QueryPageInner extends Component {
     }
 
     get availableTaints() {
-        var taintList = Object.values(this.state.datasets)
-            .map((ds) => ds.taints)
-            .flat();
+        var taintList = Object.values(this.state.datasets).flatMap(
+            (ds) => ds.taints || [],
+        );
         return [...new Set(taintList)];
     }
 

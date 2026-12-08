@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy import create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -330,8 +330,6 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s2")
-    monkeypatch.setenv("MQUERY_BACKEND", "s2://local")
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
 
@@ -350,7 +348,7 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(scanworker, "run", inline)
-    db.register_active_agent("default", "s2://local", {}, [])
+    db.register_active_agent("default", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
     def add_files(specs):
@@ -485,40 +483,13 @@ def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
     assert job.error
 
 
-def test_search_keeps_the_backend_it_was_pinned_on(
-    s2_hunt, fake_s2py, monkeypatch
-):
-    """A worker configured for ursadb still runs an s2 search on s2, and
-    one without a stored IR selects every file."""
-    ids, paths = s2_hunt.add_files([("a", b"HIT"), ("b", b"nope")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("seg", ids)]
-    )
-    fake_s2py.seen.clear()
-    job_id = s2_hunt.submit()
-    with s2_hunt.db.session() as session:
-        job = s2_hunt.db.get_job(job_id)
-        yx = session.exec(
-            select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
-        ).one()
-        yx.translation = {"combined": "{484954}", "rules": []}
-        session.add(yx)
-        session.commit()
-    config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
-    s2_hunt.drain()
-    assert [ir for _, ir in fake_s2py.seen] == ["all"]
-    assert s2_hunt.db.get_job(job_id).status == JobStatus.done
-    assert s2_hunt.matched(job_id) == {paths[0]}
-
-
 def test_s2_taints(s2_hunt, fake_s2py):
     ids, paths = s2_hunt.add_files(
         [
             ("t1", b"HIT", ["t1"]),
             ("t2", b"HIT", ["t2"]),
             ("t12", b"HIT", ["t1", "t2"]),
-            ("pilot", b"HIT", ["t1", "mquery-pilot"]),
+            ("t3", b"HIT", ["t3"]),
             ("tail_t1", b"HIT", ["t1"]),
             ("tail_t2", b"HIT", ["t2"]),
         ]
@@ -826,8 +797,8 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path):
 @pytest.mark.parametrize(
     "tail_taints,unknown,expected",
     [
-        (["a"], False, lanes.Estimate(1.0, 100, 100, 0, 0)),
-        (["b"], False, lanes.Estimate(1.0, 90, 90, 0, 0)),
+        (["a"], False, lanes.Estimate(1.0, 100, 100)),
+        (["b"], False, lanes.Estimate(1.0, 90, 90)),
         (["a"], True, None),
     ],
 )
@@ -843,7 +814,7 @@ def test_s2_estimate_uses_the_pinned_catalog(
     tail, _ = s2_hunt.add_files(
         [
             ("tail", b"T" * 10, tail_taints),
-            ("pilot", b"P", ["a", "mquery-pilot"]),
+            ("other", b"P", ["b"]),
         ]
     )
     if unknown:
@@ -864,35 +835,25 @@ def test_s2_estimate_uses_the_pinned_catalog(
         )
 
 
-def test_route_combines_stage2_and_v6_groups(monkeypatch):
+def test_route_uses_the_stage2_estimate(monkeypatch):
     app_config = config.app_config
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "ursadb_v6")
     monkeypatch.setenv("LANES_ENABLED", "true")
-    app_config.mquery.clear_cache()
     app_config.lanes.clear_cache()
     try:
-        stage2 = MagicMock(return_value=lanes.Estimate(0.04, 40, 1000, 0, 0))
-        pilot = MagicMock(return_value=lanes.Estimate(0.0, 0, 3000, 100, 0))
+        stage2 = MagicMock(return_value=lanes.Estimate(0.01, 10, 1000))
         monkeypatch.setattr(lanes, "estimate_s2", stage2)
-        monkeypatch.setattr(lanes, "estimate_one", pilot)
-        agents = {
-            "s2": SimpleNamespace(ursadb_url="s2://local"),
-            "v6": SimpleNamespace(ursadb_url="tcp://index"),
-            "v6-copy": SimpleNamespace(ursadb_url="tcp://index"),
-        }
+        agents = {"s2": SimpleNamespace(id=1)}
         pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
         scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
-        route = lanes.route(MagicMock(), agents, "{484954}", [], s2=scope)
+        route = lanes.route(agents, "{484954}", [], s2=scope)
         assert route.lane == "batch"
-        assert route.byte_budget == 100
+        assert route.byte_budget == 25
         assert route.estimate["share"] == 0.01
         stage2.assert_called_once_with(
             scope.session, "s2", pin, scope.ir, [], floor=0
         )
-        assert pilot.call_count == 1
     finally:
         monkeypatch.undo()
-        app_config.mquery.clear_cache()
         app_config.lanes.clear_cache()
 
 
@@ -901,7 +862,7 @@ def test_s2_estimate_prices_only_the_tail_above_the_reuse_floor():
     session.execute.return_value.one.side_effect = [(2, 2, 100), (1, 1, 1, 3)]
     pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
     estimate = lanes.estimate_s2(session, "default", pin, '"all"', [], floor=1)
-    assert estimate == lanes.Estimate(0.03, 3, 100, 0, 0)
+    assert estimate == lanes.Estimate(0.03, 3, 100)
     tail = session.execute.call_args.args[0].compile()
     assert list(tail.params.values())[-2:] == [2, 2]
 
@@ -1189,12 +1150,3 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
             tail_paths[0],
         }
     )
-
-
-def test_index_backend_setting_is_checked(monkeypatch):
-    monkeypatch.setenv("MQUERY_INDEX_BACKEND", "s3")
-    config.app_config.mquery.clear_cache()
-    with pytest.raises(ValueError, match="Not an index backend"):
-        config.app_config.mquery.read()
-    monkeypatch.undo()
-    config.app_config.mquery.clear_cache()

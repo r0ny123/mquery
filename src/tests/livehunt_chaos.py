@@ -64,8 +64,6 @@ def _v1_outcomes(db) -> int:
 def _worker_proc(db_url: str, group: str, lease_s: int) -> None:
     os.environ["DATABASE_URL"] = db_url
     os.environ["QUEUE_LEASE"] = str(lease_s)
-    os.environ["MQUERY_INDEX_BACKEND"] = "s2"
-    os.environ["MQUERY_BACKEND"] = "s2://local"
     config.app_config.database.clear_cache()
     config.app_config.queue.clear_cache()
     config.app_config.mquery.clear_cache()
@@ -135,14 +133,10 @@ def run_chaos_drill(
     env_keys = (
         "DATABASE_URL",
         "QUEUE_LEASE",
-        "MQUERY_INDEX_BACKEND",
-        "MQUERY_BACKEND",
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
     os.environ["DATABASE_URL"] = db_url
     os.environ["QUEUE_LEASE"] = "2"
-    os.environ["MQUERY_INDEX_BACKEND"] = "s2"
-    os.environ["MQUERY_BACKEND"] = "s2://local"
     for grp in (
         config.app_config.database,
         config.app_config.queue,
@@ -154,7 +148,7 @@ def run_chaos_drill(
     db.engine = create_engine(db_url, pool_size=20, pool_pre_ping=True)
     conftest.reset_database(db.engine)
     SQLModel.metadata.create_all(db.engine)
-    db.register_active_agent("default", "s2://local", {}, [])
+    db.register_active_agent("default", {}, [])
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="lh-chaos-"))
     progress_file = str(tmp_dir / "ingested.txt")

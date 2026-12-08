@@ -17,7 +17,6 @@ from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
 from starlette.concurrency import run_in_threadpool  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
-from zmq import Again
 from sqlalchemy.exc import NoResultFound
 from typing import (
     Any,
@@ -43,7 +42,7 @@ from .util import mquery_version
 from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
-from .lib.ursadb import UrsaDb, display_path, fs_path
+from .lib.paths import display_path, fs_path
 from . import admission, livehunt, metrics, translator
 from .schema import (
     JobDetail,
@@ -60,8 +59,6 @@ from .schema import (
     BackendStatusDatasetsSchema,
     AgentSchema,
     ServerSchema,
-    FileToQueueSchema,
-    QueueStatusSchema,
     LivehuntRuleSchema,
     RuleCheckSchema,
 )
@@ -236,8 +233,6 @@ can_view_queries = RoleChecker([UserRole.can_view_queries])
 can_manage_queries = RoleChecker([UserRole.can_manage_queries])
 can_list_queries = RoleChecker([UserRole.can_list_queries])
 can_download_files = RoleChecker([UserRole.can_download_files])
-can_manage_queues = RoleChecker([UserRole.can_manage_queues])
-can_view_queues = RoleChecker([UserRole.can_view_queues])
 
 
 def get_user_roles(user: User) -> List[UserRole]:
@@ -338,43 +333,18 @@ def backend_status() -> BackendStatusSchema:
 
     This endpoint is not stable and may be subject to change in the future.
     """
+    # A group is alive when a search would pin something on it.
     agents = []
-    components = {
-        "mquery": mquery_version(),
-    }
-    if app_config.mquery.index_backend == indexbackend.S2:
-        # A group is alive when a search would pin something on it.
-        components["index_backend"] = indexbackend.S2
-        with db.session() as session:
-            for name, agent_spec in db.get_active_agents().items():
-                alive = bool(indexbackend.pin(session, name).datasets)
-                agents.append(
-                    AgentSchema(
-                        name=name, alive=alive, tasks=[], spec=agent_spec
-                    )
-                )
-        return BackendStatusSchema(agents=agents, components=components)
-    for name, agent_spec in db.get_active_agents().items():
-        try:
-            ursa = UrsaDb(agent_spec.ursadb_url)
-            status = ursa.status()
-            tasks = status["result"]["tasks"]
-            ursadb_version = status["result"]["ursadb_version"]
-            agents.append(
-                AgentSchema(
-                    name=name, alive=True, tasks=tasks, spec=agent_spec
-                )
-            )
-            components[f"ursadb ({name})"] = ursadb_version
-        except Again:
-            agents.append(
-                AgentSchema(name=name, alive=False, tasks=[], spec=agent_spec)
-            )
-            components[f"ursadb ({name})"] = "unknown"
-
+    with db.session() as session:
+        for name, agent_spec in db.get_active_agents().items():
+            alive = bool(indexbackend.pin(session, name).datasets)
+            agents.append(AgentSchema(name=name, alive=alive, spec=agent_spec))
     return BackendStatusSchema(
         agents=agents,
-        components=components,
+        components={
+            "mquery": mquery_version(),
+            "index_backend": indexbackend.S2,
+        },
     )
 
 
@@ -385,25 +355,11 @@ def backend_status() -> BackendStatusSchema:
     dependencies=[Depends(can_view_queries)],
 )
 def backend_status_datasets() -> BackendStatusDatasetsSchema:
-    """Returns a combined list of datasets from all agents.
-
-    Caveat: In case of collision of dataset ids when there are multiple agents,
-    this API will only return one dataset per colliding ID. Collision is
-    extremally unlikely though and it shouldn't be a problem in the real world.
+    """The files of each group's current s2 generation.
 
     This endpoint is not stable and may be subject to change in the future.
     """
-    datasets: Dict[str, int] = {}
-    if app_config.mquery.index_backend == indexbackend.S2:
-        return BackendStatusDatasetsSchema(datasets=db.generation_files())
-    for agent_spec in db.get_active_agents().values():
-        try:
-            ursa = UrsaDb(agent_spec.ursadb_url)
-            datasets.update(ursa.datasets())
-        except Again:
-            pass
-
-    return BackendStatusDatasetsSchema(datasets=datasets)
+    return BackendStatusDatasetsSchema(datasets=db.generation_files())
 
 
 # Standard authenticated routes (when user permissions are configured).
@@ -784,48 +740,6 @@ def query_remove(
     return StatusSchema(status="ok")
 
 
-@app.post(
-    "/api/queue/{ursadb_id}",
-    response_model=StatusSchema,
-    tags=["queue"],
-    dependencies=[Depends(can_manage_queues)],
-)
-def add_files_to_queue(
-    ursadb_id: str, file_paths: List[FileToQueueSchema] = Body(...)
-) -> StatusSchema:
-    db.add_files_to_queue(ursadb_id, file_paths)
-
-    return StatusSchema(status="ok")
-
-
-@app.get(
-    "/api/queue/{ursadb_id}",
-    response_model=QueueStatusSchema,
-    tags=["queue"],
-    dependencies=[Depends(can_view_queues)],
-)
-def get_queue_status(ursadb_id: str) -> QueueStatusSchema:
-    queue_status = db.get_queue_info(ursadb_id)
-
-    return QueueStatusSchema(
-        ursadb_id=ursadb_id,
-        size=queue_status.size,
-        oldest_file=queue_status.oldest_file,
-        newest_file=queue_status.newest_file,
-    )
-
-
-@app.delete(
-    "/api/queue/{ursadb_id}",
-    response_model=StatusSchema,
-    tags=["queue"],
-    dependencies=[Depends(can_manage_queues)],
-)
-def delete_queued_by_id(ursadb_id: str) -> StatusSchema:
-    db.delete_queued_files(ursadb_id)
-    return StatusSchema(status="ok")
-
-
 def _lh_owner(user: User) -> Optional[str]:
     """Whose livehunt rule sets `user` sees: everyone's with
     can_list_all_queries, as for /api/job, else their own."""
@@ -968,7 +882,6 @@ def serve_index(path: str) -> FileResponse:
 @app.get("/config", include_in_schema=False)
 @app.get("/auth", include_in_schema=False)
 @app.get("/about", include_in_schema=False)
-@app.get("/ursadb", include_in_schema=False)
 def serve_index_sub() -> FileResponse:
     # Static routes are always publicly accessible without authorisation.
     return FileResponse(Path(__file__).parent / "mqueryfront/dist/index.html")

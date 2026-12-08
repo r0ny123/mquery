@@ -15,7 +15,6 @@ services:
     volumes:
     - "${SAMPLES_DIR}:/mnt/samples"
     environment:
-      - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
     healthcheck:
       test: ["CMD-SHELL", "curl --fail http://localhost:5000/api/server || exit 1"]
@@ -28,29 +27,16 @@ services:
       context: .
       dockerfile: deploy/docker/daemon.Dockerfile
     links:
-    - ursadb
     - postgres
     volumes:
     - "${SAMPLES_DIR}:/mnt/samples"
     depends_on:
       web:
         condition: service_healthy
-      ursadb:
-        condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      - "MQUERY_BACKEND=tcp://ursadb:9281"
       - "DATABASE_URL=postgresql://postgres:password@postgres:5432/mquery"
-  ursadb:
-    restart: always
-    image: mqueryci/ursadb:v1.5.1
-    ports:
-    - "127.0.0.1:9281:9281"
-    volumes:
-    - "${SAMPLES_DIR}:/mnt/samples"
-    - "${INDEX_DIR}:/var/lib/ursadb"
-    user: "0:0"
   postgres:
     image: postgres:17
     restart: always

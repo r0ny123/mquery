@@ -43,9 +43,9 @@ from sqlmodel import col, delete, select, update
 
 from .config import app_config
 from .db import Database, unfinished
-from .lib import indexbackend, samples
+from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
-from .lib.ursadb import fs_path
+from .lib.paths import fs_path
 from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job
 from .models.jobagent import JobAgent
@@ -509,10 +509,11 @@ def add_files(
         if stored:
             # One path is either a stored sample or a raw file, never both.
             raise BackendError(f"{next(iter(stored))!r} is a stored sample")
-        return db.register_catalog_files(agent_group, entries)
-    if app_config.mquery.index_backend != indexbackend.S2:
-        # ursadb v6 would index the compressed bytes.
-        raise BackendError("The sample store needs the s2 index backend")
+        ids = db.register_catalog_files(agent_group, entries)
+        if app_config.yarax.file_records and filerecord.usable():
+            for path, _ in entries:
+                filerecord.save(db, path, app_config.yarax.max_file_size)
+        return ids
     sources = {}
     for path in paths:
         source = os.path.realpath(path)

@@ -20,7 +20,6 @@
 ## How to...
 
 - [Install mquery natively (without docker)](how-to/install-native.md)
-- [Integrate mquery with s3](how-to/integrate-with-s3.md)
 
 
 ## Relevant [ursadb's documentation](https://cert-polska.github.io/ursadb)

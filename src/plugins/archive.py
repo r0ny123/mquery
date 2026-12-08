@@ -4,7 +4,7 @@ import shutil
 import tempfile
 
 from ..db import Database
-from ..lib.ursadb import fs_path
+from ..lib.paths import fs_path
 from ..metadata import MetadataPlugin, MetadataPluginConfig
 
 
