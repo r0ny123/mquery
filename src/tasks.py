@@ -141,7 +141,7 @@ class Agent:
     ) -> Match:
         """Collect the match and its metadata for the batch acknowledgement."""
         meta = match_metadata(self.plugins, job, orig_name, path, sha256)
-        return Match(
+        return Match(  # type: ignore
             file=orig_name,
             meta=meta,
             matches=matches,
@@ -313,7 +313,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
             scanned_bytes += max(0, outcome.size)
             if outcome.kind == yarax.MATCH:
                 matches.append(
-                    Match(
+                    Match(  # type: ignore
                         file=name,
                         meta=meta or {},
                         matches=list(outcome.rules),

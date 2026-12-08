@@ -1,6 +1,7 @@
 from enum import Enum
 from typing import Any, List, Dict, Optional, Sequence
-from pydantic import BaseModel, Field, validator  # type: ignore
+from pydantic import BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 from .models.job import JobView
 from .models.agentgroup import AgentGroupView
 
@@ -35,17 +36,22 @@ def rule_source(value: Optional[str]) -> Optional[str]:
     """Rule source text: well-formed Unicode, at most MAX_RULE_BYTES."""
     if value is None:
         return None
+    # Not ValueError, whose message pydantic prefixes with "Value error, ".
     try:
         size = len(value.encode("utf-8"))
     except UnicodeEncodeError:
-        raise ValueError("the rule is not valid Unicode") from None
+        raise PydanticCustomError(
+            "value_error", "the rule is not valid Unicode"
+        ) from None
     if size > MAX_RULE_BYTES:
-        raise ValueError(f"the rule is over {MAX_RULE_BYTES} bytes")
+        raise PydanticCustomError(
+            "value_error", f"the rule is over {MAX_RULE_BYTES} bytes"
+        )
     return value
 
 
 def _rule_source() -> Any:
-    return validator("raw_yara", allow_reuse=True)(rule_source)
+    return field_validator("raw_yara")(rule_source)
 
 
 class RuleCheckSchema(BaseModel):
@@ -56,10 +62,10 @@ class RuleCheckSchema(BaseModel):
 class QueryRequestSchema(BaseModel):
     raw_yara: str
     _raw_yara = _rule_source()
-    taints: Optional[List[str]]
+    taints: Optional[List[str]] = None
     method: str
-    files_limit: Optional[int]
-    reference: Optional[str]  # arbitrary data specified by the user
+    files_limit: Optional[int] = None
+    reference: Optional[str] = None  # arbitrary data specified by the user
     required_plugins: List[str] = Field([])
     force_slow_queries: bool = False
     # Scan every file, instead of taking over what the last finished
@@ -124,9 +130,9 @@ class BackendStatusDatasetsSchema(BaseModel):
 
 class ServerSchema(BaseModel):
     version: str
-    auth_enabled: Optional[str]
-    openid_url: Optional[str]
-    openid_client_id: Optional[str]
+    auth_enabled: Optional[str] = None
+    openid_url: Optional[str] = None
+    openid_client_id: Optional[str] = None
     about: str
 
 
@@ -154,8 +160,8 @@ class HuntAccounting(BaseModel):
     scan_cpu_seconds: float
     index_lookup_seconds: float
     scan_seconds: float
-    translate_seconds: Optional[float]
-    admission_seconds: Optional[float]
+    translate_seconds: Optional[float] = None
+    admission_seconds: Optional[float] = None
 
 
 class JobDetail(JobView):

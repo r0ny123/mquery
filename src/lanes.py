@@ -215,10 +215,10 @@ def _sizes(
     total, sized, size = session.execute(
         sa_select(
             func.count(),
-            func.count(CatalogFile.size),
+            func.count(col(CatalogFile.size)),
             func.coalesce(func.sum(CatalogFile.size), 0),
         )
-        .where(CatalogFile.agent_group == group)
+        .where(col(CatalogFile.agent_group) == group)
         .where(col(CatalogFile.id) > after)
         .where(col(CatalogFile.id) <= upto)
         .where(indexbackend.carries(taints))

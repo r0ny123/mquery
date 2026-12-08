@@ -127,7 +127,7 @@ def job_matches_query(
 def unfinished():
     """A search that is running, or waiting for its next attempt."""
     return or_(
-        Job.status == JobStatus.processing,
+        col(Job.status) == JobStatus.processing,
         and_(
             Job.status == JobStatus.incomplete,
             col(Job.retry_at).is_not(None),
@@ -453,7 +453,9 @@ class Database:
                     .where(col(JobDelivery.job_id).in_(running))
                     .where(JobDelivery.state == CLAIMED)
                     .group_by(col(JobDelivery.job_id))
-                ).all()
+                )
+                .tuples()
+                .all()
             )
         # A search in a shared sweep shows the sweep's progress.
         sweeps = {
@@ -501,7 +503,7 @@ class Database:
             work = session.get(Job, job.sweep_id) if job.sweep_id else job
             assert work is not None
             return JobDetail(
-                **job.dict(),
+                **job.model_dump(),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
                     files_scanned=work.files_processed,
@@ -550,7 +552,7 @@ class Database:
         with self.session() as session:
             query = (
                 select(Job)
-                .where(not_(Job.shared_sweep), not_(Job.livehunt))
+                .where(not_(col(Job.shared_sweep)), not_(col(Job.livehunt)))
                 .order_by(col(Job.submitted).desc())
             )
             if username_filter:
@@ -562,7 +564,7 @@ class Database:
     def remove_query(self, job: JobId) -> None:
         """Delete the job, linked match and job agent from the database."""
         with self.session() as session:
-            delete_query = delete(Job).where(Job.id == job)
+            delete_query = delete(Job).where(col(Job.id) == job)
             session.execute(delete_query)
             session.commit()
 
@@ -696,7 +698,7 @@ class Database:
         """Change every unfinished step of the search."""
         session.execute(
             update(JobDelivery)
-            .where(JobDelivery.job_id == job.internal_id)
+            .where(col(JobDelivery.job_id) == job.internal_id)
             .where(
                 col(JobDelivery.state).in_([STAGED, WAITING, QUEUED, CLAIMED])
             )
@@ -742,6 +744,7 @@ class Database:
         now: int,
     ) -> JobDelivery:
         """Put a step in the queue."""
+        assert dataset.id is not None and job.internal_id is not None
         step = JobDelivery(
             dataset_id=dataset.id,
             job_id=job.internal_id,
@@ -834,9 +837,9 @@ class Database:
             row = session.exec(
                 select(JobDelivery, Job, JobDataset, JobAgent)
                 .select_from(JobDelivery)
-                .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
-                .join(JobAgent, JobAgent.id == JobDataset.job_agent_id)
-                .join(Job, Job.internal_id == JobAgent.job_id)
+                .join(JobDataset, col(JobDataset.id) == JobDelivery.dataset_id)
+                .join(JobAgent, col(JobAgent.id) == JobDataset.job_agent_id)
+                .join(Job, col(Job.internal_id) == JobAgent.job_id)
                 .where(JobDelivery.id == taken.id)
                 .execution_options(populate_existing=True)
             ).one()
@@ -879,8 +882,8 @@ class Database:
             )
             beat = session.execute(
                 update(JobDelivery)
-                .where(JobDelivery.token == token)
-                .where(JobDelivery.state == CLAIMED)
+                .where(col(JobDelivery.token) == token)
+                .where(col(JobDelivery.state) == CLAIMED)
                 .where(col(JobDelivery.lease_until) > now)
                 .where(col(JobDelivery.job_id).in_(running))
                 .values(
@@ -905,8 +908,8 @@ class Database:
             now = self._clock(session)
             session.execute(
                 update(JobDelivery)
-                .where(JobDelivery.token == token)
-                .where(JobDelivery.state == CLAIMED)
+                .where(col(JobDelivery.token) == token)
+                .where(col(JobDelivery.state) == CLAIMED)
                 .values(deadline=now + seconds + CLAIM_MARGIN)
                 .execution_options(synchronize_session=False)
             )
@@ -981,7 +984,7 @@ class Database:
         row = session.exec(
             select(JobDelivery, JobDataset)
             .select_from(JobDelivery)
-            .join(JobDataset, JobDataset.id == JobDelivery.dataset_id)
+            .join(JobDataset, col(JobDataset.id) == JobDelivery.dataset_id)
             .where(JobDelivery.job_id == job.internal_id)
             .where(JobDelivery.token == token)
             .where(JobDelivery.state == CLAIMED)
@@ -1024,8 +1027,8 @@ class Database:
     ) -> None:
         session.execute(
             delete(JobDelivery)
-            .where(JobDelivery.dataset_id == dataset.id)
-            .where(JobDelivery.state == STAGED)
+            .where(col(JobDelivery.dataset_id) == dataset.id)
+            .where(col(JobDelivery.state) == STAGED)
             .where(not_(col(JobDelivery.token).like(token + ":%")))
             .execution_options(synchronize_session=False)
         )
@@ -1716,6 +1719,8 @@ class Database:
                 dict(key=self.SWEEP_LOCK),
             ).scalar():
                 return
+            # The lock is per session; don't sit idle in a transaction.
+            lock.commit()
             try:
                 self._start_sweep_locked(now)
             finally:
@@ -1747,7 +1752,7 @@ class Database:
                 YaraxRuleset, col(YaraxRuleset.id) == YaraxJob.ruleset_id
             )
             .where(Job.lane == lanes.SWEEP)
-            .where(not_(Job.shared_sweep))
+            .where(not_(col(Job.shared_sweep)))
             .where(Job.status == JobStatus.processing)
             .where(col(Job.sweep_id).is_(None))
             .order_by(col(Job.internal_id))
@@ -1907,7 +1912,7 @@ class Database:
             return  # The groups changed under us. Next round.
         session.execute(
             delete(JobDelivery)
-            .where(JobDelivery.job_id == job.internal_id)
+            .where(col(JobDelivery.job_id) == job.internal_id)
             .execution_options(synchronize_session=False)
         )
         session.execute(
@@ -2022,15 +2027,15 @@ class Database:
             expired = session.exec(
                 select(Job.id, JobDelivery.token)
                 .select_from(JobDelivery)
-                .join(Job, Job.internal_id == JobDelivery.job_id)
+                .join(Job, col(Job.internal_id) == JobDelivery.job_id)
                 .where(JobDelivery.state == CLAIMED)
                 .where(col(JobDelivery.lease_until) <= now)
                 .where(Job.status == JobStatus.processing)
             ).all()
             session.execute(
                 update(JobDelivery)
-                .where(JobDelivery.state == QUEUED)
-                .where(JobDelivery.lane == lanes.PRIORITY[lanes.SWEEP])
+                .where(col(JobDelivery.state) == QUEUED)
+                .where(col(JobDelivery.lane) == lanes.PRIORITY[lanes.SWEEP])
                 .where(col(JobDelivery.queued_at) <= now - lanes.LANE_AGE)
                 .values(lane=lanes.PRIORITY[lanes.BATCH])
                 .execution_options(synchronize_session=False)
@@ -2041,7 +2046,7 @@ class Database:
             idle = []
             if queue_wait > 0:
                 # A member of a sweep is not idle: its sweep has the steps.
-                watched = [Job.lane != lanes.SWEEP, col(Job.shared_sweep)]
+                watched = [col(Job.lane) != lanes.SWEEP, col(Job.shared_sweep)]
                 if not self._sweep_busy(session):
                     watched.append(
                         and_(
@@ -2053,7 +2058,7 @@ class Database:
                 idle = session.exec(
                     select(Job.id).where(
                         Job.status == JobStatus.processing,
-                        not_(Job.livehunt),
+                        not_(col(Job.livehunt)),
                         col(Job.last_progress) <= now - queue_wait,
                         or_(*watched),
                     )
@@ -2256,6 +2261,7 @@ class Database:
             )
             session.add(obj)
             session.flush()
+            assert obj.internal_id is not None
             for member in session.exec(
                 select(Job)
                 .where(col(Job.id).in_(sweep_members or []))
@@ -2278,6 +2284,7 @@ class Database:
                 )
             bindings = []
             for group, agent in agents.items():
+                assert agent.id is not None
                 binding = JobAgent(
                     job_id=obj.internal_id,
                     agent_id=agent.id,
@@ -2287,6 +2294,7 @@ class Database:
                 bindings.append(binding)
                 session.add(binding)
                 session.flush()
+                assert binding.id is not None
                 for dataset_id in pinned[group].datasets:
                     session.add(
                         JobDataset(
@@ -2370,7 +2378,7 @@ class Database:
                 select(AgentGroup).where(AgentGroup.name == group_id)
             ).one_or_none()
             if not entry:
-                entry = AgentGroup(name=group_id)
+                entry = AgentGroup(name=group_id)  # type: ignore
             # The column dates from ursadb v6 and is still required.
             entry.ursadb_url = indexbackend.S2
             entry.plugins_spec = plugins_spec
@@ -2459,7 +2467,7 @@ class Database:
                 )
             ).one_or_none()
             if not entry:
-                entry = ConfigEntry(plugin=plugin_name, key=key)
+                entry = ConfigEntry(plugin=plugin_name, key=key)  # type: ignore
             entry.value = value
             session.add(entry)
             session.commit()
@@ -2507,7 +2515,7 @@ class Database:
         paths = [p for p in paths if p.isascii() or encodable(p)]
         with self.session() as session:
             rows = session.execute(
-                sa_select(
+                sa_select(  # type: ignore
                     YaraxFilePath.path,
                     YaraxFilePath.stamp,
                     YaraxFileRecord.sha256,

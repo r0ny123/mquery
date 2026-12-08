@@ -61,7 +61,7 @@ def exposition(session: Session) -> str:
             f"{name}{{{labels}}} {value}" for labels, value in samples
         )
 
-    groups: List[Any] = session.execute(text(GROUPS)).all()
+    groups: List[Any] = list(session.execute(text(GROUPS)).all())
     for column, (name, about) in enumerate(
         (
             ("retained_candidates", "Candidates of retained hunt attempts."),
@@ -91,7 +91,7 @@ def exposition(session: Session) -> str:
         ]
         + [(f'phase="{phase}",le="+Inf"', done) for phase in PHASES],
     )
-    queued = dict(session.execute(text(QUEUED)).all())
+    queued = dict(session.execute(text(QUEUED)).tuples().all())
     gauge(
         "queue_depth",
         "Queued and waiting steps by lane.",

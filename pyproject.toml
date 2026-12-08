@@ -13,10 +13,10 @@ dependencies = [
     "fastapi",
     "protobuf",
     "psycopg2-binary",
-    "pydantic<2",
+    "pydantic>=2.9",
     "pyjwt[crypto]",
     "requests",
-    "sqlalchemy",
+    "sqlalchemy>=2,<2.1",
     "sqlmodel",
     "typed-config",
     "uvicorn",
@@ -76,12 +76,6 @@ ignore = [
 
 [tool.ty.environment]
 python-version = "3.12"
-
-[[tool.ty.overrides]]
-include = ["src/models/**"]
-# SQLModel's inner `class Config` trips this; it is a pydantic idiom, not a bug.
-[tool.ty.overrides.rules]
-incompatible-attribute-override = "ignore"
 
 [[tool.ty.overrides]]
 # These tests import the app through the src package (`from .. import app`),

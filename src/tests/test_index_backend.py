@@ -227,7 +227,7 @@ def test_resolve_s2_ir():
     assert indexbackend.resolve_s2_ir(job, None) == '"all"'
     empty = YaraxJob(job_id=1, translation={})
     assert indexbackend.resolve_s2_ir(job, empty) == '"all"'
-    every = Job(**{**job.dict(), "ursadb_query": "{}"})
+    every = Job(**{**job.model_dump(), "ursadb_query": "{}"})
     assert indexbackend.resolve_s2_ir(every, yx) == '"all"'
 
 
@@ -772,7 +772,7 @@ def test_a_run_is_reused_only_by_its_author(s2_hunt, fake_s2py):
     s2_hunt.drain()
     job = s2_hunt.db.get_job(bob)
     assert job.reused_from is None and job.total_files == 2
-    assert alice not in job.json()
+    assert alice not in job.model_dump_json()
     assert s2_hunt.matched(bob) == {paths[0]}
     assert s2_hunt.db.get_job(again).reused_from == alice
 
