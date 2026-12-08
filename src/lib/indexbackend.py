@@ -432,19 +432,19 @@ def candidate_bytes(
     taints: List[str],
     remaining_ms: Callable[[], int],
     floor: int = 0,
-) -> Optional[int]:
+    enough: Callable[[int], bool] = lambda total: False,
+) -> int:
     """The total size of the files `candidate_rows` would list, summed in
-    the database. None when any of them has no recorded size."""
+    the database, or as much of it as it took for `enough` to hold."""
     watermark, ids = _selected(session, group, generation_id, ir, remaining_ms)
     if ids is None:
         ids, watermark = [], 0  # Every file is in the range below.
     ids = sorted(set(ids))
-    carried = to_scan(taints, floor)
     totals = sa_select(
         func.count(),
-        func.count().filter(carried),
-        func.count(CatalogFile.size).filter(carried),
-        func.sum(CatalogFile.size).filter(carried),
+        func.coalesce(
+            func.sum(CatalogFile.size).filter(to_scan(taints, floor)), 0
+        ),
     ).where(CatalogFile.agent_group == group)
     scopes: List[Tuple[Any, Optional[List[int]]]] = [
         (col(CatalogFile.id) == any_(literal(chunk, ARRAY(BigInteger))), chunk)
@@ -453,20 +453,21 @@ def candidate_bytes(
             for start in range(0, len(ids), ID_CHUNK)
         )
     ]
-    scopes.append(
-        (col(CatalogFile.id).between(watermark + 1, tail_watermark), None)
-    )
+    if tail_watermark > watermark:
+        scopes.append(
+            (col(CatalogFile.id).between(watermark + 1, tail_watermark), None)
+        )
     total = 0
     for scope, chunk in scopes:
+        if enough(total):
+            break
         set_statement_timeout(session, remaining_ms())
-        found, wanted, sized, size = session.execute(totals.where(scope)).one()
+        found, size = session.execute(totals.where(scope)).one()
         if chunk is not None and found != len(chunk):
             raise BackendError(
                 f"s2 catalog is missing {len(chunk) - found} file(s)"
             )
-        if sized != wanted:
-            return None
-        total += int(size or 0)
+        total += int(size)
     return total
 
 

@@ -4,6 +4,7 @@ real queue as test_completion."""
 import os
 import signal
 import threading
+from types import SimpleNamespace
 
 import pytest
 import yara_x
@@ -41,14 +42,17 @@ def lane_hunt(hunt, monkeypatch):  # noqa: F811
                 found = count
         return found
 
-    def estimate_s2(session, group, pin, ir, taints, floor=0):
+    def eligible_bytes(session, group, pin, taints):
         if hunt.thousandths is None:
             return None
-        share = (named(hunt.thousandths, ir) or 0) / 1000
-        corpus = (pin.tail_watermark or 0) * 1000
-        return lanes.Estimate(share, int(share * corpus), corpus)
+        return (pin.tail_watermark or 0) * 1000
 
-    monkeypatch.setattr(lanes, "estimate_s2", estimate_s2)
+    def candidate_bytes(session, group, generation, tail, ir, *args):
+        share = (named(hunt.thousandths, ir) or 0) / 1000
+        return int(share * tail * 1000)
+
+    monkeypatch.setattr(lanes, "eligible_bytes", eligible_bytes)
+    monkeypatch.setattr(indexbackend, "candidate_bytes", candidate_bytes)
     real_rows = indexbackend.candidate_rows
 
     def candidate_rows(session, group, generation, tail, ir, *args, **kw):
@@ -955,6 +959,6 @@ def test_a_search_in_a_sweep_shows_its_progress(tmp):
 
 def test_estimate_on_an_empty_catalog_is_zero():
     pin = indexbackend.PinnedScope(datasets=[])
-    assert lanes.estimate_s2(None, "default", pin, "{}", []) == lanes.Estimate(
-        0.0, 0, 0
-    )
+    scope = lanes.S2Scope(None, {"default": pin}, "{}")
+    agents = {"default": SimpleNamespace(id=None)}
+    assert lanes.estimate(agents, [], scope) == (0, lanes.Estimate(0.0, 0, 0))

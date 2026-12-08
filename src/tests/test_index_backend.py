@@ -88,6 +88,21 @@ GOLDEN_FILES = {
 RULE = 'rule r { strings: $a = "HIT" condition: $a }'
 
 
+def price(session, pin, ir, taints, floor=0):
+    """The candidate bytes the cost guard prices for `pin`."""
+    remaining_ms = lanes._time_left(lanes.S2_ESTIMATE_SECONDS)
+    return indexbackend.candidate_bytes(
+        session,
+        "default",
+        pin.generation_id,
+        pin.tail_watermark,
+        ir,
+        taints,
+        remaining_ms,
+        floor,
+    )
+
+
 def write_golden_segment(path: Path) -> Path:
     path.write_bytes(zlib.decompress(base64.b64decode(GOLDEN_V1_ZLIB_B64)))
     return path
@@ -255,15 +270,11 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
             "delta_segments": [],
         },
     )
-    session.execute.return_value.one.side_effect = [
-        (1, 1, Decimal(10)),
-        (1, 1, 1, Decimal(10)),
-    ]
-    # The catalog's count up to the watermark, then of the candidates.
+    session.execute.return_value.one.return_value = (1, Decimal(10))
+    # The catalog's count up to the watermark.
     session.execute.return_value.scalar_one.return_value = 1
     pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
-    estimate = lanes.estimate_s2(session, "default", pin, '"all"', [])
-    assert estimate.candidate_bytes == 10
+    assert price(session, pin, '"all"', []) == 10
 
     agent = MagicMock(group_id="default")
     agent.plugins.changes_bytes = False
@@ -900,10 +911,9 @@ def test_s2_estimate_uses_the_pinned_catalog(
     with s2_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         assert pin.tail_watermark == tail[-1]
-        assert (
-            lanes.estimate_s2(session, "default", pin, '"all"', ["a"])
-            == expected
-        )
+        scope = lanes.S2Scope(session, {"default": pin}, '"all"')
+        agents = {"default": SimpleNamespace(id=None)}
+        assert lanes.estimate(agents, ["a"], scope)[1] == expected
 
 
 def test_route_uses_the_stage2_estimate(monkeypatch):
@@ -911,8 +921,9 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
     monkeypatch.setenv("LANES_ENABLED", "true")
     app_config.lanes.clear_cache()
     try:
-        stage2 = MagicMock(return_value=lanes.Estimate(0.01, 10, 1000))
-        monkeypatch.setattr(lanes, "estimate_s2", stage2)
+        monkeypatch.setattr(lanes, "eligible_bytes", lambda *args: 1000)
+        stage2 = MagicMock(return_value=10)
+        monkeypatch.setattr(indexbackend, "candidate_bytes", stage2)
         agents = {"s2": SimpleNamespace(id=1)}
         pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
         scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
@@ -921,7 +932,7 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
         assert route.byte_budget == 25
         assert route.estimate["share"] == 0.01
         stage2.assert_called_once_with(
-            scope.session, "s2", pin, scope.ir, [], floor=0
+            scope.session, "s2", None, 2, scope.ir, [], ANY, 0, ANY
         )
     finally:
         monkeypatch.undo()
@@ -930,10 +941,9 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
 
 def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
     session = MagicMock()
-    session.execute.return_value.one.side_effect = [(2, 2, 100), (2, 1, 1, 3)]
+    session.execute.return_value.one.return_value = (2, 3)
     pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
-    estimate = lanes.estimate_s2(session, "default", pin, '"all"', [], floor=1)
-    assert estimate == lanes.Estimate(0.03, 3, 100)
+    assert price(session, pin, '"all"', [], floor=1) == 3
     tail = session.execute.call_args.args[0].compile()
     # Raw paths below the floor are priced too: they are scanned again.
     assert "catalogfile.source IS NULL" in str(tail)
@@ -941,16 +951,24 @@ def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
 
 
 def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
+    """Counting the corpus and pricing the candidates share one deadline."""
     session = MagicMock()
-    session.execute.return_value.one.side_effect = [(1, 1, 10), (1, 1, 1, 10)]
+    # The corpus, then the candidates.
+    session.execute.return_value.one.side_effect = [(1, 1, 10), (1, 10)]
     pin = indexbackend.PinnedScope(["s2:tail"], None, 1)
-    monkeypatch.setattr(lanes, "monotonic", iter([0, 0.5, 1.0]).__next__)
-    lanes.estimate_s2(session, "default", pin, '"all"', [])
+    clock = iter([0, 0.5, 1.0, 1.5]).__next__
+    monkeypatch.setattr(lanes, "monotonic", clock)
+    agents = {"default": SimpleNamespace(id=None)}
+    scope = lanes.S2Scope(session, {"default": pin}, '"all"')
+    assert lanes.estimate(agents, [], scope) == (
+        10,
+        lanes.Estimate(1.0, 10, 10),
+    )
     assert [
         args[1]["ms"]
         for args, _ in session.execute.call_args_list
         if str(args[0]).startswith("SET LOCAL statement_timeout")
-    ] == [1500, 1000]
+    ] == [1500, 1000, 500]
 
 
 def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
@@ -971,17 +989,17 @@ def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
     with s2_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         with pytest.raises(BackendError, match="ran out of time"):
-            lanes.estimate_s2(session, "default", pin, narrow, [])
+            price(session, pin, narrow, [])
         assert 0 < deadlines[0] <= lanes.S2_ESTIMATE_SECONDS * 1000
         fake_s2py.select = lambda *args: ([ids[0], ids[0] + 1], True)
         with pytest.raises(BackendError, match="missing 1 file"):
-            lanes.estimate_s2(session, "default", pin, narrow, [])
+            price(session, pin, narrow, [])
         # Every file is counted in the catalog, which must still hold
         # every file of the generation.
-        assert lanes.estimate_s2(session, "default", pin, '"all"', [])
+        assert price(session, pin, '"all"', [])
         session.execute(text("DELETE FROM catalogfile"))
         with pytest.raises(BackendError, match="missing 1 file"):
-            lanes.estimate_s2(session, "default", pin, '"all"', [])
+            price(session, pin, '"all"', [])
 
 
 def test_retained_pin_waits_out_a_rollback(s2_hunt, fake_s2py):
@@ -1133,10 +1151,85 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
     full = db.get_job(s2_lanes.submit(rule, full_run=True))
     assert (full.lane, full.reused_from) == ("sweep", None)
     if rule == RULE:
-        assert full.estimate["candidate_bytes"] == 10_003
+        # Past the batch boundary on the indexed file, the tail's 3 bytes
+        # are not priced: the search goes to the sweep either way.
+        assert full.estimate["candidate_bytes"] == 10_000
 
 
-def test_s2_catalog_statement_timeout_routes_to_batch(s2_lanes, monkeypatch):
+def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
+    db = s2_hunt.db
+    ids, _ = s2_hunt.add_files([("a", b"A" * 10), ("b", b"B" * 20)])
+    first = db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("1", ids)]
+    )
+
+    def eligible(generation_id=None):
+        with db.session() as session:
+            pin = indexbackend.pin(session, "default")
+            if generation_id is not None:
+                pin = pin._replace(generation_id=generation_id)
+            return lanes.eligible_bytes(session, "default", pin, [])
+
+    assert eligible() == 30
+    # Rows up to a published watermark never change, so they are not
+    # read again: this change, which breaks that, goes unseen.
+    with db.session() as session:
+        session.execute(
+            update(CatalogFile).where(CatalogFile.id == ids[0]).values(size=1)
+        )
+        session.commit()
+    assert eligible() == 30
+    tail, _ = s2_hunt.add_files([("c", b"C" * 5)])
+    assert eligible() == 35
+    # A new watermark adds only the rows above the one counted.
+    db.publish_generation(
+        "default", tail[-1], [s2_hunt.segment("2", [*ids, *tail])]
+    )
+    assert eligible() == 35
+    assert lanes._corpus[("default", frozenset())] == (tail[-1], 0, 35)
+    # A pin on an older generation counts its rows afresh.
+    assert eligible(first.id) == 26
+
+
+@pytest.mark.parametrize(
+    "hits,lane,priced,sums",
+    [([], "interactive", 0, 0), ([0, 1, 2], "sweep", 1000, 1)],
+)
+def test_s2_pricing_stops_once_the_lane_is_certain(
+    s2_lanes, fake_s2py, monkeypatch, hits, lane, priced, sums
+):
+    db = s2_lanes.db
+    ids, _ = s2_lanes.add_files([(name, b"x" * 1000) for name in "abc"])
+    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
+    # One aggregate per candidate.
+    monkeypatch.setattr(indexbackend, "ID_CHUNK", 1)
+    fake_s2py.select = lambda *args: ([ids[i] for i in hits], True)
+    statements = []
+
+    @event.listens_for(db.engine, "before_cursor_execute")
+    def record(conn, cursor, statement, params, context, many):
+        statements.append(statement)
+
+    job = db.get_job(s2_lanes.submit())
+    assert (job.lane, job.estimate["candidate_bytes"]) == (lane, priced)
+    assert sum("sum(catalogfile.size) FILTER" in s for s in statements) == sums
+    # Stopped past the batch boundary, it records what it counted: a
+    # share of at least the boundary, not of everything.
+    assert job.estimate["share"] == priced / 3000
+
+
+@pytest.mark.parametrize(
+    "slow,corpus,budget",
+    [
+        # The eligible bytes: nothing to size a budget on.
+        ("count(catalogfile.size)", None, 0),
+        # The candidates: the batch lane's budget of the known corpus.
+        ("FILTER", 3, 1),
+    ],
+)
+def test_s2_catalog_statement_timeout_routes_to_batch(
+    s2_lanes, monkeypatch, slow, corpus, budget
+):
     db = s2_lanes.db
     s2_lanes.add_files([("sample", b"HIT")])
     monkeypatch.setattr(lanes, "S2_ESTIMATE_SECONDS", 0.05)
@@ -1144,10 +1237,7 @@ def test_s2_catalog_statement_timeout_routes_to_batch(s2_lanes, monkeypatch):
 
     @event.listens_for(db.engine, "before_cursor_execute", retval=True)
     def delay_catalog_count(conn, cursor, statement, params, context, many):
-        if (
-            statement.startswith("SELECT count(*)")
-            and "FROM catalogfile" in statement
-        ):
+        if slow in statement and "FROM catalogfile" in statement:
             statement = statement.replace(
                 "FROM catalogfile",
                 "FROM catalogfile, (SELECT pg_sleep(0.2)) AS delay",
@@ -1165,6 +1255,8 @@ def test_s2_catalog_statement_timeout_routes_to_batch(s2_lanes, monkeypatch):
         and job.lane_reason == "Candidate bytes are unavailable"
     )
     assert errors == ["57014"]  # query_canceled
+    assert job.estimate["corpus_bytes"] == corpus
+    assert job.byte_budget == budget
     s2_lanes.drain()
     assert db.get_job(job_id).status == JobStatus.done
 

@@ -111,6 +111,13 @@ def database_url():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def forget_corpus_totals():
+    """Each test starts on a new catalog, so totals cached for another
+    one's ids don't apply."""
+    importlib.import_module("..lanes", __package__)._corpus.clear()
+
+
 def reset_database(engine):
     """An empty database for the models to be created in."""
     with engine.begin() as connection:
