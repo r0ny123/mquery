@@ -880,6 +880,46 @@ def test_an_edit_is_patched_in_and_the_full_build_swapped_in_later():
         engine.stop()
 
 
+def test_a_patched_engine_scans_local_files_by_path(tmp_path):
+    for name, data in PATCH_FILES.items():
+        (tmp_path / name).write_bytes(data)
+    paths = [str(tmp_path / name) for name in [*PATCH_FILES, "gone.bin"]]
+    agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
+    job = Job(id="l", raw_yara="", submitted=0)
+    sources = _add(_delete(_edit(PATCH_BASE)))
+    options = livehunt.admission.options()
+    base = sweep.SharedScanner(_members(PATCH_BASE), *_load_rest(options))
+    patched = sweep.patch(
+        base, 1 << 20, _members(sources), *_load_rest(options)
+    )
+    assert isinstance(patched, sweep.Patched)
+    full = sweep.SharedScanner(_members(sources), *_load_rest(options))
+
+    def scans(scanner):
+        return [sweep.scan_file(agent, job, scanner, p) for p in paths]
+
+    engine = sweep.Engine(patch_limit=1 << 20)
+    try:
+        engine.load(("v1",), _members(PATCH_BASE))
+        engine.scan(b"", {})  # start the child
+        engine.load(("v2",), _members(sources))
+        assert engine.patched
+        expected = scans(full)
+        assert scans(engine) == scans(patched) == expected
+    finally:
+        engine.stop()
+    assert all(set(found) == set(sources) for found, *_ in expected)
+    gone = expected[-1][0]
+    assert {(o.kind, o.reason[:12]) for o in gone.values()} == {
+        (yarax.ERROR, "open_failed:")
+    }
+
+
+def _load_rest(options):
+    yx = config.app_config.yarax
+    return options, yx.scan_timeout, yx.match_cap_limit
+
+
 @pytest.mark.parametrize("dies", ["building", "ready", "scanning"])
 def test_an_engine_death_around_a_swap_costs_no_verdict(dies):
     engine = sweep.Engine(patch_limit=1 << 20)

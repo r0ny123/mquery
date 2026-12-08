@@ -89,6 +89,13 @@ def candidate(plugins: PluginManager, pin: int, name: str):
     if path is None:
         yield None
         return
+    with open_candidate(pin, name, path) as opened:
+        yield opened
+
+
+@contextmanager
+def open_candidate(pin: int, name: str, path: str):
+    """Open a candidate resolved by the filters and verify its identity."""
     raw_name = fs_path(name)
     if pin and path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.

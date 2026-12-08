@@ -1,5 +1,6 @@
 """The YARA-X engine layer: every way a scan can end has its own outcome."""
 
+import errno
 import os
 import resource
 import time
@@ -12,7 +13,7 @@ import zstandard
 
 from .. import admission, s2indexer, scanworker, sweep
 from ..config import app_config
-from ..lib import yarax
+from ..lib import samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
 from ..models.job import Job
 
@@ -740,3 +741,112 @@ def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
         assert (size, digest) == (len(payload), sha256(payload).hexdigest())
     finally:
         app_config.yarax.clear_cache()
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    monkeypatch.setenv("YARAX_EXTERNALS", "filename")
+    monkeypatch.setenv("YARAX_MAX_FILE_SIZE", str(2 * yarax.SMALL_FILE))
+    app_config.yarax.clear_cache()
+    scanner = sweep.Engine()
+    scanner.load(
+        ("test",),
+        [
+            sweep.Member(
+                1,
+                "first",
+                'rule a { strings: $a = "marker" '
+                'condition: filename == "sample.bin" and $a }',
+            ),
+            sweep.Member(2, "second", "rule b { condition: false }"),
+        ],
+    )
+    yield scanner
+    scanner.stop()
+    app_config.yarax.clear_cache()
+
+
+@pytest.mark.parametrize("location", ["local", "stored", "s3"])
+def test_sweep_sends_paths_for_local_samples(
+    engine, tmp_path, monkeypatch, location
+):
+    data = b"marker".ljust(yarax.SMALL_FILE + 1, b"\0")
+    stored = location == "stored"
+    blob = samples.encode(data) if stored else data
+    file = tmp_path / ("stored.zst" if stored else "sample.bin")
+    file.write_bytes(blob)
+    path = str(file)
+    name = "s3://test/sample.bin" if location == "s3" else path
+    source = "/original/sample.bin" if stored else None
+    agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda _: path))
+    job = Job(
+        id="s", raw_yara="", submitted=0, pinned_ns=time.time_ns() + 10**10
+    )
+    requests = []
+    scan = engine.scan
+
+    def record(request, externals):
+        requests.append(request)
+        return scan(request, externals)
+
+    monkeypatch.setattr(engine, "scan", record)
+    outcomes, size, disk, scanned_path, digest = sweep.scan_file(
+        agent, job, engine, name, source
+    )
+    assert len(requests) == 1
+    if location == "s3":
+        assert requests[0] == data
+    else:
+        assert not isinstance(requests[0], bytes)
+    assert outcomes is not None
+    assert outcomes[1].kind == yarax.MATCH and outcomes[1].rules == ("a",)
+    assert outcomes[2].kind == yarax.NO_MATCH
+    assert (size, disk, scanned_path) == (len(data), len(blob), path)
+    assert digest == (sha256(data).hexdigest() if stored else None)
+
+
+def test_sweep_child_checks_candidate_after_handoff(
+    engine, tmp_path, monkeypatch
+):
+    path = tmp_path / "sample.bin"
+    path.write_bytes(b"marker")
+    pin = path.stat().st_ctime_ns + 50_000_000
+    agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
+    job = Job(id="s", raw_yara="", submitted=0, pinned_ns=pin)
+    scan = engine.scan
+
+    def replace(request, externals):
+        time.sleep(max(0, (pin - time.time_ns()) / 10**9) + 0.03)
+        path.write_bytes(b"marker replacement")
+        return scan(request, externals)
+
+    monkeypatch.setattr(engine, "scan", replace)
+    outcomes, size, disk, _, _ = sweep.scan_file(agent, job, engine, str(path))
+    assert path.read_bytes() == b"marker replacement"
+    assert outcomes is not None and set(outcomes) == {1, 2}
+    for outcome in outcomes.values():
+        assert outcome.kind == yarax.ERROR
+        assert "changed after the search was submitted" in outcome.reason
+    assert (size, disk) == (0, 0)
+
+
+@pytest.mark.parametrize("file_kind", ["local", "stored", "missing"])
+def test_sweep_child_reports_read_failures(engine, tmp_path, file_kind):
+    path = tmp_path / "sample.bin"
+    stored = file_kind == "stored"
+    if file_kind == "missing":
+        expected = (yarax.ERROR, f"open_failed:{errno.ENOENT}")
+    else:
+        data = b"marker".ljust(app_config.yarax.max_file_size + 1, b"\0")
+        path.write_bytes(samples.encode(data) if stored else data)
+        expected = (yarax.INCOMPLETE, "size_budget")
+    agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
+    job = Job(id="s", raw_yara="", submitted=0)
+    source = "/original/sample.bin" if stored else None
+    outcomes, size, disk, _, digest = sweep.scan_file(
+        agent, job, engine, str(path), source
+    )
+    assert engine.process is not None and engine.process.is_alive()
+    assert outcomes is not None and set(outcomes) == {1, 2}
+    assert {(o.kind, o.reason) for o in outcomes.values()} == {expected}
+    assert (size, disk, digest) == (0, 0, None)
