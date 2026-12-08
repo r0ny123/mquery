@@ -29,6 +29,7 @@ from sqlalchemy import case, func, insert, not_, or_, text, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Row
+from sqlalchemy.orm import aliased
 from sqlmodel import (
     Session,
     create_engine,
@@ -2566,7 +2567,8 @@ class Database:
         maps the paths that are stored samples to the paths they were
         added from. Gives their catalog ids, which commit in the order
         they are handed out. With `skip_unchanged`, leave out raw files
-        whose latest registration has the same file stamp."""
+        whose latest registration has the same file stamp. A raw path
+        registered again supersedes its older rows in the same commit."""
         sources = sources or {}
         rows = []
         for path in paths:
@@ -2634,9 +2636,44 @@ class Database:
             session.add_all(rows)
             session.flush()
             ids = [int(row.id) for row in rows if row.id is not None]
+            raw = [
+                int(row.id) for row in rows if row.source is None and row.id
+            ]
+            if raw:
+                self._supersede(session, agent_group, raw)
             self._notify(session)
             session.commit()
         return ids
+
+    @staticmethod
+    def _supersede(session: Session, agent_group: str, new: List[int]) -> None:
+        """Retire the live rows of the raw paths of the catalog ids `new`
+        (just added, under the catalog lock) that are older than them,
+        marked as superseded so they never count as retirements. Under
+        the retire lock, with the time read inside it, as a retirement:
+        a search pinned before this commit keeps the older row and can't
+        see the new one, a search pinned after it has the new row only."""
+        newer = aliased(CatalogFile)
+        older = (
+            col(CatalogFile.agent_group) == agent_group,
+            col(CatalogFile.source).is_(None),
+            col(CatalogFile.retired_ns).is_(None),
+            col(CatalogFile.path) == newer.path,
+            col(CatalogFile.id) < newer.id,
+            col(newer.id).in_(new),
+        )
+        older_one = sa_select(col(CatalogFile.id)).where(*older).limit(1)
+        if session.execute(older_one).first() is None:
+            return  # Spare plain adds from waiting on searches being pinned.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.RETIRE_LOCK},
+        )
+        session.execute(
+            update(CatalogFile)
+            .where(*older)
+            .values(retired_ns=time_ns(), superseded_by=newer.id)
+        )
 
     def retire_catalog_files(self, paths: List[str]) -> int:
         """Retire every registration of a catalog or original sample path."""
@@ -2678,6 +2715,43 @@ class Database:
         if active_only:
             query = query.where(col(CatalogFile.retired_ns).is_(None))
         with self.session() as session:
+            return {p: s for p, s in session.exec(query) if s is not None}
+
+    def raw_stamps(
+        self,
+        paths: List[str],
+        agent_group: str,
+        *,
+        job_internal_id: Optional[int] = None,
+        tail_watermark: Optional[int] = None,
+    ) -> Dict[str, str]:
+        """Latest registered raw_stamp per path in `agent_group` up to
+        `tail_watermark` (or the job's pinned watermark when given)."""
+        if not paths:
+            return {}
+        with self.session() as session:
+            if tail_watermark is None and job_internal_id is not None:
+                tail_watermark = session.exec(
+                    select(JobAgent.tail_watermark)
+                    .join(AgentGroup, col(AgentGroup.id) == JobAgent.agent_id)
+                    .where(
+                        JobAgent.job_id == job_internal_id,
+                        AgentGroup.name == agent_group,
+                    )
+                ).one_or_none()
+            path_col = col(CatalogFile.path)
+            query = (
+                select(CatalogFile.path, CatalogFile.raw_stamp)
+                .where(
+                    CatalogFile.agent_group == agent_group,
+                    col(CatalogFile.source).is_(None),
+                    path_col.in_(paths),
+                )
+                .distinct(path_col)
+                .order_by(path_col, col(CatalogFile.id).desc())
+            )
+            if tail_watermark is not None:
+                query = query.where(col(CatalogFile.id) <= tail_watermark)
             return {p: s for p, s in session.exec(query) if s is not None}
 
     @staticmethod
@@ -2874,6 +2948,7 @@ class Database:
                 ],
                 previous=current.generation if current is not None else None,
                 current=True,
+                recheck_cursor=current.recheck_cursor if current else 0,
             )
             session.add(gen)
             for spec, stamp in verified:

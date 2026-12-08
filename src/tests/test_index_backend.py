@@ -805,7 +805,13 @@ def test_a_path_added_again_is_scanned_again(s2_hunt, fake_s2py):
     full = s2_hunt.submit(full_run=True)
     s2_hunt.drain()
     job = s2_hunt.db.get_job(rerun)
-    assert job.reused_from == first and job.files_matched == 1
+    # The older row of the path is superseded, not retired: the earlier
+    # run is still reused, and its match for the path is not copied.
+    assert (job.reused_from, job.files_matched, job.files_retired) == (
+        first,
+        1,
+        0,
+    )
     assert s2_hunt.matched(rerun) == s2_hunt.matched(full) == {paths[1]}
 
 
@@ -1826,3 +1832,21 @@ def test_a_step_deadline_is_written_once_a_budget():
     for _ in range(100):
         keep(30)
     assert timer == [30] * 100 and written == [60]
+
+
+def test_retiring_a_superseded_path_turns_reuse_off(s2_hunt, fake_s2py):
+    """The earlier run matched the path's older row; once the path is
+    registered again and then retired, its match must not be copied."""
+    ids, paths = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
+    s2_hunt.submit()
+    s2_hunt.drain()
+    s2_hunt.add_files([("a", b"HIT again")])
+    assert s2_hunt.db.retire_catalog_files([paths[0]]) == 1
+    rerun = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(rerun)
+    assert job.reused_from is None
+    assert s2_hunt.matched(rerun) == {paths[1]}

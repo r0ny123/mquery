@@ -534,8 +534,8 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     return PinnedScope([label], generation, int(top))
 
 
-def retired_at(pinned_ns: Optional[int]) -> Any:
-    retired = col(CatalogFile.retired_ns)
+def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
+    retired = col(table.retired_ns)
     if pinned_ns is None:
         return retired.is_not(None)
     return and_(retired.is_not(None), retired <= pinned_ns)
@@ -549,6 +549,7 @@ def retired_count(
             col(CatalogFile.agent_group) == group,
             col(CatalogFile.id) <= tail_watermark,
             retired_at(pinned_ns),
+            col(CatalogFile.superseded_by).is_(None),
         )
     ).scalar_one()
 

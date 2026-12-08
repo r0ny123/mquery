@@ -423,3 +423,24 @@ def test_boolean_setting_with_a_typo_is_refused(monkeypatch):
             app_config.yarax.read()
     finally:
         app_config.yarax.clear_cache()
+
+
+def test_rules_compiled_before_imports_were_kept_get_them_back(
+    env, monkeypatch
+):
+    source = 'import "time"\n' + RULE
+    first = admission.admit(env.db, source)
+    with env.db.session() as session:
+        ruleset = session.get(YaraxRuleset, first.ruleset_id)
+        ruleset.imports = None
+        session.add(ruleset)
+        session.commit()
+    assert admission.admit(env.db, source).ruleset_id == first.ruleset_id
+    (ruleset,) = env.rows(YaraxRuleset)
+    assert ruleset.imports == ["time"]
+
+    def no_compile(*args, **kwargs):
+        raise AssertionError("compiled a third time")
+
+    monkeypatch.setattr(yarax, "compile_isolated", no_compile)
+    admission.admit(env.db, source)

@@ -63,6 +63,11 @@ class CatalogFile(SQLModel, table=True):
     retired_ns: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
+    # Set with retired_ns when the raw path was registered again: the
+    # newer row that took this one's place. Not a retirement to count.
+    superseded_by: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
 
 
 class IndexGeneration(SQLModel, table=True):
@@ -108,6 +113,11 @@ class IndexGeneration(SQLModel, table=True):
     current: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    # The last catalog id the indexer's rolling raw file check reached.
+    recheck_cursor: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default="0"),
     )
 
 

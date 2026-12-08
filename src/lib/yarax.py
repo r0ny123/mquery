@@ -220,6 +220,8 @@ class Compiled(NamedTuple):
     seconds: float
     # Set when a translation was asked for with the compile.
     translation: Optional[Translation] = None
+    # The modules the rules import.
+    imports: Tuple[str, ...] = ()
 
 
 def source_sha256(source: str) -> str:
@@ -263,6 +265,8 @@ def compile_rules(
         hashlib.sha256(blob).hexdigest(),
         warnings,
         time.perf_counter() - started,
+        None,
+        tuple(rules.imports()),
     )
 
 
@@ -578,6 +582,7 @@ def compile_isolated(
         reply["warnings"],
         reply["seconds"],
         translation,
+        tuple(reply.get("imports", ())),
     )
 
 
@@ -719,6 +724,7 @@ def _compile_child() -> None:
             "warnings": done.warnings,
             "seconds": done.seconds,
             "size": len(done.blob),
+            "imports": list(done.imports),
         }
         out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
     if request.get("measure"):

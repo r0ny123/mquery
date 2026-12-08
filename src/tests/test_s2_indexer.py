@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ conftest = importlib.import_module(f"{_pkg}.tests.conftest")
 dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
+reuse = importlib.import_module(f"{_pkg}.reuse")
 s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
@@ -52,6 +54,8 @@ tasks = importlib.import_module(f"{_pkg}.tasks")
 
 generation = importlib.import_module(f"{_pkg}.models.generation")
 IndexGeneration = generation.IndexGeneration
+CatalogFile = generation.CatalogFile
+YaraxRuleset = importlib.import_module(f"{_pkg}.models.yarax").YaraxRuleset
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 JobAgent = importlib.import_module(f"{_pkg}.models.jobagent").JobAgent
@@ -2064,7 +2068,6 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
 
 
 def _catalog_paths(db, ids):
-    CatalogFile = generation.CatalogFile
     with Session(db.engine) as session:
         query = select(CatalogFile).where(col(CatalogFile.id).in_(ids))
         rows = session.exec(query.order_by(CatalogFile.id)).all()
@@ -2253,3 +2256,391 @@ def test_shared_sweep_only_scans_each_workers_shard(
     finally:
         engine.stop()
         config.app_config.lanes.clear_cache()
+
+
+def test_raw_file_changed_after_indexing_is_not_missed(s2_env):
+    rule = 'rule r { strings: $a = "NEEDLE_RAW_REFRESH_0001" condition: $a }'
+    ids, paths = s2_env.add_files(
+        [("a.bin", b"A" * 4096 + b"plain old content"), ("b.bin", b"B" * 4096)]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    assert _current(s2_env.db).watermark == ids[-1]
+
+    Path(paths[0]).write_bytes(b"A" * 4096 + b"NEEDLE_RAW_REFRESH_0001")
+    # The indexer's next step finds the change and registers the path again;
+    # until then the old index row decides.
+    assert s2indexer.drain(s2_env.db, "default", s2_env.opts()) >= 1
+    assert _current(s2_env.db).watermark > ids[-1]
+    job_id = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    job = s2_env.db.get_job(job_id)
+    assert job.status == JobStatus.done and s2_env.matched(job_id) == {
+        paths[0]
+    }
+
+
+def test_indexer_recheck_raw_is_bounded_per_step(s2_env):
+    ids, paths = s2_env.add_files(
+        [(f"raw-{i}.bin", b"X" * 100) for i in range(5)]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts(recheck_limit=10))
+    watermark = _current(s2_env.db).watermark
+    assert watermark == ids[-1]
+
+    # Modify the last file; with recheck_limit=2, it takes 3 steps to reach it.
+    Path(paths[-1]).write_bytes(b"Y" * 100)
+    opts = s2_env.opts(recheck_limit=2)
+    assert not s2indexer.step(s2_env.db, "default", opts)
+    # The cursor is kept in the database, so a restart goes on from it.
+    assert _current(s2_env.db).recheck_cursor == ids[1]
+    assert not s2indexer.step(s2_env.db, "default", opts)
+    assert s2indexer.step(s2_env.db, "default", opts)
+    assert _current(s2_env.db).watermark > watermark
+
+
+def test_recheck_supersedes_old_row_and_skips_unreadable(s2_env):
+    ids, paths = s2_env.add_files(
+        [("a.bin", b"A" * 100), ("b.bin", b"B" * 100)]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    watermark = _current(s2_env.db).watermark
+    Path(paths[0]).write_bytes(b"C" * 200)
+    Path(paths[1]).unlink()  # missing files are not this check's job
+    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 1
+    assert _catalog_rows(s2_env.db) == [
+        (ids[0], True, ids[1] + 1),
+        (ids[1], False, None),
+        (ids[1] + 1, False, None),
+    ]
+    # Nothing moved since: the next pass registers nothing.
+    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 0
+
+
+def test_raw_file_added_right_before_search_finishes_done(s2_env, monkeypatch):
+    monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
+    rule = 'rule r { strings: $a = "NEEDLE_FRESH_RAW" condition: $a }'
+    _, paths = s2_env.add_files([("r.bin", b"A" * 2048 + b"NEEDLE_FRESH_RAW")])
+    job_id = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    job = s2_env.db.get_job(job_id)
+    assert (job.status, job.files_errored) == (JobStatus.done, 0)
+    assert s2_env.matched(job_id) == {paths[0]}
+
+
+def test_search_during_ingest_finishes_done(s2_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
+    store = tmp_path / "store"
+    rule = 'rule r { strings: $a = "NEEDLE_INGEST_SEARCH" condition: $a }'
+    src0 = s2_env.corpus_dir / "s0"
+    src0.write_bytes(b"s" * 3000 + b"NEEDLE_INGEST_SEARCH")
+    s2indexer.add_files(s2_env.db, "default", [str(src0)], str(store))
+    time.sleep(0.1)
+    warm = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    assert s2_env.db.get_job(warm).status == JobStatus.done
+
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def ingest():
+        n = 0
+        try:
+            while not stop.is_set():
+                n += 1
+                src = s2_env.corpus_dir / f"in{n}"
+                src.write_bytes(os.urandom(2000) + b"NEEDLE_INGEST_SEARCH")
+                s2indexer.add_files(
+                    s2_env.db, "default", [str(src)], str(store)
+                )
+                time.sleep(0.004)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=ingest)
+    thread.start()
+    try:
+        time.sleep(0.2)
+        results = []
+        for _ in range(5):
+            data = QueryRequestSchema(
+                method="query",
+                raw_yara=rule,
+                force_slow_queries=True,
+                full_run=True,
+            )
+            results.append(app.query(data, app.User(None)).query_hash)
+            time.sleep(0.05)
+    finally:
+        stop.set()
+        thread.join()
+    assert not errors
+    s2_env.drain_jobs()
+    for job_id in results:
+        job = s2_env.db.get_job(job_id)
+        assert (job.status, job.files_errored, job.error) == (
+            JobStatus.done,
+            0,
+            None,
+        )
+
+
+def test_sweep_during_ingest_finishes_done_for_every_member(
+    s2_env, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    monkeypatch.setenv("LANES_SWEEP_INTERVAL", "0")
+    config.app_config.lanes.clear_cache()
+    stop = threading.Event()
+    store = tmp_path / "store"
+    errors: list[BaseException] = []
+
+    def ingest():
+        n = 0
+        try:
+            while not stop.is_set():
+                n += 1
+                src = s2_env.corpus_dir / f"in{n}"
+                src.write_bytes(os.urandom(2000) + b"NEEDLE_SWEEP_INGEST")
+                s2indexer.add_files(
+                    s2_env.db, "default", [str(src)], str(store)
+                )
+                time.sleep(0.004)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        for n in range(5):
+            src = s2_env.corpus_dir / f"old{n}"
+            src.write_bytes(os.urandom(3000) + b"NEEDLE_SWEEP_INGEST")
+            s2indexer.add_files(s2_env.db, "default", [str(src)], str(store))
+        thread = threading.Thread(target=ingest)
+        thread.start()
+        try:
+            time.sleep(0.2)
+            rules = [
+                "rule a { condition: uint8(0) >= 0 }",
+                "rule b { condition: uint8(1) >= 0 }",
+            ]
+            jobs = [s2_env.submit(rule) for rule in rules]
+            s2_env.db.watch_searches(s2_env.db.now())
+        finally:
+            stop.set()
+            thread.join()
+        assert not errors
+        sweeps = {s2_env.db.get_job(j).sweep_id for j in jobs}
+        assert len(sweeps) == 1 and None not in sweeps
+        s2_env.drain_jobs()
+        for j in jobs:
+            job = s2_env.db.get_job(j)
+            assert (job.status, job.files_errored, job.error) == (
+                JobStatus.done,
+                0,
+                None,
+            )
+    finally:
+        config.app_config.lanes.clear_cache()
+
+
+def test_reuse_skips_time_dependent_rules(s2_env, tmp_path):
+    store = tmp_path / "store"
+    src = s2_env.corpus_dir / "t0"
+    src.write_bytes(b"x" * 3000 + b"NEEDLE_TIME_DEPENDENCY")
+    s2indexer.add_files(s2_env.db, "default", [str(src)], str(store))
+    when = int(time.time()) + 3
+    rule = (
+        'import "time"\nrule r { strings: $a = "NEEDLE_TIME_DEPENDENCY" '
+        f"condition: $a and time.now() > {when} }}"
+    )
+    first = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    j1 = s2_env.db.get_job(first)
+    assert j1.status == JobStatus.done and s2_env.matched(first) == set()
+    assert j1.reuse_key is None
+
+    time.sleep(max(0.0, when + 1.5 - time.time()))
+    second = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    j2 = s2_env.db.get_job(second)
+    assert j2.status == JobStatus.done and j2.reused_from is None
+    assert len(s2_env.matched(second)) == 1
+
+
+def test_reuse_key_follows_compiled_imports(s2_env):
+    s2_env.add_files([("k.bin", b"K" * 100)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+
+    def reuse_key(source):
+        job_id = s2_env.submit(source)
+        s2_env.drain_jobs()
+        return s2_env.db.get_job(job_id).reuse_key
+
+    assert reuse_key("rule plain { condition: true }") is not None
+    assert reuse_key('import "time"\nrule t { condition: true }') is None
+    with s2_env.db.session() as session:
+        rows = session.exec(select(YaraxRuleset.imports)).all()
+    assert sorted(map(tuple, rows)) == [(), ("time",)]
+
+
+def _catalog_rows(db):
+    with db.session() as session:
+        return [
+            tuple(row)
+            for row in session.exec(
+                select(
+                    CatalogFile.id,
+                    col(CatalogFile.retired_ns).is_not(None),
+                    CatalogFile.superseded_by,
+                ).order_by(col(CatalogFile.id))
+            )
+        ]
+
+
+def test_recheck_stamps_a_raw_row_registered_without_one(s2_env):
+    path = s2_env.corpus_dir / "late.bin"
+    (first,) = s2_env.db.register_catalog_files("default", [str(path)])
+    s2_env.add_files([("other.bin", b"O" * 100)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    watermark = _current(s2_env.db).watermark
+    path.write_bytes(b"L" * 100)
+    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 1
+    assert _catalog_rows(s2_env.db)[0] == (first, True, watermark + 1)
+    assert s2_env.db.raw_stamps([str(path)], "default")
+
+
+def test_superseding_a_raw_row_is_one_commit(s2_env, monkeypatch):
+    """A crash where the old row used to be retired after the new one
+    committed leaves neither change: never two live rows for one path."""
+    ids, paths = s2_env.add_files([("a.bin", b"A" * 100)])
+    Path(paths[0]).write_bytes(b"B" * 100)
+
+    def crash():
+        raise SystemExit("killed")
+
+    monkeypatch.setattr(dbmodule, "time_ns", crash)
+    with pytest.raises(SystemExit):
+        s2_env.db.register_catalog_files("default", paths, skip_unchanged=True)
+    assert _catalog_rows(s2_env.db) == [(ids[0], False, None)]
+    monkeypatch.undo()
+    (new,) = s2_env.db.register_catalog_files(
+        "default", paths, skip_unchanged=True
+    )
+    assert _catalog_rows(s2_env.db) == [
+        (ids[0], True, new),
+        (new, False, None),
+    ]
+
+
+def test_concurrent_registrations_of_a_path_keep_the_newest(s2_env):
+    rule = 'rule r { strings: $a = "NEEDLE_CONCURRENT_ADD" condition: $a }'
+    ids, paths = s2_env.add_files(
+        [("c.bin", b"C" * 4096), ("d.bin", b"D" * 4096)]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    Path(paths[0]).write_bytes(b"C" * 4096 + b"NEEDLE_CONCURRENT_ADD")
+    start = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def register(force):
+        try:
+            start.wait()
+            s2_env.db.register_catalog_files(
+                "default", [paths[0]], skip_unchanged=not force
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=register, args=(n % 2 == 0,)) for n in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    rows = [row for row in _catalog_rows(s2_env.db) if row[0] != ids[1]]
+    live = [row[0] for row in rows if not row[1]]
+    assert live == [rows[-1][0]] and len(rows) >= 3
+    # Every older row names a newer one in its place.
+    assert all(row[2] is not None and row[2] > row[0] for row in rows[:-1])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    job_id = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    job = s2_env.db.get_job(job_id)
+    # The path is a candidate once, under its newest row.
+    assert (job.status, job.total_files, job.files_retired) == (
+        JobStatus.done,
+        1,
+        0,
+    )
+    assert s2_env.matched(job_id) == {paths[0]}
+
+
+def test_a_superseded_raw_row_keeps_reuse_and_is_no_retirement(s2_env):
+    rule = 'rule r { strings: $a = "NEEDLE_SUPERSEDE_REUSE" condition: $a }'
+    _, paths = s2_env.add_files(
+        [
+            ("e.bin", b"E" * 4096),
+            ("f.bin", b"F" * 4096 + b"NEEDLE_SUPERSEDE_REUSE"),
+        ]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    first = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    assert s2_env.matched(first) == {paths[1]}
+    Path(paths[0]).write_bytes(b"E" * 4096 + b"NEEDLE_SUPERSEDE_REUSE")
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    second = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    job = s2_env.db.get_job(second)
+    assert (job.status, job.reused_from, job.files_retired) == (
+        JobStatus.done,
+        first,
+        0,
+    )
+    assert s2_env.matched(second) == set(paths)
+
+
+def test_searches_while_a_raw_path_is_superseded(s2_env, monkeypatch):
+    """Supersedes take the retire lock while searches pin: neither waits
+    for ever, every search counts the path once (and finds it, or ends
+    incomplete because it changed under it), and a search after the
+    churn finds it."""
+    monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
+    rule = 'rule r { strings: $a = "NEEDLE_SUPERSEDE_RACE" condition: $a }'
+    _, paths = s2_env.add_files(
+        [("h.bin", b"H" * 2048 + b"NEEDLE_SUPERSEDE_RACE")]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def churn():
+        try:
+            while not stop.is_set():
+                Path(paths[0]).write_bytes(
+                    os.urandom(64) + b"NEEDLE_SUPERSEDE_RACE"
+                )
+                s2_env.db.register_catalog_files(
+                    "default", paths, skip_unchanged=True
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=churn)
+    thread.start()
+    try:
+        jobs = [s2_env.submit(rule) for _ in range(5)]
+    finally:
+        stop.set()
+        thread.join()
+    assert not errors
+    jobs.append(s2_env.submit(rule))
+    s2_env.drain_jobs()
+    for job_id in jobs:
+        job = s2_env.db.get_job(job_id)
+        assert (job.total_files, job.files_retired) == (1, 0)
+        assert job.status in (JobStatus.done, JobStatus.incomplete)
+    assert job.status == JobStatus.done and s2_env.matched(job_id) == {
+        paths[0]
+    }
