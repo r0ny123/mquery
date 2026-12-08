@@ -69,6 +69,7 @@ async def lifespan(app: FastAPI):
     # A server on a schema it doesn't know would fail in odd ways later,
     # so a failed migration stops it here.
     db.alembic_upgrade()
+    db.config.validate()
     problem = translator.unavailable()
     if problem:
         logging.warning(
@@ -304,7 +305,10 @@ def config_edit(data: RequestConfigEdit = Body(...)) -> StatusSchema:
 
     This endpoint is not stable and may be subject to change in the future.
     """
-    db.set_config_key(data.plugin, data.key, data.value)
+    try:
+        db.set_config_key(data.plugin, data.key, data.value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return StatusSchema(status="ok")
 
 
@@ -564,7 +568,6 @@ def query(
             help_message = "You can force a slow query if you want."
         else:
             help_message = "This is not allowed by this server."
-        doc_url = "https://cert-polska.github.io/mquery/docs/goodyara.html"
         raise HTTPException(
             status_code=400,
             detail=(
@@ -572,7 +575,8 @@ def query(
                 "every indexed file. "
                 f"{help_message} "
                 f"Slow rules: {', '.join(slow_rules)}. "
-                f"Read {doc_url} for more details."
+                "Require a fixed byte sequence (such as a literal string) "
+                "in each matching condition to help the index narrow the search."
             ),
         )
 
@@ -877,7 +881,7 @@ def livehunt_matches(
 def server() -> ServerSchema:
     return ServerSchema(
         version=mquery_version(),
-        auth_enabled=db.config.auth_enabled,
+        auth_enabled="true" if db.config.auth_enabled else "false",
         openid_url=db.config.openid_url,
         openid_client_id=db.config.openid_client_id,
         about=app_config.mquery.about,

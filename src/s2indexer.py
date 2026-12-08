@@ -545,20 +545,30 @@ def add_files(
     agent_group: str,
     paths: Sequence[str],
     store_dir: Optional[str] = None,
+    *,
+    force: bool = False,
 ) -> List[int]:
     """Register files in the group's catalog. With `store_dir` the files
     are written into the sample store, and the stored samples registered
     in their place, once per group and source path. Gives the ids of the
-    new rows."""
+    new rows. For raw files, skip unchanged paths unless forced."""
     if store_dir is None:
-        entries = [(os.path.realpath(path), []) for path in paths]
-        stored = db.stored_sources([path for path, _ in entries])
+        raw = list(dict.fromkeys(os.path.realpath(path) for path in paths))
+        stored = db.stored_sources(raw)
         if stored:
             # One path is either a stored sample or a raw file, never both.
             raise BackendError(f"{next(iter(stored))!r} is a stored sample")
-        ids = db.register_catalog_files(agent_group, entries)
-        if app_config.yarax.file_records and filerecord.usable():
-            for path, _ in entries:
+        ids = db.register_catalog_files(
+            agent_group, [(path, []) for path in raw], skip_unchanged=not force
+        )
+        if ids and app_config.yarax.file_records and filerecord.usable():
+            with db.session() as session:
+                added = session.exec(
+                    select(CatalogFile.path).where(
+                        col(CatalogFile.id).in_(ids)
+                    )
+                ).all()
+            for path in added:
                 filerecord.save(db, path, app_config.yarax.max_file_size)
         return ids
     sources = {}
@@ -658,8 +668,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     add_p.add_argument("group_id")
     add_p.add_argument("paths", nargs="+")
-    add_p.add_argument(
+    add_options = add_p.add_mutually_exclusive_group()
+    add_options.add_argument(
         "--store", default=None, help="Keep them zstd-compressed in this dir."
+    )
+    add_options.add_argument(
+        "--force",
+        action="store_true",
+        help="Register unchanged raw files too.",
     )
     place_p = sub.add_parser(
         "place", help="Add files using the sample disk with most free space."
@@ -701,7 +717,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parser.parse_args(argv)
     setup_logging(logging.INFO)
     if args.command == "add":
-        ids = add_files(Database(), args.group_id, args.paths, args.store)
+        ids = add_files(
+            Database(), args.group_id, args.paths, args.store, force=args.force
+        )
         print(f"group={args.group_id} added={len(ids)}")
     elif args.command == "place":
         roots = dict(args.sample_root)
