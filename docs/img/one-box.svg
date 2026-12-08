@@ -43,5 +43,6 @@ text{font-family:Excalifont,"Comic Neue",sans-serif;fill:#4c1d95}
 <text x="355" y="250" class="l" text-anchor="end">read samples</text>
 <text x="565" y="250" class="l" text-anchor="start">read index</text>
 <text x="690" y="250" class="l" text-anchor="start">write</text>
+<text x="900" y="250" class="l" text-anchor="start">data</text>
 <text x="500" y="540" class="s" text-anchor="middle">solid = container · hatched = data · dashed = machine, disk or proxy</text>
 </svg>

@@ -32,7 +32,9 @@ sequenceDiagram
     actor U as Browser
     participant M as mquery
     participant K as Keycloak
-    U->>K: log in (redirect from mquery)
+    U->>M: open mquery
+    M-->>U: redirect to openid_url
+    U->>K: log in
     K-->>U: back to /auth with a code
     U->>K: exchange the code for a token
     K-->>U: signed token with the user's roles
@@ -65,7 +67,6 @@ one: `docker compose -f compose.yaml -f compose.dev.yaml --profile auth up -d ke
 On the Config page (`/config`), set these keys, in this order:
 
 ![The Config page, with the authentication keys and an edit button for each](../img/config-page.png)
-
 
 | Key | Value |
 |---|---|

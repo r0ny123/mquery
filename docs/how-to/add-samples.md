@@ -12,7 +12,7 @@ flowchart LR
     C -->|indexer run picks up new ids| B[build a segment]
     B --> P[publish generation N]
     P --> S[searchable]
-    P -.->|small segments| M[merge] -.-> P
+    P -.->|4 or more small segments| M[merge into one] -.-> P
 ```
 
 ## Register files where they are
