@@ -17,6 +17,7 @@ import fcntl
 import gzip
 import importlib
 import os
+from dataclasses import replace
 import random
 import shutil
 import signal
@@ -420,7 +421,7 @@ def test_query_request_refuses_taints(taints):
         )
 
 
-def test_compaction_inputs_keep_write_amplification_logarithmic():
+def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
     def spec(size):
         return indexbackend.SegmentSpec("/s", "a" * 64, size)
 
@@ -430,24 +431,394 @@ def test_compaction_inputs_keep_write_amplification_logarithmic():
         spec(1),
     ]
     assert s2indexer.compaction_inputs([spec(1)] * 3, 4) == []
-    picked = s2indexer.compaction_inputs([spec(9), spec(4)] + [spec(1)] * 4, 4)
-    assert [s.size for s in picked] == [4, 1, 1, 1, 1]
+    picked = s2indexer.compaction_inputs(
+        [spec(1), spec(9), spec(1), spec(4), spec(1), spec(1), spec(1)], 4
+    )
+    assert picked == [spec(1)] * 4
 
-    # Simulate 4096 equal batches: segments stay few and every byte is
-    # rewritten only a logarithmic number of times.
-    for min_merge in (2, 4):
-        sizes, written, peak = [], 0, 0
-        for _ in range(4096):
-            sizes.append(1)
-            while merge := s2indexer.compaction_inputs(
-                [spec(n) for n in sizes], min_merge
-            ):
+    opts = Options()
+    assert 16 <= opts.min_merge <= 32
+    assert opts.batch_size > 10_000 and opts.batch_mib >= 16 * 1024
+    # Equal full batches plus a small tail, as in a one-time bulk load.
+    batches = 1020
+    full = 32 << 30
+    sizes, written = [], batches
+    for _ in range(batches):
+        sizes.append(spec(full))
+        while merge := s2indexer.compaction_inputs(sizes, opts.min_merge):
+            for segment in merge:
+                sizes.remove(segment)
+            merged = sum(s.size for s in merge)
+            written += merged // full
+            sizes.append(spec(merged))
+    assert written <= 2 * batches
+
+
+def test_small_size_classes_merge_early_and_a_trickle_stays_small(
+    monkeypatch,
+):
+    def spec(size, n=0):
+        return indexbackend.SegmentSpec(f"/s{n}", "a" * 64, size)
+
+    mib = 1 << 20
+    # Four small segments of one class merge without waiting for 32...
+    four = [spec(mib, n) for n in range(4)]
+    assert s2indexer.compaction_inputs(four, 32) == four
+    assert s2indexer.compaction_inputs(four[:3], 32) == []
+    # ...but not once they are no longer small.
+    big = [spec(1 << 29, n) for n in range(4)]
+    assert s2indexer.compaction_inputs(big, 32) == []
+    # A full class still goes first.
+    assert len(s2indexer.compaction_inputs(four + [spec(1 << 40)], 2)) == 2
+
+    # A year of a trickle: 100 files (100 MiB) in one segment a day, or
+    # 20 MiB a day in hourly segments.
+    def peak_live(per_day, day_mib):
+        live, peak, written = [], 0, 0
+        for n in range(365 * per_day):
+            live.append(spec(day_mib * mib // per_day, n))
+            while merge := s2indexer.compaction_inputs(live, 32):
+                for segment in merge:
+                    live.remove(segment)
                 merged = sum(s.size for s in merge)
                 written += merged
-                sizes = sizes[: -len(merge)] + [merged]
-            peak = max(peak, len(sizes))
-        assert written <= 4096 * 13
-        assert peak <= 12 + min_merge
+                live.append(spec(merged, 10**6 + len(live) + n))
+            peak = max(peak, len(live))
+        assert written < 12 * 365 * day_mib * mib
+        return peak
+
+    assert peak_live(1, 100) <= 36
+    assert peak_live(24, 20) <= 36
+    assert peak_live(100, 10) <= 36  # a segment per file
+    monkeypatch.setattr(s2indexer, "SMALL_MERGE_BYTES", 0)
+    assert peak_live(100, 10) > 80  # what it was before
+
+
+@pytest.fixture
+def scrub_env(tmp_path, monkeypatch):
+    """Two segment files listed by the one retained generation."""
+    segments, _ = s2indexer.group_dirs(tmp_path, "g")
+    specs = []
+    for name in ("a", "b"):
+        path = segments / f"{name}.s2seg"
+        path.write_bytes(b"segment " + name.encode())
+        specs.append(
+            indexbackend.SegmentSpec(
+                str(path), hashlib.sha256(path.read_bytes()).hexdigest(), 9
+            )
+        )
+    listed = list(specs)
+    monkeypatch.setattr(s2indexer, "_retained_specs", lambda db, g: listed)
+    return SimpleNamespace(
+        opts=Options(data_dir=tmp_path), specs=specs, listed=listed
+    )
+
+
+def _lock_is_free(tmp_path):
+    fd = os.open(tmp_path / "g" / "lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_scrub_verifies_without_the_group_lock(scrub_env, monkeypatch):
+    seen = []
+
+    def launch(self, spec):
+        seen.append(_lock_is_free(scrub_env.opts.data_dir))
+        return _Proc()
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 2
+    assert seen == [True, True]
+    for spec in scrub_env.specs:
+        assert indexbackend.scrub_state(spec.path).last > 0
+        assert not indexbackend.scrub_state(spec.path).stamp
+    # Nothing is due again soon.
+    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 0
+    assert s2indexer.scrub_all(None, "g", scrub_env.opts, force=True) == 2
+
+
+def test_scrub_result_of_a_segment_that_went_away_is_dropped(
+    scrub_env, monkeypatch
+):
+    spec = scrub_env.specs[0]
+
+    def launch(self, spec):
+        # An ingest step's gc retires the segment during the verify.
+        scrub_env.listed.clear()
+        return _Proc(s2indexer.SCRUB_FAILED, "gone")
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    s2indexer.scrub_all(None, "g", scrub_env.opts)
+    assert not indexbackend.scrub_receipt(spec.path).exists()
+
+
+def test_scrub_result_of_a_replaced_file_is_dropped(scrub_env, monkeypatch):
+    spec = scrub_env.specs[0]
+
+    def launch(self, spec):
+        path = Path(spec.path)
+        path.rename(path.with_name("old"))
+        path.write_bytes(b"another file")
+        return _Proc(s2indexer.SCRUB_FAILED, "bad")
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    assert scrubber.start(spec)
+    scrubber._finish()
+    assert not indexbackend.scrub_receipt(spec.path).exists()
+
+
+def test_a_failed_scrub_fails_closed_and_shows(scrub_env, monkeypatch, caplog):
+    spec = scrub_env.specs[1]
+
+    def launch(self, s):
+        if s.path == spec.path:
+            return _Proc(s2indexer.SCRUB_FAILED, "bad directory")
+        return _Proc()
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    monkeypatch.setattr(indexbackend, "_OPEN", {})
+    s2indexer.scrub_all(None, "g", scrub_env.opts)
+    assert "bad directory" in caplog.text
+    state = indexbackend.scrub_state(spec.path)
+    assert state.failure.endswith("bad directory")
+    with pytest.raises(BackendError, match="failed its scrub"):
+        indexbackend.open_segment(spec, MagicMock())
+    # A replaced file is not held to the failure of the old one.
+    assert state.stamp == indexbackend._stamp(
+        indexbackend._identity(spec.path)
+    )
+
+
+@pytest.mark.parametrize("code", [1, -9, 137])
+def test_a_verifier_that_did_not_finish_says_nothing_of_the_segment(
+    scrub_env, monkeypatch, caplog, code
+):
+    monkeypatch.setattr(
+        s2indexer.Scrubber, "_launch", lambda self, s: _Proc(code, "oom\n")
+    )
+    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 0
+    for spec in scrub_env.specs:
+        assert not indexbackend.scrub_receipt(spec.path).exists()
+    assert "did not finish" in caplog.text
+
+
+def test_a_verifier_that_keeps_dying_does_not_starve_the_others(
+    scrub_env, monkeypatch
+):
+    first, second = scrub_env.specs
+    launched = []
+
+    def launch(self, spec):
+        launched.append(spec.path)
+        return _Proc(-9 if spec.path == first.path else 0)
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    now = time.time()
+    for n in range(3):
+        scrubber.tick(now + n * 1000)
+        scrubber.tick(now + n * 1000)  # reaps it
+    assert launched[:2] == [first.path, second.path]
+    assert indexbackend.scrub_state(second.path).last > 0
+    assert not indexbackend.scrub_receipt(first.path).exists()
+
+
+@pytest.fixture
+def fresh_health(monkeypatch):
+    monkeypatch.setattr(app, "_scrub_health", None)
+
+
+def test_health_and_scrub_status_report_a_failed_scrub(
+    s2_env, monkeypatch, fresh_health, capsys
+):
+    s2_env.add_files([("a.bin", b"abcdef" * 50)])
+    opts = s2_env.opts()
+    s2indexer.drain(s2_env.db, "default", opts)
+    assert app.health().status_code == 200
+    assert app.health().body == b"ok\n"
+
+    monkeypatch.setattr(
+        s2indexer.Scrubber,
+        "_launch",
+        lambda self, s: _Proc(s2indexer.SCRUB_FAILED, "bad postings"),
+    )
+    assert s2indexer.scrub_all(s2_env.db, "default", opts, force=True) == 1
+    assert app.health().status_code == 200  # cached
+    monkeypatch.setattr(app, "_scrub_health", None)
+    response = app.health()
+    assert response.status_code == 503
+    assert response.body == b"1 index segments failed their scrub\n"
+    # Neither paths nor reasons for callers who are not logged in.
+    assert b"bad postings" not in response.body
+    assert b".s2seg" not in response.body
+    report = indexbackend.scrub_report(s2_env.db)
+    assert [f["failure"] for f in report["failed"]] == ["bad postings"]
+    monkeypatch.setattr(s2indexer, "Database", lambda: s2_env.db)
+    with pytest.raises(SystemExit):
+        s2indexer.main(
+            [
+                "scrub",
+                "default",
+                "--data-dir",
+                str(s2_env.data_dir),
+                "--status",
+            ]
+        )
+    out = capsys.readouterr().out
+    assert "bad postings" in out and ".s2seg" in out
+
+
+def test_health_caches_the_scrub_report(s2_env, monkeypatch, fresh_health):
+    calls = []
+    real = indexbackend.scrub_report
+
+    def counting(*args, **kwargs):
+        calls.append(args[1:])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(indexbackend, "scrub_report", counting)
+    clock = [1000.0]
+    monkeypatch.setattr(app, "monotonic", lambda: clock[0])
+    for _ in range(3):
+        assert app.health().status_code == 200
+    assert len(calls) == 1
+    clock[0] += app.HEALTH_CACHE_SECONDS + 1
+    app.health()
+    assert len(calls) == 2
+    # The same setting as the indexer's.
+    assert calls[0] == (app.app_config.mquery.scrub_days,)
+    assert s2indexer.Options().scrub_days == app.app_config.mquery.scrub_days
+
+
+def test_health_warns_about_overdue_scrubs(s2_env):
+    s2_env.add_files([("a.bin", b"abcdef" * 50)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    now = time.time() + 61 * 86400
+    report = indexbackend.scrub_report(s2_env.db, now=now)
+    assert report["overdue"] == 1 and not report["failed"]
+
+
+def test_scrub_verify_command_checks_a_real_segment(s2_env, capsys):
+    s2_env.add_files([("a.bin", b"abcdef" * 50)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    (spec,) = s2indexer._retained_specs(s2_env.db, "default")
+    s2indexer.main(["scrub-verify", spec.path, "--sha256", spec.sha256])
+    with pytest.raises(SystemExit) as stop:
+        s2indexer.main(["scrub-verify", spec.path, "--sha256", "0" * 64])
+    assert stop.value.code == s2indexer.SCRUB_FAILED
+    assert "sha256 mismatch" in capsys.readouterr().err
+
+
+class _Proc:
+    def __init__(self, code=0, err=""):
+        self.returncode, self.err, self.polls = code, err, 0
+
+    def poll(self):
+        self.polls += 1
+        return None if self.polls == 1 else self.returncode
+
+    def communicate(self):
+        return "", self.err
+
+
+def _real_scrub(s2_env, monkeypatch, tmp_path, spec, kill=False):
+    """Launch the real child from another directory, and finish it."""
+    monkeypatch.chdir(tmp_path)
+    scrubber = s2indexer.Scrubber(s2_env.db, "default", s2_env.opts())
+    assert scrubber.start(spec)
+    proc = scrubber.running[0]
+    if kill:
+        proc.kill()
+    proc.wait(timeout=120)
+    scrubber._finish()
+    return proc
+
+
+def test_the_real_scrub_child_passes_fails_and_is_killed(
+    s2_env, monkeypatch, tmp_path
+):
+    s2_env.add_files([("a.bin", b"abcdef" * 50)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    (spec,) = s2indexer._retained_specs(s2_env.db, "default")
+    receipt = indexbackend.scrub_receipt(spec.path)
+
+    # Killed (an OOM kill, a container stop): no receipt.
+    proc = _real_scrub(s2_env, monkeypatch, tmp_path, spec, kill=True)
+    assert proc.returncode == -signal.SIGKILL
+    assert not receipt.exists()
+
+    # Passed.
+    proc = _real_scrub(s2_env, monkeypatch, tmp_path, spec)
+    assert proc.returncode == 0
+    assert receipt.exists() and not indexbackend.scrub_state(spec.path).stamp
+
+    # Corrupt (here: not the checksum the manifest has).
+    bad = spec._replace(sha256="0" * 64)
+    monkeypatch.setattr(s2indexer, "_retained_specs", lambda db, g: [bad])
+    proc = _real_scrub(s2_env, monkeypatch, tmp_path, bad)
+    assert proc.returncode == s2indexer.SCRUB_FAILED
+    state = indexbackend.scrub_state(spec.path)
+    assert "sha256 mismatch" in state.failure
+    assert state.stamp == indexbackend._stamp(
+        indexbackend._identity(spec.path)
+    )
+
+
+def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
+    scrub_env, monkeypatch
+):
+    launched = []
+
+    def launch(self, spec):
+        launched.append(spec)
+        return _Proc()
+
+    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    opts = replace(scrub_env.opts, scrub_interval=600.0)
+    clock = [time.time()]
+    steps = []
+
+    def busy_step(db, group, o):
+        steps.append(1)
+        clock[0] += 100
+        if len(steps) == 30:
+            raise KeyboardInterrupt
+        return True  # always more to index
+
+    monkeypatch.setattr(s2indexer, "step", busy_step)
+    monkeypatch.setattr(s2indexer, "time", lambda: clock[0])
+    monkeypatch.setattr(s2indexer, "Database", lambda: None)
+    with pytest.raises(KeyboardInterrupt):
+        s2indexer.indexer_main("g", opts, 5.0, once=False)
+    # Both segments were scrubbed though the indexer never went idle; one
+    # started per interval, not one per poll.
+    assert {s.path for s in launched} == {s.path for s in scrub_env.specs}
+    assert len(launched) == 2
+    for spec in scrub_env.specs:
+        assert indexbackend.scrub_state(spec.path).last > 0
+
+
+def test_scrubber_records_a_failed_child(scrub_env, monkeypatch):
+    monkeypatch.setattr(
+        s2indexer.Scrubber,
+        "_launch",
+        lambda self, spec: _Proc(s2indexer.SCRUB_FAILED, "bad CRC\n"),
+    )
+    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    now = time.time()
+    scrubber.tick(now)
+    assert scrubber.running is not None
+    scrubber.tick(now + 1)  # still running: nothing new
+    scrubber.tick(now + 2)
+    first = scrub_env.specs[0]
+    assert indexbackend.scrub_state(first.path).failure == "bad CRC"
 
 
 def test_batches_end_at_a_byte_bound():
@@ -547,6 +918,22 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
         db.publish_generation("default", 1, [seg])
     assert chmod_calls == []
     assert events == ["select", "enter"]
+
+    real_verify = indexbackend.verify_segment
+    modes = []
+
+    def track_verify(path, *, checksums_only=False):
+        modes.append(checksums_only)
+        return real_verify(path, checksums_only=checksums_only)
+
+    monkeypatch.setattr(indexbackend, "verify_segment", track_verify)
+    with pytest.raises(RuntimeError, match="stop-before-db"):
+        db.publish_generation(
+            "default", 1, [seg], expected=0, built_segment=seg
+        )
+    with pytest.raises(RuntimeError, match="stop-before-db"):
+        db.publish_generation("default", 1, [seg])
+    assert modes == [True, False]
 
     # OSError from chmod (e.g. EROFS) is wrapped as BackendError.
     real_chmod(seg, 0o600)
@@ -718,6 +1105,23 @@ def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
     assert any(name.startswith("compact-") for name in newest)
     assert all(len(g.manifest["base_segments"]) <= 4 for g in gens)
     assert gens[-1].current and gens[-1].file_count == 18
+
+
+def test_compaction_keeps_segments_in_other_size_classes(s2_env):
+    ids, _ = s2_env.add_files(
+        [
+            ("small-a", b"abc"),
+            ("large", random.Random(7).randbytes(32_768)),
+            ("small-b", b"abc"),
+        ]
+    )
+    opts = s2_env.opts(batch_size=1, min_merge=2)
+    assert s2indexer.drain(s2_env.db, "default", opts) == 4
+    large, merged = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    s2py = conftest.s2py_or_skip()
+    assert s2py.select([large.path], '"all"') == ([ids[1]], True)
+    assert s2py.select([merged.path], '"all"') == ([ids[0], ids[2]], True)
+    assert check_inventory(s2_env.db)["tail_files"] == 0
 
 
 def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
@@ -1101,13 +1505,14 @@ def test_a_compaction_whose_input_changed_is_not_published(
     placed = []
 
     def swap_an_input(exe, args, *rest):
-        placed.append(real_make(exe, args, *rest))
+        output, built = real_make(exe, args, *rest)
+        placed.append(output)
         if args[0] == "compact":
             # The same bytes even, but not the file that was verified.
             copy = Path(args[1] + ".copy")
             shutil.copy(args[1], copy)
             os.replace(copy, args[1])
-        return placed[-1]
+        return output, built
 
     monkeypatch.setattr(s2indexer, "_make_segment", swap_an_input)
     assert s2indexer.step(s2_env.db, "default", opts)
@@ -1410,12 +1815,12 @@ def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
     hits = set()
 
     def phase(name, chunked):
-        # Three files, as three segments, each larger than the last so
-        # they merge unless chunked; the middle one of a chunked phase
-        # is a decoy.
+        # Two same-size unchunked segments merge. The middle file of a
+        # three-segment chunked phase is a decoy.
+        sizes = (5_000, 10_000, 20_000) if chunked else (10_000, 10_000)
         files = [
             (f"{name}-{i}", fill(n) + b"NEAR_STRING_42" + fill(n))
-            for i, n in enumerate((5_000, 10_000, 20_000))
+            for i, n in enumerate(sizes)
         ]
         if chunked:
             files[1] = (

@@ -21,9 +21,20 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import threading
-from time import monotonic, monotonic_ns
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from time import monotonic, monotonic_ns, time as wall_time
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypedDict,
+)
 
 from sqlalchemy import BigInteger, and_, any_, func, literal, or_, text
 from sqlalchemy import select as sa_select
@@ -129,11 +140,14 @@ def file_sha256(
 
 def verify_segment(
     path: str | Path,
+    *,
+    checksums_only: bool = False,
 ) -> Tuple[SegmentSpec, Any, str]:
     """Check a segment's contents through. Gives its manifest entry, the
     open segment and the stamp of the file that was verified, to
     `remember` when the segment is published. Refuses a slice, which
-    cannot answer every query."""
+    cannot answer every query. A freshly built segment can skip decoding
+    its postings and directories until the idle scrub."""
     identity = _identity(str(path))
     try:
         digest = file_sha256(path, limit=identity[2])
@@ -144,9 +158,12 @@ def verify_segment(
 
     def check(module: Any) -> Any:
         segment = module.open(str(path))
-        segment.verify()
         if segment.capabilities & CAP_SLICE:
             raise ValueError("it holds only a slice of gram space")
+        verify = segment.verify
+        if checksums_only:
+            verify = getattr(segment, "verify_checksums", verify)
+        verify()
         return segment
 
     segment = s2py(f"verify of {path}", check)
@@ -208,6 +225,120 @@ def _identity(path: str) -> Tuple[int, ...]:
 def _stamp(identity: Tuple[int, ...]) -> str:
     # Without the device number, which a reboot may change.
     return ":".join(map(str, identity[1:]))
+
+
+def scrub_receipt(path: str | Path) -> Path:
+    return Path(f"{path}.scrub")
+
+
+class ScrubState(NamedTuple):
+    last: float  # when the segment was last scrubbed; 0 if never
+    stamp: str = ""  # the file that failed its scrub, if one did
+    failure: str = ""
+
+
+def scrub_state(path: str | Path) -> ScrubState:
+    receipt = scrub_receipt(path)
+    try:
+        last = receipt.stat().st_mtime
+        raw = receipt.read_bytes().decode(errors="replace")
+    except FileNotFoundError:
+        return ScrubState(0.0)
+    except OSError:
+        return ScrubState(0.0)
+    stamp, _, failure = raw.partition("\n")
+    return ScrubState(last, stamp, failure)
+
+
+def write_scrub_receipt(
+    path: str | Path, failed: Optional[Tuple[str, str]]
+) -> None:
+    """Record a scrub: an empty receipt when it passed. For one that
+    failed, the stamp of the file that failed, which keeps every process
+    from serving it, and the reason. The receipt's mtime is the time of
+    the scrub."""
+    receipt = scrub_receipt(path)
+    body = b""
+    if failed is not None:
+        body = f"{failed[0]}\n{failed[1][:1000]}".encode()
+    with tempfile.NamedTemporaryFile(dir=receipt.parent, delete=False) as tmp:
+        temporary = Path(tmp.name)
+        try:
+            os.fchmod(tmp.fileno(), 0o644)
+            tmp.write(body)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(temporary, receipt)
+            fd = os.open(receipt.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def scrub_overdue(
+    specs: Iterable[SegmentSpec], scrub_days: float, now: float
+) -> List[SegmentSpec]:
+    """Segments not scrubbed for more than twice the period."""
+    return [spec for spec in specs if _is_overdue(spec, scrub_days, now)]
+
+
+def _is_overdue(spec: SegmentSpec, scrub_days: float, now: float) -> bool:
+    """A segment is as young as the later of its last scrub and its
+    file: one that was just published is not overdue."""
+    last = scrub_state(spec.path).last
+    try:
+        last = max(last, os.stat(fs_path(spec.path)).st_mtime)
+    except OSError:
+        pass
+    return last < now - 2 * scrub_days * 86400
+
+
+SCRUB_DAYS = 30
+
+
+class ScrubReport(TypedDict):
+    segments: int
+    failed: List[Dict[str, str]]
+    overdue: int
+
+
+def scrub_report(
+    db: Any, scrub_days: float = SCRUB_DAYS, now: Optional[float] = None
+) -> ScrubReport:
+    """Scrub results of the segments searches use now: the ones that
+    failed (and why) and how many are overdue. For the health check."""
+    now = wall_time() if now is None else now
+    failed: List[Dict[str, str]] = []
+    overdue = total = 0
+    with db.session() as session:
+        rows = session.execute(
+            text(
+                "SELECT agent_group, manifest FROM indexgeneration "
+                "WHERE current = true"
+            )
+        ).all()
+    for group, manifest in rows:
+        for spec in parse_manifest(manifest):
+            total += 1
+            state = scrub_state(spec.path)
+            try:
+                current = _stamp(_identity(spec.path))
+            except OSError:
+                current = ""
+            if state.stamp and state.stamp == current:
+                failed.append(
+                    {
+                        "group": group,
+                        "path": spec.path,
+                        "failure": state.failure,
+                        "at": str(int(state.last)),
+                    }
+                )
+            overdue += _is_overdue(spec, scrub_days, now)
+    return ScrubReport(segments=total, failed=failed, overdue=overdue)
 
 
 def remember(session: Session, spec: SegmentSpec, stamp: str) -> None:
@@ -292,6 +423,20 @@ def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
     are checked again (see `check_segment`, which gets `check`) only if
     the file is not the one that was verified."""
     identity = _identity(spec.path)
+    receipt = scrub_receipt(spec.path)
+    try:
+        if (
+            receipt.stat().st_size
+            and receipt.read_bytes().split(b"\n", 1)[0]
+            == _stamp(identity).encode()
+        ):
+            raise BackendError(f"Segment {spec.path!r} failed its scrub")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise BackendError(
+            f"Cannot read scrub result for {spec.path!r}"
+        ) from exc
     with _OPEN_LOCK:
         cached = _OPEN.get(spec.path)
     if cached is not None and cached[:2] == (identity, spec.sha256):

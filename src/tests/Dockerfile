@@ -11,7 +11,7 @@ RUN cd /yx2ursa/py && maturin build --release --locked --out /wheels
 # The stage-2 index engine from ursadb, at a pinned commit: the `s2` CLI and
 # the s2py binding. Its compiler is pinned by stage2/rust-toolchain.toml.
 FROM ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c AS stage2
-ARG URSADB_REF=eb68b1bd05d83702e0391c87f1ec7e26d4e60681
+ARG URSADB_REF=23142ef631b773ad25b32f52623643b141571c00
 ADD https://github.com/r0ny123/ursadb.git#${URSADB_REF}:stage2 /stage2
 RUN cd /stage2 && cargo build --release --locked -p s2 \
     && maturin build --release --locked -m s2py/Cargo.toml -i python3.12 --out /out \

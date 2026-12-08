@@ -4,7 +4,7 @@ import re
 
 import uvicorn  # type: ignore
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic, monotonic_ns
 from fastapi import (
     FastAPI,
     Body,
@@ -335,16 +335,50 @@ def metrics_access(authorization: Optional[str] = Header(None)) -> None:
         is_admin(current_user(authorization))
 
 
+HEALTH_CACHE_SECONDS = 30.0
+_scrub_health: Optional[Tuple[float, indexbackend.ScrubReport]] = None
+
+
+def _cached_scrub_report() -> indexbackend.ScrubReport:
+    """The scrub report, at most HEALTH_CACHE_SECONDS old, so that a
+    healthcheck loop costs a lookup, not a stat per segment."""
+    global _scrub_health
+    now = monotonic()
+    cached = _scrub_health
+    if cached is not None and now - cached[0] < HEALTH_CACHE_SECONDS:
+        return cached[1]
+    try:
+        report = indexbackend.scrub_report(db, app_config.mquery.scrub_days)
+    except Exception as exc:
+        logging.warning("Scrub status unavailable: %s", exc)
+        report = indexbackend.ScrubReport(segments=0, failed=[], overdue=0)
+    _scrub_health = (now, report)
+    return report
+
+
 @app.get("/api/health", include_in_schema=False)
 def health() -> Response:
     """For container healthchecks and load balancers, without a login:
-    200 while the database answers, 503 when it doesn't."""
+    200 while the database answers, 503 when it doesn't or when a segment
+    of a current index generation failed its scrub. Counts only: which
+    segments and why is for `s2indexer scrub --status`."""
     try:
         db.ping()
     except Exception as exc:
         logging.warning("Health check failed: %s", exc)
         return Response("database unreachable\n", status_code=503)
-    return Response("ok\n", media_type="text/plain")
+    report = _cached_scrub_report()
+    if report["failed"]:
+        # Searches of this group fail too, until it is rolled back.
+        return Response(
+            f"{len(report['failed'])} index segments failed their scrub\n",
+            status_code=503,
+            media_type="text/plain",
+        )
+    body = "ok\n"
+    if report["overdue"]:
+        body += f"warning: {report['overdue']} segments overdue for a scrub\n"
+    return Response(body, media_type="text/plain")
 
 
 @app.get(

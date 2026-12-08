@@ -92,6 +92,9 @@ class MqueryConfig(Config):
     # Most matches one search may store (0 means no limit). A search that
     # finds more keeps the ones it has and ends incomplete.
     match_limit = key(cast=int, required=False, default=1_000_000)
+    # Every index segment is verified in full this often (days). Used by
+    # the indexer, and by the health check to tell what is overdue.
+    scrub_days = key(cast=positive_int, required=False, default=30)
     # Html code to be displayed on the about page.
     about = key(cast=str, required=False, default="")
 
