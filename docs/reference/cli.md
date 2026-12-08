@@ -1,0 +1,142 @@
+# Command line
+
+mquery installs two programs: `mquery-daemon`, which runs the scan workers, and `mquery-s2-indexer`, which adds samples to the catalog and builds the index. The web server has no program of its own; run it with `uvicorn mquery.app:app`. All of them read the settings described in [Configuration](configuration.md).
+
+In a compose deployment, run them inside the containers, for example:
+
+```sh
+docker compose exec indexer mquery-s2-indexer add default /mnt/samples/sample.exe
+```
+
+## mquery-daemon
+
+Starts the workers that run searches. It registers its agent group, starts `--scale` worker processes and watches them. If a worker exits, the daemon exits too, so that a supervisor restarts them together.
+
+```text
+usage: mquery-daemon [-h] [--scale SCALE] [group_id]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | `default` | Agent group to join. It must match the group the samples were indexed into. |
+| `--scale SCALE` | `1` | Number of worker processes that scan files with YARA-X. With `lanes.enabled`, some of them take interactive steps only (see `lanes.reserved_workers`). |
+
+The daemon refuses to start when `yarax.hard_timeout` is not larger than `yarax.scan_timeout`.
+
+```sh
+mquery-daemon --scale 4
+```
+
+## mquery-s2-indexer
+
+Manages the catalog of samples and the stage-2 (`s2`) index generations built from it. Each command works on one agent group.
+
+```text
+usage: mquery-s2-indexer [-h] {add,place,run,rollback,gc} ...
+```
+
+### add
+
+Adds files to the group's catalog. The next `run` indexes them.
+
+```text
+usage: mquery-s2-indexer add [-h] [--store STORE] group_id paths [paths ...]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | required | Agent group to add the files to. |
+| `paths` | required | Files to add. Directories are not walked. |
+| `--store STORE` | none | Copy the files into this directory, zstd-compressed, and index the copies. |
+
+Without `--store`, files are indexed where they are. If you change a file after adding it, searches can miss it until you add it again.
+
+```sh
+find /mnt/samples -type f -print0 | xargs -0 mquery-s2-indexer add default
+```
+
+### place
+
+Adds files to the sample store of the group whose disk has the most free space. A file that is already placed stays in its group. The files are stored zstd-compressed under the chosen root.
+
+```text
+usage: mquery-s2-indexer place [-h] --sample-root GROUP DIR paths [paths ...]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `paths` | required | Files to add. |
+| `--sample-root GROUP DIR` | required | An existing sample store directory and the group it belongs to. Give it once per group. |
+
+```sh
+mquery-s2-indexer place --sample-root disk1 /srv/disk1 --sample-root disk2 /srv/disk2 new/*.exe
+```
+
+### run
+
+Indexes new catalog files into `s2` segments. Each step either merges segments or builds one batch of new files, publishes the result as the group's next generation, then deletes old generations. Without `--once` it keeps polling for new files. Every step is safe to kill and restart.
+
+```text
+usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
+                             [--keep-generations KEEP_GENERATIONS]
+                             [--s2-bin S2_BIN] [--batch-size BATCH_SIZE]
+                             [--batch-mib BATCH_MIB] [--min-merge MIN_MERGE]
+                             [--run-mib RUN_MIB] [--workers WORKERS]
+                             [--poll-interval POLL_INTERVAL] [--once]
+                             [group_id]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | `default` | Agent group to index. |
+| `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. Each group gets a subdirectory. It must be on a local filesystem, since the group lock is an `flock`. |
+| `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. |
+| `--s2-bin S2_BIN` | `$MQUERY_S2_BIN`, else `s2` on `PATH` | Path of the `s2` program. |
+| `--batch-size N` | `10000` | Most files in one batch. |
+| `--batch-mib N` | `1024` | End a batch once its files hold this many MiB. At least 1. |
+| `--min-merge N` | `4` | Merge segments only when at least this many would merge. |
+| `--run-mib N` | not passed | Passed to `s2 build --run-mib`. |
+| `--workers N` | not passed | Passed to `s2 build --workers`. |
+| `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
+| `--once` | off | Index everything that is waiting, then exit. |
+
+```sh
+mquery-s2-indexer run default --once
+```
+
+### rollback
+
+Makes an older generation of the group current again. Searches use it at once.
+
+```text
+usage: mquery-s2-indexer rollback [-h] [--generation GENERATION] [group_id]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | `default` | Agent group. |
+| `--generation N` | the previous one | Generation to make current. By default, the one that was current before the current one was published. |
+
+```sh
+mquery-s2-indexer rollback default --generation 41
+```
+
+### gc
+
+Deletes old generations and the segment files no remaining generation lists. `run` does this after every step, so you rarely need it.
+
+```text
+usage: mquery-s2-indexer gc [-h] [--data-dir DATA_DIR]
+                            [--keep-generations KEEP_GENERATIONS]
+                            [group_id]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `group_id` | `default` | Agent group. |
+| `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. |
+| `--keep-generations N` | `3` | Newest generations to keep. The current generation and generations used by unfinished searches are always kept. At least 1. |
+
+```sh
+mquery-s2-indexer gc default --keep-generations 2
+```

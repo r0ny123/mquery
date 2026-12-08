@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-# One image for the web server, the scan daemon and both indexers; compose
+# One image for the web server, the scan daemon and the indexer; compose
 # picks the command. Build stages:
 #
 #   frontend  the React UI (also the dev server in compose.dev.yaml)

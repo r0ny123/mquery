@@ -1,0 +1,64 @@
+# Enable authentication
+
+With authentication off, which is the default, every visitor has full admin
+rights. mquery does not manage users itself: it trusts signed tokens from
+an OpenID Connect server such as Keycloak, and reads the user's roles from
+them.
+
+## Roles
+
+| Role | Can |
+|---|---|
+| `admin` | Everything, including the Config page and managing other users' searches. |
+| `user` | Start searches, view and cancel them, download matched files. |
+| `nobody` | Nothing. |
+
+Roles come from the token's `resource_access.<client id>.roles` claim.
+mquery checks the token's RS256 signature, expiry and that its audience
+is `account`, which Keycloak sets by default.
+`auth_default_roles` adds roles to every signed-in user on top of those.
+
+!!! warning
+    If `auth_default_roles` is not set, every signed-in user gets `admin`.
+    Set it to `nobody` (roles only from the token) or `user` before turning
+    authentication on.
+
+## Set up Keycloak
+
+These steps assume mquery at `http://localhost` and Keycloak at
+`http://localhost:8080`. For a quick test, the development override starts
+one: `docker compose -f compose.yaml -f compose.dev.yaml --profile auth up -d keycloak`
+(admin login `admin` / `admin`).
+
+1. In the Keycloak admin console, create a realm, for example `myrealm`.
+2. Create a client `mquery` (OpenID Connect, public client). Set **Valid
+   redirect URIs** to `http://localhost/*` and **Web origins** to
+   `http://localhost`.
+3. In the client, add the roles `admin` and `user`.
+4. Create a user, set a password, and give them the `admin` role of the
+   `mquery` client.
+5. Copy the realm's RS256 public key from **Realm settings > Keys**.
+
+## Configure mquery
+
+On the Config page, set these keys, in this order:
+
+| Key | Value |
+|---|---|
+| `openid_url` | `http://localhost:8080/realms/myrealm/protocol/openid-connect` |
+| `openid_client_id` | `mquery` |
+| `openid_secret` | The RS256 public key from step 5 (base64, without the PEM header). |
+| `auth_default_roles` | `nobody` or `user` |
+| `auth_enabled` | `true` (last, so you don't lock yourself out half way) |
+
+Reload the page. You are sent to the Keycloak login, and come back signed
+in.
+
+## If you lock yourself out
+
+Turn authentication off directly in the database:
+
+```sh
+docker compose exec postgres psql -U postgres -d mquery \
+  -c "DELETE FROM configentry WHERE key = 'auth_enabled'"
+```

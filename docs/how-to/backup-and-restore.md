@@ -1,0 +1,53 @@
+# Back up and restore
+
+`deploy/backup.sh` copies the two things mquery cannot recreate on its
+own: the Postgres database (searches, matches, settings, the catalog of
+indexed files) and the index. It does not copy the samples; back those up
+your own way.
+
+## Back up
+
+Run it from the repository root, where `compose.yaml` is:
+
+```sh
+deploy/backup.sh backup /mnt/backups/mquery-$(date +%F)
+```
+
+The script stops the indexer for the duration, so no generation is
+published or deleted while it copies. Searches keep running. It writes
+`mquery.dump` (a `pg_dump` custom-format archive) and an `s2/` copy of
+the index into a `.partial` folder and renames it only at the end, so a
+folder without `.partial` is always a complete backup. It refuses to write
+into a folder that already exists.
+
+To run it every night, add a cron entry for the user that runs Docker:
+
+```text
+30 2 * * * cd /opt/mquery && deploy/backup.sh backup /mnt/backups/mquery-$(date +\%F)
+```
+
+Old backups are not deleted for you. Each one holds a full copy of the
+index, so remove old ones on a schedule too.
+
+## Restore
+
+Restore only goes into a fresh install: a database that has never been
+started and an empty index directory. That way it can never overwrite a
+live system by mistake.
+
+```sh
+docker compose down
+mv postgres postgres.old
+mv s2 s2.old
+deploy/backup.sh restore /mnt/backups/mquery-2026-12-08
+```
+
+Use the `POSTGRES_DIR` and `S2_DIR` paths from your `.env` in place of
+`postgres` and `s2`. The script starts Postgres, checks that the database
+and index are empty, restores both and starts every service.
+
+The backup does not include your settings: keep `.env`, `secrets/` and any
+`compose.override.yaml` with it, or in version control.
+
+Restore into the same mquery version the backup came from, then
+[upgrade](upgrade.md) if needed.
