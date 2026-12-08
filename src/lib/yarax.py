@@ -193,8 +193,8 @@ class TranslateRequest(NamedTuple):
     """What the translator is asked for, next to the rule source."""
 
     relaxed_re: bool = False
-    # ursadb's `filesize < N` leaf. Only for an ursadb that has it.
-    filesize: bool = False
+    # Size bounds (`filesize < N` and the like) as query leaves.
+    filesize: bool = True
     # Longest combined query, in bytes, worth keeping.
     max_query: int = 1 << 20
     # The yx2ursa build the caller expects to answer (its BUILD_ID).

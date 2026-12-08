@@ -6,9 +6,10 @@ and so, for now, is one it gave no answer for (busy, timed out, crashed).
 """
 
 import logging
+import re
 import threading
 from time import monotonic
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, col
@@ -106,6 +107,43 @@ def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, str]:
 def _known(db: Database, key: Dict[str, str]) -> Optional[YaraxRuleset]:
     with db.session() as session:
         return session.exec(select(YaraxRuleset).filter_by(**key)).first()
+
+
+# What may come before the first rule: blanks, comments, imports and
+# includes. Only imports up there are linted, so one inside a comment or
+# a string is never taken for a real one.
+_HEADER = re.compile(r'\s+|//[^\n]*|(import|include)\s*"([^"\\\n]*)"')
+
+
+def unused_imports(raw_yara: str) -> List[str]:
+    """Warnings for modules a compiled rule set imports and never uses.
+    YARA-X still runs them on every scanned file. A module counts as
+    used when its name appears anywhere after the imports, even inside a
+    string or a comment, so a doubtful case is never reported."""
+    imported: List[str] = []
+    pos = 0
+    while True:
+        if raw_yara.startswith("/*", pos):
+            end = raw_yara.find("*/", pos + 2)
+            if end < 0:
+                break
+            pos = end + 2
+            continue
+        match = _HEADER.match(raw_yara, pos)
+        if match is None:
+            break
+        if match.group(1) == "include":
+            return []
+        if match.group(1) and match.group(2) not in imported:
+            imported.append(match.group(2))
+        pos = match.end()
+    body = raw_yara[pos:]
+    return [
+        f'Module "{module}" is imported but no rule uses it. YARA-X still '
+        "runs it on every file, so removing the import saves time."
+        for module in imported
+        if not re.search(rf"\b{re.escape(module)}\b", body)
+    ]
 
 
 def check(db: Database, raw_yara: str) -> Dict[str, Any]:
