@@ -35,6 +35,20 @@ def non_negative_int(value: str) -> int:
     return number
 
 
+def near_span(value: str) -> int:
+    """Parse a near setting: a span in bytes, true for 256 (s2's default
+    window) or false for off (0)."""
+    try:
+        return 256 if strict_bool(value) else 0
+    except ValueError:
+        span = non_negative_int(value)
+        if 2 <= span <= 7:
+            raise ValueError(
+                f"A near span of {span} is too short to help, use true"
+            )
+        return span
+
+
 def positive_int(value: str) -> int:
     """Parse a number of seconds that must be more than 0."""
     number = int(value)
@@ -121,6 +135,12 @@ class YaraxConfig(Config):
     # whose query is longer has no plan and needs a full scan (a file with
     # thousands of rules can translate to megabytes).
     translator_max_query = key(cast=int, required=False, default=1 << 20)
+    # Ask the translator for near nodes: a string whose matches are at
+    # most this many bytes long must have its grams within one chunk of a
+    # chunked s2 segment (see mquery-s2-indexer --chunk-bytes). true means
+    # 256, s2's window; keep it at or below the window segments are built
+    # with, or near nodes fall back to file level. 0 or false: off.
+    translator_near = key(cast=near_span, required=False, default=0)
     # Keep a record of every file indexed from now on (YARA-X's pe, elf,
     # dotnet and macho output, the first 4 KiB and the size), and answer
     # a job from those records instead of reading the files when every

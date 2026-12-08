@@ -51,6 +51,7 @@ def request(options: yarax.Options) -> yarax.TranslateRequest:
         filesize=True,
         max_query=max(0, app_config.yarax.translator_max_query),
         build=yarax.translator_build(),
+        near=app_config.yarax.translator_near or None,
     )
 
 

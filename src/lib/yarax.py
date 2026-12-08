@@ -200,6 +200,8 @@ class TranslateRequest(NamedTuple):
     max_query: int = 1 << 20
     # The yx2ursa build the caller expects to answer (its BUILD_ID).
     build: Optional[str] = None
+    # Longest match, in bytes, of a string put in a near node (None: off).
+    near: Optional[int] = None
 
 
 class Translation(NamedTuple):
@@ -423,7 +425,10 @@ def translate_rules(
         )
     try:
         result = module.translate(
-            source, relaxed_re=request.relaxed_re, filesize=request.filesize
+            source,
+            relaxed_re=request.relaxed_re,
+            filesize=request.filesize,
+            near=request.near,
         )
         return slim_translation(result, request.max_query)
     except TranslationUnavailable:
