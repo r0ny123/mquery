@@ -783,13 +783,13 @@ def test_sweep_sends_paths_for_local_samples(
         id="s", raw_yara="", submitted=0, pinned_ns=time.time_ns() + 10**10
     )
     requests = []
-    scan = engine.scan
+    scan_many = engine.scan_many
 
-    def record(request, externals):
-        requests.append(request)
-        return scan(request, externals)
+    def record(batch):
+        requests.extend(request for request, _ in batch)
+        return scan_many(batch)
 
-    monkeypatch.setattr(engine, "scan", record)
+    monkeypatch.setattr(engine, "scan_many", record)
     outcomes, size, disk, scanned_path, digest = sweep.scan_file(
         agent, job, engine, name, source
     )
@@ -813,14 +813,14 @@ def test_sweep_child_checks_candidate_after_handoff(
     pin = path.stat().st_ctime_ns + 50_000_000
     agent = SimpleNamespace(plugins=SimpleNamespace(filter=lambda p: p))
     job = Job(id="s", raw_yara="", submitted=0, pinned_ns=pin)
-    scan = engine.scan
+    scan_many = engine.scan_many
 
-    def replace(request, externals):
+    def replace(batch):
         time.sleep(max(0, (pin - time.time_ns()) / 10**9) + 0.03)
         path.write_bytes(b"marker replacement")
-        return scan(request, externals)
+        return scan_many(batch)
 
-    monkeypatch.setattr(engine, "scan", replace)
+    monkeypatch.setattr(engine, "scan_many", replace)
     outcomes, size, disk, _, _ = sweep.scan_file(agent, job, engine, str(path))
     assert path.read_bytes() == b"marker replacement"
     assert outcomes is not None and set(outcomes) == {1, 2}
@@ -828,6 +828,74 @@ def test_sweep_child_checks_candidate_after_handoff(
         assert outcome.kind == yarax.ERROR
         assert "changed after the search was submitted" in outcome.reason
     assert (size, disk) == (0, 0)
+
+
+@pytest.mark.parametrize("failure", ["hang", "die"])
+def test_a_child_lost_mid_request_costs_only_the_file_it_was_on(
+    engine, tmp_path, monkeypatch, failure
+):
+    requests = []
+    for index in range(6):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        path = folder / "sample.bin"
+        if index == 2:
+            os.mkfifo(path)  # the child blocks opening it
+        else:
+            path.write_bytes(b"marker" if index % 2 else b"clean")
+        externals = yarax.externals_for(str(path), admission.options())
+        requests.append(
+            (sweep.ScanPath(str(path), str(path), 0, 0, False), externals)
+        )
+    monkeypatch.setattr(engine, "limit", lambda: 2)
+    results = []
+    for result in engine.scan_many(requests):
+        results.append(result.outcomes)
+        if failure == "die" and len(results) == 2:
+            engine.process.kill()
+    lost = (
+        (TIMEOUT, "hard_timeout")
+        if failure == "hang"
+        else (ERROR, "engine_died")
+    )
+    assert len(results) == 6
+    for index, outcomes in enumerate(results):
+        kinds = {(o.kind, o.reason) for o in outcomes.values()}
+        if index == 2:
+            assert kinds == {lost}
+        else:
+            assert outcomes[1].kind == (MATCH if index % 2 else NO_MATCH)
+            assert outcomes[2].kind == NO_MATCH
+
+
+def test_filter_files_are_cleaned_up_after_each_chunk(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "CHUNK", 2)
+    cleanups, fetched = [], []
+    agent = SimpleNamespace(
+        plugins=SimpleNamespace(
+            filter=lambda p: p, cleanup=lambda: cleanups.append(len(fetched))
+        )
+    )
+    names = []
+    for index in range(5):
+        path = tmp_path / f"f{index}"
+        path.write_bytes(b"x")
+        names.append(str(path))
+    scanner = sweep.SharedScanner(
+        [sweep.Member(1, "s", "rule a { condition: true }")],
+        yarax.Options(),
+        5,
+    )
+    job = Job(id="s", raw_yara="", submitted=0)
+    scanned = list(
+        sweep.scan_files(
+            agent, job, scanner, names, {}, lambda: fetched.append(1)
+        )
+    )
+    assert [name for name, _ in scanned] == names
+    assert all(entry[0][1].kind == MATCH for _, entry in scanned)
+    # Each file is announced before it is fetched; each chunk cleaned up.
+    assert cleanups == [2, 4, 5]
 
 
 @pytest.mark.parametrize("file_kind", ["local", "stored", "missing"])

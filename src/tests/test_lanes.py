@@ -8,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import yara_x
-from sqlmodel import select, update
+from sqlmodel import col, select, update
 
 from .. import app, lanes, sweep, tasks
+from .. import db as dbmodule
 from ..jobqueue import StepTimeout
 from ..config import app_config
 from ..lib import indexbackend, samples, yarax
@@ -640,10 +641,10 @@ def test_engine_starts_again_after_its_process_dies():
 def test_a_dead_engine_costs_one_file_not_the_sweep(tmp, monkeypatch):
     big_files(tmp, "a", 3, 100)
     job_id = tmp.submit(raw_yara="rule fast { condition: true }")
-    real = sweep.Engine.scan
+    real = sweep.Engine.scan_many
     calls = []
 
-    def scan(self, data, externals):
+    def scan_many(self, requests):
         calls.append(1)
         if len(calls) == 1:
             self._start()
@@ -662,9 +663,9 @@ def test_a_dead_engine_costs_one_file_not_the_sweep(tmp, monkeypatch):
                     return getattr(conn, name)
 
             conn, self.conn = self.conn, Dying()
-        return real(self, data, externals)
+        return real(self, requests)
 
-    monkeypatch.setattr(sweep.Engine, "scan", scan)
+    monkeypatch.setattr(sweep.Engine, "scan_many", scan_many)
     tmp.db.watch_searches(tmp.db.now())
     run_all(tmp)
     with tmp.db.session() as session:
@@ -716,7 +717,7 @@ def test_a_lost_step_does_not_shift_verdicts_onto_other_files(
     monkeypatch.setattr(sweep, "_engine", sweep.Engine())
     job_id = tmp.submit(raw_yara="rule z { condition: uint8(0) == 0x7a }")
     tmp.db.watch_searches(tmp.db.now())
-    real = sweep.Engine.scan
+    real = sweep.Engine.scan_many
     calls = []
 
     class Expiring:
@@ -733,14 +734,14 @@ def test_a_lost_step_does_not_shift_verdicts_onto_other_files(
             tmp.db.watch_searches(tmp.lease_expiry())
             raise StepTimeout("ran past its timeout")
 
-    def scan(self, data, externals):
+    def scan_many(self, requests):
         calls.append(1)
         if len(calls) == 1:
             self._start()
             self.conn = Expiring(self.conn)
-        return real(self, data, externals)
+        return real(self, requests)
 
-    monkeypatch.setattr(sweep.Engine, "scan", scan)
+    monkeypatch.setattr(sweep.Engine, "scan_many", scan_many)
     run_all(tmp, StepTimeout)
     sweep._engine.stop()
     job = tmp.db.get_job(job_id)
@@ -1053,6 +1054,65 @@ def test_a_search_waits_as_long_as_a_sweep_runs(tmp, monkeypatch):
     assert (job.status, job.sweep_id) == (JobStatus.processing, None)
 
 
+def test_sweep_batches_shrink_towards_the_end_of_the_pass():
+    sizes = dbmodule.sweep_batch_files(10_000, 4, 1000)
+    assert sizes[0] == 1250 and sizes == sorted(sizes, reverse=True)
+    assert sum(sizes) >= 10_000 and sizes[-1] == dbmodule.SWEEP_MIN_FILES
+    most = dbmodule.SWEEP_BATCH_FILES
+    assert dbmodule.sweep_batch_files(10**7, 4, 2) == [most, most]
+    assert dbmodule.sweep_batch_files(0, 4, 5) == [dbmodule.SWEEP_MIN_FILES]
+
+
+def test_a_sweep_batch_holds_at_most_its_bytes(tmp, monkeypatch):
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_BYTES", 3000)
+    big_files(tmp, "a", 40, 1000)
+    job_id = tmp.submit(raw_yara="rule everything { condition: true }")
+    tmp.db.watch_searches(tmp.db.now())
+    run_all(tmp)
+    with tmp.db.session() as session:
+        counts = session.exec(
+            select(JobDelivery.count)
+            .join(Job, col(Job.internal_id) == JobDelivery.job_id)
+            .where(Job.shared_sweep, JobDelivery.part >= 0)
+            .order_by(col(JobDelivery.part))
+        ).all()
+    assert counts == [3] * 13 + [1]
+    job = tmp.db.get_job(job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        40,
+        40,
+    )
+
+
+def test_one_engine_scans_every_batch_of_a_sweep(tmp, monkeypatch):
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_BYTES", 2000)
+    monkeypatch.setattr(sweep, "_engine", sweep.Engine())
+    big_files(tmp, "a", 6, 1000)
+    spawned, sent = [], []
+    spawn, scan_many = sweep.Engine._spawn, sweep.Engine.scan_many
+
+    def counted_spawn(self):
+        spawned.append(1)
+        return spawn(self)
+
+    def counted_scan_many(self, requests):
+        sent.append(len(requests))
+        return scan_many(self, requests)
+
+    monkeypatch.setattr(sweep.Engine, "_spawn", counted_spawn)
+    monkeypatch.setattr(sweep.Engine, "scan_many", counted_scan_many)
+    job_id = tmp.submit(raw_yara="rule everything { condition: true }")
+    tmp.db.watch_searches(tmp.db.now())
+    run_all(tmp)
+    sweep._engine.stop()
+    # Three batches of two files: each sent to the engine in one request,
+    # and one child, started once, for all of them.
+    assert (sent, len(spawned)) == ([2, 2, 2], 1)
+    job = tmp.db.get_job(job_id)
+    assert (job.status, job.files_matched) == (JobStatus.done, 6)
+
+
 def test_a_search_in_a_sweep_shows_its_progress(tmp):
     big_files(tmp, "a", 60, 10)
     job_id = tmp.submit(raw_yara="rule everything { condition: true }")
@@ -1060,11 +1120,13 @@ def test_a_search_in_a_sweep_shows_its_progress(tmp):
     while tmp.db.get_job(job_id).files_processed == 0:
         tmp.run(tmp.lease())
     job = tmp.db.get_job(job_id)
+    first = dbmodule.sweep_batch_files(60, dbmodule.SWEEP_WORKERS, 1)[0]
     assert (job.status, job.total_files, job.files_processed) == (
         JobStatus.processing,
         60,
-        50,
+        first,
     )
+    assert 0 < first < 60
 
 
 def test_estimate_on_an_empty_catalog_is_zero():

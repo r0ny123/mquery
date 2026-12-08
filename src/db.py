@@ -134,6 +134,15 @@ BATCH_SIZE = 50
 # them, so a search submitted later gets workers before an earlier,
 # bigger one has drained.
 BATCH_WINDOW = 128
+# A shared sweep's batch holds up to this many bytes or files, whichever
+# comes first, so a pass has few steps. Towards the end of the pass they
+# get smaller, down to SWEEP_MIN_FILES, so the workers finish together
+# (see sweep_batch_files).
+SWEEP_BATCH_BYTES = 1 << 30
+SWEEP_BATCH_FILES = 4096
+SWEEP_MIN_FILES = 16
+# Workers a sweep is sized for until a daemon has reported its own.
+SWEEP_WORKERS = 16
 # A step is leased this many times in one attempt of a search. A step
 # whose worker keeps getting lost (a file that kills it, say) ends the
 # attempt instead of going round for ever.
@@ -149,6 +158,38 @@ class SearchTopologyError(RuntimeError):
 
 class PermanentSearchError(RuntimeError):
     pass
+
+
+def sweep_batch_files(left: int, workers: int, batches: int) -> List[int]:
+    """File counts of up to `batches` next batches of a shared sweep with
+    `left` files to go: each takes a share of what is left for each of
+    `workers`, so the first are large and the last small."""
+    sizes: List[int] = []
+    while len(sizes) < batches and (left > 0 or not sizes):
+        share = -(-left // (2 * workers))
+        sizes.append(min(SWEEP_BATCH_FILES, max(SWEEP_MIN_FILES, share)))
+        left -= sizes[-1]
+    return sizes
+
+
+def _split(
+    rows: Sequence[Any], sizes: List[int], limit: Optional[int]
+) -> List[Sequence[Any]]:
+    """`rows` (id, path, size) cut into batches of `sizes` files, each cut
+    short once it holds `limit` bytes. Rows past the last batch are left."""
+    groups, start = [], 0
+    for size in sizes:
+        end, total = start, 0
+        while end < min(len(rows), start + size):
+            total += rows[end][2] or 0
+            end += 1
+            if limit is not None and total >= limit:
+                break
+        if end == start:
+            break
+        groups.append(rows[start:end])
+        start = end
+    return groups
 
 
 def lease_seconds() -> int:
@@ -1114,9 +1155,16 @@ class Database:
             .limit(1)
         ).first()
         part, position = (last[0] + 1, last[1] or 0) if last else (0, 0)
-        cursor, wanted = dataset.stream_next or 0, batches * BATCH_SIZE
+        sizes, limit = [BATCH_SIZE] * batches, None
+        if job.shared_sweep:
+            workers = self._live_workers(session, binding.agent_id)
+            sizes = sweep_batch_files(
+                expected - position, workers, min(batches, 2 * workers)
+            )
+            limit = SWEEP_BATCH_BYTES
+        cursor, wanted = dataset.stream_next or 0, sum(sizes)
         found = session.exec(
-            select(CatalogFile.id, CatalogFile.path)
+            select(CatalogFile.id, CatalogFile.path, CatalogFile.size)
             .where(CatalogFile.agent_group == group)
             .where(col(CatalogFile.id) > cursor)
             .where(col(CatalogFile.id) <= end)
@@ -1124,11 +1172,16 @@ class Database:
             .order_by(col(CatalogFile.id))
             .limit(wanted)
         ).all()
-        cursor = found[-1][0] if len(found) == wanted else end
         over = position + len(found) > expected
+        groups = [] if over else _split(found, sizes, limit)
+        taken = sum(map(len, groups))
+        if 0 < taken < len(found):
+            cursor = found[taken - 1][0]  # a batch filled up on bytes
+        else:
+            cursor = found[-1][0] if len(found) == wanted else end
         rows: List[Dict[str, Any]] = []
-        for offset in range(0, 0 if over else len(found), BATCH_SIZE):
-            names = [path for _, path in found[offset : offset + BATCH_SIZE]]
+        for group_rows in groups:
+            names = [path for _, path, _ in group_rows]
             rows.append(
                 dict(
                     dataset_id=dataset.id,
@@ -1166,6 +1219,20 @@ class Database:
             )
             return False
         return True
+
+    @staticmethod
+    def _live_workers(session: Session, agent_id: int) -> int:
+        """Workers of the group's live daemons, or SWEEP_WORKERS before
+        any has reported."""
+        live = session.execute(
+            text(
+                "SELECT coalesce(sum(workers), 0) FROM workerpresence "
+                "WHERE agent_id = :agent "
+                "AND expires > extract(epoch FROM statement_timestamp())"
+            ),
+            dict(agent=agent_id),
+        ).scalar_one()
+        return int(live) or SWEEP_WORKERS
 
     # A batch result, once its job is locked and its lease checked: the
     # matches (each file once per job), the step, the next batch behind
