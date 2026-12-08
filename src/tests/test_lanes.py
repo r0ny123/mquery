@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import yara_x
-from sqlmodel import col, select, update
+from sqlmodel import Session, col, select, update
 
 from .. import app, lanes, sweep, tasks
 from .. import db as dbmodule
@@ -563,8 +563,21 @@ def test_a_sweep_with_errored_files_still_ends(lane_hunt):
     lane_hunt.drain()
     with lane_hunt.db.session() as session:
         assert session.get(Job, sweep_id).status == JobStatus.done
-    # The member's own files all got a verdict.
-    assert lane_hunt.db.get_job(job_id).status == JobStatus.done
+    job = lane_hunt.db.get_job(job_id)
+    assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
+
+
+@pytest.mark.parametrize("member_errors", [0, 1, 2])
+def test_sweep_close_counts_shared_errors(monkeypatch, member_errors):
+    db = dbmodule.Database()
+    sweep_job = Job(status=JobStatus.done, files_errored=1)
+    member = Job(status=JobStatus.processing, files_errored=member_errors)
+    monkeypatch.setattr(db, "_members", lambda session, sweep: [member])
+    with Session() as session:
+        db._close_sweep(session, sweep_job, 123)
+    assert member.status == JobStatus.incomplete
+    assert member.files_errored == max(1, member_errors)
+    assert member.finished == 123
 
 
 def test_sweep_without_searches_left_stops(lane_hunt):

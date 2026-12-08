@@ -143,8 +143,8 @@ BATCH_SIZE = 50
 # them, so a search submitted later gets workers before an earlier,
 # bigger one has drained.
 BATCH_WINDOW = 128
-# A streamed select reads this many batches at a time (BATCH_WINDOW is a
-# multiple, so the batch that reads the next ones always comes).
+# A streamed select refills when a part divisible by STREAM_REFILL
+# finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 16
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
@@ -1408,11 +1408,12 @@ class Database:
             # A streamed select gets one more batch for each done in a
             # sweep, whose batches are big. Other batches come STREAM_REFILL
             # at a time, read when the first of the last ones is done.
-            refill = (
-                1
-                if job.shared_sweep
-                else STREAM_REFILL * (step.part % STREAM_REFILL == 0)
-            )
+            if job.shared_sweep:
+                refill = 1
+            elif step.part % STREAM_REFILL == 0:
+                refill = STREAM_REFILL
+            else:
+                refill = 0
             if (
                 dataset.stream_next is not None
                 and refill
@@ -1627,10 +1628,13 @@ class Database:
                     continue
                 member.attempt_no += failed
                 member.sweep_id = None
-            elif member.files_errored:
+            # Shared errors should already be in each member's count.
+            # Use the larger count so a missing report can't mark it done.
+            elif errored := max(member.files_errored, sweep.files_errored):
+                member.files_errored = errored
                 self._end_incomplete(
                     member,
-                    f"{member.files_errored} files have no verdict from the "
+                    f"{errored} files have no verdict from the "
                     "shared sweep (a timeout, or a file that could not be "
                     "read)",
                     now,
