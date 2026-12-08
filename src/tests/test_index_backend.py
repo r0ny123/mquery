@@ -6,6 +6,7 @@ Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 """
 
 import base64
+import gzip
 import importlib
 import json
 import os
@@ -261,6 +262,7 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
     assert estimate.candidate_bytes == 10
 
     agent = MagicMock(group_id="default")
+    agent.plugins.changes_bytes = False
     agent.db.session.return_value.__enter__.return_value = session
     claim = SimpleNamespace(
         job=MagicMock(taints=[]),
@@ -351,13 +353,18 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
     db.register_active_agent("default", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
-    def add_files(specs):
-        """Write and register (name, content[, taints]) files."""
-        entries = []
+    def add_files(specs, stored=False):
+        """Write and register (name, content[, taints]) files, raw or as
+        stored samples."""
+        entries, sources = [], {}
         for name, content, *taints in specs:
-            (tmp_path / name).write_bytes(content)
-            entries.append((str(tmp_path / name), taints[0] if taints else []))
-        ids = db.register_catalog_files("default", entries)
+            path = tmp_path / name
+            if stored:
+                sources[f"{path}.zst"] = str(path)
+                path, content = Path(f"{path}.zst"), samples.encode(content)
+            path.write_bytes(content)
+            entries.append((str(path), taints[0] if taints else []))
+        ids = db.register_catalog_files("default", entries, sources)
         return ids, [path for path, _ in entries]
 
     def segment(name, ids):
@@ -507,7 +514,7 @@ def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
     for the files it covered and scans only newer ones, and ends up with
     the matches a full run finds."""
     ids, paths = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"HIT c")]
+        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"HIT c")], stored=True
     )
     s2_hunt.db.publish_generation(
         "default", ids[-1], [s2_hunt.segment("g1", ids)]
@@ -516,8 +523,9 @@ def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
     s2_hunt.drain()
     assert s2_hunt.db.get_job(first).status == JobStatus.done
 
-    tail, more = s2_hunt.add_files([("d", b"HIT d"), ("e", b"nothing")])
-    selects = len(fake_s2py.seen)
+    tail, more = s2_hunt.add_files(
+        [("d", b"HIT d"), ("e", b"nothing")], stored=True
+    )
     second = s2_hunt.submit()
     s2_hunt.drain()
     job = s2_hunt.db.get_job(second)
@@ -528,8 +536,6 @@ def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
         2,
         3,
     )
-    # Every indexed file was covered: the segments were not even opened.
-    assert len(fake_s2py.seen) == selects
 
     full = s2_hunt.submit(full_run=True)
     s2_hunt.drain()
@@ -540,7 +546,7 @@ def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
 
     # A rerun after a new generation selects from it only the new files,
     # and reuses the last run, which itself reused the first.
-    ids2, newest = s2_hunt.add_files([("f", b"HIT f")])
+    ids2, newest = s2_hunt.add_files([("f", b"HIT f")], stored=True)
     s2_hunt.db.publish_generation(
         "default", ids2[0], [s2_hunt.segment("g2", ids + tail + ids2)]
     )
@@ -640,17 +646,80 @@ def test_a_path_added_again_is_scanned_again(s2_hunt, fake_s2py):
     assert s2_hunt.matched(rerun) == s2_hunt.matched(full) == {paths[1]}
 
 
+def test_a_rerun_scans_raw_paths_again(s2_hunt, fake_s2py):
+    """A raw path can be written over after a search: a rerun scans it
+    again rather than keep that search's verdict, either way. Stored
+    samples can't change, and keep theirs."""
+    ids, raw = s2_hunt.add_files([("a", b"HIT a"), ("b", b"nothing")])
+    more, stored = s2_hunt.add_files([("c", b"HIT c")], stored=True)
+    s2_hunt.db.publish_generation(
+        "default", more[0], [s2_hunt.segment("g", ids + more)]
+    )
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    assert s2_hunt.matched(first) == {raw[0], stored[0]}
+    Path(raw[0]).write_bytes(b"clean now")
+    Path(raw[1]).write_bytes(b"HIT b")
+    rerun = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(rerun)
+    assert job.reused_from == first
+    assert (job.total_files, job.files_processed) == (2, 2)
+    assert s2_hunt.matched(rerun) == {raw[1], stored[0]}
+
+
+def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    """The gzip filter scans bytes it unpacks, which the index never
+    read: its worker selects every file, and no search reuses another."""
+    archive = importlib.import_module(f"{_pkg}.plugins.archive")
+
+    def gzip_only(manager, *args):
+        manager.plugin_classes = [archive.GzipPlugin]
+        manager.active_plugins = [archive.GzipPlugin(MagicMock(), {})]
+
+    monkeypatch.setattr(tasks.PluginManager, "__init__", gzip_only)
+    monkeypatch.setenv("MQUERY_PLUGINS", f"{_pkg}.plugins.archive:GzipPlugin")
+    config.app_config.mquery.clear_cache()
+    ids, paths = s2_hunt.add_files(
+        [("a.gz", gzip.compress(b"HIT a")), ("b", b"nothing")]
+    )
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
+    irs = []
+
+    def narrow(segments, ir, deadline_ms=None):
+        # What the index would say: no compressed file holds "HIT".
+        irs.append(json.loads(ir))
+        return (ids if irs[-1] == "all" else []), True
+
+    fake_s2py.select = narrow
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    assert irs == ["all"]
+    assert s2_hunt.matched(first) == {paths[0]}
+    rerun = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(rerun)
+    assert job.reused_from is None and job.total_files == 2
+    assert s2_hunt.matched(rerun) == {paths[0]}
+
+
 @pytest.mark.parametrize("source_kept", [True, False])
 def test_reused_matches_survive_a_retry(s2_hunt, fake_s2py, source_kept):
     """A retry starts over with nothing kept, so it takes the earlier
     matches again, or scans every file once that search is gone."""
-    ids, paths = s2_hunt.add_files([("a", b"HIT a"), ("b", b"nothing")])
+    ids, paths = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+    )
     s2_hunt.db.publish_generation(
         "default", ids[-1], [s2_hunt.segment("g1", ids)]
     )
     first = s2_hunt.submit()
     s2_hunt.drain()
-    ids2, more = s2_hunt.add_files([("c", b"HIT c")])
+    ids2, more = s2_hunt.add_files([("c", b"HIT c")], stored=True)
     s2_hunt.db.publish_generation(
         "default", ids2[0], [s2_hunt.segment("g2", ids + ids2)]
     )
@@ -857,14 +926,16 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
         app_config.lanes.clear_cache()
 
 
-def test_s2_estimate_prices_only_the_tail_above_the_reuse_floor():
+def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
     session = MagicMock()
-    session.execute.return_value.one.side_effect = [(2, 2, 100), (1, 1, 1, 3)]
+    session.execute.return_value.one.side_effect = [(2, 2, 100), (2, 1, 1, 3)]
     pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
     estimate = lanes.estimate_s2(session, "default", pin, '"all"', [], floor=1)
     assert estimate == lanes.Estimate(0.03, 3, 100)
     tail = session.execute.call_args.args[0].compile()
-    assert list(tail.params.values())[-2:] == [2, 2]
+    # Raw paths below the floor are priced too: they are scanned again.
+    assert "catalogfile.source IS NULL" in str(tail)
+    assert list(tail.params.values())[-2:] == [1, 2]
 
 
 def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
@@ -1024,7 +1095,9 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
     s2_lanes, fake_s2py, monkeypatch, rule
 ):
     db = s2_lanes.db
-    ids, paths = s2_lanes.add_files([("old", b"HIT" + b"x" * 9997)])
+    ids, paths = s2_lanes.add_files(
+        [("old", b"HIT" + b"x" * 9997)], stored=True
+    )
     db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
     first = s2_lanes.submit(rule)
     assert db.get_job(first).lane == "sweep"
@@ -1035,7 +1108,7 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
     clean = s2_lanes.submit(rule)
     s2_lanes.drain()
     assert db.get_job(clean).status == JobStatus.done
-    _, new_paths = s2_lanes.add_files([("new", b"HIT")])
+    _, new_paths = s2_lanes.add_files([("new", b"HIT")], stored=True)
 
     monkeypatch.setenv("LANES_ENABLED", "true")
     config.app_config.lanes.clear_cache()

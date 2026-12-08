@@ -3,10 +3,12 @@
 A search on the s2 index that ran to the end has a final outcome for
 every catalog file up to its pinned tail watermark, in each worker group:
 the files in its match table matched, every other one did not. Catalog
-ids commit in order, catalog rows are never changed or deleted and the
-files are written once, so a later search by the same user of the same
-compiled rules, with the same options and limits, can take those
-outcomes over and select and scan only the files added since.
+ids commit in order, catalog rows are never changed or deleted and a
+stored sample is written once, so a later search by the same user of the
+same compiled rules, with the same options and limits, can take those
+outcomes over and select and scan only the files added since. A raw path
+can be written over, so it is selected and scanned again, as if nothing
+were reused.
 
 Only a search that is done takes part: one with errors, timeouts, a cap
 or a cancel ends incomplete or cancelled, and one that waited for a
@@ -44,12 +46,14 @@ def key(
     max_file_size, match_cap_limit), match_limit, the search's taints
     and the plugins. None when the rules have no compiled hash, or when
     files_limit or yara_limit is set: those count candidates, and the
-    index selects fewer of the files an earlier run found in the tail.
+    index selects fewer of the files an earlier run found in the tail,
+    and when a filter plugin scans other bytes than the index read.
 
     Workers scan with their own configuration, which the web server
     can't see, so these settings are the web server's: keep them the
     same everywhere."""
     from .db import MQUERY_PLUGIN_NAME
+    from .plugins import changes_bytes, load_plugins, parse_plugin_list
 
     ruleset = session.get(YaraxRuleset, ruleset_id) if ruleset_id else None
     if ruleset is None or not ruleset.compiled_sha256:
@@ -57,6 +61,8 @@ def key(
     if files_limit or app_config.mquery.yara_limit:
         return None
     config, mquery = app_config.yarax, app_config.mquery
+    if changes_bytes(load_plugins(parse_plugin_list(mquery.plugins))):
+        return None  # Every search scans every file (see select_dataset).
     plugin_config = session.exec(
         select(ConfigEntry.plugin, ConfigEntry.key, ConfigEntry.value).where(
             ConfigEntry.plugin != MQUERY_PLUGIN_NAME
@@ -142,10 +148,11 @@ def take_over(
     job.candidates_reused = 0
     if earlier is None:
         return
-    # Catalog files are written once (the index relies on that too): a
-    # file keeps its bytes as long as it keeps its id, so the earlier
-    # outcome for an id still holds. A path added again under a newer id
-    # is scanned again by this search, so its old match is not copied.
+    # A stored sample is written once (the index relies on that too): it
+    # keeps its bytes as long as it keeps its id, so the earlier outcome
+    # for an id still holds. A raw path, or a path added again under a
+    # newer id, is scanned again by this search: its old match is not
+    # copied.
     job.candidates_reused = earlier.total_files + earlier.candidates_reused
     session.flush()
     copied = session.connection().execute(
@@ -157,7 +164,8 @@ def take_over(
                 SELECT 1 FROM jobagent b
                 JOIN agentgroup g ON g.id = b.agent_id
                 JOIN catalogfile c ON c.agent_group = g.name
-                    AND c.id > b.reuse_floor AND c.id <= b.tail_watermark
+                    AND (c.id > b.reuse_floor OR c.source IS NULL)
+                    AND c.id <= b.tail_watermark
                 WHERE b.job_id = :job AND c.path = m.file
             )
             ON CONFLICT (job_id, md5(file)) DO NOTHING

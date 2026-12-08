@@ -10,6 +10,23 @@ from unittest import mock
 _src = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_src.parent))
 archive = importlib.import_module(f"{_src.name}.plugins.archive")
+blacklist = importlib.import_module(f"{_src.name}.plugins.blacklist")
+plugins = importlib.import_module(f"{_src.name}.plugins")
+
+
+def test_only_filters_that_keep_the_bytes_leave_the_index_usable():
+    def manager(*active):
+        found = plugins.PluginManager.__new__(plugins.PluginManager)
+        found.active_plugins = list(active)
+        return found
+
+    gzip_plugin = archive.GzipPlugin(mock.MagicMock(), {})
+    skip = blacklist.RegexBlacklistPlugin(
+        mock.MagicMock(), {"blacklist_pattern": "x"}
+    )
+    assert not manager().changes_bytes
+    assert not manager(skip).changes_bytes
+    assert manager(skip, gzip_plugin).changes_bytes
 
 
 def test_cleanup_removes_extracted_files(tmp_path):

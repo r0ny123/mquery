@@ -13,6 +13,7 @@ import errno
 from collections import Counter
 import hashlib
 import fcntl
+import gzip
 import importlib
 import os
 import shutil
@@ -22,6 +23,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import yara_x
@@ -1059,6 +1061,33 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
     job = s2_env.db.get_job(job_id)
     assert job.status == JobStatus.done
     assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
+
+
+def test_an_unpacking_filter_finds_what_the_index_cannot(s2_env, monkeypatch):
+    """s2 indexes a .gz file as it is on disk, the gzip filter makes the
+    scanner see it unpacked: a search with that filter selects every
+    file, or it would miss this match."""
+    _, paths = s2_env.add_files(
+        [("packed.gz", gzip.compress(b"MATCH_ME " * 64)), ("decoy", b"no")]
+    )
+    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=2))
+    rule = 'rule packed { strings: $a = "MATCH_ME" condition: $a }'
+    narrowed = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    assert s2_env.db.get_job(narrowed).total_files == 0
+
+    archive = importlib.import_module(f"{_pkg}.plugins.archive")
+
+    def gzip_only(manager, *args):
+        manager.plugin_classes = [archive.GzipPlugin]
+        manager.active_plugins = [archive.GzipPlugin(MagicMock(), {})]
+
+    monkeypatch.setattr(tasks.PluginManager, "__init__", gzip_only)
+    job_id = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    job = s2_env.db.get_job(job_id)
+    assert (job.status, job.total_files) == (JobStatus.done, 2)
+    assert s2_env.matched(job_id) == {paths[0]}
 
 
 def test_store_sample_is_written_once(tmp_path):

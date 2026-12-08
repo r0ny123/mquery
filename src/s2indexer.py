@@ -595,7 +595,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Manage stage-2 index generations."
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    add_p = sub.add_parser("add", help="Add files to the catalog.")
+    add_p = sub.add_parser(
+        "add",
+        help="Add files to the catalog.",
+        description="Add files to the catalog. Without --store files are "
+        "indexed where they are: change one after adding it and searches "
+        "can miss it until it is added again.",
+    )
     add_p.add_argument("group_id")
     add_p.add_argument("paths", nargs="+")
     add_p.add_argument(
