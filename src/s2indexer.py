@@ -47,7 +47,7 @@ from .db import Database, unfinished
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import fs_path
-from .models.generation import CatalogFile, IndexGeneration
+from .models.generation import CatalogFile, IndexGeneration, VerifiedSegment
 from .models.job import Job
 from .models.jobagent import JobAgent
 from .util import setup_logging
@@ -287,6 +287,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .limit(opts.batch_size)
                 ).all()
             )
+        # A segment whose file changed is read through here, where no
+        # search waits for it.
+        indexbackend.open_segments(specs, db.engine)
         batch = bounded(batch, opts.batch_mib)
         key = None
         if merge:
@@ -302,9 +305,11 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 _remove(entry)
         if key is None:
             return False
+        inputs: List[Any] = []
         if merge:
+            inputs = indexbackend.open_segments(merge, db.engine)
             ids, _ = indexbackend.s2py(
-                "select", lambda m: m.select([s.path for s in merge], '"all"')
+                "select", lambda m: m.select(inputs, '"all"')
             )
             args = ["compact", *(s.path for s in merge)]
             watermark, kept = prev, specs[: -len(merge)]
@@ -322,6 +327,15 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 args += ["--workers", str(opts.workers)]
             watermark, kept = ids[-1], specs
         placed = _make_segment(exe, args, key, ids, dirs, listed)
+        # `s2 compact` opened its inputs by path: they are what was
+        # verified only if the same files are still there.
+        try:
+            same = indexbackend.open_segments(merge, db.engine) == inputs
+        except BackendError:
+            same = False
+        if not same:
+            placed.unlink()
+            raise BackendError("A segment changed while it was merged")
         checkpoint("before_publish")
         gen = db.publish_generation(
             agent_group,
@@ -374,8 +388,8 @@ def rollback_generation(
     # Verify before taking row locks, which would stall searches.
     specs = indexbackend.parse_manifest(manifest)
     for spec in specs:
-        indexbackend.check_sha256(spec)
-    indexbackend.open_segments(specs)
+        indexbackend.check_segment(db.engine, spec, reread=True)
+    indexbackend.open_segments(specs, db.engine)
     with db.session() as session:
         # Same lock order as gc_generations.
         gens = session.exec(
@@ -480,6 +494,18 @@ def gc_generations(
     for found, path in listing.items():
         if found not in live:
             path.unlink(missing_ok=True)
+    with db.session() as session:
+        session.execute(
+            delete(VerifiedSegment)
+            .where(
+                col(VerifiedSegment.path).startswith(
+                    f"{segments_dir}/", autoescape=True
+                )
+            )
+            .where(col(VerifiedSegment.path).not_in([s.path for s in kept]))
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
     return deleted
 
 

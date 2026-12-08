@@ -92,3 +92,13 @@ class IndexGeneration(SQLModel, table=True):
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
+
+
+class VerifiedSegment(SQLModel, table=True):
+    """A segment file that was read through and had this digest. The
+    stamp (inode, size, mtime and ctime) tells that file from any other
+    put at the path since, which is read through before it is served."""
+
+    path: str = Field(primary_key=True)
+    sha256: str = Field(nullable=False)
+    stamp: str = Field(nullable=False)
