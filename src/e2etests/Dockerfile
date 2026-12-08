@@ -9,9 +9,10 @@ COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 UV_PROJECT_ENVIRONMENT=/opt/venv \
     PATH=/opt/venv/bin:$PATH
 WORKDIR /app
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock LICENSE ./
+COPY sdk/ ./sdk/
 COPY --from=yara_x /wheels/ third_party/yara-x/dist/
-RUN uv sync --locked --no-install-project --no-default-groups --group test
+RUN uv sync --locked --no-install-project --no-default-groups --group test --no-editable
 COPY . /app/
 RUN uv sync --locked --no-default-groups --group test --no-editable
 CMD ["python", "-m", "pytest", "--log-cli-level=INFO", "/app/src/e2etests/"]

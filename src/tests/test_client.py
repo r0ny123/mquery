@@ -1,0 +1,345 @@
+import asyncio
+from functools import partial
+import json
+
+import httpx
+import pytest
+
+from mquery_client import AsyncClient, Client, WaitTimeout
+from mquery_client import cli, client as sdk
+
+RULE = 'rule needle { strings: $a = "needle" condition: $a }'
+JOB = {"id": "hunt", "status": "done", "retry_at": None}
+FIRST = {"id": 4, "file": "/samples/first"}
+SECOND = {"id": 7, "file": "/samples/second"}
+
+
+def api(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    assert request.headers["Authorization"] == "Bearer token"
+    if path == "/mquery/api/query":
+        assert request.method == "POST"
+        assert json.loads(request.content) == {
+            "method": "query",
+            "raw_yara": RULE,
+            "taints": ["clean"],
+            "files_limit": 12,
+            "reference": "ticket",
+            "required_plugins": ["archive"],
+            "force_slow_queries": True,
+            "full_run": True,
+        }
+        return httpx.Response(200, json={"query_hash": "hunt", "warnings": []})
+    if path == "/mquery/api/job/hunt":
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"status": "ok"})
+        assert request.method == "GET"
+        return httpx.Response(200, json=JOB)
+    if path == "/mquery/api/matches/hunt":
+        assert request.method == "GET"
+        params = dict(request.url.params)
+        assert params.pop("limit") == "1"
+        after = params.pop("after", None)
+        assert not params
+        matches, cursor = {
+            None: ([FIRST], 4),
+            "4": ([SECOND], 7),
+            "7": ([], None),
+        }[after]
+        return httpx.Response(
+            200, json={"job": JOB, "matches": matches, "next_cursor": cursor}
+        )
+    if path == "/mquery/api/download":
+        assert request.method == "GET"
+        assert dict(request.url.params) == {"job_id": "hunt", "match_id": "7"}
+        return httpx.Response(200, content=b"sample\x00")
+    if path == "/mquery/api/livehunt/rules":
+        rule = {"id": 1, "name": "watch", "raw_yara": RULE, "enabled": False}
+        if request.method == "POST":
+            assert json.loads(request.content) == {
+                key: rule[key] for key in ("name", "raw_yara", "enabled")
+            }
+            return httpx.Response(
+                200, json={"rule": rule, "ruleset_version": 1}
+            )
+        assert request.method == "GET"
+        return httpx.Response(
+            200, json={"rules": [rule], "ruleset_version": 1, "cursors": []}
+        )
+    if path == "/mquery/api/livehunt/rules/1":
+        assert request.method == "DELETE"
+        return httpx.Response(200, json={"status": "ok"})
+    assert path == "/mquery/api/health"
+    assert request.method == "GET"
+    return httpx.Response(200, text="ok\n")
+
+
+def test_sync_client():
+    with Client(
+        "https://example.test/mquery",
+        token="token",
+        transport=httpx.MockTransport(api),
+    ) as client:
+        job_id = client.submit(
+            RULE,
+            taints=["clean"],
+            options={
+                "files_limit": 12,
+                "reference": "ticket",
+                "required_plugins": ["archive"],
+                "force_slow_queries": True,
+                "full_run": True,
+            },
+        )
+        assert job_id == "hunt"
+        assert client.wait(job_id) == JOB
+        assert list(client.matches(job_id, page_size=1)) == [FIRST, SECOND]
+        assert client.download(job_id, 7) == b"sample\x00"
+        client.cancel(job_id)
+        rule = client.live_add(RULE, name="watch", enabled=False)
+        assert client.live_list()["rules"] == [rule]
+        client.live_remove(rule["id"])
+        assert client.health()
+
+
+def test_async_client():
+    async def run():
+        async with AsyncClient(
+            "https://example.test/mquery",
+            token="token",
+            transport=httpx.MockTransport(api),
+        ) as client:
+            job_id = await client.submit(
+                RULE,
+                taints=["clean"],
+                options={
+                    "files_limit": 12,
+                    "reference": "ticket",
+                    "required_plugins": ["archive"],
+                    "force_slow_queries": True,
+                    "full_run": True,
+                },
+            )
+            assert job_id == "hunt"
+            assert await client.wait(job_id) == JOB
+            assert [m async for m in client.matches(job_id, page_size=1)] == [
+                FIRST,
+                SECOND,
+            ]
+            assert await client.download(job_id, 7) == b"sample\x00"
+            await client.cancel(job_id)
+            rule = await client.live_add(RULE, name="watch", enabled=False)
+            assert (await client.live_list())["rules"] == [rule]
+            await client.live_remove(rule["id"])
+            assert await client.health()
+
+    asyncio.run(run())
+
+
+def test_wait_retries_scheduled_incomplete_and_stops_on_final_incomplete(
+    monkeypatch,
+):
+    replies = iter(
+        [
+            dict(JOB, status="processing"),
+            dict(JOB, status="incomplete", retry_at=1),
+            dict(JOB, status="processing"),
+            dict(JOB, status="incomplete"),
+        ]
+    )
+    sleeps = []
+    monkeypatch.setattr(sdk, "sleep", sleeps.append)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json=next(replies))
+    )
+    with Client("https://example.test", transport=transport) as client:
+        assert client.wait("hunt")["status"] == "incomplete"
+    assert sleeps == [0.25, 0.5, 1.0]
+
+
+def test_async_wait_timeout_does_not_poll_after_deadline(monkeypatch):
+    now = 10.0
+    sleeps = []
+    requests = []
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+        sleeps.append(delay)
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=dict(JOB, status="new"))
+
+    async def run():
+        async with AsyncClient(
+            "https://example.test", transport=httpx.MockTransport(handle)
+        ) as client:
+            with pytest.raises(WaitTimeout, match="hunt"):
+                await client.wait("hunt", timeout=0.5)
+
+    monkeypatch.setattr(sdk, "monotonic", lambda: now)
+    monkeypatch.setattr(sdk, "async_sleep", sleep)
+    asyncio.run(run())
+    assert sleeps == [0.25, 0.25]
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize(
+    "status, args, code",
+    [
+        ("done", ["--wait"], 0),
+        ("incomplete", ["--wait"], 2),
+        ("cancelled", ["--wait"], 2),
+        ("new", [], 0),
+        ("new", ["--wait", "--timeout", "0"], 2),
+    ],
+)
+def test_cli_hunt(tmp_path, monkeypatch, capsys, status, args, code):
+    rule_path = tmp_path / "rule.yar"
+    rule_path.write_text(RULE, encoding="utf-8")
+
+    def handle(request):
+        if request.method == "POST":
+            assert json.loads(request.content)["raw_yara"] == RULE
+            return httpx.Response(200, json={"query_hash": "hunt"})
+        assert "--wait" in args
+        assert request.url.path == "/api/job/hunt"
+        return httpx.Response(200, json=dict(JOB, status=status))
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    assert cli.main(["hunt", str(rule_path), "--json", *args]) == code
+    assert json.loads(capsys.readouterr().out)["id"] == "hunt"
+
+
+def test_cli_hunt_timeout_keeps_the_job_error(tmp_path, monkeypatch, capsys):
+    rule_path = tmp_path / "rule.yar"
+    rule_path.write_text(RULE, encoding="utf-8")
+    job = dict(JOB, status="processing", error="agent offline")
+
+    def handle(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"query_hash": "hunt"})
+        return httpx.Response(200, json=job)
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    args = ["hunt", str(rule_path), "--json", "--wait", "--timeout", "0"]
+    assert cli.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "agent offline"
+
+
+def test_cli_reports_api_error(tmp_path, monkeypatch, capsys):
+    rule_path = tmp_path / "rule.yar"
+    rule_path.write_text("bad rule", encoding="utf-8")
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(400, json={"detail": "Invalid rule."})
+    )
+    monkeypatch.setattr(cli, "Client", partial(Client, transport=transport))
+    assert cli.main(["hunt", str(rule_path), "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Invalid rule." in output.err
+
+
+def test_health_reports_database_unavailable():
+    transport = httpx.MockTransport(lambda _: httpx.Response(503))
+    with Client("https://example.test", transport=transport) as client:
+        assert not client.health()
+
+
+@pytest.mark.parametrize("status, code", [("done", 0), ("processing", 2)])
+def test_cli_matches_prints_json_lines(monkeypatch, capsys, status, code):
+    job = dict(JOB, status=status)
+
+    def handle(request):
+        if request.url.path == "/api/job/hunt":
+            return httpx.Response(200, json=job)
+        assert request.url.path == "/api/matches/hunt"
+        return httpx.Response(
+            200,
+            json={"job": job, "matches": [FIRST, SECOND], "next_cursor": None},
+        )
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    assert cli.main(["matches", "hunt"]) == code
+    assert [
+        json.loads(line) for line in capsys.readouterr().out.splitlines()
+    ] == [
+        FIRST,
+        SECOND,
+    ]
+
+
+def test_cli_matches_reads_status_after_the_matches(monkeypatch, capsys):
+    running = dict(JOB, status="processing")
+
+    def handle(request):
+        if request.url.path == "/api/job/hunt":
+            return httpx.Response(200, json=JOB)
+        return httpx.Response(
+            200, json={"job": running, "matches": [], "next_cursor": None}
+        )
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    # The job finished while matches were being read: it is done, not 2.
+    assert cli.main(["matches", "hunt"]) == 0
+    capsys.readouterr()
+
+
+def test_cli_interrupt_exits_130_without_traceback(monkeypatch, capsys):
+    def interrupted(_request):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        cli,
+        "Client",
+        partial(Client, transport=httpx.MockTransport(interrupted)),
+    )
+    assert cli.main(["matches", "hunt"]) == 130
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_cli_live_add_and_list(tmp_path, monkeypatch, capsys):
+    rule_path = tmp_path / "watch.yar"
+    rule_path.write_text(RULE, encoding="utf-8")
+    rule = {"name": "watch", "raw_yara": RULE, "enabled": True}
+    saved = dict(rule, id=1)
+    listing = {
+        "rules": [saved],
+        "ruleset_version": 1,
+        "cursors": [],
+    }
+
+    def handle(request):
+        assert request.url.path == "/mquery/api/livehunt/rules"
+        assert request.headers["Authorization"] == "Bearer cli-token"
+        if request.method == "POST":
+            assert json.loads(request.content) == rule
+            return httpx.Response(200, json={"rule": saved})
+        assert request.method == "GET"
+        return httpx.Response(200, json=listing)
+
+    monkeypatch.setenv("MQUERY_URL", "https://example.test/mquery")
+    monkeypatch.setenv("MQUERY_TOKEN", "cli-token")
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    assert cli.main(["live", "add", str(rule_path)]) == 0
+    assert capsys.readouterr().out == "1\n"
+    assert cli.main(["live", "ls"]) == 0
+    assert json.loads(capsys.readouterr().out) == listing
+
+
+def test_cli_usage_error_exits_one(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["hunt"])
+    assert exc.value.code == 1
+    assert "rule" in capsys.readouterr().err

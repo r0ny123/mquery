@@ -1,0 +1,387 @@
+"""Synchronous and asynchronous clients for the mquery REST API."""
+
+from asyncio import sleep as async_sleep
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from math import isfinite
+from time import monotonic, sleep
+from typing import Any
+from types import TracebackType
+from urllib.parse import quote
+
+import httpx
+
+from .models import (
+    HuntOptions,
+    Job,
+    LivehuntListing,
+    LiveRule,
+    Match,
+    MatchPage,
+)
+
+_LIVE_RULES = "api/livehunt/rules"
+
+
+class WaitTimeout(TimeoutError):
+    """The job was still running or scheduled to retry at the polling deadline.
+
+    `job` is the last status seen, if any.
+    """
+
+    def __init__(self, message: str, job: Job | None = None) -> None:
+        super().__init__(message)
+        self.job = job
+
+
+def _checked(response: httpx.Response) -> httpx.Response:
+    if response.is_error:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        if isinstance(detail, str):
+            raise httpx.HTTPStatusError(
+                f"HTTP {response.status_code}: {detail}",
+                request=response.request,
+                response=response,
+            )
+    return response.raise_for_status()
+
+
+def _healthy(response: httpx.Response) -> bool:
+    if response.status_code == 503:
+        return False
+    _checked(response)
+    return True
+
+
+def _query_body(
+    rule: str, taints: Sequence[str] | None, options: HuntOptions | None
+) -> dict[str, object]:
+    return {
+        **(options or {}),
+        "method": "query",
+        "raw_yara": rule,
+        "taints": list(taints) if taints is not None else None,
+    }
+
+
+def _job_path(job_id: str, resource: str = "job") -> str:
+    if job_id in ("", ".", ".."):
+        raise ValueError("Invalid job ID")
+    return f"api/{resource}/{quote(job_id, safe='')}"
+
+
+def _page_params(limit: int, after: int | None) -> dict[str, int]:
+    if limit <= 0:
+        raise ValueError("Page size must be positive")
+    params = {"limit": limit}
+    if after is not None:
+        params["after"] = after
+    return params
+
+
+def _next_cursor(page: MatchPage, after: int | None) -> int | None:
+    cursor = page["next_cursor"]
+    if cursor is not None and after is not None and cursor <= after:
+        raise ValueError("The match cursor did not advance")
+    return cursor
+
+
+def is_finished(job: Job) -> bool:
+    """Whether the job reached a final status (no retry is scheduled)."""
+    return job["status"] in ("done", "cancelled") or (
+        job["status"] == "incomplete" and job["retry_at"] is None
+    )
+
+
+def _deadline(timeout: float | None) -> float | None:
+    if timeout is not None and (not isfinite(timeout) or timeout < 0):
+        raise ValueError("Wait timeout must be finite and nonnegative")
+    return None if timeout is None else monotonic() + timeout
+
+
+def _poll_delays(deadline: float | None) -> Iterator[float]:
+    yield 0.0
+    delay = 0.25
+    while deadline is None or (remaining := deadline - monotonic()) > 0:
+        yield delay if deadline is None else min(delay, remaining)
+        delay = min(delay * 2, 5.0)
+
+
+# Each operation is (method, path, request options, parse). Both clients
+# share them and differ only in how the request is sent.
+_Op = tuple[str, str, dict[str, Any], Callable[[httpx.Response], Any]]
+
+
+def _json(response: httpx.Response) -> Any:
+    return _checked(response).json()
+
+
+def _ok(response: httpx.Response) -> None:
+    _checked(response)
+
+
+def _submit(
+    rule: str, taints: Sequence[str] | None, options: HuntOptions | None
+) -> _Op:
+    return (
+        "POST",
+        "api/query",
+        {"json": _query_body(rule, taints, options)},
+        lambda r: _json(r)["query_hash"],
+    )
+
+
+def _job(job_id: str) -> _Op:
+    return "GET", _job_path(job_id), {}, _json
+
+
+def _match_page(job_id: str, limit: int, after: int | None) -> _Op:
+    params = _page_params(limit, after)
+    return "GET", _job_path(job_id, "matches"), {"params": params}, _json
+
+
+def _cancel(job_id: str) -> _Op:
+    return "DELETE", _job_path(job_id), {}, _ok
+
+
+def _download(job_id: str, match_id: int) -> _Op:
+    params = {"job_id": job_id, "match_id": match_id}
+    return (
+        "GET",
+        "api/download",
+        {"params": params},
+        lambda r: _checked(r).content,
+    )
+
+
+def _live_add(rule: str, name: str, enabled: bool) -> _Op:
+    body = {"name": name, "raw_yara": rule, "enabled": enabled}
+    return "POST", _LIVE_RULES, {"json": body}, lambda r: _json(r)["rule"]
+
+
+def _live_list() -> _Op:
+    return "GET", _LIVE_RULES, {}, _json
+
+
+def _live_remove(rule_id: int) -> _Op:
+    return "DELETE", f"{_LIVE_RULES}/{rule_id}", {}, _ok
+
+
+def _health() -> _Op:
+    return "GET", "api/health", {}, _healthy
+
+
+def _headers(token: str | None) -> dict[str, str] | None:
+    return {"Authorization": f"Bearer {token}"} if token else None
+
+
+class Client:
+    """Synchronous client. Use as a context manager or call `close()`."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        token: str | None = None,
+        timeout: float | httpx.Timeout | None = 30.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._http = httpx.Client(
+            base_url=base_url,
+            headers=_headers(token),
+            timeout=timeout,
+            transport=transport,
+        )
+
+    def __enter__(self) -> "Client":
+        self._http.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._http.__exit__(exc_type, exc, traceback)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _run(self, op: _Op) -> Any:
+        method, path, options, parse = op
+        return parse(self._http.request(method, path, **options))
+
+    def submit(
+        self,
+        rule: str,
+        *,
+        taints: Sequence[str] | None = None,
+        options: HuntOptions | None = None,
+    ) -> str:
+        """Submit YARA source and return the public job ID."""
+        return self._run(_submit(rule, taints, options))
+
+    def job(self, job_id: str) -> Job:
+        """Fetch the job status and counters."""
+        return self._run(_job(job_id))
+
+    def wait(self, job_id: str, *, timeout: float | None = None) -> Job:
+        """Poll until done, cancelled, or incomplete with no retry scheduled.
+
+        A timeout in seconds limits further polling. An in-flight request
+        uses the client's HTTP timeout. Even a zero timeout checks once.
+        """
+        deadline = _deadline(timeout)
+        job = None
+        for delay in _poll_delays(deadline):
+            if delay:
+                sleep(delay)
+                if deadline is not None and monotonic() >= deadline:
+                    break
+            job = self.job(job_id)
+            if is_finished(job):
+                return job
+        raise WaitTimeout(f"Timed out waiting for job {job_id}", job)
+
+    def match_page(
+        self, job_id: str, *, limit: int = 100, after: int | None = None
+    ) -> MatchPage:
+        """Fetch one page. Pass its next_cursor as after to continue."""
+        return self._run(_match_page(job_id, limit, after))
+
+    def matches(self, job_id: str, *, page_size: int = 100) -> Iterator[Match]:
+        """Iterate available matches in ID order. Wait first for full results."""
+        after = None
+        while True:
+            page = self.match_page(job_id, limit=page_size, after=after)
+            yield from page["matches"]
+            after = _next_cursor(page, after)
+            if after is None:
+                return
+
+    def cancel(self, job_id: str) -> None:
+        self._run(_cancel(job_id))
+
+    def download(self, job_id: str, match_id: int) -> bytes:
+        """Download the bytes for a match by its numeric ID."""
+        return self._run(_download(job_id, match_id))
+
+    def live_add(
+        self, rule: str, *, name: str, enabled: bool = True
+    ) -> LiveRule:
+        return self._run(_live_add(rule, name, enabled))
+
+    def live_list(self) -> LivehuntListing:
+        return self._run(_live_list())
+
+    def live_remove(self, rule_id: int) -> None:
+        self._run(_live_remove(rule_id))
+
+    def health(self) -> bool:
+        """Return whether the health endpoint reports a reachable database."""
+        return self._run(_health())
+
+
+class AsyncClient:
+    """Asynchronous client. Use as an async context manager or call `aclose()`."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        token: str | None = None,
+        timeout: float | httpx.Timeout | None = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._http = httpx.AsyncClient(
+            base_url=base_url,
+            headers=_headers(token),
+            timeout=timeout,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> "AsyncClient":
+        await self._http.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self._http.__aexit__(exc_type, exc, traceback)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _run(self, op: _Op) -> Any:
+        method, path, options, parse = op
+        return parse(await self._http.request(method, path, **options))
+
+    async def submit(
+        self,
+        rule: str,
+        *,
+        taints: Sequence[str] | None = None,
+        options: HuntOptions | None = None,
+    ) -> str:
+        return await self._run(_submit(rule, taints, options))
+
+    async def job(self, job_id: str) -> Job:
+        return await self._run(_job(job_id))
+
+    async def wait(self, job_id: str, *, timeout: float | None = None) -> Job:
+        """Poll to a terminal status, with the same timeout as Client.wait."""
+        deadline = _deadline(timeout)
+        job = None
+        for delay in _poll_delays(deadline):
+            if delay:
+                await async_sleep(delay)
+                if deadline is not None and monotonic() >= deadline:
+                    break
+            job = await self.job(job_id)
+            if is_finished(job):
+                return job
+        raise WaitTimeout(f"Timed out waiting for job {job_id}", job)
+
+    async def match_page(
+        self, job_id: str, *, limit: int = 100, after: int | None = None
+    ) -> MatchPage:
+        return await self._run(_match_page(job_id, limit, after))
+
+    async def matches(
+        self, job_id: str, *, page_size: int = 100
+    ) -> AsyncIterator[Match]:
+        after = None
+        while True:
+            page = await self.match_page(job_id, limit=page_size, after=after)
+            for match in page["matches"]:
+                yield match
+            after = _next_cursor(page, after)
+            if after is None:
+                return
+
+    async def cancel(self, job_id: str) -> None:
+        await self._run(_cancel(job_id))
+
+    async def download(self, job_id: str, match_id: int) -> bytes:
+        return await self._run(_download(job_id, match_id))
+
+    async def live_add(
+        self, rule: str, *, name: str, enabled: bool = True
+    ) -> LiveRule:
+        return await self._run(_live_add(rule, name, enabled))
+
+    async def live_list(self) -> LivehuntListing:
+        return await self._run(_live_list())
+
+    async def live_remove(self, rule_id: int) -> None:
+        await self._run(_live_remove(rule_id))
+
+    async def health(self) -> bool:
+        return await self._run(_health())
