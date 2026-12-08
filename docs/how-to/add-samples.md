@@ -36,6 +36,11 @@ its device, inode, size and times are unchanged, so running the same
 them all again. If you change a file without adding it again, searches
 can miss the new content.
 
+`add` checks every path before it registers any of them. If one is not a
+readable regular file, or its name holds a newline, carriage return, NUL
+or bytes that are not UTF-8, it prints the path and adds nothing from that
+call. Fix or leave out that file and run it again.
+
 ## Keep samples compressed
 
 With `--store DIR`, `add` copies each file into a sample store as
@@ -80,6 +85,24 @@ The indexer builds a segment from each batch of new files (up to 10,000
 files or 1024 MiB), merges small segments, and publishes each result as a
 new index generation. `Published default generation N` means the files in
 it are searchable. A running search keeps the generation it started with.
+
+If the build cannot read a file, the indexer logs it, leaves it out of the
+segment and carries on with the rest of the batch. Such a file is still
+scanned on every search, so it cannot be missed, and if YARA-X cannot read
+it either, the search counts it as an errored file.
+
+## Remove a sample
+
+To stop searching a file, retire it by the path it was added under (or,
+for a stored sample, the path it was copied from):
+
+```sh
+docker compose exec indexer mquery-s2-indexer retire /mnt/samples/a.exe
+```
+
+A retired file is no longer a candidate, swept or reused from an earlier
+search, in any group. Files that disappear from disk are never retired on
+their own: retire them by hand.
 
 ## Roll back the index
 

@@ -32,7 +32,7 @@ mquery-daemon --scale 4
 Manages the catalog of samples and the stage-2 (`s2`) index generations built from it. Each command works on one agent group.
 
 ```text
-usage: mquery-s2-indexer [-h] {add,place,run,rollback,gc} ...
+usage: mquery-s2-indexer [-h] {add,retire,place,run,rollback,gc} ...
 ```
 
 ### add
@@ -53,8 +53,28 @@ usage: mquery-s2-indexer add [-h] [--store STORE | --force]
 
 Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. If you change a file without adding it again, searches can miss it.
 
+Every path is checked before any is registered. A path that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, stops the command with an error, and nothing from that call is added.
+
 ```sh
 find /mnt/samples -type f -print0 | xargs -0 mquery-s2-indexer add default
+```
+
+### retire
+
+Excludes files from searches: a retired file is no longer a candidate, swept or reused, in any group. It works on every registration of each path. Prints the number of registrations retired.
+
+```text
+usage: mquery-s2-indexer retire [-h] paths [paths ...]
+```
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `paths` | required | Catalog paths, or for stored samples the paths they were added from. Symlinks are resolved. |
+
+Files that are missing from disk are never retired on their own.
+
+```sh
+mquery-s2-indexer retire /mnt/samples/a.exe
 ```
 
 ### place
