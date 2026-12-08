@@ -1348,7 +1348,7 @@ def test_persistent_select_failure_exhausts_retries(hunt, monkeypatch):
 
 def test_matches_stop_at_the_limit(hunt, monkeypatch):
     hunt.files("a", 51)
-    monkeypatch.setenv("MQUERY_MATCH_LIMIT", "50")
+    monkeypatch.setenv("MQUERY_MATCH_LIMIT", "45")
     tasks.app_config.mquery.clear_cache()
     try:
         job_id = hunt.submit()
@@ -1358,11 +1358,32 @@ def test_matches_stop_at_the_limit(hunt, monkeypatch):
         tasks.app_config.mquery.clear_cache()
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
-    assert "limit of 50 matches" in job.error
+    assert "limit of 45 matches" in job.error
     assert job.retry_at is None
-    # What was found is kept, and never more than the limit.
+    # What was found is kept, up to the limit, even from the batch (of
+    # 50 files) that crossed it.
     assert job.files_matched == len(hunt.db.get_job_matches(job_id).matches)
-    assert job.files_matched <= 50
+    assert job.files_matched == 45
+
+
+def test_a_search_past_its_scan_limit_keeps_its_matches(hunt, monkeypatch):
+    hunt.files("a", 51)
+    monkeypatch.setenv("MQUERY_YARA_LIMIT", "45")
+    tasks.app_config.mquery.clear_cache()
+    try:
+        job_id = hunt.submit()
+        hunt.drain()
+    finally:
+        monkeypatch.delenv("MQUERY_YARA_LIMIT")
+        tasks.app_config.mquery.clear_cache()
+    job = hunt.db.get_job(job_id)
+    assert job.status.value == "incomplete"
+    assert "YARA scan limit of 45 exceeded" in job.error
+    assert job.retry_at is None
+    # The batch (of 50 files) that went past the limit was scanned: what
+    # it found is kept.
+    assert job.files_matched == len(hunt.db.get_job_matches(job_id).matches)
+    assert job.files_matched == 50
 
 
 def test_no_groups_cannot_submit_search(hunt, monkeypatch):

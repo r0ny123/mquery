@@ -724,7 +724,43 @@ def test_a_search_in_the_sweep_keeps_its_match_limit(tmp, monkeypatch):
     job = tmp.db.get_job(job_id)
     assert job.status == JobStatus.incomplete
     assert "limit of 10 matches" in job.error
-    assert job.files_matched <= 10
+    # The batch that crossed the limit still delivers what fits under it.
+    assert job.files_matched == 10
+    assert len(tmp.db.get_job_matches(job_id).matches) == 10
+
+
+def test_a_member_taken_out_keeps_the_matches_of_that_batch(tmp, monkeypatch):
+    """A batch in which a search both matches files and reaches its
+    timeout limit still delivers those matches, and the files it timed
+    out on count as having no verdict."""
+    big_files(tmp, "a", 60, 10)
+    slow = tmp.submit(raw_yara="rule slow { condition: true }")
+    fast = tmp.submit(raw_yara="rule fast { condition: true }")
+    real = tmp.db.acknowledge_batch
+    found = {}
+
+    def acknowledge_batch(*args, fan_out=None, **kwargs):
+        if fan_out:
+            for member, (matches, errored, timeouts) in list(fan_out.items()):
+                if tmp.db.get_job(slow).internal_id == member and not found:
+                    # Its last files timed out, the others matched.
+                    cut = lanes.SWEEP_TIMEOUTS
+                    matches = matches[:-cut]
+                    fan_out[member] = (matches, errored + cut, timeouts + cut)
+                    found["matches"] = len(matches)
+        return real(*args, fan_out=fan_out, **kwargs)
+
+    monkeypatch.setattr(tmp.db, "acknowledge_batch", acknowledge_batch)
+    tmp.db.watch_searches(tmp.db.now())
+    tmp.drain()
+    job = tmp.db.get_job(slow)
+    assert job.status == JobStatus.incomplete
+    assert "taken out of the sweep" in job.error
+    assert found["matches"] > 0
+    assert job.files_matched == found["matches"]
+    assert len(tmp.db.get_job_matches(slow).matches) == found["matches"]
+    assert job.files_errored == lanes.SWEEP_TIMEOUTS
+    assert tmp.db.get_job(fast).files_matched == 60
 
 
 @pytest.mark.parametrize("files_limit, yara_limit", [(5, None), (0, "10")])

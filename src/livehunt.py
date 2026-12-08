@@ -464,8 +464,9 @@ def _merge(
     outcomes: Dict[int, yarax.Outcome], names: Dict[int, str]
 ) -> yarax.Outcome:
     """A file's one outcome from those of each rule set: the matches of
-    all that matched (naming the ones without a verdict), else the
-    first failure, else no match."""
+    all that matched, under the first failure if any rule set has no
+    verdict (named in the reason), else a match or no match. A match
+    does not hide that another rule set still needs a look."""
     rules: List[str] = []
     context: Dict[str, Any] = {}
     failed = []
@@ -480,7 +481,8 @@ def _merge(
     size = max((o.size for o in outcomes.values()), default=-1)
     if rules:
         reason = " ".join(f"{ns}:{o.kind}" for ns, o in failed)
-        return yarax.Outcome(yarax.MATCH, reason, tuple(rules), context, size)
+        kind = failed[0][1].kind if failed else yarax.MATCH
+        return yarax.Outcome(kind, reason, tuple(rules), context, size)
     if failed:
         return failed[0][1]
     return yarax.Outcome(yarax.NO_MATCH, size=size)
@@ -530,7 +532,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
                 continue
             out = _merge(found, names)
             outcomes.append((cid, out.kind, out.reason[:200] or None))
-            if out.kind == yarax.MATCH:
+            if out.rules:
                 matches.append(
                     agent.make_match(
                         claim.job.id,
