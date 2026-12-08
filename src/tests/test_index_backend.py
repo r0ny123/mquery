@@ -35,6 +35,7 @@ dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
 metadata = importlib.import_module(f"{_pkg}.metadata")
+reuse = importlib.import_module(f"{_pkg}.reuse")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 conftest = importlib.import_module(f"{_pkg}.tests.conftest")
@@ -740,6 +741,21 @@ def test_only_a_clean_run_of_the_same_rules_is_reused(s2_hunt, fake_s2py):
     cancelled = s2_hunt.submit()
     s2_hunt.db.cancel_job(cancelled)
     assert s2_hunt.db.get_job(s2_hunt.submit()).reused_from == clean
+
+
+def test_a_new_index_salt_ends_reuse(s2_hunt, fake_s2py, monkeypatch):
+    ids, _ = s2_hunt.add_files([("a", b"HIT"), ("b", b"nothing")])
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
+    first = s2_hunt.submit()
+    s2_hunt.drain()
+    monkeypatch.setattr(reuse, "INDEX_SALT", reuse.INDEX_SALT + 1)
+    second = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(second)
+    assert job.reused_from is None and job.total_files == 2
+    assert job.reuse_key != s2_hunt.db.get_job(first).reuse_key
 
 
 def test_a_run_is_reused_only_by_its_author(s2_hunt, fake_s2py):

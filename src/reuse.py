@@ -29,6 +29,9 @@ from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.yarax import YaraxRuleset
 
+# Bump when an index fix can change which files it selects as candidates.
+INDEX_SALT = 1
+
 
 def key(
     session: Session,
@@ -73,6 +76,7 @@ def key(
         "engine": ruleset.engine_version,
         "options": ruleset.options,
         "translator": translator_key,
+        "index": INDEX_SALT,
         "scan": [
             config.scan_timeout,
             config.max_file_size,
