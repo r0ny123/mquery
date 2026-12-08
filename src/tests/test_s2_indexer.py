@@ -1504,13 +1504,14 @@ def test_shared_sweep_only_scans_each_workers_shard(
     engine = sweep.Engine()
     monkeypatch.setattr(sweep, "_engine", engine)
     scans = Counter()
-    scan_file = sweep.scan_file
+    scan_files = sweep.scan_files
 
-    def record(agent, job, scanner, name, source):
-        scans[agent.group_id, name] += 1
-        return scan_file(agent, job, scanner, name, source)
+    def record(agent, job, scanner, names, *rest):
+        for name in names:
+            scans[agent.group_id, name] += 1
+        return scan_files(agent, job, scanner, names, *rest)
 
-    monkeypatch.setattr(sweep, "scan_file", record)
+    monkeypatch.setattr(sweep, "scan_files", record)
     try:
         jobs = [
             s2_env.submit(f"rule {name} {{ condition: true }}")

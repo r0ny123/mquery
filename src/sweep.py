@@ -33,14 +33,18 @@ import logging
 import multiprocessing
 import threading
 import time
+from contextlib import closing
 from typing import (
     AbstractSet,
     Any,
+    Callable,
     Dict,
+    Generator,
     List,
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -322,31 +326,32 @@ def scan_path(
 
 def _engine_main(conn) -> None:
     """Body of the engine process: compile the rules it is sent, then
-    scan what it is sent, one file at a time, until the pipe closes. A
-    message without a file brings other rules: a small change is patched
-    onto the last full build, anything else is compiled in full. The
-    reply says whether the rules are patched."""
+    scan the files it is sent, a list at a time with a reply for each,
+    until the pipe closes. Anything but a list brings other rules: a
+    small change is patched onto the last full build, anything else is
+    compiled in full. The reply says whether the rules are patched."""
     base = scanner = SharedScanner(*conn.recv())
     conn.send(False)  # ready
     while True:
         try:
-            request, externals = conn.recv()
+            message = conn.recv()
         except EOFError:
             return
-        if request is None:
-            limit, load = externals
+        if not isinstance(message, list):
+            limit, load = message
             scanner = patch(base, limit, *load) if limit else None
             if scanner is None:
                 base = scanner = SharedScanner(*load)
             conn.send(scanner is not base)
             continue
-        started = time.process_time_ns()
-        result = (
-            scan_path(scanner, request, externals)
-            if isinstance(request, ScanPath)
-            else scanner.scan(request, externals)
-        )
-        conn.send((result, time.process_time_ns() - started))
+        for request, externals in message:
+            started = time.process_time_ns()
+            result = (
+                scan_path(scanner, request, externals)
+                if isinstance(request, ScanPath)
+                else scanner.scan(request, externals)
+            )
+            conn.send((result, time.process_time_ns() - started))
 
 
 def _send(conn, message) -> None:
@@ -365,10 +370,10 @@ class Engine:
     it. The worker can renew its lease while the child reads and scans,
     and can stop a child that gets stuck.
 
-    One request is in the pipe at a time. Anything that interrupts the
-    wait for its reply (a step timeout, a hang, a dead child) stops the
-    child, so a late reply can never be read as the next file's. The
-    next scan starts a new child.
+    A scan sends the child a list of files and reads a reply for each.
+    Anything that interrupts the wait for a reply (a step timeout, a hang,
+    a dead child) stops the child, so a late reply can never be read as
+    the next file's. The next scan starts a new child.
 
     With `patch_limit`, a change of up to that many bytes of new or
     changed rules is patched onto the child's last full build, which
@@ -418,7 +423,7 @@ class Engine:
             raise
 
     def _reload(self) -> None:
-        self.patched = self._ready((None, (self.patch_limit, self._load())))
+        self.patched = self._ready((self.patch_limit, self._load()))
         if not self.patched:
             self._drop_next()
         elif self.next is None:
@@ -518,30 +523,50 @@ class Engine:
     def scan(
         self, data: ScanPath | bytes, externals: Externals
     ) -> ScanResult | Outcomes:
-        """The outcome per member. A scan that outlasts every timeout it
-        could have, or a child that dies, is a timeout or an error for
-        everyone on this file."""
-        if self.process is None or not self.process.is_alive():
-            self.stop()
-            self._start()
-        assert self.conn is not None
-        try:
-            self.conn.send((data, externals))
-            if self.conn.poll(self.limit()):
-                result, cpu_ns = self.conn.recv()
-                self.cpu_ns += cpu_ns
-                return result
-            outcome = yarax.Outcome(yarax.TIMEOUT, "hard_timeout")
-        except (EOFError, OSError):
+        """The outcome per member."""
+        return next(self.scan_many([(data, externals)]))
+
+    def scan_many(
+        self, requests: Sequence[Tuple[ScanPath | bytes, Externals]]
+    ) -> Generator[ScanResult | Outcomes, None, None]:
+        """The outcome per member for each request, in order. The child
+        gets them all at once and answers each as it is done, so it never
+        waits for the worker. A file that outlasts every timeout it could
+        have, or a child that dies, is a timeout or an error for everyone
+        on that file, and the files after it go to a new child. A caller
+        that stops early while the child still owes replies stops it."""
+        while requests:
+            if self.process is None or not self.process.is_alive():
+                self.stop()
+                self._start()
+            assert self.conn is not None
+            owed = len(requests)
             outcome = yarax.Outcome(yarax.ERROR, "engine_died")
-        except BaseException:
-            self.stop()
-            raise
-        self.stop()
-        outcomes = {m.internal_id: outcome for m in self.searches}
-        if isinstance(data, ScanPath):
-            return ScanResult(outcomes)
-        return outcomes
+            try:
+                self.conn.send(requests)
+                for _ in requests:
+                    if not self.conn.poll(self.limit()):
+                        outcome = yarax.Outcome(yarax.TIMEOUT, "hard_timeout")
+                        break
+                    result, cpu_ns = self.conn.recv()
+                    owed -= 1
+                    self.cpu_ns += cpu_ns
+                    yield result
+            except (EOFError, OSError):
+                pass
+            finally:
+                if owed:
+                    self.stop()
+            if not owed:
+                return
+            lost = len(requests) - owed
+            outcomes = {m.internal_id: outcome for m in self.searches}
+            yield (
+                ScanResult(outcomes)
+                if isinstance(requests[lost][0], ScanPath)
+                else outcomes
+            )
+            requests = requests[lost + 1 :]
 
 
 _engine = Engine()
@@ -559,68 +584,110 @@ def engine(sweep: Job, searches: List[Member]) -> Engine:
     return _engine
 
 
+Scanned = Tuple[Optional[Outcomes], int, int, Optional[str], Optional[str]]
+# Local files sent to the engine in one request.
+CHUNK = 64
+
+
 def scan_file(
     agent,
     sweep: Job,
     scanner: Engine | SharedScanner | Patched,
     name: str,
     source: Optional[str] = None,
-) -> Tuple[Optional[Outcomes], int, int, Optional[str], Optional[str]]:
+) -> Scanned:
     """Fetch, read and scan one file, a stored sample added from `source`
     when there is one. Returns the outcome per member, the bytes scanned,
     the bytes read from disk, the scanned path and, for a stored sample
     that matched, the sha256 of its bytes. No outcomes means a filter
     plugin left the file out."""
+    stored = {name: source} if source is not None else {}
+    return next(scan_files(agent, sweep, scanner, [name], stored))[1]
+
+
+def _failure(exc: Exception, name: str) -> yarax.Outcome:
+    if isinstance(exc, (StepTimeout, EngineError)):
+        raise exc
+    if isinstance(exc, yarax.ReadFailed):
+        return exc.outcome
+    if isinstance(exc, CandidateChanged):
+        return yarax.Outcome(yarax.ERROR, str(exc)[:200])
+    if isinstance(exc, OSError):
+        return yarax.Outcome(yarax.ERROR, f"open_failed:{exc.errno}")
+    logging.exception("Could not fetch %s", name)
+    return yarax.Outcome(yarax.ERROR, "fetch_failed")
+
+
+def scan_files(
+    agent,
+    sweep: Job,
+    scanner: Engine | SharedScanner | Patched,
+    names: List[str],
+    stored: Mapping[str, str],
+    progress: Callable[[], None] = lambda: None,
+) -> Generator[Tuple[str, Scanned], None, None]:
+    """(name, what scan_file gives) for each of `names`, in order;
+    `stored` has the sources of those that are stored samples. Local files
+    go to the engine CHUNK at a time, so it reads and scans the next one
+    while the worker records the last. `progress` is called before each
+    file is fetched. The filter plugins' files of a chunk are cleaned up
+    once it is through. Close this before the engine loads other rules."""
     from .tasks import job_pin, open_candidate
 
-    def failed(outcome: yarax.Outcome):
-        return (
-            {m.internal_id: outcome for m in scanner.searches},
-            0,
-            0,
-            path,
-            None,
+    pin = job_pin(sweep)
+    max_size = app_config.yarax.max_file_size
+    options = admission.options()
+    for start in range(0, len(names), CHUNK):
+        chunk = names[start : start + CHUNK]
+        # What scan_file gives for each name, or None for a local file,
+        # which the engine reads.
+        entries: List[Optional[Scanned]] = []
+        requests: List[Tuple[ScanPath, Externals]] = []
+        for name in chunk:
+            source = stored.get(name)
+            path = None
+            progress()
+            try:
+                path = agent.plugins.filter(name)
+                if path is None:
+                    entries.append((None, 0, 0, None, None))
+                    continue
+                externals = yarax.externals_for(source or name, options)
+                request = ScanPath(
+                    path, name, pin, max_size, source is not None
+                )
+                if not name.startswith("s3://"):
+                    entries.append(None)
+                    requests.append((request, externals))
+                    continue
+                with open_candidate(pin, name, path) as (_, _, fd, info):
+                    data, _ = yarax.read_open(
+                        fd, info, max_size, stored=request.stored
+                    )
+                    outcomes = scanner.scan(data, externals)
+                digest = _stored_digest(request.stored, data, outcomes)
+                entries.append(
+                    (outcomes, len(data), info.st_size, path, digest)
+                )
+            except Exception as exc:
+                outcome = _failure(exc, name)
+                outcomes = {m.internal_id: outcome for m in scanner.searches}
+                entries.append((outcomes, 0, 0, path, None))
+        results = (
+            scanner.scan_many(requests)
+            if isinstance(scanner, Engine)
+            else (scan_path(scanner, *request) for request in requests)
         )
-
-    path = None
-    try:
-        path = agent.plugins.filter(name)
-        if path is None:
-            return None, 0, 0, None, None
-        pin = job_pin(sweep)
-        max_size = app_config.yarax.max_file_size
-        stored = source is not None
-        externals = yarax.externals_for(source or name, admission.options())
-        if not name.startswith("s3://"):
-            request = ScanPath(path, name, pin, max_size, stored)
-            result = (
-                scanner.scan(request, externals)
-                if isinstance(scanner, Engine)
-                else scan_path(scanner, request, externals)
-            )
-            return (
-                result.outcomes,
-                result.size,
-                result.disk,
-                path,
-                result.digest,
-            )
-        with open_candidate(pin, name, path) as (_, _, fd, info):
-            data, _ = yarax.read_open(fd, info, max_size, stored=stored)
-            outcomes = scanner.scan(data, externals)
-    except (StepTimeout, EngineError):
-        raise
-    except yarax.ReadFailed as exc:
-        return failed(exc.outcome)
-    except CandidateChanged as exc:
-        return failed(yarax.Outcome(yarax.ERROR, str(exc)[:200]))
-    except OSError as exc:
-        return failed(yarax.Outcome(yarax.ERROR, f"open_failed:{exc.errno}"))
-    except Exception:
-        logging.exception("Could not fetch %s", name)
-        return failed(yarax.Outcome(yarax.ERROR, "fetch_failed"))
-    digest = _stored_digest(stored, data, outcomes)
-    return outcomes, len(data), info.st_size, path, digest
+        paths = (request.path for request, _ in requests)
+        with closing(results):
+            for name, entry in zip(chunk, entries, strict=True):
+                if entry is None:
+                    result = next(results)
+                    assert isinstance(result, ScanResult)
+                    outcomes, size, disk, digest = result
+                    entry = (outcomes, size, disk, next(paths), digest)
+                yield name, entry
+        agent.plugins.cleanup()
 
 
 def scan_batch(agent, claim: Claim, renew) -> None:
@@ -650,63 +717,82 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     exceptions: List[List[str]] = []
     deadline = time.monotonic() + claim.timeout
     stored = agent.db.stored_sources(files, agent.group_id)
+
+    def next_file() -> None:
+        # The engine gives up on a file first, so the step never does.
+        # The deadline moves two budgets ahead, so a database write is
+        # needed once a budget, not for every file.
+        nonlocal deadline
+        budget = scanner.limit() + claim.timeout
+        renew(budget)
+        if time.monotonic() + budget > deadline:
+            agent.db.renew_deadline(claim.token, 2 * budget)
+            deadline = time.monotonic() + 2 * budget
+
+    position = 0
+    slow: List[Member] = []
     try:
-        for name in files:
-            # The engine gives up on a file first, so the step never does.
-            budget = scanner.limit() + claim.timeout
-            renew(budget)
-            if time.monotonic() + budget > deadline:
-                agent.db.renew_deadline(claim.token, budget)
-                deadline = time.monotonic() + budget
-            outcomes, size, disk, path, digest = scan_file(
-                agent, sweep, scanner, name, stored.get(name)
-            )
-            if outcomes is None:
-                filtered += 1
-                exceptions.append([name, FILTERED])
-                continue
-            scanned_bytes += size
-            read_bytes += disk
-            before = sum(timeouts.values())
-            for member_id, outcome in outcomes.items():
-                if outcome.kind == yarax.MATCH:
-                    found[member_id].append(
-                        agent.make_match(
-                            by_id[member_id].id,
-                            name,
-                            path or name,
-                            list(outcome.rules),
-                            outcome.context or {},
-                            digest,
-                        )
-                    )
-                elif not outcome.is_verdict:
-                    errored[member_id] += 1
-                    # The member's own scan timed out. Not so when the
-                    # engine gave up on the file for everyone.
-                    timeouts[member_id] += (
-                        outcome.kind == yarax.TIMEOUT
-                        and outcome.reason != "hard_timeout"
-                    )
-                    exceptions.append(
-                        [
-                            name,
-                            f"{outcome.kind}:{outcome.reason}"[:200],
-                            by_id[member_id].id,
-                        ]
-                    )
-            # Files a member's own scan timed out on, once each.
-            timed_out += sum(timeouts.values()) > before
-            slow = [
-                m
-                for m in searches
-                if m.timeouts + timeouts[m.internal_id] >= lanes.SWEEP_TIMEOUTS
-            ]
+        while searches and position < len(files):
+            next_file()
+            with closing(
+                scan_files(
+                    agent, sweep, scanner, files[position:], stored, next_file
+                )
+            ) as results:
+                for name, (outcomes, size, disk, path, digest) in results:
+                    position += 1
+                    if outcomes is None:
+                        filtered += 1
+                        exceptions.append([name, FILTERED])
+                        next_file()
+                        continue
+                    scanned_bytes += size
+                    read_bytes += disk
+                    before = sum(timeouts.values())
+                    for member_id, outcome in outcomes.items():
+                        if outcome.kind == yarax.MATCH:
+                            found[member_id].append(
+                                agent.make_match(
+                                    by_id[member_id].id,
+                                    name,
+                                    path or name,
+                                    list(outcome.rules),
+                                    outcome.context or {},
+                                    digest,
+                                )
+                            )
+                        elif not outcome.is_verdict:
+                            errored[member_id] += 1
+                            # The member's own scan timed out. Not so when
+                            # the engine gave up on the file for everyone.
+                            timeouts[member_id] += (
+                                outcome.kind == yarax.TIMEOUT
+                                and outcome.reason != "hard_timeout"
+                            )
+                            exceptions.append(
+                                [
+                                    name,
+                                    f"{outcome.kind}:{outcome.reason}"[:200],
+                                    by_id[member_id].id,
+                                ]
+                            )
+                    # Files a member's own scan timed out on, once each.
+                    timed_out += sum(timeouts.values()) > before
+                    slow = [
+                        m
+                        for m in searches
+                        if m.timeouts + timeouts[m.internal_id]
+                        >= lanes.SWEEP_TIMEOUTS
+                    ]
+                    if slow:
+                        break
+                    next_file()
             if slow:
+                # Closed above, so the engine owes no replies.
                 searches = [m for m in searches if m not in slow]
-                if not searches:
-                    break
-                scanner = engine(sweep, searches)
+                slow = []
+                if searches:
+                    scanner = engine(sweep, searches)
     finally:
         agent.plugins.cleanup()
     agent.db.acknowledge_batch(
