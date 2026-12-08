@@ -1048,3 +1048,33 @@ def test_hunt_accounting_migration_up_and_down(tmp_path):
             is None
         )
     alembic(tmp_path, "upgrade", "head")
+
+
+HUNT_ACCOUNTING = "7ac514bef223"
+
+
+def test_stream_full_select_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", HUNT_ACCOUNTING)
+
+    def columns():
+        with engine.connect() as c:
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select column_name from information_schema.columns "
+                        "where table_name = 'jobdataset'"
+                    )
+                )
+            }
+
+    assert "stream_next" not in columns()
+    alembic(tmp_path, "upgrade", "head")
+    assert {"stream_next", "stream_floor"} <= columns()
+    alembic(tmp_path, "downgrade", HUNT_ACCOUNTING)
+    assert not {"stream_next", "stream_floor"} & columns()
+    alembic(tmp_path, "upgrade", "head")

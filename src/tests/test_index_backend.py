@@ -17,12 +17,12 @@ import zlib
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 from sqlalchemy import create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, col, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -43,6 +43,8 @@ Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 YaraxJob = importlib.import_module(f"{_pkg}.models.yarax").YaraxJob
 CatalogFile = importlib.import_module(f"{_pkg}.models.generation").CatalogFile
+_jobdataset = importlib.import_module(f"{_pkg}.models.jobdataset")
+JobDataset, JobDelivery = _jobdataset.JobDataset, _jobdataset.JobDelivery
 QueryRequestSchema = importlib.import_module(
     f"{_pkg}.schema"
 ).QueryRequestSchema
@@ -246,6 +248,7 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
     session.get.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
+        file_count=1,
         manifest={
             "version": 1,
             "base_segments": [entry],
@@ -255,9 +258,9 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
     session.execute.return_value.one.side_effect = [
         (1, 1, Decimal(10)),
         (1, 1, 1, Decimal(10)),
-        (0, 0, 0, None),
     ]
-    session.exec.return_value.all.side_effect = [[(1, "a", True)], []]
+    # The catalog's count up to the watermark, then of the candidates.
+    session.execute.return_value.scalar_one.return_value = 1
     pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
     estimate = lanes.estimate_s2(session, "default", pin, '"all"', [])
     assert estimate.candidate_bytes == 10
@@ -275,9 +278,7 @@ def test_admission_and_worker_share_one_open(fake_s2py, tmp_path, monkeypatch):
         reuse_floor=0,
     )
     indexbackend.select_dataset(agent, claim, lambda: None, 10)
-    agent.db.stage_batches.assert_called_once_with(
-        claim.job.id, "t", 1, 0, ["a"]
-    )
+    agent.db.open_stream.assert_called_once_with(claim.job.id, "t", 1, 0, ANY)
     assert opened == [str(path)]
 
 
@@ -699,7 +700,7 @@ def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
     fake_s2py.select = narrow
     first = s2_hunt.submit()
     s2_hunt.drain()
-    assert irs == ["all"]
+    assert irs == []  # Every file, read from the catalog: s2 isn't asked.
     assert s2_hunt.matched(first) == {paths[0]}
     rerun = s2_hunt.submit()
     s2_hunt.drain()
@@ -966,12 +967,19 @@ def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
         return [], False
 
     fake_s2py.select = out_of_time
+    narrow = '{"lit":"484954"}'
     with s2_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         with pytest.raises(BackendError, match="ran out of time"):
-            lanes.estimate_s2(session, "default", pin, '"all"', [])
+            lanes.estimate_s2(session, "default", pin, narrow, [])
         assert 0 < deadlines[0] <= lanes.S2_ESTIMATE_SECONDS * 1000
         fake_s2py.select = lambda *args: ([ids[0], ids[0] + 1], True)
+        with pytest.raises(BackendError, match="missing 1 file"):
+            lanes.estimate_s2(session, "default", pin, narrow, [])
+        # Every file is counted in the catalog, which must still hold
+        # every file of the generation.
+        assert lanes.estimate_s2(session, "default", pin, '"all"', [])
+        session.execute(text("DELETE FROM catalogfile"))
         with pytest.raises(BackendError, match="missing 1 file"):
             lanes.estimate_s2(session, "default", pin, '"all"', [])
 
@@ -1224,3 +1232,96 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
             tail_paths[0],
         }
     )
+
+
+EVERY_FILE_RULE = "rule r { condition: true }"
+
+
+def test_every_file_is_streamed_and_covered_once(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    """A search of every file reads its batches from the catalog a window
+    at a time, never as one list, and covers each catalog file of its
+    pinned scope that has its taints exactly once, a batch whose lease
+    ran out included."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
+    db = s2_hunt.db
+    ids, paths = s2_hunt.add_files(
+        [(f"f{i}", b"x", ["t"] if i % 3 else []) for i in range(14)]
+    )
+    db.publish_generation("default", ids[8], [s2_hunt.segment("g", ids[:9])])
+    tainted = [path for i, path in enumerate(paths) if i % 3]
+    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE, taints=["t"])
+    # Above the pinned tail: not the search's.
+    s2_hunt.add_files([("late", b"x", ["t"])])
+
+    tasks.run_claim(db, "default", db.lease("default"))
+    with db.session() as session:
+        batches = session.exec(
+            select(JobDelivery).where(JobDelivery.part >= 0)
+        ).all()
+        assert [b.files for b in batches] == [tainted[:2], tainted[2:4]]
+    lost = db.lease("default")  # Its worker is gone.
+    assert lost is not None and lost.files == tainted[:2]
+    s2_hunt.drain()
+    assert db.get_job(job_id).status == JobStatus.processing
+    db.watch_searches(db.now() + dbmodule.lease_seconds() + 1)
+    s2_hunt.drain()
+    assert not db.acknowledge_batch(job_id, lost.token, [], 0)
+
+    job = db.get_job(job_id)
+    assert job.status == JobStatus.done
+    assert job.total_files == job.files_processed == len(tainted)
+    assert s2_hunt.matched(job_id) == set(tainted)
+    with db.session() as session:
+        batches = session.exec(
+            select(JobDelivery)
+            .where(JobDelivery.part >= 0)
+            .order_by(col(JobDelivery.part))
+        ).all()
+        dataset = session.exec(select(JobDataset)).one()
+    assert [(b.start_offset, b.end_offset) for b in batches] == [
+        (i, min(i + 2, len(tainted))) for i in range(0, len(tainted), 2)
+    ]
+    assert {b.state for b in batches} == {"done"}
+    assert [b.attempts for b in batches].count(2) == 1
+    assert (dataset.covered, dataset.stream_next) == (len(tainted), None)
+
+
+def test_every_file_search_reuses_stored_samples_only(s2_hunt, fake_s2py):
+    stored, kept = s2_hunt.add_files([("a", b"x"), ("b", b"x")], stored=True)
+    raw, raw_paths = s2_hunt.add_files([("c", b"x")])
+    s2_hunt.db.publish_generation(
+        "default", raw[0], [s2_hunt.segment("g", stored + raw)]
+    )
+    first = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    s2_hunt.drain()
+    _, newer = s2_hunt.add_files([("d", b"x")], stored=True)
+    rerun = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(rerun)
+    assert job.status == JobStatus.done and job.reused_from == first
+    # The raw path may have been written over: it is scanned again.
+    assert job.total_files == 2
+    assert s2_hunt.matched(rerun) == set(kept + raw_paths + newer)
+
+
+def test_every_file_search_ends_when_the_catalog_changes_under_it(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"x")])
+    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    db = s2_hunt.db
+    tasks.run_claim(db, "default", db.lease("default"))
+    with db.session() as session:
+        session.execute(
+            text("DELETE FROM catalogfile WHERE id = :id"), {"id": ids[1]}
+        )
+        session.commit()
+    s2_hunt.drain()
+    job = db.get_job(job_id)
+    assert job.status == JobStatus.incomplete
+    assert "catalog changed" in job.error

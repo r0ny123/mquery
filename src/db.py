@@ -1019,20 +1019,146 @@ class Database:
                 )
                 .execution_options(synchronize_session=False)
             )
-            job.total_files += expected
-            job.last_progress = now
-            dataset.expected = expected
-            job.lookup_ns += lookup_ns
-            step.state = DONE
-            step.lease_until = step.deadline = None
-            if expected == 0:
-                self._dataset_drained(session, job, dataset)
-            else:
-                self._notify(session)
-            self._reserve_next_select(session, job, dataset.job_agent_id, now)
-            session.flush()
-            self._finalize(session, job)
+            self._select_done(session, claimed, expected, lookup_ns, now)
             session.commit()
+        return True
+
+    def open_stream(
+        self,
+        job_id: JobId,
+        token: str,
+        expected: int,
+        floor: int,
+        lookup_ns: int = 0,
+    ) -> bool:
+        """The select of every file of the pinned scope, `expected` of
+        them, scanned from reuse floor `floor` on: queue its first
+        BATCH_WINDOW batches, read from the catalog in id order. Each
+        batch done reads the next one (see _stream), so no list of every
+        file is ever built, and its first batch is queued as soon as the
+        files are counted."""
+        with self.session() as session:
+            claimed = self._claimed_select(session, job_id, token, expected)
+            if claimed is None:
+                return False
+            job, step, dataset = claimed
+            now = self._clock(session)
+            dataset.expected = expected
+            dataset.stream_next, dataset.stream_floor = 0, floor
+            if self._stream(
+                session, job, dataset, BATCH_WINDOW, step.timeout, now
+            ):
+                self._select_done(session, claimed, expected, lookup_ns, now)
+            session.commit()
+        return True
+
+    def _select_done(
+        self,
+        session: Session,
+        claimed: tuple[Job, JobDelivery, JobDataset],
+        expected: int,
+        lookup_ns: int,
+        now: int,
+    ) -> None:
+        """A select is done and its first batches queued: count its
+        candidates and queue the group's next select."""
+        job, step, dataset = claimed
+        job.total_files += expected
+        job.last_progress = now
+        dataset.expected = expected
+        job.lookup_ns += lookup_ns
+        step.state = DONE
+        step.lease_until = step.deadline = None
+        if expected == 0:
+            self._dataset_drained(session, job, dataset)
+        else:
+            self._notify(session)
+        self._reserve_next_select(session, job, dataset.job_agent_id, now)
+        session.flush()
+        self._finalize(session, job)
+
+    def _stream(
+        self,
+        session: Session,
+        job: Job,
+        dataset: JobDataset,
+        batches: int,
+        timeout: int,
+        now: int,
+    ) -> bool:
+        """Queue up to `batches` more batches of a select of every file,
+        the next catalog files of its scope after `stream_next`, by the
+        (agent_group, id) index. Paths are read here, a window ahead of
+        the scan, never for the whole scope. When the scope is read
+        through, the batches must hold exactly the files the select
+        counted: a catalog that changed under the search ends it
+        incomplete, and this gives False. Call under the job lock."""
+        binding = session.get(JobAgent, dataset.job_agent_id)
+        if binding is None or binding.tail_watermark is None:
+            raise RuntimeError("A streamed select needs its pinned tail")
+        end, expected = binding.tail_watermark, dataset.expected or 0
+        group = session.exec(
+            select(AgentGroup.name).where(AgentGroup.id == binding.agent_id)
+        ).one()
+        last = session.exec(
+            select(JobDelivery.part, JobDelivery.end_offset)
+            .where(JobDelivery.dataset_id == dataset.id)
+            .where(JobDelivery.part >= 0)
+            .order_by(col(JobDelivery.part).desc())
+            .limit(1)
+        ).first()
+        part, position = (last[0] + 1, last[1] or 0) if last else (0, 0)
+        cursor, wanted = dataset.stream_next or 0, batches * BATCH_SIZE
+        found = session.exec(
+            select(CatalogFile.id, CatalogFile.path)
+            .where(CatalogFile.agent_group == group)
+            .where(col(CatalogFile.id) > cursor)
+            .where(col(CatalogFile.id) <= end)
+            .where(indexbackend.to_scan(job.taints, dataset.stream_floor or 0))
+            .order_by(col(CatalogFile.id))
+            .limit(wanted)
+        ).all()
+        cursor = found[-1][0] if len(found) == wanted else end
+        over = position + len(found) > expected
+        rows: List[Dict[str, Any]] = []
+        for offset in range(0, 0 if over else len(found), BATCH_SIZE):
+            names = [path for _, path in found[offset : offset + BATCH_SIZE]]
+            rows.append(
+                dict(
+                    dataset_id=dataset.id,
+                    job_id=job.internal_id,
+                    agent_id=binding.agent_id,
+                    part=part,
+                    lane=lanes.PRIORITY[job.lane],
+                    count=len(names),
+                    timeout=timeout,
+                    state=QUEUED,
+                    queued_at=now,
+                    attempts=0,
+                    start_offset=position,
+                    end_offset=position + len(names),
+                    manifest_sha256=manifest_digest(names),
+                    files=names,
+                    filtered=0,
+                    matched=0,
+                )
+            )
+            part, position = part + 1, position + len(names)
+        if rows:
+            session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
+            self._notify(session)
+        # Read through: the select is no different now from one that
+        # staged every batch.
+        dataset.stream_next = cursor if cursor < end else None
+        if over or (cursor >= end and position != expected):
+            self._mark_incomplete(
+                session,
+                job,
+                f"The catalog changed under the search: it counted "
+                f"{expected} files, then read {'more' if over else position}",
+                now,
+            )
+            return False
         return True
 
     # A batch result, once its job is locked and its lease checked: the
@@ -1162,6 +1288,11 @@ class Database:
                     scan_ns=scan_ns,
                 ),
             ).one()
+            if dataset.stream_next is not None and not self._stream(
+                session, job, dataset, 1, step.timeout, now
+            ):
+                session.commit()
+                return True
             if drained or complete or over:
                 # The rare end of a dataset or of the search, or a search
                 # that ran past its lane's budget.
