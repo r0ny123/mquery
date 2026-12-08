@@ -3,6 +3,7 @@ import argparse
 from multiprocessing import Process
 import logging
 import uuid
+from threading import Thread
 from time import sleep
 
 from .util import setup_logging
@@ -62,11 +63,16 @@ def main() -> None:
         db = Database()
         # The reaper: leases of dead workers go back to the queue.
         interval = min(5.0, lease_seconds() / 3)
+        timing = None
         while all(child.is_alive() for child in children):
             try:
                 db.watch_searches(db.now())
             except Exception:
                 logging.exception("Search watchdog failed")
+            # Timing rules may take longer than a worker report lasts.
+            if lanes.sweep_samples() and not (timing and timing.is_alive()):
+                timing = Thread(target=db.measure_sweeps, daemon=True)
+                timing.start()
             try:
                 db.report_workers(presence_id, args.group_id, len(children))
             except Exception:

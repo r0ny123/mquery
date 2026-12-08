@@ -13,7 +13,7 @@ from sqlmodel import select, update
 from .. import app, lanes, sweep, tasks
 from ..jobqueue import StepTimeout
 from ..config import app_config
-from ..lib import indexbackend, yarax
+from ..lib import indexbackend, samples, yarax
 from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
 from ..schema import QueryRequestSchema
@@ -316,6 +316,116 @@ def test_one_sweep_scans_for_all_waiting_searches(tmp):
     # The sweep itself is not listed as a search.
     listed = {job.id for job in lane_hunt.db.get_valid_jobs(None)}
     assert listed == set(ids.values())
+
+
+def test_slow_searches_share_a_sweep_of_their_own(lane_hunt, monkeypatch):
+    monkeypatch.setenv("LANES_SWEEP_SAMPLES", "sample")
+    monkeypatch.setenv("LANES_SWEEP_MAX_RULES", "2")
+    app_config.lanes.clear_cache()
+    lane_hunt.files("a", 5)
+    # Rules, CPU s/GB per rule (budget 0.1) and files matched. "big" has
+    # more rules than the cap and "untimed" could not be timed.
+    cases = {
+        "fast": ("rule fast { condition: true }", 0.05, 5),
+        "slow": ("rule slow { condition: not false }", 0.3, 5),
+        "slow2": ("rule slow2 { condition: false }", float("inf"), 0),
+        "big": (
+            "rule a { condition: false } rule b { condition: false }\n"
+            "rule c { condition: true }",
+            0.0,
+            5,
+        ),
+        "untimed": ("rule untimed { condition: false }", None, 0),
+    }
+    timed = []
+
+    def measure(source, sample, *args):
+        assert sample == [("sample", "sample", False)]
+        timed.append(source)
+        return "sample-1", next(c[1] for c in cases.values() if c[0] == source)
+
+    monkeypatch.setattr(yarax, "measure_isolated", measure)
+    ids = {
+        key: lane_hunt.submit(raw_yara=case[0]) for key, case in cases.items()
+    }
+    # Not before the rules are timed.
+    lane_hunt.db.watch_searches(lane_hunt.db.now())
+    assert all(lane_hunt.db.get_job(i).sweep_id is None for i in ids.values())
+    lane_hunt.db.measure_sweeps()
+    for _ in range(3):
+        lane_hunt.db.watch_searches(lane_hunt.db.now())
+        lane_hunt.drain()
+    jobs = {key: lane_hunt.db.get_job(i) for key, i in ids.items()}
+    sweeps = {key: job.sweep_id for key, job in jobs.items()}
+    assert sweeps["fast"] == sweeps["untimed"]
+    assert sweeps["slow"] == sweeps["slow2"]
+    assert len({sweeps["fast"], sweeps["slow"], sweeps["big"]}) == 3
+    for key, job in jobs.items():
+        assert job.status == JobStatus.done and job.files_errored == 0
+        assert (job.files_processed, job.files_matched) == (5, cases[key][2])
+        slow = key in ("slow", "slow2", "big")
+        assert (job.lane_reason == lanes.SLOW_REASON) == slow
+    # The same rules again are not timed again.
+    lane_hunt.submit(raw_yara=cases["slow"][0], full_run=True)
+    lane_hunt.db.measure_sweeps()
+    assert len(timed) == len(cases)
+
+
+def test_a_slow_sweep_waits_like_any_other(monkeypatch):
+    monkeypatch.setenv("LANES_SWEEP_SAMPLES", "sample")
+    monkeypatch.setenv("LANES_SWEEP_INTERVAL", "100")
+    app_config.lanes.clear_cache()
+    fast, slow, untimed = (
+        SimpleNamespace(sweep_sample=sample, sweep_cost=cost)
+        for sample, cost in (("", None), ("", 1.0), (None, None))
+    )
+    jobs = [
+        Job(internal_id=i, raw_yara=MATCHING, estimate={"share": share})
+        for i, share in enumerate((0.1, 0.1, 1, 0.95), 1)
+    ]
+    for job in jobs:
+        job.last_progress = 100
+    waiting = list(zip(jobs[:3], (slow, fast, untimed), strict=True))
+
+    def pick(now):
+        members, is_slow = lanes.sweep_members(waiting, now)
+        return [job.internal_id for job in members], is_slow
+
+    try:
+        assert pick(150) == ([], False)
+        waiting.append((jobs[3], fast))
+        assert pick(150) == ([2, 4], False)
+        # Both are ready: the one with the oldest search goes first.
+        assert pick(200) == ([1], True)
+    finally:
+        app_config.lanes.clear_cache()
+
+
+def test_rules_are_timed_on_the_sample_content(tmp_path):
+    raw, stored = tmp_path / "raw", tmp_path / "stored"
+    raw.write_bytes(b"candidate" * 4096)
+    stored.write_bytes(samples.encode(b"candidate" * 4096))
+    missing = (str(tmp_path / "missing"), "missing", False)
+
+    def measure(*sample):
+        return yarax.measure_isolated(MATCHING, list(sample), timeout=60)
+
+    fingerprint, cost = measure((str(raw), "x", False), missing)
+    assert fingerprint and cost is not None and cost >= 0
+    # The catalog says which file is stored, whatever its name.
+    assert measure((str(stored), "x", True))[0] == fingerprint
+    raw.write_bytes(b"changed")
+    assert measure((str(raw), "x", False))[0] != fingerprint
+    assert measure(missing) == ("", None)
+
+
+def test_a_lone_member_is_not_scanned_again_after_a_timeout():
+    member = sweep.Member(1, "a", MATCHING)
+    scanner = sweep.SharedScanner([member], yarax.Options(), 5)
+    timeout = yarax.Outcome(yarax.TIMEOUT, "timeout")
+    scanner.together = SimpleNamespace(scan=lambda *_: timeout)
+    assert scanner.scan(b"candidate", {}) == {1: timeout}
+    assert scanner.alone == {}
 
 
 def test_a_member_that_times_out_ends_incomplete_the_others_done(

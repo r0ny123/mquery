@@ -584,6 +584,75 @@ def translate_isolated(
     return _read_translation(stdout, code, timeout)
 
 
+def measure_isolated(
+    source: str,
+    sample: List[Tuple[str, str, bool]],
+    options: Options = Options(),
+    timeout: float = 90,
+    memory: int = 0,
+    max_size: int = 0,
+) -> Tuple[Optional[str], Optional[float]]:
+    """A fingerprint of the files of `sample` ((path, name, stored) each)
+    that the bounded child read ("" for none), and the CPU seconds per GB
+    the rules of `source` add to a scan of them over an empty ruleset.
+    Running out of time is infinitely slow; a failure costs None."""
+    request = _child_request(source, options, timeout, memory, None, False)
+    request["cpu"] += 5  # The deadline comes first: out of time is slow.
+    request["measure"] = dict(
+        sample=sample, max_size=max_size, timeout=timeout
+    )
+    try:
+        stdout, code = _run_child(request, timeout)
+    except CompileUnavailable:
+        return None, None
+    head, _, tail = stdout.partition(b"\n")
+    try:
+        fingerprint = json.loads(head)
+    except ValueError:
+        return None, None
+    try:
+        return fingerprint, float(json.loads(tail))
+    except (TypeError, ValueError):
+        return fingerprint, math.inf if code is None else None
+
+
+def _measure_child(source: str, options: Options, raw: Dict[str, Any]) -> None:
+    """Write the fingerprint of the sample once read, then the cost."""
+    digest = hashlib.sha256()
+    files = []
+    for path, name, stored in raw["sample"]:
+        try:
+            data = read_file(path, raw["max_size"], stored=stored)
+        except ReadFailed:
+            continue  # The fingerprint says which files were timed.
+        digest.update(
+            json.dumps([name, hashlib.sha256(data).hexdigest()]).encode()
+        )
+        files.append((data, externals_for(name, options)))
+    size = sum(len(data) for data, _ in files)
+
+    def cpu_ns(rules: Any) -> float:
+        scanner = FileScanner(rules, options, raw["timeout"])
+        started = time.process_time_ns()
+        for data, externals in files:
+            if scanner.scan(data, externals).kind == TIMEOUT:
+                return math.inf
+        return time.process_time_ns() - started
+
+    rules = compile_rules(source, options, False).rules
+    # What any ruleset costs, shared in a sweep: one pass of the pattern
+    # search, and the modules it imports.
+    floor = 'rule floor { strings: $a = "mquery floor" condition: $a }\n'
+    floor += "".join(f'import "{name}"\n' for name in rules.imports())
+    baseline = cpu_ns(compile_rules(floor, options, False).rules)
+    out = sys.stdout.buffer
+    out.write(json.dumps(digest.hexdigest() if size else "").encode() + b"\n")
+    out.flush()
+    # Nanoseconds per byte are seconds per GB.
+    cost = max(0, cpu_ns(rules) - baseline) / size if size else None
+    out.write(json.dumps(cost).encode() + b"\n")
+
+
 def _translate_child(source: str, raw: Dict[str, Any]) -> bytes:
     """The translation part of the child's output: one line of JSON."""
     started = time.monotonic_ns()
@@ -633,6 +702,9 @@ def _compile_child() -> None:
             "size": len(done.blob),
         }
         out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
+    if request.get("measure"):
+        options = Options.from_key(request["options"])
+        _measure_child(request["source"], options, request["measure"])
     if request.get("translate"):
         # The compile's answer leaves before the translator starts, so
         # that it survives a translator that takes the process down.
