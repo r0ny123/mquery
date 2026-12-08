@@ -3,7 +3,7 @@ use crate::{
     explain,
     ir::Q,
     lower::{lower, Budget},
-    pattern, Options, Result,
+    mutate, pattern, Options, Result,
 };
 use serde_json::{json, Value};
 use std::{
@@ -74,8 +74,20 @@ impl Namespace {
         }
         let mut patterns = Vec::new();
         for p in rule.patterns.iter().flatten() {
-            let pat = pattern::translate(p, opts, &mut ctx.budget)?;
-            let q = lower(&pat, &opts.limits, &mut ctx.budget)?;
+            let (pat, len) = pattern::translate(p, opts, &mut ctx.budget)?;
+            let mut q = lower(&pat, &opts.limits, &mut ctx.budget)?;
+            // Every literal in `q` is part of one match, and an OR keeps
+            // alternatives apart, so `q` holds on the matched bytes alone.
+            // A match no longer than the span therefore satisfies `q` inside
+            // one span. One pattern at a time: two matches can be far apart.
+            if let Some(span) = opts.near {
+                if mutate("near") {
+                    q = Q::near(span, q);
+                } else if let Some(len) = len.filter(|n| *n <= span) {
+                    // The mutation under-reports the span by one byte.
+                    q = Q::near(len - usize::from(mutate("nearshort")), q);
+                }
+            }
             patterns.push(explain::pattern(p, &q, src, opts.explain));
             ctx.idents.push(p.identifier().name);
             ctx.queries.push(q);

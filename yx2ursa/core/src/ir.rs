@@ -52,6 +52,17 @@ impl Pat {
     pub fn bytes(b: &[u8]) -> Pat {
         Pat::Seq(b.iter().map(|x| Elem::Set(BSet::one(*x))).collect())
     }
+
+    /// Longest string of the language, None when it has a gap.
+    pub fn max_len(&self) -> Option<usize> {
+        match self {
+            Pat::Seq(s) => (!s.contains(&Elem::Gap)).then_some(s.len()),
+            Pat::Alt(v) => v.iter().try_fold(0, |m, p| Some(m.max(p.max_len()?))),
+            Pat::Cat(v) => v
+                .iter()
+                .try_fold(0usize, |m, p| m.checked_add(p.max_len()?)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +82,7 @@ pub enum Q {
     And(Vec<Q>),
     Or(Vec<Q>),
     Min(usize, Vec<Q>),
+    Near(usize, Box<Q>), // (span, q), see Q::near
 }
 
 pub const MIN_LIT: usize = 3; // shortest literal ursadb can use (gram3)
@@ -140,6 +152,17 @@ impl Q {
         Q::Min(k, rest)
     }
 
+    /// Every string `q` is built from must lie in one stretch of at most
+    /// `span` bytes of any file that satisfies it. An index that can't
+    /// check that answers `q` alone.
+    pub fn near(span: usize, q: Q) -> Q {
+        if q.is_all() {
+            Q::All
+        } else {
+            Q::Near(span, Box::new(q))
+        }
+    }
+
     pub fn is_all(&self) -> bool {
         *self == Q::All
     }
@@ -183,6 +206,9 @@ impl Q {
                 k,
                 v.iter().map(|q| q.render()).collect::<Vec<_>>().join(", ")
             ),
+            // The text query has no locality: the whole file stands in for
+            // the stretch, which selects a superset.
+            Q::Near(_, q) => q.render(),
         }
     }
 
@@ -203,6 +229,7 @@ impl Q {
             Q::Min(k, v) => {
                 json!({"min": k, "of": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()})
             }
+            Q::Near(span, q) => json!({"near": q.to_json(), "span": span}),
         }
     }
 
@@ -211,6 +238,7 @@ impl Q {
         match self {
             Q::All | Q::Lit(_) | Q::Size { .. } => 1,
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => 1 + v.iter().map(Q::depth).max().unwrap_or(0),
+            Q::Near(_, q) => 1 + q.depth(),
         }
     }
 
@@ -220,6 +248,7 @@ impl Q {
             Q::Size { .. } => 9,
             Q::Lit(b) => 1 + b.len(),
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => 1 + v.iter().map(Q::cost).sum::<usize>(),
+            Q::Near(_, q) => 1 + q.cost(),
         }
     }
 
@@ -228,6 +257,7 @@ impl Q {
             Q::All | Q::Size { .. } => 0,
             Q::Lit(_) => 1,
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => v.iter().map(|q| q.n_lits()).sum(),
+            Q::Near(_, q) => q.n_lits(),
         }
     }
 }

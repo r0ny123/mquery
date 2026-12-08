@@ -30,7 +30,14 @@ pub struct Options {
     pub explain: bool,
     /// Emit ursadb's `filesize` leaf. Turn off for an ursadb without it.
     pub filesize: bool,
+    /// Wrap the query of each pattern whose matches are at most this many
+    /// bytes long in a `near` node, for an index that can tell which grams
+    /// of a file lie close together. None emits no `near`.
+    pub near: Option<usize>,
 }
+
+/// The span `near` is checked against unless told otherwise.
+pub const NEAR_SPAN: usize = 256;
 
 impl Default for Options {
     fn default() -> Self {
@@ -39,6 +46,7 @@ impl Default for Options {
             limits: Limits::default(),
             explain: false,
             filesize: true,
+            near: None,
         }
     }
 }

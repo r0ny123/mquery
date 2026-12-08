@@ -1,6 +1,7 @@
 """Check the installed wheel and the scanner used by mquery."""
 
 import base64
+import json
 from importlib.metadata import version
 from pathlib import Path
 import os
@@ -97,6 +98,13 @@ assert yx2ursa.translate(source)["combined"] == "{616263}"
 regex = r"rule r { strings: $a=/abc\R/ condition: $a }"
 assert yx2ursa.translate(regex)["combined"] == "{}"
 assert yx2ursa.translate(regex, relaxed_re=True)["combined"] == "{61626352}"
+near = yx2ursa.translate(source, near=yx2ursa.NEAR_SPAN)
+assert near["combined_ir"] == {"near": {"lit": "616263"}, "span": 3}
+assert near["combined"] == "{616263}"
+assert "near" not in json.dumps(yx2ursa.translate(source)["combined_ir"])
+long = 'rule r { strings: $a="%s" condition: $a }' % ("a" * 257)
+long = yx2ursa.translate(long, near=256)["combined_ir"]
+assert "near" not in json.dumps(long)
 print(
-    "Wheel smoke passed: inline flags, empty files, hex, wide, base64 alignments, filesize, limits, relaxed regex"
+    "Wheel smoke passed: inline flags, empty files, hex, wide, base64 alignments, filesize, limits, relaxed regex, near"
 )

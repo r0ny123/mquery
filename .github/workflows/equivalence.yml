@@ -108,3 +108,15 @@ jobs:
       # Every planted bug must be caught.
       - name: Mutation check
         run: .venv/bin/python tools/equiv/equiv.py mutation --yx2ursa bin/yx2ursa-mutate
+      # `near` nodes, checked on chunks and seams as the index cuts them,
+      # also with a window one byte under the span. The small span and
+      # chunks put cuts into the small generated samples.
+      - name: Near
+        run: |
+          .venv/bin/python tools/equiv/equiv.py cases \
+            --yx2ursa bin/yx2ursa --near-span 256 --window 256,255
+          .venv/bin/python tools/equiv/equiv.py fuzz --yx2ursa bin/yx2ursa \
+            --seeds 11,12 --sources 3000 --near-span 8 --window 8,7 --cdc-avg 32
+          .venv/bin/python tools/equiv/equiv.py mutation \
+            --yx2ursa bin/yx2ursa-mutate --switches near,nearshort \
+            --near-span 256 --window 256,255

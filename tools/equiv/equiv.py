@@ -28,6 +28,15 @@ Layers:
 --yx2ursa takes the path of the yx2ursa binary or `module` for the installed
 Python binding.
 
+--near-span T asks the translator for `near` nodes for patterns of at most T
+bytes. They are evaluated on the sample cut as an s2 segment cuts it (average
+--cdc-avg bytes) with a seam of W-1 bytes on either side of every cut, for
+each segment window W in --window (default T); literals are then taken as s2
+takes them, gram by gram. A window under T is how a span reported too short
+shows. A small T and average put cuts into the small generated samples. The
+mutation layer then also plants "near ignores the span" and "the span is one
+byte short".
+
 s2_coverage.py is the next layer: the same question asked of a real ursadb
 index, rule by rule and file by file.
 """
@@ -56,6 +65,7 @@ from check import (  # noqa: E402
     scanner,
     yx2ursa_backend,
 )
+from irev import Chunker  # noqa: E402
 
 MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size"]
 
@@ -138,11 +148,30 @@ def finish(reports):
     return 0
 
 
+def near(a, mutate=None):
+    """Backend and unit models for the --near-span options."""
+    backend = yx2ursa_backend(a.yx2ursa, mutate, near=a.near_span)
+    if a.near_span is None:
+        return backend, None
+    return backend, [Chunker(w, a.cdc_avg) for w in windows(a)]
+
+
+def windows(a):
+    return a.window or [a.near_span]
+
+
+def near_fixtures(a):
+    """Windows and chunk size the crafted cases plant around."""
+    return (windows(a), a.cdc_avg) if a.near_span else ((256,), 4096)
+
+
 def cmd_cases(a):
-    backend = yx2ursa_backend(a.yx2ursa)
+    backend, units = near(a)
     t = time.time()
-    cases = crafted.generate(a.seed, a.crafted_fuzz) + list(load_regressions())
-    r = Report(f"cases ({backend.name})")
+    cases = crafted.generate(a.seed, a.crafted_fuzz, *near_fixtures(a)) + list(
+        load_regressions()
+    )
+    r = Report(f"cases ({backend.name})", units)
     run_cases(cases, backend, r)
     r.stats["cases"] = len(cases)
     r.stats["secs"] = round(time.time() - t)
@@ -150,11 +179,13 @@ def cmd_cases(a):
 
 
 def cmd_fuzz(a):
-    backend = yx2ursa_backend(a.yx2ursa)
+    backend, units = near(a)
     reports = []
     for seed in a.seeds:
         t = time.time()
-        r = Report(f"fuzz seed {seed} x {a.sources} sources ({backend.name})")
+        r = Report(
+            f"fuzz seed {seed} x {a.sources} sources ({backend.name})", units
+        )
         run_fuzz(a.sources, seed, backend, r)
         r.stats["secs"] = round(time.time() - t)
         reports.append(r)
@@ -165,17 +196,20 @@ def cmd_mutation(a):
     missed = []
     regressions = None
     used = 0
-    for m in a.switches:
+    switches = a.switches or MUTATIONS + ["near", "nearshort"] * (
+        a.near_span is not None
+    )
+    for m in switches:
         t = time.time()
-        backend = yx2ursa_backend(a.yx2ursa, m)
-        r = Report(f"mutation {m}")
+        backend, units = near(a, m)
+        r = Report(f"mutation {m}", units)
         run_fuzz(a.sources, a.seed, backend, r, stop_on_fn=True)
         used = max(used, r.stats["sources"])
         where = "fuzz"
         if not r.n_false_negatives():
-            regressions = regressions or crafted.generate() + list(
-                load_regressions()
-            )
+            regressions = regressions or crafted.generate(
+                20261205, 0, *near_fixtures(a)
+            ) + list(load_regressions())
             run_cases(regressions, backend, r, stop_on_fn=True)
             where = "cases"
         n = r.n_false_negatives()
@@ -192,8 +226,9 @@ def cmd_mutation(a):
             missed.append(m)
     # Control: the same debug build with no bug planted must pass the same
     # budget, so each catch above is down to the planted bug.
-    r = Report(f"mutation control, no switch, {used} sources")
-    run_fuzz(used, a.seed, yx2ursa_backend(a.yx2ursa), r)
+    backend, units = near(a)
+    r = Report(f"mutation control, no switch, {used} sources", units)
+    run_fuzz(used, a.seed, backend, r)
     if r.n_failures():
         r.print()
         print("the debug build fails without a planted bug")
@@ -205,7 +240,7 @@ def cmd_mutation(a):
             print(f"::error title=mutation check::{msg}")
         print(msg)
         return 1
-    print(f"OK: all {len(a.switches)} planted bugs caught")
+    print(f"OK: all {len(switches)} planted bugs caught")
     return 0
 
 
@@ -241,7 +276,7 @@ def _scan(path):
 
 
 def cmd_real(a):
-    backend = yx2ursa_backend(a.yx2ursa)
+    backend, units = near(a)
     rule_files = {}
     rejected = 0
     for p in sorted(
@@ -285,7 +320,7 @@ def cmd_real(a):
                 print(i, "scanned", round(time.time() - t), "s", flush=True)
     if out:
         out.close()
-    r = Report(f"real {a.rules} x {a.corpus} ({backend.name})")
+    r = Report(f"real {a.rules} x {a.corpus} ({backend.name})", units)
     names = list(rule_files)
     trs = dict(
         zip(
@@ -328,6 +363,13 @@ def main(argv=None):
         sp.add_argument(
             "--yx2ursa", required=True, help="binary path or 'module'"
         )
+        sp.add_argument("--near-span", type=int, help="emit and check near")
+        sp.add_argument(
+            "--window",
+            type=lambda s: [int(x) for x in s.split(",")],
+            help="segment windows to check near on (default: the span)",
+        )
+        sp.add_argument("--cdc-avg", type=int, default=4096)
 
     sp = sub.add_parser("cases", help="layer 1: crafted and regression cases")
     common(sp)
@@ -354,9 +396,7 @@ def main(argv=None):
         "--sources", type=int, default=3000, help="fuzz budget per bug"
     )
     sp.add_argument("--seed", type=int, default=7)
-    sp.add_argument(
-        "--switches", type=lambda s: s.split(","), default=MUTATIONS
-    )
+    sp.add_argument("--switches", type=lambda s: s.split(","), default=None)
     sp.set_defaults(func=cmd_mutation)
 
     sp = sub.add_parser("real", help="layer 3: rules against a local corpus")

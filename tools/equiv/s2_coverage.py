@@ -30,6 +30,9 @@ back.
       --s2 ~/ursadb/target/release/s2 --work /tmp/cov \\
       --rules signator=~/signator-rules/rules --corpus malpedia=~/malpedia
 
+With --near-span N --chunk-bytes M the queries carry `near` nodes and the
+segments index chunks of about M bytes, so they are answered chunk by chunk.
+
 `slice` writes the crafted and regression cases of equiv.py out as a rule
 set and a corpus. Files are read, never executed.
 
@@ -508,10 +511,13 @@ def check_index(listing, expected_paths, canary_paths, report):
 class S2Index:
     """In-process stage-2 index built with the `s2` CLI and queried with s2py."""
 
-    def __init__(self, s2_bin, work):
+    def __init__(self, s2_bin, work, chunk_bytes=None):
         import s2py
 
         self.s2_bin = s2_bin
+        self.chunking = (
+            [] if chunk_bytes is None else ["--chunk-bytes", str(chunk_bytes)]
+        )
         self.s2py = s2py
         self.dir = os.path.join(work, "s2db")
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -538,7 +544,7 @@ class S2Index:
                 self.catalog[cid] = path
                 fh.write(f"{cid}\t{path}\n")
         subprocess.run(
-            [self.s2_bin, "build", seg_path, manifest],
+            [self.s2_bin, "build", seg_path, manifest, *self.chunking],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -769,7 +775,7 @@ def cmd_run(a):
             f"{pinned_yara_version()} (--any-yara-x to run anyway)"
         )
     args = [] if a.filesize else ["--no-filesize"]
-    backend = yx2ursa_backend(a.yx2ursa, a.mutate, args)
+    backend = yx2ursa_backend(a.yx2ursa, a.mutate, args, a.near_span)
 
     # files, in a fixed number of batches, each with its canary
     corpus = []
@@ -850,7 +856,7 @@ def cmd_run(a):
     per = -(-len(corpus) // a.datasets) or 1
     batches = [corpus[i * per : (i + 1) * per] for i in range(a.datasets)]
     batches.append(planted)
-    ursa = S2Index(a.s2, work)
+    ursa = S2Index(a.s2, work, a.chunk_bytes)
     try:
         for i, batch in enumerate(batches):
             ursa.index(
@@ -964,8 +970,10 @@ def cmd_run(a):
     )
     summary.update(
         yara_x=yara_version(),
-        index="s2",
-        translator=backend.name + ("" if a.filesize else " --no-filesize"),
+        index="s2"
+        + (f" --chunk-bytes {a.chunk_bytes}" if a.chunk_bytes else ""),
+        translator=" ".join([backend.name, *args])
+        + (f" --near-span {a.near_span}" if a.near_span else ""),
         datasets=len(datasets),
         seconds=round(time.time() - t0),
         phases=phases,
@@ -1154,6 +1162,12 @@ def main(argv=None):
         dest="filesize",
         action="store_false",
         help="translate without the filesize filter",
+    )
+    sp.add_argument(
+        "--near-span", type=int, help="translate with near nodes up to N"
+    )
+    sp.add_argument(
+        "--chunk-bytes", type=int, help="index chunks of about N bytes"
     )
     sp.add_argument("--no-plant", dest="plant", action="store_false")
     sp.add_argument("--datasets", type=int, default=8)

@@ -13,6 +13,7 @@ import re._constants as sre_c
 import re._parser as sre_parse
 
 import yara_x
+from irev import _M, GEAR, Chunker
 
 
 def _compile(src):
@@ -22,8 +23,10 @@ def _compile(src):
     return c.build()
 
 
-def generate(seed=20261205, nfuzz=0):
-    """Returns a list of dicts {id, group, rule, sample} (sample is bytes), without duplicates."""
+def generate(seed=20261205, nfuzz=0, windows=(256,), avg=4096):
+    """Returns a list of dicts {id, group, rule, sample} (sample is bytes), without duplicates.
+    The near cases are planted across cuts of chunks of about `avg` bytes,
+    for each segment window in `windows`."""
     SEED = seed
     rnd = random.Random(SEED)
     cases = []  # (id, group, rule, bytes)
@@ -1163,6 +1166,9 @@ def generate(seed=20261205, nfuzz=0):
             for sm in samples_for([k[2] for k in ks], 6):
                 add(f"fuzz/cond{i}", "fuzz-cond", rule, sm)
 
+    for w in windows:
+        cases += near_cases(SEED, w, avg)
+    cases += near_fixed()
     seen = set()
     res = []
     for cid, grp, rule, data in cases:
@@ -1170,3 +1176,302 @@ def generate(seed=20261205, nfuzz=0):
             seen.add((rule, data))
             res.append({"id": cid, "group": grp, "rule": rule, "sample": data})
     return res
+
+
+# ---- matches across chunk cuts ---------------------------------------------
+
+
+def ends(c, stretch):
+    """Whether a chunk whose hashed bytes are these ends after them."""
+    h = 0
+    for b in stretch:
+        h = ((h << 1) + GEAR[b]) & _M
+    return not h & c.mask_s
+
+
+def force_cut(c, buf, pos, free):
+    """Set buf at the two indices in `free`, shortly before pos, so that a
+    chunk ends at pos if the one it is in starts where it does now."""
+    s = max([0] + [x for x in c.cuts(bytes(buf[:pos])) if x < pos])
+    if pos - s <= c.mn or min(free) < s + c.mn:
+        return False
+    h = 0
+    for j in range(s + c.mn, pos):
+        h = ((h << 1) + (0 if j in free else GEAR[buf[j]])) & _M
+    sa, sb = (pos - 1 - f for f in free)
+    for x in range(256):
+        t = h + (GEAR[x] << sa)
+        for y in range(256):
+            if not (t + (GEAR[y] << sb)) & _M & c.mask_s:
+                buf[free[0]], buf[free[1]] = x, y
+                return True
+    return False
+
+
+def plant_across_cut(c, rnd, make, k, free=None, size=12000):
+    """Random bytes holding a payload from make() with a chunk cut after its
+    first k bytes, checked by chunking the result; returns (file, final
+    payload). The cut is forced through two bytes: just before the payload
+    when k <= 48 (closer to the cut they decide the hash's top bits), else
+    the payload offsets in `free`. Without those, new payloads are drawn
+    until one ends a chunk at k."""
+    for _ in range(40):
+        d = bytearray(rnd.randbytes(size))
+        s = rnd.choice([0, *c.cuts(bytes(d))])
+        # close after the chunk's minimum, so the hash covers few bytes
+        pos = s + c.mn + (k + 2 if k <= 48 else 2) + rnd.randrange(16)
+        start = pos - k
+        payload = make()
+        if start < 2 or start + len(payload) > len(d):
+            continue
+        if k <= 48:
+            idx = (start - 2, start - 1)
+        elif free is not None:
+            idx = tuple(start + f for f in free)
+        else:
+            idx = None
+            for _ in range(1 << 17):
+                d[start : start + len(payload)] = payload
+                if ends(c, d[s + c.mn : pos]):
+                    break
+                payload = make()
+            else:
+                continue
+        d[start : start + len(payload)] = payload
+        if idx is not None and not force_cut(c, d, pos, idx):
+            continue
+        if pos in c.cuts(bytes(d)):
+            return bytes(d), bytes(d[start : start + len(payload)])
+    raise RuntimeError("could not plant across a cut")
+
+
+def _esc(b):
+    return "".join(
+        chr(x) if 0x20 <= x < 0x7F and x not in b'"\\' else f"\\x{x:02x}"
+        for x in b
+    )
+
+
+def _wide(b):
+    return bytes(y for x in b for y in (x, 0))
+
+
+def b64_patterns(s):
+    """What YARA-X searches for `s base64`: one string per alignment."""
+    out = []
+    for i in range(3):
+        p = (b"XX" + s)[i:]
+        e = base64.b64encode(p).rstrip(b"=")
+        out.append(e[(3, 2, 0)[i] : len(e) - (1 if len(p) % 3 else 0)])
+    return out
+
+
+ALNUM = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
+def near_kinds(rnd, w):
+    """Per pattern kind, the sizes to try around window w and a builder:
+    size -> (make, offset and length of the match in the payload,
+    declaration from the final payload, payload offsets free for a cut
+    after k bytes)."""
+    key = rnd.choice([1, 2])
+
+    def text(n):
+        return bytes(rnd.choice(ALNUM) for _ in range(n))
+
+    def rx(b):
+        return "".join(chr(x) if x in ALNUM else f"\\x{x:02x}" for x in b)
+
+    def flat(n, enc, decl, free):
+        return (lambda: enc(text(n)), 0, len(enc(b"x" * n)), decl, free)
+
+    def pair(k):
+        return (k - 2, k - 1) if k >= 2 else None
+
+    def wpair(k):
+        return (k - 3, k - 1) if k >= 3 and k % 2 else None
+
+    def b64(n, j, wide):
+        enc = _wide if wide else (lambda b: b)
+        raw = text(n)
+        payload = enc(base64.b64encode(rnd.randbytes(j) + raw + b"..."))
+        pat = enc(next(p for p in b64_patterns(raw) if enc(p) in payload))
+        off, mod = payload.index(pat), "base64wide" if wide else "base64"
+
+        def make():
+            raw = text(n)
+            return enc(base64.b64encode(rnd.randbytes(j) + raw + b"..."))
+
+        def decl(p):
+            raw = base64.b64decode(p[:: 2 if wide else 1])[j : j + n]
+            return f'"{_esc(raw)}" {mod}'
+
+        return (make, off, len(pat), decl, lambda k: None)
+
+    def b64_sizes(wide):
+        def longest(n):
+            return max(map(len, b64_patterns(b"x" * n))) * (1 + wide)
+
+        under = [n for n in range(3, w) if longest(n) <= w]
+        over = [n for n in range(3, w + 3) if longest(n) > w]
+        sizes = {under[-1], over[0]} if under else {over[0]}
+        sizes |= {n for n in under if longest(n) == w - 1}
+        return sorted((n, j) for n in sizes for j in range(3))
+
+    def hexp(n):
+        def make():
+            jump = rnd.randbytes(n - 12)
+            nib = bytes([0x40 | rnd.randrange(16)])
+            return text(3) + b"WXYZ" + rnd.randbytes(1) + nib + jump + text(3)
+
+        def decl(p):
+            return "{ %s ( 41 42 43 44 | 57 58 59 5A ) ?? 4? [0-%d] %s }" % (
+                p[:3].hex(" "),
+                len(p) - 12,
+                p[-3:].hex(" "),
+            )
+
+        return (make, 0, n, decl, lambda k: pair(k) if k >= 11 else None)
+
+    def regex(n):
+        def make():
+            digits = bytes(rnd.choice(b"0123456789") for _ in range(n - 14))
+            return text(3) + b"WXYZTAIL" + digits + text(3)
+
+        def decl(p):
+            return (
+                f"/{rx(p[:3])}(ABCD|WXYZ)(TAIL)?[0-9]{{0,{len(p) - 14}}}"
+                f"{rx(p[-3:])}/"
+            )
+
+        return (make, 0, n, decl, lambda k: pair(k) if k >= n - 1 else None)
+
+    near = [w - 1, w, w + 1]
+    half = [(w - 1) // 2, w // 2, w // 2 + 1]
+    unxor = lambda p: bytes(x ^ key for x in p)  # noqa: E731
+    return {
+        "plain": (
+            near,
+            lambda n: flat(n, bytes, lambda p: f'"{_esc(p)}"', pair),
+        ),
+        "nocase": (
+            near,
+            lambda n: flat(
+                n,
+                lambda b: bytes(
+                    x ^ 0x20 if chr(x).isalpha() and rnd.random() < 0.5 else x
+                    for x in b
+                ),
+                lambda p: f'"{_esc(p.swapcase())}" nocase',
+                pair,
+            ),
+        ),
+        "xor": (
+            near,
+            lambda n: flat(
+                n, unxor, lambda p: f'"{_esc(unxor(p))}" xor(1-2)', pair
+            ),
+        ),
+        "wide": (
+            half,
+            lambda n: flat(
+                n, _wide, lambda p: f'"{_esc(p[::2])}" ascii wide', wpair
+            ),
+        ),
+        "widexor": (
+            half,
+            lambda n: flat(
+                n,
+                lambda b: unxor(_wide(b)),
+                lambda p: f'"{_esc(unxor(p[::2]))}" wide xor(1-2)',
+                wpair,
+            ),
+        ),
+        "b64": (b64_sizes(False), lambda nj: b64(*nj, False)),
+        "b64wide": (b64_sizes(True), lambda nj: b64(*nj, True)),
+        "hex": ([n for n in near if n >= 12], hexp),
+        "regex": ([n for n in near if n >= 14], regex),
+    }
+
+
+def near_cases(seed, w=256, avg=4096):
+    """Patterns whose encoded matches are about w-1, w and w+1 bytes long,
+    planted so that a chunk cut falls right after the first byte of the
+    match, before its last byte, or in between. A segment with window w
+    that checks a longer one inside one chunk or seam loses it."""
+    c = Chunker(w, avg)
+    rnd = random.Random(f"{seed}-near-{w}-{avg}")
+    out = []
+    for kind, (sizes, build) in near_kinds(rnd, w).items():
+        for size in sizes:
+            make, off, mlen, decl, free = build(size)
+            for k in [1, mlen - 1, rnd.randrange(2, max(3, mlen - 1))]:
+                at = off + k
+                if at > 48 and free(at) is None and k != mlen - 1:
+                    continue
+                # A payload can hold a cut of its own: then try another.
+                for _ in range(20):
+                    try:
+                        data, p = plant_across_cut(c, rnd, make, at, free(at))
+                        break
+                    except RuntimeError:
+                        continue
+                else:
+                    raise RuntimeError(f"no plant for {kind} {size} @{k}")
+                rule = f"rule r {{ strings: $a = {decl(p)} condition: $a }}"
+                cid = f"near{w}/{kind}{size}@{k}".replace(" ", "")
+                out.append((cid, "near", rule, data))
+    # ABCD Q* WXYZ: no chunk or seam holds w+1 of it after the first byte
+    m = b"ABCD" + b"Q" * (w - 7) + b"WXYZ"
+    for x in (m, m[1:]):
+        data, _ = plant_across_cut(c, rnd, lambda x=x: x, 1)
+        rule = f'rule r {{ strings: $a = "{x.decode()}" condition: $a }}'
+        out.append((f"near{w}/abcd{len(x)}", "near", rule, data))
+    return out
+
+
+def near_fixed():
+    """Conditions over strings that stay file level."""
+    rnd = random.Random(5)
+    far = b"ABCD" + rnd.randbytes(40000) + b"WXYZ"
+    return [
+        (f"near/{cid}", "near", rule, data)
+        for cid, rule, data in [
+            (
+                "2of",
+                'rule r { strings: $a = "ABCD" $b = "WXYZ" condition: 2 of ($a, $b) }',
+                far,
+            ),
+            # no match: one pattern's grams in two far apart chunks
+            (
+                "apart",
+                "rule r { strings: $a = { 41 42 43 44 [0-8] 57 58 59 5A } condition: $a }",
+                far,
+            ),
+            (
+                "size",
+                'rule r { strings: $a = "WXYZ" condition: filesize == 1 or $a }',
+                b"X",
+            ),
+            (
+                "not",
+                'rule r { strings: $a = "ABCDE" condition: not $a }',
+                b"ABCDxBCDE",
+            ),
+            (
+                "zero",
+                'rule r { strings: $a = "ABCDE" condition: #a == 0 }',
+                b"ABCDxBCDE",
+            ),
+            (
+                "math",
+                'import "math" rule r { strings: $a = "WXYZ" condition: math.entropy(0, filesize) == 0.0 or $a }',
+                bytes(32),
+            ),
+            (
+                "ok",
+                'rule r { strings: $a = "WXYZ" $b = "OK" condition: 1 of them }',
+                b"OK",
+            ),
+        ]
+    ]
