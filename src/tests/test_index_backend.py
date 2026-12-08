@@ -1111,6 +1111,28 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
         app_config.lanes.clear_cache()
 
 
+def test_route_prices_a_byte_changing_filter_as_every_file(monkeypatch):
+    """The worker scans every file then, so the narrowed rule isn't priced."""
+    archive = importlib.import_module(f"{_pkg}.plugins.archive")
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    monkeypatch.setenv("MQUERY_PLUGINS", f"{_pkg}.plugins.archive:GzipPlugin")
+    config.app_config.lanes.clear_cache()
+    config.app_config.mquery.clear_cache()
+    assert archive.GzipPlugin.is_filter
+    try:
+        stage2 = MagicMock(return_value=10)
+        monkeypatch.setattr(indexbackend, "candidate_bytes", stage2)
+        agents = {"s2": SimpleNamespace(id=1)}
+        pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
+        scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
+        assert lanes.route(agents, "{484954}", [], s2=scope).lane == "sweep"
+        stage2.assert_not_called()
+    finally:
+        monkeypatch.undo()
+        config.app_config.lanes.clear_cache()
+        config.app_config.mquery.clear_cache()
+
+
 def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
     session = MagicMock()
     session.execute.return_value.one.return_value = (2, 3)
