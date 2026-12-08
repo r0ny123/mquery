@@ -280,7 +280,6 @@ def test_rule_source_is_bounded_and_well_formed(fake_db, raw_yara, ok):
         lambda: LivehuntRuleSchema(raw_yara=raw_yara),
         lambda: QueryRequestSchema(
             raw_yara=raw_yara,
-            taints=[],
             method="query",
             files_limit=None,
             reference=None,

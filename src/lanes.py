@@ -12,11 +12,9 @@ A search goes to one of three lanes when it is submitted:
   whose rules are slow to scan wait for a sweep of their own kind (see
   sweep_members), so they don't slow the shared one down.
 
-The cost guard measures the candidates' bytes on the pinned s2 index, as
-a share of the indexed bytes within the taints the search asks for. The
-lane boundaries are such shares, and so are the byte budgets: a search
-that scans more than its lane allows is moved to the next lane instead of
-finishing where it is.
+The cost guard measures the candidates' bytes on the pinned s2 index as
+a share of the active corpus bytes. Lane boundaries and byte budgets use
+those shares. A search that exceeds its budget moves to the next lane.
 
 A query that selects every file goes straight to the sweep unless it can
 reuse an earlier search, as does any search past the batch boundary.
@@ -33,7 +31,6 @@ from typing import (
     Any,
     Callable,
     Dict,
-    FrozenSet,
     List,
     NamedTuple,
     Optional,
@@ -116,7 +113,7 @@ def sweep_members(
 ) -> Tuple[List["Job"], bool]:
     """The searches of the next shared sweep, if one is ready, and whether
     it is the slow one, from those waiting with their rulesets (oldest
-    first). A sweep is for one set of taints; searches with others wait.
+    first).
 
     With lanes.sweep_samples, a search over sweep_max_rules rules, or
     over sweep_rule_budget per rule (Database.measure_sweeps), is slow.
@@ -128,18 +125,17 @@ def sweep_members(
     oldest search goes first."""
     config, interval = app_config.lanes, app_config.lanes.sweep_interval
     timed = bool(sweep_samples())
-    kinds: Dict[Tuple[Tuple[str, ...], bool], List["Job"]] = {}
+    kinds: Dict[bool, List["Job"]] = {}
     for job, ruleset in waiting:
-        taints = tuple(sorted(job.taints or []))
         if not timed or ruleset is None:
-            kinds.setdefault((taints, False), []).append(job)
+            kinds.setdefault(False, []).append(job)
         elif ruleset.sweep_sample is not None:
             rules, cost = rule_count(job.raw_yara), ruleset.sweep_cost
             slow = (
                 rules > config.sweep_max_rules
                 or (cost or 0) > config.sweep_rule_budget * rules
             )
-            kinds.setdefault((taints, slow), []).append(job)
+            kinds.setdefault(slow, []).append(job)
     # A search with no estimate (one the index can't narrow) reads
     # everything anyway.
     ready = [
@@ -150,7 +146,7 @@ def sweep_members(
     ]
     if not ready:
         return [], False
-    (_, slow), members = min(ready, key=lambda kind: kind[1][0].internal_id)
+    slow, members = min(ready, key=lambda kind: kind[1][0].internal_id)
     if slow:
         rules = list(accumulate(rule_count(job.raw_yara) for job in members))
         members = members[
@@ -193,26 +189,26 @@ class S2Scope(NamedTuple):
     pins: Dict[str, indexbackend.PinnedScope]
     ir: str
     reuse_floors: Optional[Dict[int, int]] = None
+    pinned_ns: Optional[int] = None
 
 
-# Per (group, taints), the eligible catalog files up to a generation
+# Per group, the catalog files up to a generation
 # watermark: (watermark, files with no recorded size, their bytes).
-# Catalog rows up to a published watermark never change (see
-# Database.publish_generation), so each process counts them once and a
-# later watermark only adds the rows above the one counted. Emptied when
-# it reaches CORPUS_ENTRIES, as taint sets come from the searches.
-_corpus: Dict[Tuple[str, FrozenSet[str]], Tuple[int, int, int]] = {}
+# File sizes up to a published watermark stay fixed, so a later watermark
+# only adds the rows above the one counted. Retirements are subtracted
+# separately using the search's pin.
+_corpus: Dict[str, Tuple[int, int, int]] = {}
 CORPUS_ENTRIES = 64
 
 
 def _sizes(
-    session: Session, group: str, taints: List[str], after: int, upto: int
+    session: Session, group: str, after: int, upto: int, condition: Any = None
 ) -> Tuple[int, int]:
     """Files with no recorded size, and the bytes of the rest, of the
-    catalog files with `taints` and an id in (after, upto]."""
+    catalog files with an id in (after, upto]."""
     if upto <= after:
         return 0, 0
-    total, sized, size = session.execute(
+    query = (
         sa_select(
             func.count(),
             func.count(col(CatalogFile.size)),
@@ -221,8 +217,10 @@ def _sizes(
         .where(col(CatalogFile.agent_group) == group)
         .where(col(CatalogFile.id) > after)
         .where(col(CatalogFile.id) <= upto)
-        .where(indexbackend.carries(taints))
-    ).one()
+    )
+    if condition is not None:
+        query = query.where(condition)
+    total, sized, size = session.execute(query).one()
     return total - sized, int(size)
 
 
@@ -230,9 +228,9 @@ def eligible_bytes(
     session: Session,
     group: str,
     pin: indexbackend.PinnedScope,
-    taints: List[str],
+    pinned_ns: Optional[int],
 ) -> Optional[int]:
-    """Bytes of the files with `taints` in the pinned scope, or None when
+    """Bytes of the active files in the pinned scope, or None when
     one of them has no recorded size."""
     if pin.tail_watermark is None:
         return 0
@@ -240,23 +238,29 @@ def eligible_bytes(
     if pin.generation_id is not None:
         gen = session.get(IndexGeneration, pin.generation_id)
         watermark = gen.watermark if gen is not None else 0
-    key = (group, frozenset(taints))
-    cached = _corpus.get(key)
+    cached = _corpus.get(group)
     # A pin on an older generation than the one counted counts afresh.
     seen, unsized, size = (
         cached if cached and cached[0] <= watermark else (0, 0, 0)
     )
     if seen < watermark:
-        more = _sizes(session, group, taints, seen, watermark)
+        more = _sizes(session, group, seen, watermark)
         unsized, size = unsized + more[0], size + more[1]
         if cached is None or cached[0] < watermark:
             if len(_corpus) >= CORPUS_ENTRIES:
                 _corpus.clear()
-            _corpus[key] = (watermark, unsized, size)
-    tail = _sizes(session, group, taints, watermark, pin.tail_watermark)
-    if unsized or tail[0]:
+            _corpus[group] = (watermark, unsized, size)
+    tail = _sizes(session, group, watermark, pin.tail_watermark)
+    retired = _sizes(
+        session,
+        group,
+        0,
+        pin.tail_watermark,
+        indexbackend.retired_at(pinned_ns),
+    )
+    if unsized + tail[0] - retired[0]:
         return None
-    return size + tail[1]
+    return size + tail[1] - retired[1]
 
 
 def _time_left(seconds: float) -> Callable[[], int]:
@@ -290,7 +294,7 @@ def _bounded(
 
 
 def estimate(
-    agents: Dict[str, "AgentGroup"], taints: List[str], s2: S2Scope
+    agents: Dict[str, "AgentGroup"], s2: S2Scope
 ) -> Tuple[Optional[int], Optional[Estimate]]:
     """The eligible bytes across every worker group with coverage, and
     the estimate of the query on them, all within one window of
@@ -306,7 +310,9 @@ def estimate(
         size = _bounded(
             s2.session,
             left,
-            partial(eligible_bytes, s2.session, group, s2.pins[group], taints),
+            partial(
+                eligible_bytes, s2.session, group, s2.pins[group], s2.pinned_ns
+            ),
         )
         if size is None:
             return None, None
@@ -335,7 +341,7 @@ def estimate(
                 pin.generation_id,
                 pin.tail_watermark,
                 s2.ir,
-                taints,
+                s2.pinned_ns,
                 left,
                 floor,
                 settled,
@@ -352,7 +358,6 @@ def estimate(
 def route(
     agents: Dict[str, "AgentGroup"],
     query: str,
-    taints: List[str],
     files_limit: int = 0,
     *,
     s2: S2Scope,
@@ -378,7 +383,7 @@ def route(
         )
         corpus = None
     else:
-        corpus, found = estimate(agents, taints, s2)
+        corpus, found = estimate(agents, s2)
         if found is None:
             # Unpriced, a search still gets the batch lane's budget when
             # the corpus is known, so a broad one moves on to the sweep.

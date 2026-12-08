@@ -183,9 +183,9 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
         for name, content in specs:
             p = corpus_dir / name
             p.write_bytes(content)
-            entries.append((str(p), []))
+            entries.append(str(p))
         ids = db.register_catalog_files(group, entries)
-        return ids, [path for path, _ in entries]
+        return ids, entries
 
     def submit(raw_yara):
         data = QueryRequestSchema(
@@ -258,6 +258,166 @@ def test_write_manifest_and_rejects_bad_paths(tmp_path):
     for bad in ("/tmp/a\nb", "/tmp/a\rb", "/tmp/a\x00b", "/tmp/\udcff"):
         with pytest.raises(BackendError):
             s2indexer._write_manifest(manifest, [(1, bad)])
+
+
+@pytest.mark.parametrize(
+    "name,exists,error",
+    [
+        ("no-such-file.bin", False, "Cannot open"),
+        ("bad\nname.bin", True, "manifest"),
+        ("bad\rname.bin", True, "manifest"),
+        ("bad\x00name.bin", False, "manifest"),
+        ("bad\udcff.bin", True, "UTF-8"),
+    ],
+)
+def test_add_rejects_paths_that_cannot_be_indexed(
+    tmp_path, name, exists, error
+):
+    path = tmp_path / name
+    if exists:
+        path.write_bytes(b"sample")
+    db = MagicMock()
+    with pytest.raises(BackendError, match=error):
+        s2indexer.add_files(db, "default", [str(path)])
+    db.register_catalog_files.assert_not_called()
+
+
+def test_mistyped_add_does_not_leave_searches_incomplete(s2_env):
+    typo = s2_env.corpus_dir / "no-such-file.bin"
+    with pytest.raises(BackendError, match="Cannot open"):
+        s2indexer.add_files(s2_env.db, "default", [str(typo)])
+    good = s2_env.corpus_dir / "good.bin"
+    good.write_bytes(b"NEEDLE good sample")
+    ids = s2indexer.add_files(s2_env.db, "default", [str(good)])
+    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    assert _current(s2_env.db).watermark == ids[-1]
+    for literal, matches in (("NEEDLE", {str(good)}), ("other text", set())):
+        job = s2_env.submit(
+            f'rule r {{ strings: $a = "{literal}" condition: $a }}'
+        )
+        s2_env.drain_jobs()
+        assert s2_env.db.get_job(job).status == JobStatus.done
+        assert s2_env.matched(job) == matches
+
+
+def test_a_decoding_error_does_not_block_the_rest_of_a_build(tmp_path):
+    s2_bin = _find_s2()
+    conftest.s2py_or_skip()
+    bad = tmp_path / "bad.zst"
+    bad.write_bytes(b"invalid zstd data")
+    good = tmp_path / "good"
+    good.write_bytes(b"good sample")
+    db = MagicMock()
+    session = db.session.return_value.__enter__.return_value
+    batch = [
+        (1, str(bad), str(tmp_path / "original"), 10, None),
+        (2, str(good), None, 11, None),
+    ]
+
+    def select_rows(query):
+        result = MagicMock()
+        result.one_or_none.return_value = None
+        width = len(query.selected_columns)
+        result.all.return_value = (
+            [row[:width] for row in batch] if width in (4, 5) else []
+        )
+        return result
+
+    session.exec.side_effect = select_rows
+    session.execute.side_effect = select_rows
+    opts = Options(data_dir=tmp_path, s2_bin=s2_bin, workers=1)
+    assert s2indexer.step(db, "default", opts)
+    args, kwargs = db.publish_generation.call_args
+    assert args[:2] == ("default", 2)
+    assert kwargs["not_indexed"] == [1]
+    (segment,) = args[2]
+    assert s2indexer._holds(segment, [2])
+
+
+def test_deleted_build_input_stays_searchable_and_later_files_are_indexed(
+    s2_env,
+):
+    ids, paths = s2_env.add_files(
+        [("gone.bin", b"NEEDLE gone"), ("stay.bin", b"NEEDLE stay")]
+    )
+    os.unlink(paths[0])
+    assert (
+        s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=1)) == 2
+    )
+    gen = _current(s2_env.db)
+    assert (gen.watermark, gen.not_indexed, gen.file_count) == (
+        ids[-1],
+        ids[:1],
+        1,
+    )
+    rule = 'rule r { strings: $a = "NEEDLE" condition: $a }'
+    job = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    result = s2_env.db.get_job(job)
+    assert (result.status, result.files_errored, result.total_files) == (
+        JobStatus.incomplete,
+        1,
+        2,
+    )
+    assert s2_env.matched(job) == {paths[1]}
+    Path(paths[0]).write_bytes(b"NEEDLE restored")
+    job = s2_env.submit(rule)
+    s2_env.drain_jobs()
+    assert s2_env.db.get_job(job).status == JobStatus.done
+    assert s2_env.matched(job) == set(paths)
+
+
+def test_retire_deleted_file_from_selects_and_streams(s2_env, monkeypatch):
+    _, paths = s2_env.add_files(
+        [("gone.bin", b"NEEDLE gone"), ("stay.bin", b"NEEDLE stay")]
+    )
+    db = s2_env.db
+    s2indexer.drain(db, "default", s2_env.opts())
+    os.unlink(paths[0])
+    narrowed = 'rule r { strings: $a = "NEEDLE" condition: $a }'
+    before = s2_env.submit(narrowed)
+    s2_env.drain_jobs()
+    assert db.get_job(before).status == JobStatus.incomplete
+    monkeypatch.setattr(s2indexer, "Database", lambda: db)
+    s2indexer.main(["retire", paths[0]])
+    for rule in (narrowed, "rule r { condition: true }"):
+        job = s2_env.submit(rule)
+        s2_env.drain_jobs()
+        result = db.get_job(job)
+        assert (result.status, result.files_retired, result.total_files) == (
+            JobStatus.done,
+            1,
+            1,
+        )
+        assert s2_env.matched(job) == {paths[1]}
+
+
+def test_retire_command_passes_missing_paths_to_the_catalog(
+    tmp_path, monkeypatch, capsys
+):
+    db = MagicMock()
+    db.retire_catalog_files.return_value = 2
+    monkeypatch.setattr(s2indexer, "Database", lambda: db)
+    monkeypatch.chdir(tmp_path)
+    s2indexer.main(["retire", "gone.bin", "other.bin"])
+    db.retire_catalog_files.assert_called_once_with(
+        [str(tmp_path / "gone.bin"), str(tmp_path / "other.bin")]
+    )
+    assert capsys.readouterr().out == "retired=2\n"
+
+
+@pytest.mark.parametrize("taints", [["anything"], [], None])
+def test_query_request_refuses_taints(taints):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="taints"):
+        QueryRequestSchema.model_validate(
+            {
+                "method": "query",
+                "raw_yara": "rule r { condition: true }",
+                "taints": taints,
+            }
+        )
 
 
 def test_compaction_inputs_keep_write_amplification_logarithmic():
@@ -426,7 +586,7 @@ def test_publish_merge_compare_and_file_count(s2_env, tmp_path):
         [("f1", b"alpha"), ("f2", b"beta"), ("f3", b"gamma")]
     )
     (foreign,) = s2_env.db.register_catalog_files(
-        "other", [(str(s2_env.corpus_dir / "f1"), [])]
+        "other", [str(s2_env.corpus_dir / "f1")]
     )
     manifest = tmp_path / "m.manifest"
     manifest.write_text(
@@ -475,7 +635,7 @@ def test_publish_checks_the_appended_ids(s2_env, tmp_path):
     specs = indexbackend.parse_manifest(gen.manifest)
     new, _ = s2_env.add_files([("c", b"3"), ("d", b"4"), ("e", b"5")])
     (foreign,) = s2_env.db.register_catalog_files(
-        "other", [(str(s2_env.corpus_dir / "a"), [])]
+        "other", [str(s2_env.corpus_dir / "a")]
     )
 
     def publish(name, ids):
@@ -575,7 +735,7 @@ def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
         pytest.skip(f"Needs {need >> 20} MiB free disk")
     split, batch = count * 3 // 5, max(count // 5, 1)
     s2_env.db.register_catalog_files(
-        "default", [(str(p), []) for p in all_files[:split]]
+        "default", [str(p) for p in all_files[:split]]
     )
     opts = s2_env.opts(batch_size=batch, min_merge=2)
 
@@ -595,7 +755,7 @@ def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
         "paths = Path(sys.argv[3]).read_text().splitlines()\n"
         "for i in range(0, len(paths), 50):\n"
         "    db.register_catalog_files("
-        "'default', [(p, []) for p in paths[i:i+50]])\n"
+        "'default', paths[i:i+50])\n"
     )
     list_file = tmp_path / "ingest.txt"
     list_file.write_text("\n".join(str(p) for p in all_files[split:]))
@@ -661,7 +821,7 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
     )
 
     def ingest(paths):
-        db.register_catalog_files("default", [(p, []) for p in paths])
+        db.register_catalog_files("default", paths)
         s2indexer.drain(db, "default", opts)
 
     def run(full_run=False):

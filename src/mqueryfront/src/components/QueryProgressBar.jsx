@@ -41,6 +41,7 @@ const QueryProgressBar = (props) => {
         total_files,
         files_in_progress,
         files_errored,
+        files_retired = 0,
         files_matched,
         total_datasets,
         datasets_left,
@@ -132,6 +133,7 @@ const QueryProgressBar = (props) => {
                         />
                     )}
                     {statusInfo || (compact ? matches : matches_long)}
+                    {files_retired > 0 && ` · ${files_retired} files retired`}
                 </div>
                 <div className="float-right">
                     <QueryTimer

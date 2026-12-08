@@ -611,9 +611,6 @@ def query(
                 f"required plugins: {', '.join(missing)}",
             )
 
-    if not data.taints:
-        data.taints = []
-
     try:
         job = db.create_search_task(
             names[-1],
@@ -621,7 +618,6 @@ def query(
             data.raw_yara,
             data.files_limit or 0,
             data.reference or "",
-            data.taints,
             active_agents,
             plan.query,
             data.required_plugins,

@@ -109,9 +109,8 @@ def _ingester_proc(
                 time.sleep(0.05)
                 continue
             chunk = chunk[:room]
-        entries = [(path, []) for path in chunk]
         try:
-            db.register_catalog_files(group, entries)
+            db.register_catalog_files(group, chunk)
         except Exception:
             time.sleep(0.2)
             continue

@@ -7,7 +7,6 @@ from hashlib import sha256
 import threading
 import time
 from asyncio import run
-from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +57,6 @@ def hunt(database_url, monkeypatch, tmp_path):
     # in this order, when a search is submitted; with no generation built
     # a search scans every catalog file (the tail of the index).
     datasets = {"a": [], "b": []}
-    taints = defaultdict(list)
     registered = set()
     select_calls = []
     scanned = []
@@ -66,7 +64,6 @@ def hunt(database_url, monkeypatch, tmp_path):
     state = SimpleNamespace(
         db=db,
         datasets=datasets,
-        taints=taints,
         scanned=scanned,
         select_calls=select_calls,
         bad_scan=None,
@@ -76,12 +73,10 @@ def hunt(database_url, monkeypatch, tmp_path):
     )
 
     def sync():
-        for name, paths in state.datasets.items():
+        for paths in state.datasets.values():
             new = [p for p in paths if p not in registered]
             if new:
-                db.register_catalog_files(
-                    WORKER, [(p, list(state.taints[name])) for p in new]
-                )
+                db.register_catalog_files(WORKER, new)
                 registered.update(new)
 
     real_select = indexbackend.select_dataset
@@ -1409,22 +1404,11 @@ def test_no_groups_cannot_submit_search(hunt, monkeypatch):
     assert not hunt.db.get_valid_jobs(None)
 
 
-def test_only_files_with_the_taints_are_searched(hunt):
-    hunt.files("a", 1)
-    hunt.files("b", 1)
-    hunt.taints["a"] = ["required", "other"]
-    job_id = hunt.submit(taints=["required"])
-    hunt.drain()
-
-    assert hunt.db.get_job(job_id).status == JobStatus.done
-    assert hunt.scanned == hunt.datasets["a"]
-
-
 def test_dataset_ids_are_scoped_to_worker_groups(hunt):
     hunt.files("a", 1)
     hunt.db.register_active_agent("second-worker-group", {}, [])
     hunt.db.register_catalog_files(
-        "second-worker-group", [(hunt.datasets["a"][0], [])]
+        "second-worker-group", [hunt.datasets["a"][0]]
     )
     job_id = hunt.submit()
     hunt.drain()

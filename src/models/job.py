@@ -79,13 +79,13 @@ class JobView(SQLModel):
     files_in_progress: int = _bigint()
     total_files: int = _bigint()
     files_errored: int = _bigint()
+    files_retired: int = _counter()
     files_filtered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
     )
     retry_at: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger, nullable=True)
     )
-    taints: List[str] = Field(sa_column=Column(ARRAY(String)))
     datasets_left: int
     total_datasets: int
     agents_left: int

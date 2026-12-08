@@ -24,6 +24,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 from time import sleep
@@ -39,14 +40,14 @@ from typing import (
 )
 import urllib.parse
 
-from sqlalchemy import text
+from sqlalchemy import select as sa_select, text
 from sqlmodel import col, delete, select, update
 
 from .config import app_config
 from .db import Database, unfinished
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
-from .lib.paths import fs_path
+from .lib.paths import encodable, fs_path
 from .models.generation import CatalogFile, IndexGeneration, VerifiedSegment
 from .models.job import Job
 from .models.jobagent import JobAgent
@@ -131,27 +132,48 @@ def _write_manifest(
 ) -> None:
     """List `batch` for `s2 build`; the ids in `stored` are samples of
     the store, which it reads decoded."""
-    lines: List[bytes] = []
-    for cid, file_path in batch:
-        if "\n" in file_path or "\r" in file_path or "\0" in file_path:
-            raise BackendError(
-                f"Catalog path {file_path!r} (id {cid}) cannot go in a manifest"
-            )
-        try:
-            marker = ":zstd" if cid in stored else ""
-            encoded = f"{cid}{marker}\t{file_path}\n".encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise BackendError(
-                f"Catalog path {file_path!r} (id {cid}) is not valid UTF-8"
-            ) from exc
-        lines.append(encoded)
     tmp = manifest_path.with_suffix(".manifest.tmp")
     with open(fs_path(os.fspath(tmp)), "wb") as handle:
-        handle.writelines(lines)
+        for cid, path in batch:
+            _check_manifest_path(path)
+            marker = ":zstd" if cid in stored else ""
+            handle.write(f"{cid}{marker}\t{path}\n".encode("utf-8"))
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(fs_path(os.fspath(tmp)), fs_path(os.fspath(manifest_path)))
     _fsync_dir(manifest_path.parent)
+
+
+def _check_manifest_path(path: str) -> None:
+    if any(char in path for char in "\n\r\0"):
+        raise BackendError(f"Path {path!r} cannot go in a manifest")
+    if not encodable(path):
+        raise BackendError(f"Path {path!r} is not valid UTF-8")
+
+
+def _check_input(path: str, *, probe_open: bool = False) -> None:
+    _check_manifest_path(path)
+    try:
+        if not stat.S_ISREG(os.stat(fs_path(path)).st_mode):
+            raise OSError("not a regular file")
+        if probe_open:
+            # A path replaced by a pipe after stat must not block add.
+            fd = os.open(fs_path(path), os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+            finally:
+                os.close(fd)
+    except OSError as exc:
+        raise BackendError(f"Cannot open {path!r}: {exc}") from exc
+
+
+class _S2CommandError(BackendError):
+    def __init__(self, cmd: List[str], code: int, detail: str):
+        self.detail = detail
+        super().__init__(
+            f"{Path(cmd[0]).name} {cmd[1]} failed ({code}): {detail}"
+        )
 
 
 def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
@@ -159,15 +181,13 @@ def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
         cmd,
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         pass_fds=() if lock_fd is None else (lock_fd,),
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
-        raise BackendError(
-            f"{Path(cmd[0]).name} {cmd[1]} failed ({proc.returncode}): "
-            f"{detail}"
-        )
+        raise _S2CommandError(cmd, proc.returncode, detail)
 
 
 def _holds(segment: Path, ids: List[int]) -> bool:
@@ -186,6 +206,14 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
     else:
         path.unlink(missing_ok=True)
+
+
+def _clean_staging(staging: Path, key: Optional[str] = None) -> None:
+    ours = {f"{key}.manifest", f"{key}.s2seg"}
+    ours |= {f"s2-build-{key}.s2seg", f"s2-compact-{key}.s2seg"}
+    for entry in staging.iterdir():
+        if key is None or entry.name not in ours:
+            _remove(entry)
 
 
 def compaction_inputs(
@@ -251,12 +279,76 @@ def _make_segment(
     return placed
 
 
+def _build_batch(
+    exe: str,
+    key: str,
+    batch: Sequence[Any],
+    dirs: Tuple[Path, Path, int],
+    listed: Set[str],
+    opts: Options,
+) -> Tuple[Optional[Path], List[int]]:
+    """Leave unreadable inputs for the scanner and advance past the batch."""
+    inputs, skipped, stored = {}, [], set()
+    for cid, path, source, _, retired_ns in batch:
+        if retired_ns is not None:
+            skipped.append(cid)
+            continue
+        try:
+            _check_input(path)
+        except BackendError as exc:
+            logging.warning("Skipping index input %d: %s", cid, exc)
+            skipped.append(cid)
+            continue
+        inputs[cid] = path
+        if source is not None:
+            stored.add(cid)
+    staging = dirs[1]
+    while inputs:
+        build_key = key
+        if skipped:
+            digest = hashlib.sha256(str(sorted(skipped)).encode())
+            build_key += f"-{digest.hexdigest()[:12]}"
+        _clean_staging(staging, build_key)
+        manifest = staging / f"{build_key}.manifest"
+        _write_manifest(manifest, list(inputs.items()), stored)
+        args = ["build", str(manifest)]
+        for flag, value in (
+            ("--run-mib", opts.run_mib),
+            ("--workers", opts.workers),
+            ("--chunk-bytes", opts.chunk_bytes),
+        ):
+            if value is not None:
+                args += [flag, str(value)]
+        try:
+            placed = _make_segment(
+                exe, args, build_key, list(inputs), dirs, listed
+            )
+        except _S2CommandError as exc:
+            # s2 prefixes open, read and decode errors with the input path.
+            # Scratch, output and configuration failures must still fail the step.
+            detail = exc.detail.removeprefix("s2: ")
+            bad = [
+                cid
+                for cid, path in inputs.items()
+                if detail.startswith(f"{path}: ")
+            ]
+            if not bad:
+                raise
+            for cid in bad:
+                del inputs[cid]
+            skipped.extend(bad)
+            logging.warning("Skipping index input ids %s: %s", bad, exc)
+        else:
+            return placed, sorted(skipped)
+    _clean_staging(staging)
+    return None, sorted(skipped)
+
+
 def step(db: Database, agent_group: str, opts: Options) -> bool:
     """Publish one compaction, or else one batch of new catalog files, as
     the group's next generation, then collect garbage. True if it did."""
     exe = resolve_s2_bin(opts.s2_bin)
     with group_lock(opts.data_dir, agent_group) as dirs:
-        staging = dirs[1]
         with db.session() as session:
             current = session.exec(
                 select(IndexGeneration)
@@ -301,72 +393,54 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
         batch: Sequence[Any] = []
         if not merge:
             with db.session() as session:
-                batch = session.exec(
-                    select(
-                        CatalogFile.id,
-                        CatalogFile.path,
-                        CatalogFile.source,
-                        CatalogFile.size,
+                batch = session.execute(
+                    sa_select(
+                        col(CatalogFile.id),
+                        col(CatalogFile.path),
+                        col(CatalogFile.source),
+                        col(CatalogFile.size),
+                        col(CatalogFile.retired_ns),
                     )
-                    .where(CatalogFile.agent_group == agent_group)
+                    .where(col(CatalogFile.agent_group) == agent_group)
                     .where(col(CatalogFile.id) > prev)
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
         batch = bounded(batch, opts.batch_mib)
-        key = None
+        if not merge and not batch:
+            _clean_staging(dirs[1])
+            return False
+        skipped: List[int] = []
         if merge:
             digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
             key = f"compact-{prev}-{digest.hexdigest()[:12]}"
-        elif batch:
-            key = f"delta-{prev}-{batch[-1][0]}"
-        ours = {f"{key}.manifest", f"{key}.s2seg"}
-        ours |= {f"s2-build-{key}.s2seg", f"s2-compact-{key}.s2seg"}
-        # Anything else in staging is left over from a killed run.
-        for entry in staging.iterdir():
-            if key is None or entry.name not in ours:
-                _remove(entry)
-        if key is None:
-            return False
-        inputs: List[Any] = []
-        if merge:
+            _clean_staging(dirs[1], key)
             inputs = indexbackend.open_segments(merge, db.engine)
             ids, _ = indexbackend.s2py(
                 "select", lambda m: m.select(inputs, '"all"')
             )
             args = ["compact", *(s.path for s in merge)]
             watermark, kept = prev, specs[: -len(merge)]
+            placed = _make_segment(exe, args, key, ids, dirs, listed)
+            # Check that compact opened the same inputs we verified.
+            try:
+                same = indexbackend.open_segments(merge, db.engine) == inputs
+            except BackendError:
+                same = False
+            if not same:
+                placed.unlink()
+                raise BackendError("A segment changed while it was merged")
         else:
-            manifest = staging / f"{key}.manifest"
-            ids = [int(row[0]) for row in batch]
-            stored = {int(r[0]) for r in batch if r[2] is not None}
-            _write_manifest(
-                manifest, [(int(i), str(p)) for i, p, _, _ in batch], stored
-            )
-            args = ["build", str(manifest)]
-            if opts.run_mib is not None:
-                args += ["--run-mib", str(opts.run_mib)]
-            if opts.workers is not None:
-                args += ["--workers", str(opts.workers)]
-            if opts.chunk_bytes is not None:
-                args += ["--chunk-bytes", str(opts.chunk_bytes)]
-            watermark, kept = ids[-1], specs
-        placed = _make_segment(exe, args, key, ids, dirs, listed)
-        # `s2 compact` opened its inputs by path: they are what was
-        # verified only if the same files are still there.
-        try:
-            same = indexbackend.open_segments(merge, db.engine) == inputs
-        except BackendError:
-            same = False
-        if not same:
-            placed.unlink()
-            raise BackendError("A segment changed while it was merged")
+            watermark, kept = batch[-1][0], specs
+            key = f"delta-{prev}-{watermark}"
+            placed, skipped = _build_batch(exe, key, batch, dirs, listed, opts)
         checkpoint("before_publish")
         gen = db.publish_generation(
             agent_group,
             watermark,
-            [*kept, placed],
+            kept if placed is None else [*kept, placed],
             expected=current.id if current is not None else 0,
+            not_indexed=skipped,
         )
         checkpoint("after_publish")
         logging.info(
@@ -540,12 +614,16 @@ def store_sample(source: str, store_dir: str) -> str:
     where the tag stands for the source path. So a stored path belongs to
     one source, and the same content under another name is a sample of
     its own: rules see each name."""
-    with open(fs_path(source), "rb") as handle:
-        data = handle.read()
+    try:
+        with open(fs_path(source), "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise BackendError(f"Cannot read {source!r}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
     tag = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
     folder = Path(os.path.realpath(store_dir)) / digest[:2]
     path = folder / f"{digest}-{tag}{samples.SUFFIX}"
+    _check_manifest_path(str(path))
     if path.exists():
         return str(path)
     folder.mkdir(parents=True, exist_ok=True)
@@ -577,14 +655,18 @@ def add_files(
     are written into the sample store, and the stored samples registered
     in their place, once per group and source path. Gives the ids of the
     new rows. For raw files, skip unchanged paths unless forced."""
+    for path in paths:
+        _check_manifest_path(path)
+    raw = list(dict.fromkeys(os.path.realpath(path) for path in paths))
+    for path in raw:
+        _check_input(path, probe_open=True)
     if store_dir is None:
-        raw = list(dict.fromkeys(os.path.realpath(path) for path in paths))
         stored = db.stored_sources(raw)
         if stored:
             # One path is either a stored sample or a raw file, never both.
             raise BackendError(f"{next(iter(stored))!r} is a stored sample")
         ids = db.register_catalog_files(
-            agent_group, [(path, []) for path in raw], skip_unchanged=not force
+            agent_group, raw, skip_unchanged=not force
         )
         if ids and app_config.yarax.file_records and filerecord.usable():
             with db.session() as session:
@@ -596,13 +678,12 @@ def add_files(
             for path in added:
                 filerecord.save(db, path, app_config.yarax.max_file_size)
         return ids
-    sources = {}
-    for path in paths:
-        source = os.path.realpath(path)
-        sources[store_sample(source, store_dir)] = source
-    known = db.stored_sources(list(sources), agent_group)
-    entries = [(path, []) for path in sources if path not in known]
-    return db.register_catalog_files(agent_group, entries, sources)
+    _check_manifest_path(store_dir)
+    sources = {store_sample(source, store_dir): source for source in raw}
+    known = db.stored_sources(list(sources), agent_group, active_only=True)
+    return db.register_catalog_files(
+        agent_group, [path for path in sources if path not in known], sources
+    )
 
 
 def pick_sample_group(sample_roots: dict[str, str]) -> str:
@@ -717,6 +798,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         action="store_true",
         help="Register unchanged raw files too.",
     )
+    retire_p = sub.add_parser(
+        "retire", help="Exclude catalog files from future searches and builds."
+    )
+    retire_p.add_argument(
+        "paths", nargs="+", help="Catalog or original paths."
+    )
     place_p = sub.add_parser(
         "place", help="Add files using the sample disk with most free space."
     )
@@ -765,10 +852,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parser.parse_args(argv)
     setup_logging(logging.INFO)
     if args.command == "add":
-        ids = add_files(
-            Database(), args.group_id, args.paths, args.store, force=args.force
-        )
+        try:
+            ids = add_files(
+                Database(),
+                args.group_id,
+                args.paths,
+                args.store,
+                force=args.force,
+            )
+        except (BackendError, OSError) as exc:
+            add_p.error(str(exc))
         print(f"group={args.group_id} added={len(ids)}")
+    elif args.command == "retire":
+        paths = list(
+            dict.fromkeys(os.path.realpath(path) for path in args.paths)
+        )
+        retired = Database().retire_catalog_files(paths)
+        print(f"retired={retired}")
     elif args.command == "place":
         roots = dict(args.sample_root)
         if len(roots) != len(args.sample_root):

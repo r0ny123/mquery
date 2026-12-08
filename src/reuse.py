@@ -3,7 +3,7 @@
 A search on the s2 index that ran to the end has a final outcome for
 every catalog file up to its pinned tail watermark, in each worker group:
 the files in its match table matched, every other one did not. Catalog
-ids commit in order, catalog rows are never changed or deleted and a
+ids commit in order, catalog rows are kept and a
 stored sample is written once, so a later search by the same user of the
 same compiled rules, with the same options and limits, can take those
 outcomes over and select and scan only the files added since. A raw path
@@ -19,12 +19,14 @@ import hashlib
 import json
 from typing import AbstractSet, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import ARRAY, String, bindparam, text
+from sqlalchemy import select as sa_select, text
 from sqlmodel import Session, col, select
 
 from . import lanes
 from .config import app_config
 from .models.configentry import ConfigEntry
+from .models.agentgroup import AgentGroup
+from .models.generation import CatalogFile
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.yarax import YaraxRuleset
@@ -39,15 +41,14 @@ def key(
     translator_key: Optional[str],
     *,
     files_limit: int,
-    taints: List[str],
     required_plugins: List[str],
 ) -> Optional[str]:
     """What the outcome of a search depends on besides the files: the
     compiled rules (their serialized form, so imports and includes are
     in), the engine and its compile options, the translator and its
     options, the scan settings that can change a verdict (scan_timeout,
-    max_file_size, match_cap_limit), match_limit, the search's taints
-    and the plugins. None when the rules have no compiled hash, or when
+    max_file_size, match_cap_limit), match_limit and the plugins.
+    None when the rules have no compiled hash, or when
     files_limit or yara_limit is set: those count candidates, and the
     index selects fewer of the files an earlier run found in the tail,
     and when a filter plugin scans other bytes than the index read.
@@ -83,7 +84,6 @@ def key(
             config.match_cap_limit,
         ],
         "match_limit": mquery.match_limit,
-        "taints": sorted(set(taints)),
         "required_plugins": sorted(set(required_plugins)),
         "plugins": mquery.plugins,
         "plugin_config": sorted(list(row) for row in plugin_config),
@@ -102,6 +102,7 @@ def plan(
     reuse_key: Optional[str],
     author: str,
     agent_ids: AbstractSet[Optional[int]],
+    pinned_ns: Optional[int],
     job_id: Optional[str] = None,
 ) -> Optional[Plan]:
     """Find a clean source with the same key and groups. Lock it until
@@ -132,6 +133,21 @@ def plan(
     ).all()
     floors = {agent: watermark or 0 for agent, watermark in covered}
     if floors.keys() != agent_ids:
+        return None
+    # A retirement in the reused scope can invalidate a copied match.
+    retired = (
+        select(CatalogFile.id)
+        .join(AgentGroup, col(AgentGroup.name) == CatalogFile.agent_group)
+        .join(JobAgent, col(JobAgent.agent_id) == AgentGroup.id)
+        .where(
+            JobAgent.job_id == earlier.internal_id,
+            col(CatalogFile.id) <= col(JobAgent.tail_watermark),
+            col(CatalogFile.retired_ns) > (earlier.pinned_ns or 0),
+        )
+    )
+    if pinned_ns is not None:
+        retired = retired.where(col(CatalogFile.retired_ns) <= pinned_ns)
+    if session.connection().execute(sa_select(retired.exists())).scalar_one():
         return None
     return Plan(earlier, floors)
 
@@ -170,16 +186,16 @@ def take_over(
                 JOIN catalogfile c ON c.agent_group = g.name
                     AND (c.id > b.reuse_floor OR c.source IS NULL)
                     AND c.id <= b.tail_watermark
-                    AND c.taints @> :taints
+                    AND (c.retired_ns IS NULL OR c.retired_ns > :pinned_ns)
                 WHERE b.job_id = :job AND c.path = m.file
             )
             ON CONFLICT (job_id, md5(file)) DO NOTHING
             """
-        ).bindparams(bindparam("taints", type_=ARRAY(String))),
+        ),
         {
             "job": job.internal_id,
             "earlier": earlier.internal_id,
-            "taints": job.taints or [],
+            "pinned_ns": job.pinned_ns,
         },
     )
     job.files_matched += copied.rowcount

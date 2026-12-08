@@ -90,7 +90,7 @@ GOLDEN_FILES = {
 RULE = 'rule r { strings: $a = "HIT" condition: $a }'
 
 
-def price(session, pin, ir, taints, floor=0):
+def price(session, pin, ir, floor=0):
     """The candidate bytes the cost guard prices for `pin`."""
     remaining_ms = lanes._time_left(lanes.S2_ESTIMATE_SECONDS)
     return indexbackend.candidate_bytes(
@@ -99,7 +99,7 @@ def price(session, pin, ir, taints, floor=0):
         pin.generation_id,
         pin.tail_watermark,
         ir,
-        taints,
+        None,
         remaining_ms,
         floor,
     )
@@ -215,7 +215,6 @@ def test_resolve_s2_ir():
         files_in_progress=0,
         total_files=0,
         files_errored=0,
-        taints=[],
         datasets_left=0,
         total_datasets=0,
         agents_left=0,
@@ -373,6 +372,7 @@ def test_admission_and_worker_share_one_open(
         agent_group="default",
         watermark=1,
         file_count=1,
+        not_indexed=[],
         manifest={
             "version": 1,
             "base_segments": [entry],
@@ -383,13 +383,13 @@ def test_admission_and_worker_share_one_open(
     # The catalog's count up to the watermark.
     session.execute.return_value.scalar_one.return_value = 1
     pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
-    assert price(session, pin, '"all"', []) == 10
+    assert price(session, pin, '"all"') == 10
 
     agent = MagicMock(group_id="default")
     agent.plugins.changes_bytes = False
     agent.db.session.return_value.__enter__.return_value = session
     claim = SimpleNamespace(
-        job=MagicMock(taints=[]),
+        job=MagicMock(pinned_ns=None),
         part=indexbackend.SELECT_PART,
         generation_id=1,
         tail_watermark=1,
@@ -476,30 +476,27 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
     def add_files(specs, stored=False):
-        """Write and register (name, content[, taints]) files, raw or as
+        """Write and register (name, content) files, raw or as
         stored samples."""
         entries, sources = [], {}
-        for name, content, *taints in specs:
+        for name, content in specs:
             path = tmp_path / name
             if stored:
                 sources[f"{path}.zst"] = str(path)
                 path, content = Path(f"{path}.zst"), samples.encode(content)
             path.write_bytes(content)
-            entries.append((str(path), taints[0] if taints else []))
+            entries.append(str(path))
         ids = db.register_catalog_files("default", entries, sources)
-        return ids, [path for path, _ in entries]
+        return ids, entries
 
     def segment(name, ids):
         (tmp_path / name).write_text(json.dumps(list(ids)))
         return tmp_path / name
 
-    def submit(
-        raw_yara=RULE, taints=None, full_run=False, files_limit=0, user=None
-    ):
+    def submit(raw_yara=RULE, full_run=False, files_limit=0, user=None):
         data = QueryRequestSchema(
             method="query",
             raw_yara=raw_yara,
-            taints=taints,
             force_slow_queries=True,
             full_run=full_run,
             files_limit=files_limit,
@@ -612,23 +609,18 @@ def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
     assert job.error
 
 
-def test_s2_taints(s2_hunt, fake_s2py):
-    ids, paths = s2_hunt.add_files(
-        [
-            ("t1", b"HIT", ["t1"]),
-            ("t2", b"HIT", ["t2"]),
-            ("t12", b"HIT", ["t1", "t2"]),
-            ("t3", b"HIT", ["t3"]),
-            ("tail_t1", b"HIT", ["t1"]),
-            ("tail_t2", b"HIT", ["t2"]),
-        ]
-    )
-    seg = s2_hunt.segment("seg", ids[:4])
-    s2_hunt.db.publish_generation("default", ids[3], [seg])
-    job_id = s2_hunt.submit(taints=["t1"])
+def test_retired_files_are_excluded_from_indexed_and_tail_candidates(
+    s2_hunt, fake_s2py
+):
+    ids, paths = s2_hunt.add_files([(str(i), b"HIT") for i in range(4)])
+    seg = s2_hunt.segment("seg", ids[:2])
+    s2_hunt.db.publish_generation("default", ids[1], [seg])
+    assert s2_hunt.db.retire_catalog_files(paths[::2]) == 2
+    job_id = s2_hunt.submit()
     s2_hunt.drain()
-    assert s2_hunt.db.get_job(job_id).status == JobStatus.done
-    assert s2_hunt.matched(job_id) == {paths[0], paths[2], paths[4]}
+    job = s2_hunt.db.get_job(job_id)
+    assert (job.status, job.files_retired) == (JobStatus.done, 2)
+    assert s2_hunt.matched(job_id) == set(paths[1::2])
 
 
 def test_a_hunt_records_the_bytes_it_read_from_disk(s2_hunt, fake_s2py):
@@ -731,12 +723,10 @@ def test_only_a_clean_run_of_the_same_rules_is_reused(s2_hunt, fake_s2py):
     job = s2_hunt.db.get_job(clean)
     assert job.reused_from is None and job.total_files == 2
 
-    # Other rules, or other taints, are not the same search.
+    # Other rules are a different search.
     other = s2_hunt.submit('rule r { strings: $a = "HI" condition: $a }')
-    tainted = s2_hunt.submit(taints=["t"])
     s2_hunt.drain()
     assert s2_hunt.db.get_job(other).reused_from is None
-    assert s2_hunt.db.get_job(tainted).reused_from is None
     # A cancelled rerun is not reused either.
     cancelled = s2_hunt.submit()
     s2_hunt.db.cancel_job(cancelled)
@@ -941,7 +931,7 @@ def test_s2_without_an_index_refuses_searches(s2_hunt):
 )
 def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
     ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y"), ("c", b"z")])
-    (foreign,) = s2_hunt.db.register_catalog_files("other", [("x", [])])
+    (foreign,) = s2_hunt.db.register_catalog_files("other", ["x"])
     ids += s2_hunt.add_files([("d", b"w")])[0]
     s2_hunt.db.publish_generation(
         "default", ids[1], [s2_hunt.segment("ab", ids[:2])]
@@ -993,7 +983,7 @@ def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
         ).one()
         writer = threading.Thread(
             target=lambda: later.extend(
-                db.register_catalog_files("default", [("later", [])])
+                db.register_catalog_files("default", ["later"])
             )
         )
         writer.start()
@@ -1064,7 +1054,7 @@ def test_an_estimate_leaves_reading_a_segment_through_to_the_worker(
                 pin.generation_id,
                 pin.tail_watermark,
                 '{"lit":"484954"}',
-                [],
+                None,
                 lambda: 2000,
             )
     assert not hashed
@@ -1131,28 +1121,23 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "tail_taints,unknown,expected",
+    "retire_tail,unknown,expected",
     [
-        (["a"], False, lanes.Estimate(1.0, 100, 100)),
-        (["b"], False, lanes.Estimate(1.0, 90, 90)),
-        (["a"], True, None),
+        (False, False, lanes.Estimate(1.0, 100, 100)),
+        (True, False, lanes.Estimate(1.0, 90, 90)),
+        (False, True, None),
     ],
 )
 def test_s2_estimate_uses_the_pinned_catalog(
-    s2_hunt, fake_s2py, tail_taints, unknown, expected
+    s2_hunt, fake_s2py, retire_tail, unknown, expected
 ):
-    ids, _ = s2_hunt.add_files(
-        [("hit", b"H" * 90, ["a"]), ("miss", b"", ["a"])]
-    )
+    ids, _ = s2_hunt.add_files([("hit", b"H" * 90), ("miss", b"")])
     s2_hunt.db.publish_generation(
         "default", ids[-1], [s2_hunt.segment("base", ids)]
     )
-    tail, _ = s2_hunt.add_files(
-        [
-            ("tail", b"T" * 10, tail_taints),
-            ("other", b"P", ["b"]),
-        ]
-    )
+    tail, paths = s2_hunt.add_files([("tail", b"T" * 10)])
+    if retire_tail:
+        assert s2_hunt.db.retire_catalog_files(paths) == 1
     if unknown:
         with s2_hunt.db.session() as session:
             session.execute(
@@ -1167,7 +1152,7 @@ def test_s2_estimate_uses_the_pinned_catalog(
         assert pin.tail_watermark == tail[-1]
         scope = lanes.S2Scope(session, {"default": pin}, '"all"')
         agents = {"default": SimpleNamespace(id=None)}
-        assert lanes.estimate(agents, ["a"], scope)[1] == expected
+        assert lanes.estimate(agents, scope)[1] == expected
 
 
 def test_route_uses_the_stage2_estimate(monkeypatch):
@@ -1181,12 +1166,12 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
         agents = {"s2": SimpleNamespace(id=1)}
         pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
         scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
-        route = lanes.route(agents, "{484954}", [], s2=scope)
+        route = lanes.route(agents, "{484954}", s2=scope)
         assert route.lane == "batch"
         assert route.byte_budget == 25
         assert route.estimate["share"] == 0.01
         stage2.assert_called_once_with(
-            scope.session, "s2", None, 2, scope.ir, [], ANY, 0, ANY
+            scope.session, "s2", None, 2, scope.ir, None, ANY, 0, ANY
         )
     finally:
         monkeypatch.undo()
@@ -1207,7 +1192,7 @@ def test_route_prices_a_byte_changing_filter_as_every_file(monkeypatch):
         agents = {"s2": SimpleNamespace(id=1)}
         pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
         scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
-        assert lanes.route(agents, "{484954}", [], s2=scope).lane == "sweep"
+        assert lanes.route(agents, "{484954}", s2=scope).lane == "sweep"
         stage2.assert_not_called()
     finally:
         monkeypatch.undo()
@@ -1219,24 +1204,64 @@ def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
     session = MagicMock()
     session.execute.return_value.one.return_value = (2, 3)
     pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
-    assert price(session, pin, '"all"', [], floor=1) == 3
+    assert price(session, pin, '"all"', floor=1) == 3
     tail = session.execute.call_args.args[0].compile()
     # Raw paths below the floor are priced too: they are scanned again.
     assert "catalogfile.source IS NULL" in str(tail)
     assert list(tail.params.values())[-2:] == [1, 2]
 
 
+def test_narrow_select_and_pricing_include_unindexed_ids(
+    fake_s2py, monkeypatch
+):
+    monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
+    session = MagicMock()
+    session.get.return_value = IndexGeneration(
+        agent_group="default",
+        generation=1,
+        watermark=2,
+        manifest={"version": 1, "base_segments": [], "delta_segments": []},
+        file_count=0,
+        not_indexed=[2],
+    )
+    fake_s2py.select = lambda *args: ([], True)
+
+    def lookup(query):
+        result = MagicMock()
+        ids = query.compile().params.values()
+        result.all.return_value = (
+            [(2, "unindexed", True)] if [2] in ids else []
+        )
+        return result
+
+    session.exec.side_effect = lookup
+    session.execute.return_value.one.return_value = (1, 17)
+    assert indexbackend.candidate_rows(
+        session, "default", 1, 2, '{"lit":"484954"}', None, CatalogFile.path
+    ) == ["unindexed"]
+    assert (
+        indexbackend.candidate_bytes(
+            session, "default", 1, 2, '{"lit":"484954"}', None, lambda: 2000
+        )
+        == 17
+    )
+
+
 def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
     """Counting the corpus and pricing the candidates share one deadline."""
     session = MagicMock()
-    # The corpus, then the candidates.
-    session.execute.return_value.one.side_effect = [(1, 1, 10), (1, 10)]
+    # The corpus, the retirements, then the candidates.
+    session.execute.return_value.one.side_effect = [
+        (1, 1, 10),
+        (0, 0, 0),
+        (1, 10),
+    ]
     pin = indexbackend.PinnedScope(["s2:tail"], None, 1)
     clock = iter([0, 0.5, 1.0, 1.5]).__next__
     monkeypatch.setattr(lanes, "monotonic", clock)
     agents = {"default": SimpleNamespace(id=None)}
     scope = lanes.S2Scope(session, {"default": pin}, '"all"')
-    assert lanes.estimate(agents, [], scope) == (
+    assert lanes.estimate(agents, scope) == (
         10,
         lanes.Estimate(1.0, 10, 10),
     )
@@ -1265,17 +1290,17 @@ def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
     with s2_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         with pytest.raises(BackendError, match="ran out of time"):
-            price(session, pin, narrow, [])
+            price(session, pin, narrow)
         assert 0 < deadlines[0] <= lanes.S2_ESTIMATE_SECONDS * 1000
         fake_s2py.select = lambda *args: ([ids[0], ids[0] + 1], True)
         with pytest.raises(BackendError, match="missing 1 file"):
-            price(session, pin, narrow, [])
+            price(session, pin, narrow)
         # Every file is counted in the catalog, which must still hold
         # every file of the generation.
-        assert price(session, pin, '"all"', [])
+        assert price(session, pin, '"all"')
         session.execute(text("DELETE FROM catalogfile"))
         with pytest.raises(BackendError, match="missing 1 file"):
-            price(session, pin, '"all"', [])
+            price(session, pin, '"all"')
 
 
 def test_retained_pin_waits_out_a_rollback(s2_hunt, fake_s2py):
@@ -1444,7 +1469,7 @@ def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
             pin = indexbackend.pin(session, "default")
             if generation_id is not None:
                 pin = pin._replace(generation_id=generation_id)
-            return lanes.eligible_bytes(session, "default", pin, [])
+            return lanes.eligible_bytes(session, "default", pin, None)
 
     assert eligible() == 30
     # Rows up to a published watermark never change, so they are not
@@ -1462,7 +1487,7 @@ def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
         "default", tail[-1], [s2_hunt.segment("2", [*ids, *tail])]
     )
     assert eligible() == 35
-    assert lanes._corpus[("default", frozenset())] == (tail[-1], 0, 35)
+    assert lanes._corpus["default"] == (tail[-1], 0, 35)
     # A pin on an older generation counts its rows afresh.
     assert eligible(first.id) == 26
 
@@ -1541,15 +1566,14 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     s2_lanes, fake_s2py, monkeypatch
 ):
     db = s2_lanes.db
-    ids, paths = s2_lanes.add_files(
-        [("hit", b"HIT", ["a"]), ("miss", b"x" * 10_000, ["a"])]
-    )
+    ids, paths = s2_lanes.add_files([("hit", b"HIT"), ("miss", b"x" * 10_000)])
     first = db.publish_generation(
         "default", ids[-1], [s2_lanes.segment("base", ids)]
     )
     tail, tail_paths = s2_lanes.add_files(
-        [("tail", b"HIT", ["a"]), ("other", b"HIT", ["b"])]
+        [("tail", b"HIT"), ("other", b"HIT")]
     )
+    assert db.retire_catalog_files(tail_paths[1:]) == 1
     later = s2_lanes.segment("later", [*ids, *tail])
     select_all = fake_s2py.select
     selected = []
@@ -1560,7 +1584,7 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
         selected.append(([s.ids for s in segments], ir))
         if len(selected) == 2:
             db.publish_generation("default", tail[-1], [later])
-            s2_lanes.add_files([("after", b"HIT", ["a"])])
+            s2_lanes.add_files([("after", b"HIT")])
         return [ids[0]], True
 
     fake_s2py.select = select_with_publish
@@ -1574,12 +1598,12 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     monkeypatch.setattr(db, "stage_batches", record_batch)
     monkeypatch.setenv("LANES_ENABLED", "false")
     config.app_config.lanes.clear_cache()
-    baseline = s2_lanes.submit(taints=["a"])
+    baseline = s2_lanes.submit()
     s2_lanes.drain()
     monkeypatch.setenv("LANES_ENABLED", "true")
     config.app_config.lanes.clear_cache()
     # A full run, so it is not served from the baseline's results.
-    routed = s2_lanes.submit(taints=["a"], full_run=True)
+    routed = s2_lanes.submit(full_run=True)
     claim = db.lease("default")
     assert claim is not None
     assert (claim.generation_id, claim.tail_watermark) == (first.id, tail[-1])
@@ -1610,28 +1634,29 @@ def test_every_file_is_streamed_and_covered_once(
 ):
     """A search of every file reads its batches from the catalog a window
     at a time, never as one list, and covers each catalog file of its
-    pinned scope that has its taints exactly once, a batch whose lease
+    pinned scope that is still active exactly once, a batch whose lease
     ran out included."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
     db = s2_hunt.db
-    ids, paths = s2_hunt.add_files(
-        [(f"f{i}", b"x", ["t"] if i % 3 else []) for i in range(14)]
-    )
+    ids, paths = s2_hunt.add_files([(f"f{i}", b"x") for i in range(14)])
     db.publish_generation("default", ids[8], [s2_hunt.segment("g", ids[:9])])
-    tainted = [path for i, path in enumerate(paths) if i % 3]
-    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE, taints=["t"])
+    assert db.retire_catalog_files(paths[::3]) == 5
+    active = [path for i, path in enumerate(paths) if i % 3]
+    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
     # Above the pinned tail: not the search's.
-    s2_hunt.add_files([("late", b"x", ["t"])])
+    s2_hunt.add_files([("late", b"x")])
 
     tasks.run_claim(db, "default", db.lease("default"))
     with db.session() as session:
         batches = session.exec(
             select(JobDelivery).where(JobDelivery.part >= 0)
         ).all()
-        assert [b.files for b in batches] == [tainted[:2], tainted[2:4]]
+        assert [b.files for b in batches] == [active[:2], active[2:4]]
     lost = db.lease("default")  # Its worker is gone.
-    assert lost is not None and lost.files == tainted[:2]
+    assert lost is not None and lost.files == active[:2]
+    # A later retirement must not change the file count of this stream.
+    assert db.retire_catalog_files(active[-1:]) == 1
     s2_hunt.drain()
     assert db.get_job(job_id).status == JobStatus.processing
     db.watch_searches(db.now() + dbmodule.lease_seconds() + 1)
@@ -1640,8 +1665,9 @@ def test_every_file_is_streamed_and_covered_once(
 
     job = db.get_job(job_id)
     assert job.status == JobStatus.done
-    assert job.total_files == job.files_processed == len(tainted)
-    assert s2_hunt.matched(job_id) == set(tainted)
+    assert job.files_retired == 5
+    assert job.total_files == job.files_processed == len(active)
+    assert s2_hunt.matched(job_id) == set(active)
     with db.session() as session:
         batches = session.exec(
             select(JobDelivery)
@@ -1650,11 +1676,11 @@ def test_every_file_is_streamed_and_covered_once(
         ).all()
         dataset = session.exec(select(JobDataset)).one()
     assert [(b.start_offset, b.end_offset) for b in batches] == [
-        (i, min(i + 2, len(tainted))) for i in range(0, len(tainted), 2)
+        (i, min(i + 2, len(active))) for i in range(0, len(active), 2)
     ]
     assert {b.state for b in batches} == {"done"}
     assert [b.attempts for b in batches].count(2) == 1
-    assert (dataset.covered, dataset.stream_next) == (len(tainted), None)
+    assert (dataset.covered, dataset.stream_next) == (len(active), None)
 
 
 def test_every_file_search_reuses_stored_samples_only(s2_hunt, fake_s2py):
@@ -1735,24 +1761,29 @@ def test_a_rescanned_raw_path_is_not_counted_as_reused(s2_hunt, fake_s2py):
     assert s2_hunt.matched(again) == {kept[0], raw_paths[0]}
 
 
-def test_a_path_added_again_under_other_taints_keeps_its_match(
-    s2_hunt, fake_s2py
-):
-    ids, kept = s2_hunt.add_files([("a", b"HIT a", ["t1"])], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", ids[0], [s2_hunt.segment("g", ids)]
+def test_a_rerun_does_not_reuse_a_retired_match(s2_hunt, fake_s2py):
+    ids, kept = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"HIT b")], stored=True
     )
-    first = s2_hunt.submit(taints=["t1"])
+    db = s2_hunt.db
+    db.publish_generation("default", ids[-1], [s2_hunt.segment("g", ids)])
+    first = s2_hunt.submit()
     s2_hunt.drain()
-    # The same sample comes in again, for other taints only: a search
-    # for t1 neither scans it again nor may it drop the earlier match.
-    s2_hunt.add_files([("a", b"HIT a", ["t2"])], stored=True)
-    rerun = s2_hunt.submit(taints=["t1"])
+    assert s2_hunt.matched(first) == set(kept)
+    assert db.retire_catalog_files(kept[:1]) == 1
+    rerun = s2_hunt.submit()
     s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
-    assert job.status == JobStatus.done and job.reused_from == first
-    assert job.total_files == 0
-    assert s2_hunt.matched(rerun) == set(kept)
+    job = db.get_job(rerun)
+    assert (job.status, job.reused_from, job.files_retired) == (
+        JobStatus.done,
+        None,
+        1,
+    )
+    assert s2_hunt.matched(rerun) == {kept[1]}
+    again = s2_hunt.submit()
+    s2_hunt.drain()
+    assert db.get_job(again).reused_from == rerun
+    assert s2_hunt.matched(again) == {kept[1]}
 
 
 def test_every_file_search_ends_when_the_catalog_changes_under_it(

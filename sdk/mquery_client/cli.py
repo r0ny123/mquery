@@ -32,7 +32,6 @@ def _seconds(value: str) -> float:
 def _hunt(client: Client, args: argparse.Namespace) -> int:
     job_id = client.submit(
         args.rule.read_text(encoding="utf-8"),
-        taints=args.taint,
         options={
             "force_slow_queries": args.force_slow_queries,
             "full_run": args.full_run,
@@ -71,9 +70,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--timeout", type=_seconds, help="polling limit in seconds"
     )
     hunt.add_argument("--json", action="store_true")
-    hunt.add_argument(
-        "--taint", action="append", help="taint to search; repeatable"
-    )
     hunt.add_argument("--force-slow-queries", action="store_true")
     hunt.add_argument("--full-run", action="store_true")
 

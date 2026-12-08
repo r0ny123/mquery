@@ -21,12 +21,9 @@ const QueryLayoutManager = (props) => {
         onSubmitQuery,
         onEditQuery,
         onParseQuery,
-        onTaintSelect,
-        availableTaints,
         rawYara,
         editorRef,
         onYaraUpdate,
-        selectedTaints,
         forceSlowQueries,
     } = props;
 
@@ -68,12 +65,9 @@ const QueryLayoutManager = (props) => {
                     onSubmitQuery={onSubmitQuery}
                     onEditQuery={onEditQuery}
                     onParseQuery={onParseQuery}
-                    onTaintSelect={onTaintSelect}
-                    availableTaints={availableTaints}
                     rawYara={rawYara}
                     editorRef={editorRef}
                     onYaraUpdate={onYaraUpdate}
-                    selectedTaints={selectedTaints}
                     forceSlowQueries={forceSlowQueries}
                 />
             </div>

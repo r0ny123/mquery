@@ -1269,7 +1269,9 @@ class Database:
             .where(CatalogFile.agent_group == group)
             .where(col(CatalogFile.id) > cursor)
             .where(col(CatalogFile.id) <= end)
-            .where(indexbackend.to_scan(job.taints, dataset.stream_floor or 0))
+            .where(
+                indexbackend.to_scan(job.pinned_ns, dataset.stream_floor or 0)
+            )
             .order_by(col(CatalogFile.id))
             .limit(wanted)
         ).all()
@@ -1603,6 +1605,7 @@ class Database:
         )
         member.sweep_id = sweep.internal_id
         member.files_matched = member.files_errored = 0
+        member.files_retired = sweep.files_retired
         member.sweep_timeouts = 0
         member.error = None
         member.last_progress = now
@@ -1768,7 +1771,6 @@ class Database:
             members, slow = lanes.sweep_members(waiting, now)
             if not members:
                 return
-            taints = sorted(members[0].taints or [])
             member_ids = [job.id for job in members]
             plugins = sorted(
                 {name for job in members for name in job.required_plugins}
@@ -1784,7 +1786,6 @@ class Database:
                 "",
                 0,
                 "",
-                taints,
                 self.get_active_agents(),
                 lanes.EVERY_FILE,
                 plugins,
@@ -1950,6 +1951,7 @@ class Database:
                 job.reuse_key,
                 job.rule_author,
                 {binding.agent_id for binding in bindings},
+                job.pinned_ns,
                 job.reused_from,
             )
             reuse.take_over(session, job, list(bindings), planned)
@@ -2006,8 +2008,8 @@ class Database:
         attempt, and a due retry is started here, on the datasets it was
         pinned to. A search waiting for a shared sweep has lanes.
         sweep_interval more, and none while a sweep runs. A sweep that can
-        start does so first, so a search that waited through a sweep for
-        other taints is not given up as soon as it ends.
+        start does so first, so a search that waited through another
+        sweep is not given up as soon as it ends.
 
         A sweep step that waited lanes.LANE_AGE moves up to the batch
         lane, so steady batch work can't starve the sweep. It goes no
@@ -2124,7 +2126,6 @@ class Database:
         raw_yara: str,
         files_limit: int,
         reference: str,
-        taints: List[str],
         agents: Dict[str, AgentGroup],
         ursadb_query: str,
         required_plugins: List[str],
@@ -2160,6 +2161,12 @@ class Database:
 
         pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
+            # Keep retirement commits ordered with the time that pins scope.
+            session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(:key)"),
+                {"key": indexbackend.RETIRE_LOCK},
+            )
+            pinned_ns = time_ns()
             reuse_key = None
             planned = None
             if not (lane == lanes.SWEEP or shared_sweep):
@@ -2168,7 +2175,6 @@ class Database:
                     yarax_ruleset,
                     (yarax_translator or {}).get("translator_key"),
                     files_limit=files_limit,
-                    taints=taints,
                     required_plugins=required_plugins,
                 )
                 if reuse_results and reuse_key:
@@ -2178,10 +2184,8 @@ class Database:
                         reuse_key,
                         rule_author,
                         {agent.id for agent in agents.values()},
+                        pinned_ns,
                     )
-            # Before the datasets are listed: whatever is written to a file
-            # from here on is not what those datasets describe.
-            pinned_ns = time_ns()
             s2_pins = {}
             if lane != lanes.SWEEP or shared_sweep:
                 for group in sorted(agents):
@@ -2200,13 +2204,13 @@ class Database:
                 lane, lane_reason, byte_budget, estimate = lanes.route(
                     agents,
                     ursadb_query,
-                    taints,
                     files_limit,
                     s2=lanes.S2Scope(
                         session,
                         s2_pins,
                         ir,
                         planned.floors if planned else None,
+                        pinned_ns,
                     ),
                 )
             waits = lane == lanes.SWEEP and not shared_sweep
@@ -2221,6 +2225,13 @@ class Database:
             total = sum(len(scope.datasets) for scope in pinned.values())
             if not waits and not total:
                 raise SearchTopologyError("The worker groups have no s2 index")
+            files_retired = sum(
+                indexbackend.retired_count(
+                    session, group, scope.tail_watermark, pinned_ns
+                )
+                for group, scope in pinned.items()
+                if scope.tail_watermark is not None
+            )
             self._synchronous(session)
             obj = Job(
                 id=job,
@@ -2244,13 +2255,13 @@ class Database:
                 files_processed=0,
                 files_matched=0,
                 files_errored=0,
+                files_retired=files_retired,
                 total_files=0,
                 agents_left=sum(
                     bool(scope.datasets) for scope in pinned.values()
                 ),
                 datasets_left=total,
                 total_datasets=total,
-                taints=taints,
                 lane=lane,
                 lane_reason=lane_reason,
                 byte_budget=byte_budget,
@@ -2546,19 +2557,19 @@ class Database:
     def register_catalog_files(
         self,
         agent_group: str,
-        entries: List[Tuple[str, List[str]]],
+        paths: List[str],
         sources: Optional[Dict[str, str]] = None,
         *,
         skip_unchanged: bool = False,
     ) -> List[int]:
-        """Add (path, taints) files to the group's s2 catalog; `sources`
+        """Add paths to the group's s2 catalog; `sources`
         maps the paths that are stored samples to the paths they were
         added from. Gives their catalog ids, which commit in the order
         they are handed out. With `skip_unchanged`, leave out raw files
         whose latest registration has the same file stamp."""
         sources = sources or {}
         rows = []
-        for path, taints in entries:
+        for path in paths:
             source = sources.get(path)
             size, stamp = None, None
             if source is not None:
@@ -2574,7 +2585,6 @@ class Database:
                 CatalogFile(
                     agent_group=agent_group,
                     path=path,
-                    taints=taints,
                     source=source,
                     size=size,
                     raw_stamp=stamp,
@@ -2595,7 +2605,15 @@ class Database:
                 latest = dict(
                     (path, stamp)
                     for path, stamp in session.exec(
-                        select(CatalogFile.path, CatalogFile.raw_stamp)
+                        select(
+                            CatalogFile.path,
+                            case(
+                                (
+                                    col(CatalogFile.retired_ns).is_(None),
+                                    CatalogFile.raw_stamp,
+                                )
+                            ),
+                        )
                         .where(
                             CatalogFile.agent_group == agent_group,
                             col(CatalogFile.source).is_(None),
@@ -2620,8 +2638,34 @@ class Database:
             session.commit()
         return ids
 
+    def retire_catalog_files(self, paths: List[str]) -> int:
+        """Retire every registration of a catalog or original sample path."""
+        with self.session() as session:
+            self._synchronous(session)
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": indexbackend.RETIRE_LOCK},
+            )
+            rows = session.execute(
+                update(CatalogFile)
+                .where(col(CatalogFile.retired_ns).is_(None))
+                .where(
+                    or_(
+                        col(CatalogFile.path).in_(paths),
+                        col(CatalogFile.source).in_(paths),
+                    )
+                )
+                .values(retired_ns=time_ns())
+            )
+            session.commit()
+            return rows.rowcount
+
     def stored_sources(
-        self, paths: List[str], agent_group: Optional[str] = None
+        self,
+        paths: List[str],
+        agent_group: Optional[str] = None,
+        *,
+        active_only: bool = False,
     ) -> Dict[str, str]:
         """The paths, of `paths`, that are stored samples in the catalog
         (of `agent_group`, or any), with the paths they were added from."""
@@ -2631,6 +2675,8 @@ class Database:
         )
         if agent_group is not None:
             query = query.where(CatalogFile.agent_group == agent_group)
+        if active_only:
+            query = query.where(col(CatalogFile.retired_ns).is_(None))
         with self.session() as session:
             return {p: s for p, s in session.exec(query) if s is not None}
 
@@ -2668,12 +2714,14 @@ class Database:
         base_segments: Sequence[str | Path | SegmentSpec],
         delta_segments: Sequence[str | Path | SegmentSpec] = (),
         expected: Optional[int] = None,
+        *,
+        not_indexed: Sequence[int] = (),
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
         segment is verified here, once; searches trust it after that for
         as long as its file stays the one that was verified.
-        Refuses segments that do not hold exactly the group's catalog ids
-        up to `watermark`, each once, and a watermark that goes back or
+        The segments and `not_indexed` must cover the group's catalog ids
+        up to `watermark` exactly once. Refuses a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
         it. With `expected` (a generation id, or 0 for none), refuses
         unless that generation is still current, and trusts a segment
@@ -2684,10 +2732,9 @@ class Database:
         against the catalog. With it, the expected generation was checked
         when it was published, so only the change is: the new segments
         must hold exactly the ids of the expected generation's segments
-        they replace (a compaction) and the catalog ids appended above its
-        watermark. That keeps the work under the catalog lock in
-        proportion to the batch, not to the catalog. It relies on catalog
-        rows at or below a published watermark never changing; to check a
+        they replace (a compaction) and, with the new `not_indexed` ids,
+        cover the catalog ids appended above its watermark. That keeps the
+        work under the catalog lock in proportion to the batch. To check a
         whole generation again, publish its segments without `expected`."""
         trusted: Dict[SegmentSpec, int] = {}
         prior: Optional[IndexGeneration] = None
@@ -2793,8 +2840,9 @@ class Database:
                 raise indexbackend.BackendError(
                     f"Watermark {watermark} is past the last catalog id {top}"
                 )
+            covered = sorted([*ids, *not_indexed]) if not_indexed else ids
             first = self.catalog_mismatch(
-                session, agent_group, watermark, ids, after
+                session, agent_group, watermark, covered, after
             )
             if first is not None:
                 raise indexbackend.BackendError(
@@ -2811,6 +2859,14 @@ class Database:
                 watermark=watermark,
                 manifest=manifest,
                 file_count=held,
+                not_indexed=[
+                    *(
+                        prior.not_indexed
+                        if replaced is not None and prior is not None
+                        else []
+                    ),
+                    *sorted(not_indexed),
+                ],
                 previous=current.generation if current is not None else None,
                 current=True,
             )

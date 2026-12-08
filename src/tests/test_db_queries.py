@@ -71,7 +71,6 @@ def test_job_matches_paging(database):
             submitted=0,
             files_limit=0,
             reference="",
-            taints=[],
             error=None,
             finished=None,
             files_processed=0,

@@ -1,7 +1,7 @@
 """Synchronous and asynchronous clients for the mquery REST API."""
 
 from asyncio import sleep as async_sleep
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator
 from math import isfinite
 from time import monotonic, sleep
 from typing import Any
@@ -56,14 +56,11 @@ def _healthy(response: httpx.Response) -> bool:
     return True
 
 
-def _query_body(
-    rule: str, taints: Sequence[str] | None, options: HuntOptions | None
-) -> dict[str, object]:
+def _query_body(rule: str, options: HuntOptions | None) -> dict[str, object]:
     return {
         **(options or {}),
         "method": "query",
         "raw_yara": rule,
-        "taints": list(taints) if taints is not None else None,
     }
 
 
@@ -123,13 +120,11 @@ def _ok(response: httpx.Response) -> None:
     _checked(response)
 
 
-def _submit(
-    rule: str, taints: Sequence[str] | None, options: HuntOptions | None
-) -> _Op:
+def _submit(rule: str, options: HuntOptions | None) -> _Op:
     return (
         "POST",
         "api/query",
-        {"json": _query_body(rule, taints, options)},
+        {"json": _query_body(rule, options)},
         lambda r: _json(r)["query_hash"],
     )
 
@@ -219,11 +214,10 @@ class Client:
         self,
         rule: str,
         *,
-        taints: Sequence[str] | None = None,
         options: HuntOptions | None = None,
     ) -> str:
         """Submit YARA source and return the public job ID."""
-        return self._run(_submit(rule, taints, options))
+        return self._run(_submit(rule, options))
 
     def job(self, job_id: str) -> Job:
         """Fetch the job status and counters."""
@@ -327,10 +321,9 @@ class AsyncClient:
         self,
         rule: str,
         *,
-        taints: Sequence[str] | None = None,
         options: HuntOptions | None = None,
     ) -> str:
-        return await self._run(_submit(rule, taints, options))
+        return await self._run(_submit(rule, options))
 
     async def job(self, job_id: str) -> Job:
         return await self._run(_job(job_id))

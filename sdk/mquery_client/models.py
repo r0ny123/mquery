@@ -43,7 +43,6 @@ class Job(TypedDict):
     files_errored: int
     files_filtered: int
     retry_at: int | None
-    taints: list[str]
     datasets_left: int
     total_datasets: int
     agents_left: int
