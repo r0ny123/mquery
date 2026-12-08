@@ -1109,19 +1109,25 @@ class Database:
             elif job.shared_sweep:
                 raise RuntimeError("A sweep batch needs outcomes per member")
             yara_limit = app_config.mquery.yara_limit
+            match_limit = app_config.mquery.match_limit
+            reason = None
             if (
                 yara_limit
                 and not job.shared_sweep
                 and job.files_processed + scanned > yara_limit
             ):
-                raise PermanentSearchError(
-                    f"Configured YARA scan limit of {yara_limit} exceeded"
-                )
-            match_limit = app_config.mquery.match_limit
+                reason = f"Configured YARA scan limit of {yara_limit} exceeded"
             if match_limit and job.files_matched + len(matches) > match_limit:
-                raise PermanentSearchError(
+                matches = matches[: max(match_limit - job.files_matched, 0)]
+                reason = reason or (
                     f"Search stopped at its limit of {match_limit} matches"
                 )
+            if reason is not None:
+                # The search ends at a limit, but what this batch found
+                # (up to the match limit) stays found.
+                self._stop_at_limit(session, job, step, matches, reason, now)
+                session.commit()
+                return True
             drained, complete, over = session.execute(
                 self.ACKNOWLEDGE,
                 dict(
@@ -1155,6 +1161,29 @@ class Database:
                 self._finalize(session, job)
             session.commit()
         return True
+
+    def _stop_at_limit(
+        self,
+        session: Session,
+        job: Job,
+        step: JobDelivery,
+        matches: List[Match],
+        reason: str,
+        now: int,
+    ) -> None:
+        """Store a batch's matches and end its search for good at one of
+        its limits, as a failed step. Call under the job lock."""
+        if matches:
+            job.files_matched += len(
+                session.execute(
+                    ADD_MATCHES,
+                    dict(job=job.internal_id, matches=match_rows(matches)),
+                ).all()
+            )
+        step.state = FAILED
+        step.error = reason
+        step.lease_until = step.deadline = None
+        self._mark_incomplete(session, job, reason, now, retryable=False)
 
     def _mark_incomplete(
         self,
@@ -1261,23 +1290,22 @@ class Database:
                 raise RuntimeError(f"No outcome for search {member.id}")
             matches, errored, timeouts = outcome
             member.sweep_timeouts += timeouts
+            reason = None
             if member.sweep_timeouts >= lanes.SWEEP_TIMEOUTS:
                 reason = (
                     f"Timed out on {member.sweep_timeouts} files in the "
                     "shared sweep, so it was taken out of the sweep"
                 )
-            elif (
+            if (
                 match_limit
                 and member.files_matched + len(matches) > match_limit
             ):
-                reason = (
+                # Keep what fits under the limit.
+                matches = matches[: max(match_limit - member.files_matched, 0)]
+                reason = reason or (
                     f"Search stopped at its limit of {match_limit} matches"
                 )
-            else:
-                reason = None
-            if reason is not None:
-                self._end_incomplete(member, reason, now)
-                continue
+            # What the batch found counts even for a search that ends here.
             if matches:
                 member.files_matched += len(
                     session.execute(
@@ -1291,6 +1319,8 @@ class Database:
                 member.files_errored += errored
             if matches or errored:
                 member.last_progress = now
+            if reason is not None:
+                self._end_incomplete(member, reason, now)
 
     def _end_incomplete(self, job: Job, reason: str, now: int) -> None:
         """End the search for good, incomplete."""

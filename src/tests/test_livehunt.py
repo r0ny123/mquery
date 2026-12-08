@@ -48,7 +48,7 @@ SOUND = dict.fromkeys(
 def check_livehunt_invariant(db, group: str = "default", expect=None) -> dict:
     """Every file of the group up to its cursor has exactly one final
     outcome, under a published version, with a match stored under that
-    same version exactly when the outcome is a match. With
+    same version when the outcome is a match, and none for no match. With
     `expect(path, version)`, the outcome must be the one it gives."""
     lh = next(
         c
@@ -83,7 +83,9 @@ def check_livehunt_invariant(db, group: str = "default", expect=None) -> dict:
 
     def wrong(path, version, kind, matched) -> bool:
         stored = [version] if kind == yarax.MATCH else None
-        if matched != stored:
+        # A file without a verdict may hold the matches of other rule sets.
+        partial = kind not in yarax.VERDICTS and matched == [version]
+        if matched != stored and not partial:
             return True
         return expect is not None and expect(path, version) != kind
 
@@ -138,14 +140,39 @@ def test_merge_keeps_other_rule_sets_when_one_times_out():
     slow = yarax.Outcome(yarax.TIMEOUT, "engine", size=3)
     miss = yarax.Outcome(yarax.NO_MATCH, size=3)
     out = livehunt._merge({1: hit, 2: slow, 3: miss, 4: hit2}, names)
+    # The matches are kept, and the file still lacks a verdict for r2_b.
     assert (out.kind, out.rules, out.reason, out.context) == (
-        yarax.MATCH,
+        yarax.TIMEOUT,
         ("r1_a:x", "r4_d:y"),
         "r2_b:timeout",
         {"r1_a:x": {}, "r4_d:y": {"$a": "1"}},
     )
     assert livehunt._merge({2: slow, 3: miss}, names).kind == yarax.TIMEOUT
     assert livehunt._merge({3: miss}, names).kind == yarax.NO_MATCH
+
+
+def test_a_match_and_a_failure_on_one_file_stay_apart(lh_env, monkeypatch):
+    """One rule set matches a file, another times out on it: the match
+    is stored and the file's outcome says it has no verdict yet."""
+    db = lh_env.db
+    create("hit", HIT)
+    create("slow", 'rule s { strings: $a = "MISS" condition: $a }')
+    lh_env.add_files([("a.bin", b"HIT")])
+    real = sweep.scan_file
+
+    def scan_file(*args, **kwargs):
+        found, size, path, digest = real(*args, **kwargs)
+        slow = max(found)  # the second rule set
+        found[slow] = yarax.Outcome(yarax.TIMEOUT, "engine")
+        return found, size, path, digest
+
+    monkeypatch.setattr(sweep, "scan_file", scan_file)
+    lh_env.drain()
+
+    [(_, _, kind, reason)] = outcomes(db)
+    assert kind == yarax.TIMEOUT and "timeout" in reason
+    matches = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["matches"] for m in matches] == [["r1_hit:g"]]
 
 
 def test_lease_loss_uses_the_leased_ruleset_version(lh_env, monkeypatch):
