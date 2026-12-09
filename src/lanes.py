@@ -39,11 +39,12 @@ from typing import (
 )
 
 from sqlalchemy import func, select as sa_select
-from sqlmodel import Session, col
+from sqlmodel import Session, col, select
 
 from .config import app_config
 from .lib import indexbackend
 from .models.generation import CatalogFile, IndexGeneration
+from .models.huntrange import HuntRange
 
 if TYPE_CHECKING:
     from .models.agentgroup import AgentGroup
@@ -188,7 +189,7 @@ class S2Scope(NamedTuple):
     session: Session
     pins: Dict[str, indexbackend.PinnedScope]
     ir: str
-    reuse_floors: Optional[Dict[int, int]] = None
+    ledger: indexbackend.Ledger = None
     pinned_ns: Optional[int] = None
 
 
@@ -322,15 +323,12 @@ def estimate(
     def settled(more: int) -> bool:
         return bool(total) and lane_for((candidates + more) / total) == SWEEP
 
-    for group, agent in agents.items():
+    for group in agents:
         pin = s2.pins[group]
         if pin.tail_watermark is None:
             continue
         if settled(0):
             break
-        floor = 0
-        if s2.reuse_floors and agent.id is not None:
-            floor = s2.reuse_floors.get(agent.id, 0)
         found = _bounded(
             s2.session,
             left,
@@ -343,7 +341,7 @@ def estimate(
                 s2.ir,
                 s2.pinned_ns,
                 left,
-                floor,
+                s2.ledger,
                 settled,
             ),
         )
@@ -376,7 +374,17 @@ def route(
     blind = changes_bytes(
         load_plugins(parse_plugin_list(app_config.mquery.plugins))
     )
-    if (query.strip() == EVERY_FILE or blind) and not s2.reuse_floors:
+    reusable = (
+        s2.ledger is not None
+        and s2.session.exec(
+            select(HuntRange.id)
+            .where(col(HuntRange.plan_hash) == s2.ledger[0])
+            .where(col(HuntRange.engine_build_hash) == s2.ledger[1])
+            .where(col(HuntRange.closed))
+            .limit(1)
+        ).first()
+    )
+    if (query.strip() == EVERY_FILE or blind) and not reusable:
         lane: str = SWEEP
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"

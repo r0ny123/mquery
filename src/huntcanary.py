@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from hashlib import sha256
+from itertools import islice
 import json
 import logging
 import multiprocessing
@@ -12,9 +13,10 @@ import resource
 from struct import Struct
 from threading import Event
 from time import process_time
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
-from sqlalchemy import func, text, update
+from sqlalchemy import BigInteger, any_, func, literal, text, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import Session, col, select
 
 from .config import app_config
@@ -34,6 +36,8 @@ MAX_FILE_BYTES = 16 << 20
 # Packed ids one plan may read from the index (8 MiB). A wider relaxed plan
 # is sampled by catalog id instead, and a wider real plan is not audited.
 MAX_IDS = 1 << 20
+# Ids checked against the catalog in one query.
+CHECK_SIZE = 1 << 14
 MAX_ATTEMPTS = 3
 LOCK = 0x6D716361
 ID = Struct("<Q")
@@ -148,6 +152,11 @@ def _read(file: CatalogFile) -> tuple[bytes, str | None] | None:
     return data, digest
 
 
+def _chunks(ids: Iterator[int], size: int) -> Iterator[list[int]]:
+    while chunk := list(islice(ids, size)):
+        yield chunk
+
+
 def _draw(
     session: Session,
     segments: list[Any],
@@ -156,9 +165,13 @@ def _draw(
     watermark: int,
     omitted: set[int],
     rng: Random,
+    *,
+    eligible: Callable[[list[int]], set[int]],
 ) -> tuple[str, list[int]]:
     """Excluded ids to audit, near misses if the relaxed plan is narrow
-    enough to list."""
+    enough to list. Only `eligible` ids are drawn from: the files the
+    search itself had to answer, not ones the ledger answered for it, so
+    a search that reuses most of its scope still audits its own."""
     if _count(segments, ir) > MAX_IDS:
         raise ValueError("the real plan is too wide to audit")
     real = _selection(segments, ir)
@@ -169,28 +182,51 @@ def _draw(
         and _count(segments, relaxed_ir) <= MAX_IDS
     ):
         relaxed = _selection(segments, relaxed_ir)
+        excluded = (
+            file_id
+            for file_id in _difference(relaxed, real)
+            if file_id <= watermark and file_id not in omitted
+        )
         drawn = _sample(
             (
                 file_id
-                for file_id in _difference(relaxed, real)
-                if file_id <= watermark and file_id not in omitted
+                for chunk in _chunks(excluded, CHECK_SIZE)
+                for file_id in sorted(eligible(chunk))
             ),
             rng,
         )
     else:
-        # Too wide to list: draw catalog ids that the real plan leaves out.
-        # They need not be near misses, so this draw is broader.
+        # Too wide to list: draw catalog ids that the real plan leaves out,
+        # in random rounds, each twice as wide as the last, until enough
+        # are eligible or MAX_IDS were tried. They need not be near
+        # misses, so this draw is broader.
         low = session.exec(
             select(func.min(CatalogFile.id)).where(
                 CatalogFile.agent_group == group
             )
         ).one()
         span = range(low or 1, watermark + 1)
-        drawn = [
-            file_id
-            for file_id in rng.sample(span, min(len(span), 8 * DRAW_SIZE))
-            if file_id not in omitted and not _contains(real, file_id)
-        ]
+        tried: set[int] = set()
+        drawn = []
+        wanted = 8 * DRAW_SIZE
+        while len(drawn) < DRAW_SIZE and len(tried) < MAX_IDS:
+            size = min(len(span), wanted, MAX_IDS - len(tried))
+            fresh = [i for i in rng.sample(span, size) if i not in tried]
+            if not fresh:
+                break
+            tried.update(fresh)
+            excluded = [
+                file_id
+                for file_id in fresh
+                if file_id not in omitted and not _contains(real, file_id)
+            ]
+            found = set()
+            for chunk in _chunks(iter(excluded), CHECK_SIZE):
+                found |= eligible(chunk)
+            drawn += [i for i in excluded if i in found][
+                : DRAW_SIZE - len(drawn)
+            ]
+            wanted *= 2
     if faults := _faults(real, relaxed, drawn, rng):
         logging.critical("Unsound canary sample: %s", "; ".join(faults))
         raise ValueError("unsound canary sample: " + "; ".join(faults))
@@ -231,6 +267,21 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
             reason="admitted rule or engine build is unavailable",
         )
 
+    assert binding.id is not None
+    ledger = indexbackend.search_ledger(session, job, binding.id)
+    to_scan = indexbackend.to_scan(job.pinned_ns, ledger)
+
+    def eligible(ids: list[int]) -> set[int]:
+        # The files of the group still in the search's own scope.
+        found = session.exec(
+            select(CatalogFile.id).where(
+                CatalogFile.agent_group == group,
+                col(CatalogFile.id) == any_(literal(ids, ARRAY(BigInteger))),
+                to_scan,
+            )
+        )
+        return {file_id for file_id in found if file_id is not None}
+
     try:
         population, drawn = _draw(
             session,
@@ -240,6 +291,7 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
             min(gen.watermark, binding.tail_watermark),
             set(gen.not_indexed),
             Random(f"{job.id}:{group}"),
+            eligible=eligible,
         )
     except ValueError as exc:
         return dict(status="unavailable", reason=str(exc))
@@ -249,11 +301,11 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
             select(CatalogFile).where(
                 CatalogFile.agent_group == group,
                 col(CatalogFile.id).in_(drawn),
-                indexbackend.to_scan(job.pinned_ns, binding.reuse_floor or 0),
+                to_scan,
             )
         )
     }
-    drawn = [file_id for file_id in drawn if file_id in files][:DRAW_SIZE]
+    drawn = [file_id for file_id in drawn if file_id in files]
     report: dict[str, Any] = {
         "status": "complete",
         "population": population,

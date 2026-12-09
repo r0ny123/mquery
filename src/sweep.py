@@ -744,6 +744,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         # The engine gives up on a file first, so the step never does.
         keep(scanner.limit() + claim.timeout)
 
+    ids = claim.ids or [None] * len(files)
     position = 0
     slow: List[Member] = []
     try:
@@ -761,6 +762,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                 )
             ) as results:
                 for name, (outcomes, size, disk, path, digest) in results:
+                    cid = ids[position]
                     position += 1
                     if outcomes is None:
                         filtered += 1
@@ -782,6 +784,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                                     list(outcome.rules),
                                     outcome.context or {},
                                     digest,
+                                    cid,
                                 )
                             )
                         elif not outcome.is_verdict:

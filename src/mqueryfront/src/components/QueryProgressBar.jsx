@@ -47,7 +47,6 @@ const QueryProgressBar = (props) => {
         datasets_left,
         agents_left,
         candidates_reused = 0,
-        reused_from,
     } = job;
 
     const getPercentage = (files) =>
@@ -77,8 +76,8 @@ const QueryProgressBar = (props) => {
 
     let statusInfo = "";
     const matches = `${files_matched} matches`;
-    const reused = reused_from
-        ? `, ${candidates_reused} more reused from search ${reused_from}`
+    const reused = candidates_reused
+        ? `, ${candidates_reused} more answered by earlier searches`
         : "";
     const matches_long = `${matches} (out of ${total_files} candidates${reused})`;
     if (agents_left > 0) {

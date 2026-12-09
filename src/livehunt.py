@@ -1,8 +1,8 @@
 """Livehunt: a standing search over the stage-2 catalog.
 
-All enabled rule sets compile into one ruleset version. New catalog ids
-above a group's high water mark are queued as ordinary steps, and every
-file gets one final outcome."""
+All enabled rule sets compile into one ruleset version. Each group's
+standing job follows the catalog like a search of every file without an
+end (see Database._stream), and every file gets one final outcome."""
 
 import base64
 import json
@@ -15,7 +15,6 @@ from sqlalchemy import text
 from sqlmodel import Session, col, select
 
 from . import admission, lanes, reuse, sweep
-from .config import app_config
 from .lib import yarax
 from .lib.paths import display_path, encode_path
 from .models.agentgroup import AgentGroup
@@ -116,12 +115,19 @@ def _ensure_group(
         JobAgent(
             job_id=job.internal_id,
             agent_id=agent.id,
+            start_id=start,
+            follow=True,
         ),
     )
     assert binding.id is not None
     dataset = _add(
         session,
-        JobDataset(job_agent_id=binding.id, dataset_id="livehunt", covered=0),
+        JobDataset(
+            job_agent_id=binding.id,
+            dataset_id="livehunt",
+            covered=0,
+            stream_next=start - 1,
+        ),
     )
     assert dataset.id is not None
     return _add(
@@ -129,8 +135,6 @@ def _ensure_group(
         Livehunt(
             agent_group=agent.name,
             ruleset_version=version,
-            start_id=start,
-            high_water=start - 1,
             job_id=job.internal_id,
             dataset_id=dataset.id,
         ),
@@ -263,7 +267,6 @@ def save_rule(
                         compiled.sha256,
                         compiled.imports,
                         compile_options.key(),
-                        None,
                         entry["owner"],
                     ),
                     engine_build_hash=yarax.engine_build_hash(),
@@ -290,17 +293,25 @@ def save_rule(
             return entry, number
 
 
-def _cursor(session: Session, lh: Livehunt) -> int:
-    """The id up to which every file of the group has its outcome: the
-    steps still open (one per batch, in id order) start after it."""
+def _cursor(session: Session, lh: Livehunt) -> Tuple[int, int, int]:
+    """The group's first id, the id up to which every file of the group
+    has its outcome (the batches still open start after it), and the
+    highest id queued."""
+    dataset = session.get_one(JobDataset, lh.dataset_id)
+    binding = session.get_one(JobAgent, dataset.job_agent_id)
+    high_water = dataset.stream_next or 0
     first = session.execute(
         text(
-            "SELECT min(CAST(livehunt_meta->>0 AS bigint))"
-            " FROM jobdelivery WHERE job_id = :job"
+            "SELECT min(candidate_ids[1]) FROM jobdelivery"
+            " WHERE dataset_id = :dataset"
         ),
-        {"job": lh.job_id},
+        {"dataset": dataset.id},
     ).scalar_one()
-    return lh.high_water if first is None else int(first) - 1
+    return (
+        binding.start_id or 0,
+        high_water if first is None else first - 1,
+        high_water,
+    )
 
 
 def list_rules(db: Any, owner: Optional[str] = None) -> Dict[str, Any]:
@@ -317,13 +328,15 @@ def list_rules(db: Any, owner: Optional[str] = None) -> Dict[str, Any]:
             ),
             "ruleset_version": latest.version if latest else None,
             "cursors": [
-                {
-                    "agent_group": lh.agent_group,
-                    "ruleset_version": lh.ruleset_version,
-                    "start_id": lh.start_id,
-                    "cursor": _cursor(session, lh),
-                    "high_water": lh.high_water,
-                }
+                dict(
+                    zip(
+                        ("start_id", "cursor", "high_water"),
+                        _cursor(session, lh),
+                        strict=True,
+                    ),
+                    agent_group=lh.agent_group,
+                    ruleset_version=lh.ruleset_version,
+                )
                 for lh in groups.all()
             ],
         }
@@ -379,70 +392,37 @@ def get_matches(
         return {"matches": items, "next_cursor": last}
 
 
-def fill(session: Session, group: str, now: int) -> None:
-    """Queue the group's next catalog ids above its high water mark as a
-    step, if there are any. Locks the job row first, as an ack does."""
-    from .db import BATCH_SIZE
-
-    newest = text("SELECT max(version) FROM livehuntversion")
+def ensure(
+    session: Session, group: str
+) -> Optional[Tuple[JobDataset, JobAgent]]:
+    """The group's livehunt dataset and binding if the catalog has ids
+    past its cursor. Starts the standing job of a group that came after
+    the last rule edit."""
+    new = (
+        select(CatalogFile.id)
+        .where(CatalogFile.agent_group == group)
+        .where(col(CatalogFile.id) > JobDataset.stream_next)
+        .where(col(CatalogFile.retired_ns).is_(None))
+        .exists()
+    )
+    found = session.exec(
+        select(Livehunt, JobDataset, JobAgent, new)
+        .join(JobDataset, col(JobDataset.id) == Livehunt.dataset_id)
+        .join(JobAgent, col(JobAgent.id) == JobDataset.job_agent_id)
+        .where(Livehunt.agent_group == group)
+    ).one_or_none()
+    if found is not None:
+        _, dataset, binding, waiting = found
+        return (dataset, binding) if waiting else None
     agent = session.exec(
         select(AgentGroup).where(AgentGroup.name == group)
     ).one_or_none()
-    lh = session.exec(
-        select(Livehunt).where(Livehunt.agent_group == group)
-    ).one_or_none()
-    if agent is None:
-        return
-    if lh is None:  # a group that came after the last rule edit
-        if session.execute(newest).scalar_one() is None:
-            return
+    version = session.execute(
+        text("SELECT max(version) FROM livehuntversion")
+    ).scalar_one()
+    if agent is not None and version is not None:
         _lock(session)
-        lh = _ensure_group(
-            session, agent, session.execute(newest).scalar_one()
-        )
-    new = (
-        select(CatalogFile.id, CatalogFile.path)
-        .where(CatalogFile.agent_group == group)
-        .where(col(CatalogFile.retired_ns).is_(None))
-        .order_by(col(CatalogFile.id))
-    )
-    if (
-        session.exec(new.where(col(CatalogFile.id) > lh.high_water)).first()
-        is None
-    ):
-        return
-    job = session.exec(
-        select(Job).where(Job.internal_id == lh.job_id).with_for_update()
-    ).one()
-    session.refresh(lh)  # the job lock orders the group's fills
-    if job.status != JobStatus.processing:
-        return
-    rows = session.exec(
-        new.where(col(CatalogFile.id) > lh.high_water).limit(BATCH_SIZE)
-    ).all()
-    if not rows:
-        return
-    lh.high_water = int(rows[-1][0])
-    assert agent.id is not None
-    session.add(
-        JobDelivery(
-            dataset_id=lh.dataset_id,
-            job_id=lh.job_id,
-            agent_id=agent.id,
-            part=int(rows[0][0]),
-            # Only the live edge is interactive: a backlog must not
-            # starve the batch lane.
-            lane=lanes.PRIORITY[
-                lanes.BATCH if len(rows) == BATCH_SIZE else lanes.INTERACTIVE
-            ],
-            count=len(rows),
-            timeout=app_config.queue.job_timeout,
-            queued_at=now,
-            files=[path for _, path in rows],
-            livehunt_meta=[int(cid) for cid, _ in rows],
-        )
-    )
-    session.flush()
+        _ensure_group(session, agent, version)
 
 
 def version_of(session: Session, job: Job) -> int:
@@ -466,33 +446,44 @@ ADD_OUTCOMES_SQL = text(
 )
 
 
-def record(
+def settle(
     session: Session,
     step: JobDelivery,
     version: int,
     outcomes: Sequence[Tuple[int, str, Optional[str]]],
     now: int,
+    job: int = 0,
+    matches: Sequence[Match] = (),
+    clean: Sequence[str] = (),
 ) -> None:
-    """Record the final outcomes of a step's files, and close the step:
-    an open step is what holds the group's cursor back."""
+    """Record the final outcome of each file of a step under `version`,
+    the one it was leased with, update the matches kept under `job`, and
+    close the step: an open step is what holds the group's cursor back.
+    Call under the job lock."""
+    from .db import match_rows
+
     rows = [{"cid": c, "outcome": k, "reason": r} for c, k, r in outcomes]
     session.execute(
         ADD_OUTCOMES_SQL,
         {"version": version, "now": now, "rows": json.dumps(rows)},
     )
+    if clean:
+        session.execute(
+            DELETE_MATCHES_SQL,
+            {
+                "job": job,
+                "files": [
+                    base64.b64encode(encode_path(name)).decode("ascii")
+                    for name in clean
+                ],
+            },
+        )
+    if matches:
+        session.execute(
+            UPSERT_MATCHES_SQL,
+            {"job": job, "matches": match_rows(list(matches))},
+        )
     session.delete(step)
-
-
-def give_up(
-    session: Session, step: JobDelivery, version: int, now: int
-) -> None:
-    """The step lost its worker too often: each of its files gets an
-    error under `version`, the one it was leased with. Call under the job
-    lock."""
-    outcomes = [
-        (int(c), yarax.ERROR, "lease_lost") for c in step.livehunt_meta or []
-    ]
-    record(session, step, version, outcomes, now)
 
 
 def _merge(
@@ -560,13 +551,10 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     fails on a file costs only its own result there. A step that fails
     as a whole is tried again, and its files get an error once it has
     lost its lease too often (Database._expire)."""
-    from .db import match_rows
-
     version, files = claim.livehunt_version, claim.files or []
-    ids = claim.livehunt_ids or []
+    ids = claim.ids or []
     with agent.db.session() as session:
-        ver = session.get(LivehuntVersion, version)
-        assert ver is not None
+        ver = session.get_one(LivehuntVersion, version)
         rules, ver_job = _enabled(ver.rules), ver.job_id
     names = {int(r["id"]): r["namespace"] for r in rules}
     members = [
@@ -621,33 +609,20 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     clean = [name for name, (_, _, gone) in newest.items() if gone]
     matches = [m for _, m, _ in newest.values() if m is not None]
     db = agent.db
-    with db.session() as session:
-        claimed = db._claimed(session, claim.job.id, claim.token, on_time=True)
-        if claimed is None:
-            logging.warning("Livehunt step %s: lease lost", claim.token)
-            return
-        step = claimed[1]
-        record(
+    if not db.acknowledge_batch(
+        claim.job.id,
+        claim.token,
+        [],
+        sum(reason == "filtered" for _, _, reason in outcomes),
+        settle=lambda session, step, now: settle(
             session,
             step,
             step.livehunt_version or version,
             outcomes,
-            db._clock(session),
-        )
-        if clean:
-            session.execute(
-                DELETE_MATCHES_SQL,
-                {
-                    "job": ver_job,
-                    "files": [
-                        base64.b64encode(encode_path(name)).decode("ascii")
-                        for name in clean
-                    ],
-                },
-            )
-        if matches:
-            session.execute(
-                UPSERT_MATCHES_SQL,
-                {"job": ver_job, "matches": match_rows(matches)},
-            )
-        session.commit()
+            now,
+            ver_job,
+            matches,
+            clean,
+        ),
+    ):
+        logging.warning("Livehunt step %s: lease lost", claim.token)

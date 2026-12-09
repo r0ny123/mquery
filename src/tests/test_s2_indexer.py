@@ -17,6 +17,7 @@ import fcntl
 import gzip
 import importlib
 import json
+from functools import partial
 import os
 from dataclasses import replace
 import random
@@ -1303,6 +1304,37 @@ _WORKER = (
 )
 
 
+def _kill_worker_mid_batch(s2_env, job_id):
+    """Run a worker process until it holds a batch of the search, then
+    kill -9 it, and let the lease run out."""
+    db = s2_env.db
+    worker = subprocess.Popen(
+        [sys.executable, "-c", _WORKER, str(_src.parent), _pkg],
+        env={**os.environ, "DATABASE_URL": s2_env.db_url},
+        start_new_session=True,
+    )
+    deadline, scanning = time.monotonic() + 120, 0
+    try:
+        while time.monotonic() < deadline and worker.poll() is None:
+            with db.session() as session:
+                scanning = session.execute(
+                    text(
+                        "SELECT count(*) FROM jobdelivery d JOIN job j"
+                        " ON j.internal_id = d.job_id WHERE j.id = :id"
+                        " AND d.state = 'claimed' AND d.part >= 0"
+                    ),
+                    {"id": job_id},
+                ).scalar_one()
+            if scanning:
+                break
+            time.sleep(0.01)
+        assert scanning, "the worker never started a batch"
+    finally:
+        os.killpg(worker.pid, signal.SIGKILL)
+        worker.wait()
+    db.watch_searches(db.now() + 3600)
+
+
 def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
     """A rerun after an ingest of 5% more files scans only those, finds
     per file what a full run finds, and does so after its worker is
@@ -1323,7 +1355,7 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
     )
 
     def ingest(paths):
-        db.register_catalog_files("default", paths)
+        s2indexer.add_files(db, "default", paths, str(tmp_path / "store"))
         s2indexer.drain(db, "default", opts)
 
     def run(full_run=False):
@@ -1350,7 +1382,7 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
     timings = {"reused": [], "full": []}
     for _ in range(3):
         rerun, took = run()
-        assert rerun.reused_from == first.id and rerun.total_files <= added
+        assert rerun.total_files <= added
         timings["reused"].append((took, rerun.total_files))
         reused = outcomes(rerun.id)
         db.remove_query(rerun.id)
@@ -1373,39 +1405,145 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
         method="query", raw_yara=rules, force_slow_queries=True
     )
     job_id = app.query(data, app.User(None)).query_hash
-    worker = subprocess.Popen(
-        [sys.executable, "-c", _WORKER, str(_src.parent), _pkg],
-        env=dict(
-            os.environ,
-            DATABASE_URL=s2_env.db_url,
-        ),
-        start_new_session=True,
-    )
-    deadline, scanning = time.monotonic() + 120, 0
-    try:
-        while time.monotonic() < deadline and worker.poll() is None:
-            with db.session() as session:
-                scanning = session.execute(
-                    text(
-                        "SELECT count(*) FROM jobdelivery d JOIN job j"
-                        " ON j.internal_id = d.job_id WHERE j.id = :id"
-                        " AND d.state = 'claimed' AND d.part >= 0"
-                    ),
-                    {"id": job_id},
-                ).scalar_one()
-            if scanning:
-                break
-            time.sleep(0.01)
-        assert scanning, "the worker never started a batch"
-    finally:
-        os.killpg(worker.pid, signal.SIGKILL)
-        worker.wait()
-    db.watch_searches(db.now() + 3600)
+    _kill_worker_mid_batch(s2_env, job_id)
     s2_env.drain_jobs()
     job = db.get_job(job_id)
-    assert job.status == JobStatus.done and job.reused_from == full.id
+    assert job.status == JobStatus.done
     full, _ = run(full_run=True)
     assert outcomes(job_id) == outcomes(full.id)
+
+
+DIFFERENTIAL_RULES = {
+    "narrow": 'rule n { strings: $a = "MARK" condition: $a and uint8(0) < 0x64 }',
+    "pair": 'rule p1 { strings: $a = "MARK1" condition: $a }\n'
+    'rule p2 { strings: $a = "OTHER" condition: $a and filesize < 120 }',
+    "every": "rule e { condition: uint8(0) == 0x61 }",
+    "volatile": 'import "time"\n'
+    'rule v { strings: $a = "MARK" condition: $a and time.now() > 0 }',
+}
+
+
+def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
+    s2_env, tmp_path, monkeypatch
+):
+    """Per rule and catalog file, a rerun that takes outcomes over from
+    the ledger finds what a full run finds, and what YARA-X finds in the
+    file alone: across staged ingests of stored and raw files, a raw
+    path written over and registered again, a retired file, a worker
+    killed with SIGKILL and a catalog row committed under a pin after
+    the search scanned. A rule the ledger can't hold (it reads the
+    clock) is scanned in full."""
+    rng = random.Random(1)
+    db, store = s2_env.db, str(tmp_path / "store")
+    raw: list = []
+
+    def ingest(start, count):
+        stored, before = [], len(raw)
+        for i in range(start, start + count):
+            data = bytes(rng.choices(b"abcdefgh", k=rng.randint(20, 240)))
+            at = rng.randint(0, len(data))
+            mark = rng.choice([b"", b"MARK", b"MARK1", b"OTHER"])
+            path = s2_env.corpus_dir / f"f{i}"
+            path.write_bytes(data[:at] + mark + data[at:])
+            (raw if i % 3 == 0 else stored).append(str(path))
+        db.register_catalog_files("default", raw[before:])
+        s2indexer.add_files(db, "default", stored, store)
+        s2indexer.drain(db, "default", s2_env.opts())
+
+    def run(rule, full_run=False, interrupt=lambda job_id: None):
+        data = QueryRequestSchema(
+            method="query",
+            raw_yara=rule,
+            force_slow_queries=True,
+            full_run=full_run,
+        )
+        job_id = app.query(data, app.User(None)).query_hash
+        interrupt(job_id)
+        s2_env.drain_jobs()
+        job = db.get_job(job_id)
+        assert (job.status, job.files_errored) == (JobStatus.done, 0)
+        with db.session() as session:
+            found = session.execute(
+                text(
+                    "SELECT m.catalog_file_id, m.matches FROM match m"
+                    " JOIN job j ON j.internal_id = m.job_id WHERE j.id = :id"
+                ),
+                {"id": job_id},
+            ).all()
+        assert len({cid for cid, _ in found}) == len(found)
+        return job, {cid: sorted(rules) for cid, rules in found}
+
+    def oracle(rule):
+        rules = yara_x.compile(rule)
+        with db.session() as session:
+            active = session.exec(
+                select(CatalogFile).where(
+                    col(CatalogFile.retired_ns).is_(None)
+                )
+            ).all()
+        found = {}
+        for row in active:
+            data = Path(row.path).read_bytes()
+            if row.source is not None:
+                data = samples.decode(data)
+            hits = [r.identifier for r in rules.scan(data).matching_rules]
+            if hits:
+                found[row.id] = sorted(hits)
+        return found
+
+    ingest(0, 60)
+    for rule in DIFFERENTIAL_RULES.values():
+        assert run(rule)[1] == oracle(rule)
+    ingest(60, 30)
+    Path(raw[0]).write_bytes(b"MARK1 written over" + b"x" * 200)
+    db.register_catalog_files("default", raw[:1])
+    db.retire_catalog_files(raw[1:2])
+    s2indexer.drain(db, "default", s2_env.opts())
+
+    def compare():
+        for name, rule in DIFFERENTIAL_RULES.items():
+            rerun, reused = run(rule)
+            full, fresh = run(rule, full_run=True)
+            assert reused == fresh == oracle(rule), name
+            assert (
+                rerun.total_files + rerun.candidates_reused == full.total_files
+            )
+            assert bool(rerun.candidates_reused) == (name != "volatile"), name
+
+    compare()
+    ingest(90, 30)
+    with db.session() as session:
+        late = session.execute(
+            text("SELECT nextval('catalogfile_id_seq')")
+        ).scalar_one()
+        session.commit()
+    path = s2_env.corpus_dir / "late.zst"
+    path.write_bytes(samples.encode(b"aMARK1 late"))
+    (s2_env.corpus_dir / "tail").write_bytes(b"tail")
+    db.register_catalog_files("default", [str(s2_env.corpus_dir / "tail")])
+    certify = db._certify
+
+    def late_commit(job_ids):
+        with db.session() as session:
+            session.execute(
+                text(
+                    "INSERT INTO catalogfile (id, agent_group, path, source)"
+                    " VALUES (:id, 'default', :path, 'late')"
+                    " ON CONFLICT DO NOTHING"
+                ),
+                {"id": late, "path": os.fsencode(path)},
+            )
+            session.commit()
+        certify(job_ids)
+
+    monkeypatch.setattr(db, "_certify", late_commit)
+    for name, rule in DIFFERENTIAL_RULES.items():
+        if name == "every":
+            run(rule, interrupt=partial(_kill_worker_mid_batch, s2_env))
+        else:
+            run(rule)
+    s2indexer.drain(db, "default", s2_env.opts())
+    compare()
 
 
 _RUNNER = (
@@ -2564,7 +2702,7 @@ def test_reuse_skips_time_dependent_rules(s2_env, tmp_path):
     second = s2_env.submit(rule)
     s2_env.drain_jobs()
     j2 = s2_env.db.get_job(second)
-    assert j2.status == JobStatus.done and j2.reused_from is None
+    assert j2.status == JobStatus.done
     assert len(s2_env.matched(second)) == 1
 
 
@@ -2581,8 +2719,6 @@ def test_reuse_key_follows_compiled_imports(s2_env):
     assert reuse_key('import "time"\nrule t { condition: true }') is None
     console = 'import "console"\nrule c { condition: true }'
     assert reuse_key(console) is None
-    rerun = s2_env.db.get_job(s2_env.submit(console))
-    assert rerun.reused_from is None
     with s2_env.db.session() as session:
         rows = session.exec(select(YaraxRuleset.imports)).all()
     assert sorted(map(tuple, rows)) == [(), ("console",), ("time",)]
@@ -2682,7 +2818,7 @@ def test_concurrent_registrations_of_a_path_keep_the_newest(s2_env):
     assert s2_env.matched(job_id) == {paths[0]}
 
 
-def test_a_superseded_raw_row_keeps_reuse_and_is_no_retirement(s2_env):
+def test_a_superseded_raw_row_is_no_retirement(s2_env):
     rule = 'rule r { strings: $a = "NEEDLE_SUPERSEDE_REUSE" condition: $a }'
     _, paths = s2_env.add_files(
         [
@@ -2699,11 +2835,7 @@ def test_a_superseded_raw_row_keeps_reuse_and_is_no_retirement(s2_env):
     second = s2_env.submit(rule)
     s2_env.drain_jobs()
     job = s2_env.db.get_job(second)
-    assert (job.status, job.reused_from, job.files_retired) == (
-        JobStatus.done,
-        first,
-        0,
-    )
+    assert (job.status, job.files_retired) == (JobStatus.done, 0)
     assert s2_env.matched(second) == set(paths)
 
 

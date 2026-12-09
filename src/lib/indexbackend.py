@@ -39,18 +39,31 @@ from typing import (
     Optional,
     Tuple,
     TypedDict,
+    Union,
 )
 
-from sqlalchemy import BigInteger, and_, any_, func, literal, or_, text
+from sqlalchemy import (
+    BigInteger,
+    and_,
+    any_,
+    delete,
+    func,
+    literal,
+    text,
+    update,
+)
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
+from ..models.agentgroup import AgentGroup
 from ..models.generation import CatalogFile, IndexGeneration, VerifiedSegment
+from ..models.huntrange import HuntMatch, HuntRange
 from ..models.job import Job
-from ..models.jobdataset import SELECT_PART
+from ..models.jobagent import JobAgent
+from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from .paths import fs_path
 
@@ -84,6 +97,17 @@ _OPEN: Dict[str, Tuple[Tuple[int, ...], str, Any]] = {}
 
 class BackendError(RuntimeError):
     """The index could not produce a complete, verified answer."""
+
+
+# The plan, engine build and translator key whose closed ranges a
+# search reuses, and once it began to select, the closing order of the
+# last range it may use.
+Ledger = Optional[
+    Union[Tuple[str, str, Optional[str]], Tuple[str, str, Optional[str], int]]
+]
+# Held by a closing range from taking its place in the order until it
+# commits, and by a search while it reads where that order has got to.
+CLOSE_LOCK = 0x5332CA7B
 
 
 class PinnedScope(NamedTuple):
@@ -539,6 +563,31 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     return PinnedScope([label], generation, int(top))
 
 
+COVERED_ROWS = text(
+    """
+    SELECT coalesce(g.file_count + cardinality(g.not_indexed), 0)
+        + (SELECT count(*) FROM catalogfile
+           WHERE agent_group = :group
+             AND id > coalesce(g.watermark, 0) AND id <= :tail)
+    FROM (SELECT 1) AS one
+    LEFT JOIN indexgeneration g ON g.id = :generation
+    """
+)
+
+
+def covered_rows(
+    session: Session,
+    group: str,
+    generation: Optional[int],
+    tail_watermark: int,
+) -> int:
+    """The catalog rows of the group a search pinned at `generation` and
+    `tail_watermark` covers: those of the generation, checked against the
+    catalog when it was published, and the tail above its watermark."""
+    params = dict(group=group, generation=generation, tail=tail_watermark)
+    return session.connection().execute(COVERED_ROWS, params).scalar_one()
+
+
 def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
     retired = col(table.retired_ns)
     if pinned_ns is None:
@@ -559,13 +608,52 @@ def retired_count(
     ).scalar_one()
 
 
-def to_scan(pinned_ns: Optional[int], floor: int) -> Any:
-    """SQL condition: the file is active at the pin and has no outcome
-    yet below the reuse `floor`. Only a stored sample has
-    one there: its bytes can't change, while a raw path can be written
-    over, so it is scanned again whatever the search it reuses said."""
-    fresh = or_(col(CatalogFile.id) > floor, col(CatalogFile.source).is_(None))
-    return and_(~retired_at(pinned_ns), fresh)
+def answering(ledger: Tuple[Any, ...]) -> Any:
+    """SQL condition: the range is a closed one of the `ledger` that
+    covers the catalog file, a stored sample active at its pin."""
+    from ..reuse import INDEX_SALT
+
+    plan, build, translator = ledger[:3]
+    seen = (
+        [col(HuntRange.closed_seq) <= ledger[3]]
+        if len(ledger) > 3 and ledger[3] is not None
+        else []
+    )
+    return and_(
+        col(HuntRange.closed),
+        *seen,
+        col(HuntRange.plan_hash) == plan,
+        col(HuntRange.engine_build_hash) == build,
+        col(HuntRange.translator_key).is_not_distinct_from(translator),
+        col(HuntRange.index_salt) == INDEX_SALT,
+        col(HuntRange.agent_group) == CatalogFile.agent_group,
+        col(CatalogFile.id) <= HuntRange.last_id,
+        col(CatalogFile.source).is_not(None),
+        ~retired_at(HuntRange.pinned_ns),
+    )
+
+
+def answered(ledger: Ledger, matches: bool = False) -> Any:
+    """SQL condition: a closed range of the `ledger` has the file's
+    verdict: a match row, or no row at all for no match. With `matches`,
+    only a match."""
+    if ledger is None:
+        return literal(False)
+    found = sa_select(col(HuntRange.id)).where(answering(ledger))
+    if matches:
+        found = found.where(
+            sa_select(col(HuntMatch.range_id))
+            .where(col(HuntMatch.range_id) == HuntRange.id)
+            .where(col(HuntMatch.catalog_file_id) == CatalogFile.id)
+            .exists()
+        )
+    return found.exists()
+
+
+def to_scan(pinned_ns: Optional[int], ledger: Ledger = None) -> Any:
+    """SQL condition: the file is active at the pin and the `ledger`
+    has no outcome for it that a search can take over."""
+    return and_(~retired_at(pinned_ns), ~answered(ledger))
 
 
 def _selected(
@@ -652,25 +740,31 @@ def candidate_rows(
     value: Any,
     progress: Callable[[], None] = lambda: None,
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
-    floor: int = 0,
+    ledger: Ledger = None,
     index_read: Callable[[int], None] = lambda size: None,
-    rescanned: Callable[[int], None] = lambda count: None,
+    reused: Callable[[int, List[int]], Any] = lambda count, ids: None,
     *,
     with_ids: bool = False,
 ) -> Iterator[Any]:
     """Yield one catalog column for each candidate in the pinned scope
-    that the search it reuses, up to catalog id `floor`, left open. The
-    bytes of index the select read go to `index_read`, and the number of
-    candidates at or below `floor` (raw paths, scanned again) to
-    `rescanned`. With `with_ids`, yield the catalog ID alongside the value.
+    that the `ledger` does not answer. The bytes of index the select
+    read go to `index_read`, and the number of candidates the ledger
+    answers, with the IDs of those that matched, to `reused`. With
+    `with_ids`, yield the catalog ID alongside the value.
     """
     watermark, ids, omitted = _selected(
         session, group, generation_id, ir, remaining_ms, index_read=index_read
     )
     assert ids is not None, "a search of every file is counted, not listed"
     files = (
-        select(CatalogFile.id, value, to_scan(pinned_ns, floor))
-        .where(CatalogFile.agent_group == group)
+        select(  # type: ignore
+            CatalogFile.id,
+            value,
+            to_scan(pinned_ns),
+            to_scan(pinned_ns, ledger),
+            answered(ledger, matches=True),
+        )
+        .where(col(CatalogFile.agent_group) == group)
         .order_by(col(CatalogFile.id))
     )
 
@@ -707,12 +801,14 @@ def candidate_rows(
             yield from rows
             del rows
 
-    raw = 0
-    for id, value, scan in catalog_rows():
+    known, matched = 0, []
+    for id, value, active, scan, match in catalog_rows():
+        known += active and not scan
+        if active and match:
+            matched.append(id)
         if scan:
-            raw += id <= floor
             yield (id, value) if with_ids else value
-    rescanned(raw)
+    reused(known, matched)
 
 
 def set_statement_timeout(session: Session, ms: int) -> None:
@@ -726,47 +822,26 @@ def candidate_count(
     tail_watermark: int,
     pinned_ns: Optional[int],
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
-    floor: int = 0,
-) -> int:
-    """How many files a search of every file scans: the catalog files of
-    the active pinned scope that the search it reuses, up to
-    catalog id `floor`, left open. Counted in the database, so nothing
-    is listed before the first batch is queued."""
+    ledger: Ledger = None,
+) -> Tuple[int, int]:
+    """How many files a search of every file scans, the catalog files of
+    the active pinned scope, and how many of those the `ledger` answers
+    instead. Counted in the database, so nothing is listed before the
+    first batch is queued."""
     ms = remaining_ms()
     if ms is not None:
         set_statement_timeout(session, ms)
     _selected(session, group, generation_id, ALL, remaining_ms)
-    return session.execute(
-        sa_select(func.count()).where(
+    active, scan = session.execute(
+        sa_select(
+            func.count().filter(to_scan(pinned_ns)),
+            func.count().filter(to_scan(pinned_ns, ledger)),
+        ).where(
             col(CatalogFile.agent_group) == group,
             col(CatalogFile.id) <= tail_watermark,
-            to_scan(pinned_ns, floor),
         )
-    ).scalar_one()
-
-
-def rescanned_count(
-    session: Session,
-    group: str,
-    tail_watermark: int,
-    pinned_ns: Optional[int],
-    floor: int,
-) -> int:
-    """How many of the files `candidate_count` counts are at or below the
-    reuse `floor`: raw paths, which a search scans again."""
-    if not floor:
-        return 0
-    return (
-        session.connection()
-        .execute(
-            sa_select(func.count()).where(
-                col(CatalogFile.agent_group) == group,
-                col(CatalogFile.id) <= min(floor, tail_watermark),
-                to_scan(pinned_ns, floor),
-            )
-        )
-        .scalar_one()
-    )
+    ).one()
+    return scan, active - scan
 
 
 def candidate_bytes(
@@ -777,7 +852,7 @@ def candidate_bytes(
     ir: str,
     pinned_ns: Optional[int],
     remaining_ms: Callable[[], int],
-    floor: int = 0,
+    ledger: Ledger = None,
     enough: Callable[[int], bool] = lambda total: False,
 ) -> int:
     """The total size of the files `candidate_rows` would list, summed in
@@ -791,7 +866,7 @@ def candidate_bytes(
     totals = sa_select(
         func.count(),
         func.coalesce(
-            func.sum(CatalogFile.size).filter(to_scan(pinned_ns, floor)), 0
+            func.sum(CatalogFile.size).filter(to_scan(pinned_ns, ledger)), 0
         ),
     ).where(col(CatalogFile.agent_group) == group)
     total = 0
@@ -814,12 +889,93 @@ def candidate_bytes(
     return total
 
 
+def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
+    """The plan, build and translator a search reuses ranges of in the
+    group of `job_agent_id`, if any, and the closing order its selects
+    began at (None before they did). A group whose select ran on a worker
+    whose filters change bytes (see begin_select) reuses nothing: its
+    count, its batches and the matches it takes over all go without."""
+    plan = job.reuse_key
+    admitted = session.get(YaraxJob, job.internal_id) if plan else None
+    if plan and admitted and admitted.engine_build_hash:
+        seq, blind = session.execute(
+            sa_select(col(Job.reuse_seq), col(JobAgent.blind))
+            .join(JobAgent, col(JobAgent.job_id) == col(Job.internal_id))
+            .where(col(JobAgent.id) == job_agent_id)
+            .where(col(Job.internal_id) == job.internal_id)
+        ).one()
+        if blind:
+            return None
+        return (
+            plan,
+            admitted.engine_build_hash,
+            admitted.translator_key,
+            # A search not yet selecting may use no range closed later.
+            seq if seq is not None else 0,
+        )
+    return None
+
+
+def begin_select(
+    session: Session, job: Job, job_agent_id: int, blind: bool
+) -> None:
+    """Fix which closed ranges the search takes over, at its first
+    select: the ones closed by now. Later selects, the take-over of
+    matches and the certificate all use the same set. A `blind` select
+    (its worker's filters change bytes, so it scans every file) marks its
+    group to reuse nothing, and the group's own range will not close:
+    what it scanned is not what the index read."""
+    session.execute(
+        update(JobAgent)
+        .where(col(JobAgent.id) == job_agent_id)
+        .values(blind=blind or None)
+    )
+    if blind:
+        session.execute(
+            delete(HuntRange)
+            .where(col(HuntRange.job_id) == job.internal_id)
+            .where(
+                col(HuntRange.agent_group)
+                == sa_select(col(AgentGroup.name))
+                .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
+                .where(col(JobAgent.id) == job_agent_id)
+                .scalar_subquery()
+            )
+            .where(~col(HuntRange.closed))
+        )
+    started = session.execute(
+        sa_select(col(Job.reuse_seq)).where(
+            col(Job.internal_id) == job.internal_id
+        )
+    ).scalar_one()
+    if started is None:
+        # Only the first select reads the closing order. Closes are
+        # serialized and each commits its place before the next takes
+        # one, so every range numbered up to the committed maximum is
+        # committed; the shared lock waits out a close in flight anyway.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock_shared(:key)"),
+            {"key": CLOSE_LOCK},
+        )
+        session.execute(
+            update(Job)
+            .where(col(Job.internal_id) == job.internal_id)
+            .where(col(Job.reuse_seq).is_(None))
+            .values(
+                reuse_seq=sa_select(
+                    func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
+                ).scalar_subquery()
+            )
+        )
+    session.commit()
+
+
 def select_dataset(
     agent: Any, claim: Any, renew: Callable[[], None], pop_size: int
 ) -> None:
     """Select the candidates of the pinned generation and tail, and queue
-    them in batches. Stored samples up to the search's reuse floor have
-    their outcome already, from the search it reused, and are left out.
+    them in batches. Stored samples a closed range of the search's plan
+    answers have their outcome already, and are left out.
     A worker whose filters scan other bytes than the index read selects
     every file: the index can't narrow what it never saw. A search of
     every file only counts them here; its batches are read from the
@@ -850,30 +1006,35 @@ def select_dataset(
 
     started = monotonic_ns()
     index_bytes: List[int] = []
-    rescanned: List[int] = []
+    reused: List[int] = []
+    matched: List[int] = []
     progress()
     group = agent.group_id
     blind = agent.plugins.changes_bytes
-    floor = 0 if blind else claim.reuse_floor or 0
     staging_ns = 0
     with agent.db.session() as session:
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).first()
         ir = ALL if blind else resolve_s2_ir(job, yarax_job)
+        binding = session.exec(
+            select(JobDataset.job_agent_id).where(
+                JobDataset.id == claim.dataset_pk
+            )
+        ).one()
+        begin_select(session, job, binding, blind)
+        ledger = search_ledger(session, job, binding)
         if ir == ALL:
-            expected = candidate_count(
+            expected, known = candidate_count(
                 session,
                 group,
                 claim.generation_id,
                 claim.tail_watermark,
                 job.pinned_ns,
                 remaining_ms,
-                floor,
+                ledger,
             )
-            rescan = rescanned_count(
-                session, group, claim.tail_watermark, job.pinned_ns, floor
-            )
+            reused.append(known)
         else:
             candidates = candidate_rows(
                 session,
@@ -885,9 +1046,9 @@ def select_dataset(
                 CatalogFile.path,
                 progress,
                 remaining_ms,
-                floor,
+                ledger,
                 index_bytes.append,
-                rescanned.append,
+                lambda count, ids: (reused.append(count), matched.extend(ids)),
                 with_ids=True,
             )
             expected = 0
@@ -905,7 +1066,7 @@ def select_dataset(
     lookup_ns = monotonic_ns() - started - staging_ns
     if ir == ALL:
         agent.db.open_stream(
-            job.id, claim.token, expected, floor, lookup_ns, rescan
+            job.id, claim.token, expected, lookup_ns, sum(reused)
         )
         return
     agent.db.record_select(
@@ -914,5 +1075,6 @@ def select_dataset(
         expected,
         lookup_ns,
         sum(index_bytes),
-        sum(rescanned),
+        sum(reused),
+        matched,
     )

@@ -432,15 +432,15 @@ def test_livehunt_cursor_waits_for_gaps_and_handles_sequence_gaps(
     files = [(f"f{i}.bin", b"HIT" if i % 2 else b"miss") for i in range(1, 5)]
     assert lh_env.add_files(files) == [1, 2, 3, 4]
 
-    real_record = livehunt.record
+    real_settle = livehunt.settle
 
-    def record(*args):  # look from another transaction before the commit
-        real_record(*args)
+    def settle(*args):  # look from another transaction before the commit
+        real_settle(*args)
         assert_sound(check_livehunt_invariant(db))
 
-    monkeypatch.setattr(livehunt, "record", record)
+    monkeypatch.setattr(livehunt, "settle", settle)
     c1, c2 = db.lease("default"), db.lease("default")
-    assert (c1.livehunt_ids, c2.livehunt_ids) == ([1, 2], [3, 4])
+    assert (c1.ids, c2.ids) == ([1, 2], [3, 4])
     tasks.run_claim(db, "default", c2)
     assert check_livehunt_invariant(db)["cursor"] == 0
     tasks.run_claim(db, "default", c1)
@@ -679,7 +679,7 @@ def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
         first = db.lease("default")
         assert first.livehunt_version is None and first.job.id == other_id
         live = db.lease("default")
-        assert live.livehunt_ids == [2 * i + 1, 2 * i + 2]
+        assert live.ids == [2 * i + 1, 2 * i + 2]
         tasks.run_claim(db, "default", live)
 
     assert len(outcomes(db)) == 8
@@ -689,7 +689,7 @@ def test_livehunt_backlog_does_not_starve_the_batch_lane(lh_env, monkeypatch):
     with db.session() as session:
         rows = session.execute(
             text(
-                "SELECT lane, count FROM jobdelivery WHERE livehunt_meta IS NOT NULL"
+                "SELECT lane, count FROM jobdelivery WHERE candidate_ids IS NOT NULL"
             )
         ).all()
         expected = [(lanes.PRIORITY[lanes.INTERACTIVE], 1)]
@@ -1084,9 +1084,7 @@ def test_livehunt_newest_row_of_a_path_in_one_step_wins(lh_env, monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(sweep, "scan_file", scan_file)
-    claim = claim._replace(
-        files=[path, path], livehunt_ids=[newer, *claim.livehunt_ids]
-    )
+    claim = claim._replace(files=[path, path], ids=[newer, *claim.ids])
     livehunt.scan_batch(
         tasks.Agent("default", lh_env.db), claim, lambda *a: None
     )

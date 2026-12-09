@@ -33,15 +33,13 @@ class LivehuntVersion(SQLModel, table=True):
 
 
 class Livehunt(SQLModel, table=True):
-    """One group's standing livehunt: its job and the catalog ids queued."""
+    """One group's standing livehunt and its job."""
 
     id: Optional[int] = Field(default=None, primary_key=True)
     agent_group: str = Field(nullable=False, unique=True)
     ruleset_version: int = _bigint(
         _fk("livehuntversion.version", ondelete="RESTRICT")
     )
-    start_id: int = _bigint()
-    high_water: int = _bigint()
     job_id: int = Field(
         sa_column=Column(_fk("job.internal_id"), nullable=False)
     )

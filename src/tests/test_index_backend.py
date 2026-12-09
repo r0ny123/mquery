@@ -126,7 +126,7 @@ def test_verify_rejects_a_changed_certificate_count(monkeypatch):
     assert not huntcertificate.verify(session, "job")
 
 
-def price(session, pin, ir, floor=0):
+def price(session, pin, ir, ledger=None):
     """The candidate bytes the cost guard prices for `pin`."""
     remaining_ms = lanes._time_left(lanes.S2_ESTIMATE_SECONDS)
     return indexbackend.candidate_bytes(
@@ -137,7 +137,7 @@ def price(session, pin, ir, floor=0):
         ir,
         None,
         remaining_ms,
-        floor,
+        ledger,
     )
 
 
@@ -433,23 +433,22 @@ def test_admission_and_worker_share_one_open(
     session.execute.return_value.scalar_one.return_value = 1
     pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
     assert price(session, pin, '"all"') == 10
+    session.execute.return_value.one.return_value = (1, 1)  # all active
 
     agent = MagicMock(group_id="default")
     agent.plugins.changes_bytes = False
     agent.db.session.return_value.__enter__.return_value = session
     claim = SimpleNamespace(
-        job=MagicMock(pinned_ns=None),
+        job=MagicMock(pinned_ns=None, reuse_key=None),
         part=indexbackend.SELECT_PART,
         generation_id=1,
         tail_watermark=1,
         timeout=0,
         token="t",
-        reuse_floor=0,
+        dataset_pk=1,
     )
     indexbackend.select_dataset(agent, claim, lambda: None, 10)
-    agent.db.open_stream.assert_called_once_with(
-        claim.job.id, "t", 1, 0, ANY, 0
-    )
+    agent.db.open_stream.assert_called_once_with(claim.job.id, "t", 1, ANY, 0)
     assert opened == [str(path)] and not hashed
 
 
@@ -725,6 +724,78 @@ def test_completed_catalog_hunt_records_a_canary_miss(
     assert huntcanary._claim(db, "default") is None
 
 
+def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    """The audit draws only from the files the search itself excluded:
+    600 the ledger answers do not crowd out 8 new real misses."""
+    db = s2_hunt.db
+    content = {}
+    root = s2_hunt.segment("probe", []).parent
+
+    def add(specs):
+        entries, sources = [], {}
+        for name, data in specs:
+            path = root / (hashlib.sha256(data).hexdigest() + samples.SUFFIX)
+            path.write_bytes(samples.encode(data))
+            entries.append(str(path))
+            sources[str(path)] = str(root / name)
+        ids = db.register_catalog_files("default", entries, sources)
+        content.update(zip(ids, (data for _, data in specs), strict=True))
+        return ids
+
+    real = {"lit": b"needlex".hex()}
+
+    def select_ids(segments, ir, deadline):
+        every = sorted({i for s in segments for i in s.ids})
+        if json.loads(ir) == real:
+            return [i for i in every if content[i] == b"needlex"], True
+        return every, True
+
+    fake_s2py.select = select_ids
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
+    )
+    monkeypatch.setattr(
+        huntcanary, "_bounded", lambda audit: huntcanary._run(db, audit)
+    )
+    monkeypatch.setattr(
+        indexbackend, "resolve_s2_ir", lambda *args: json.dumps(real)
+    )
+    rule = 'rule r { strings: $a = "needle" condition: $a }'
+    old = add(
+        [("f0", b"needlex")] + [(f"o{i}", b"zzz%d" % i) for i in range(600)]
+    )
+    db.publish_generation("default", old[-1], [s2_hunt.segment("g1", old)])
+    first = s2_hunt.submit(rule)
+    s2_hunt.drain()
+    huntcanary._tick(db, "default")
+    assert ledger(db, first)[0][1]  # Its range is closed.
+    new = add([(f"n{i}", b"needle lost %d" % i) for i in range(8)])
+    db.publish_generation(
+        "default", new[-1], [s2_hunt.segment("g2", old + new)]
+    )
+    for _ in range(3):
+        job_id = s2_hunt.submit(rule)
+        s2_hunt.drain()
+        job = db.get_job(job_id)
+        counts = job.certificate["outcome_counts"]
+        assert (job.candidates_reused, counts["index_excluded"]) == (1, 8)
+        huntcanary._tick(db, "default")
+        report = db.get_job_detail(job_id).certificate["canary"]["default"]
+        assert report["status"] == "miss" and report["sampled"] == 8
+        assert report["miss"]["catalog_file_id"] in new
+        # The next search reuses the first one's range, not this one's.
+        with db.session() as session:
+            session.execute(
+                text("DELETE FROM huntrange WHERE job_id = :job"),
+                {"job": job.internal_id},
+            )
+            session.commit()
+
+
 def test_a_canary_that_keeps_failing_is_given_up(
     s2_hunt, fake_s2py, monkeypatch, caplog
 ):
@@ -931,182 +1002,286 @@ def test_a_hunt_records_the_index_bytes_its_selects_read(s2_hunt, fake_s2py):
     assert detail.accounting.index_bytes == 2 * FAKE_PAGE
 
 
-def test_rerun_scans_only_new_files(s2_hunt, fake_s2py):
-    """A rerun of a rule takes over the outcomes of the last finished run
-    for the files it covered and scans only newer ones, and ends up with
-    the matches a full run finds."""
-    ids, paths = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"HIT c")], stored=True
+def ledger(db, job_id):
+    """The ranges a search left: (last id, closed, the catalog ids of its
+    match rows)."""
+    with db.session() as session:
+        ranges = session.execute(
+            text(
+                "SELECT r.id, r.last_id, r.closed FROM huntrange r"
+                " JOIN job j ON j.internal_id = r.job_id WHERE j.id = :id"
+            ),
+            {"id": job_id},
+        ).all()
+        return [
+            (
+                last,
+                closed,
+                session.execute(
+                    text(
+                        "SELECT catalog_file_id FROM huntmatch"
+                        " WHERE range_id = :id ORDER BY 1"
+                    ),
+                    {"id": id},
+                )
+                .scalars()
+                .all(),
+            )
+            for id, last, closed in ranges
+        ]
+
+
+def test_a_rerun_reuses_final_outcomes_of_stored_samples(s2_hunt, fake_s2py):
+    """A done search closes its range, with a row for each match. A
+    rerun of the same plan takes over the outcomes of stored samples, a
+    match with its match row, and scans new files and raw paths, which
+    can be written over. It finds what a full run finds."""
+    ids, stored = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"nothing")], stored=True
     )
+    raw_ids, raw = s2_hunt.add_files([("d", b"nothing"), ("e", b"HIT e")])
     s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g1", ids)]
+        "default", raw_ids[-1], [s2_hunt.segment("g1", ids + raw_ids)]
     )
     first = s2_hunt.submit()
     s2_hunt.drain()
-    assert s2_hunt.db.get_job(first).status == JobStatus.done
-
-    tail, more = s2_hunt.add_files(
-        [("d", b"HIT d"), ("e", b"nothing")], stored=True
-    )
-    second = s2_hunt.submit()
+    assert ledger(s2_hunt.db, first) == [
+        (raw_ids[-1], True, [ids[0], raw_ids[1]])
+    ]
+    new, more = s2_hunt.add_files([("f", b"HIT f")], stored=True)
+    Path(raw[0]).write_bytes(b"HIT d")
+    rerun, full = s2_hunt.submit(), s2_hunt.submit(full_run=True)
     s2_hunt.drain()
-    job = s2_hunt.db.get_job(second)
-    assert job.status == JobStatus.done
-    assert (job.reused_from, job.candidates_reused) == (first, 3)
-    assert (job.total_files, job.files_processed, job.files_matched) == (
-        2,
-        2,
+    job = s2_hunt.db.get_job(rerun)
+    assert (job.status, job.total_files, job.candidates_reused) == (
+        JobStatus.done,
+        3,
         3,
     )
+    assert job.certificate["outcome_counts"]["reused"] == 3
+    assert job.certificate["coverage_ok"]
+    assert s2_hunt.db.get_job(full).total_files == 6
+    assert s2_hunt.matched(rerun) == s2_hunt.matched(full)
+    with s2_hunt.db.session() as session:
+        attributed = session.execute(
+            text("SELECT DISTINCT catalog_file_id, file FROM match")
+        ).all()
+    assert {(cid, os.fsdecode(bytes(f))) for cid, f in attributed} == {
+        (ids[0], stored[0]),
+        (raw_ids[0], raw[0]),
+        (raw_ids[1], raw[1]),
+        (new[0], more[0]),
+    }
 
-    full = s2_hunt.submit(full_run=True)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(full)
-    assert job.reused_from is None and job.total_files == 5
-    assert s2_hunt.matched(second) == s2_hunt.matched(full)
-    assert s2_hunt.matched(full) == {paths[0], paths[2], more[0]}
 
-    # A rerun after a new generation selects from it only the new files,
-    # and reuses the last run, which itself reused the first.
-    ids2, newest = s2_hunt.add_files([("f", b"HIT f")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", ids2[0], [s2_hunt.segment("g2", ids + tail + ids2)]
+def test_a_range_pinned_later_answers_in_the_certificate(s2_hunt, fake_s2py):
+    """A search that waits while a later one of the same plan closes its
+    range takes over that range's outcomes, and its certificate counts
+    them as reused, a tail file the index never saw included."""
+    db = s2_hunt.db
+    ids, paths = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
     )
-    third = s2_hunt.submit()
+    db.publish_generation("default", ids[0], [s2_hunt.segment("g", ids[:1])])
+    early = s2_hunt.submit()
+    held = db.lease("default")
+    late = s2_hunt.submit()
     s2_hunt.drain()
-    job = s2_hunt.db.get_job(third)
-    assert (job.reused_from, job.total_files) == (full, 1)
-    assert s2_hunt.matched(third) == s2_hunt.matched(full) | set(newest)
+    assert db.get_job(late).status == JobStatus.done
+    tasks.run_claim(db, "default", held)
+    s2_hunt.drain()
+    job = db.get_job(early)
+    assert (job.status, job.candidates_reused) == (JobStatus.done, 2)
+    assert s2_hunt.matched(early) == {paths[0]}
+    assert job.certificate["outcome_counts"]["reused"] == 2
+    assert job.certificate["coverage_ok"]
 
 
-def test_only_a_clean_run_of_the_same_rules_is_reused(s2_hunt, fake_s2py):
-    ids, paths = s2_hunt.add_files([("a", b"HIT"), ("b", b"HIT")])
+def test_a_range_closed_after_the_select_is_not_reused(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    """A search that selected before a later one of the same plan closed
+    its range had no outcome of them to take over: its certificate counts
+    a file its index left out as excluded, not as reused."""
+    db = s2_hunt.db
+    ids, paths = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+    )
+    db.publish_generation("default", ids[1], [s2_hunt.segment("g", ids)])
+    monkeypatch.setattr(
+        indexbackend, "resolve_s2_ir", lambda *args: '{"lit":"484954"}'
+    )
+    fake_s2py.select = lambda *args: ([ids[0]], True)
+    early = s2_hunt.submit()
+    tasks.run_claim(db, "default", db.lease("default"))
+    held = db.lease("default")
+    assert held is not None and held.part != indexbackend.SELECT_PART
+    late = s2_hunt.submit()
+    s2_hunt.drain()
+    assert db.get_job(late).status == JobStatus.done
+    tasks.run_claim(db, "default", held)
+    s2_hunt.drain()
+    job = db.get_job(early)
+    assert (job.status, job.candidates_reused) == (JobStatus.done, 0)
+    assert s2_hunt.matched(early) == {paths[0]}
+    counts = job.certificate["outcome_counts"]
+    assert counts["reused"] == 0
+    # The file the index left out is excluded, not reused.
+    assert counts["index_excluded"] == 1
+    assert job.certificate["coverage_ok"]
+
+
+def test_ledger_reuse_needs_the_same_plan(s2_hunt, fake_s2py, monkeypatch):
+    """Other rules, another author, another index salt, a counted limit
+    or another match limit is another plan: nothing is reused."""
+    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y")], stored=True)
     s2_hunt.db.publish_generation(
         "default", ids[-1], [s2_hunt.segment("g", ids)]
     )
-    # A file gone before its scan gets no verdict: the run is incomplete.
+    s2_hunt.submit(user="alice")
+    s2_hunt.drain()
+
+    def reused(**kwargs):
+        job_id = s2_hunt.submit(**kwargs)
+        s2_hunt.drain()
+        return s2_hunt.db.get_job(job_id).candidates_reused
+
+    assert reused(user="alice") == 2
+    assert reused(user="bob") == 0
+    assert reused(raw_yara='rule r { strings: $a = "HI" condition: $a }') == 0
+    assert reused(user="alice", files_limit=5) == 0
+    monkeypatch.setattr(reuse, "INDEX_SALT", reuse.INDEX_SALT + 1)
+    assert reused(user="alice") == 0
+    monkeypatch.setenv("MQUERY_MATCH_LIMIT", "1")
+    config.app_config.mquery.clear_cache()
+    assert reused(user="alice") == 0
+
+
+def test_a_range_counts_the_rows_its_pin_covers(s2_hunt, fake_s2py):
+    """A range records the rows of its generation, not indexed ones
+    included, and of the tail, without counting the catalog below the
+    watermark. A row there that no generation holds keeps it open."""
+    db = s2_hunt.db
+    ids, _ = s2_hunt.add_files(
+        [(name, b"nothing") for name in "abcd"], stored=True
+    )
+    db.publish_generation(
+        "default",
+        ids[2],
+        [s2_hunt.segment("g", ids[:2])],
+        not_indexed=[ids[2]],
+    )
+    with db.session() as session:
+        pin = indexbackend.pin(session, "default")
+        assert indexbackend.covered_rows(
+            session, "default", pin.generation_id, ids[3]
+        ) == len(ids)
+        session.execute(
+            text(
+                "INSERT INTO catalogfile (id, agent_group, path, source)"
+                " VALUES (:id, 'default', :path, 'below')"
+            ),
+            {"id": 0, "path": b"below"},
+        )
+        assert indexbackend.covered_rows(
+            session, "default", pin.generation_id, ids[3]
+        ) == len(ids)
+        session.commit()
+    job = s2_hunt.submit()
+    s2_hunt.drain()
+    assert db.get_job(job).status == JobStatus.done
+    assert ledger(db, job) == []
+
+
+def test_an_incomplete_run_closes_no_range(s2_hunt, fake_s2py):
+    """A file without a verdict leaves the range open, and a catalog row
+    of the range committed after the pin drops it: a rerun scans all."""
+    ids, paths = s2_hunt.add_files(
+        [("a", b"nothing"), ("b", b"nothing")], stored=True
+    )
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
     Path(paths[1]).unlink()
     broken = s2_hunt.submit()
     s2_hunt.drain()
     assert s2_hunt.db.get_job(broken).status == JobStatus.incomplete
-    Path(paths[1]).write_bytes(b"HIT")
-    clean = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(clean)
-    assert job.reused_from is None and job.total_files == 2
-
-    # Other rules are a different search.
-    other = s2_hunt.submit('rule r { strings: $a = "HI" condition: $a }')
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(other).reused_from is None
-    # A cancelled rerun is not reused either.
-    cancelled = s2_hunt.submit()
-    s2_hunt.db.cancel_job(cancelled)
-    assert s2_hunt.db.get_job(s2_hunt.submit()).reused_from == clean
-
-
-def test_a_new_index_salt_ends_reuse(s2_hunt, fake_s2py, monkeypatch):
-    ids, _ = s2_hunt.add_files([("a", b"HIT"), ("b", b"nothing")])
+    assert ledger(s2_hunt.db, broken) == [(ids[-1], False, [])]
+    Path(paths[1]).write_bytes(samples.encode(b"HIT b"))
+    late = Path(paths[0]).with_name("late.zst")
+    late.write_bytes(samples.encode(b"HIT late"))
+    with s2_hunt.db.session() as session:
+        session.execute(text("SELECT setval('catalogfile_id_seq', 100)"))
+        session.commit()
+    more, _ = s2_hunt.add_files([("c", b"nothing")], stored=True)
     s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+        "default", more[-1], [s2_hunt.segment("g2", ids + more)]
     )
-    first = s2_hunt.submit()
+    racing = s2_hunt.submit()
+    with s2_hunt.db.session() as session:  # Committed under the pin.
+        session.execute(
+            text(
+                "INSERT INTO catalogfile (id, agent_group, path, source)"
+                " VALUES (50, 'default', :path, 'late')"
+            ),
+            {"path": os.fsencode(late)},
+        )
+        session.commit()
     s2_hunt.drain()
-    monkeypatch.setattr(reuse, "INDEX_SALT", reuse.INDEX_SALT + 1)
-    second = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(second)
-    assert job.reused_from is None and job.total_files == 2
-    assert job.reuse_key != s2_hunt.db.get_job(first).reuse_key
-
-
-def test_a_run_is_reused_only_by_its_author(s2_hunt, fake_s2py):
-    """Job ids are the only handle to a job's results: another user's
-    rerun scans everything itself and never learns the earlier id."""
-    ids, paths = s2_hunt.add_files([("a", b"HIT a"), ("b", b"nothing")])
+    assert s2_hunt.db.get_job(racing).status == JobStatus.done
+    assert ledger(s2_hunt.db, racing) == []
     s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+        "default", more[-1], [s2_hunt.segment("g3", [*ids, 50, *more])]
     )
-    alice = s2_hunt.submit(user="alice")
-    s2_hunt.drain()
-    bob = s2_hunt.submit(user="bob")
-    again = s2_hunt.submit(user="alice")
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(bob)
-    assert job.reused_from is None and job.total_files == 2
-    assert alice not in job.model_dump_json()
-    assert s2_hunt.matched(bob) == {paths[0]}
-    assert s2_hunt.db.get_job(again).reused_from == alice
-
-
-def test_no_reuse_with_other_or_counted_limits(
-    s2_hunt, fake_s2py, monkeypatch
-):
-    """files_limit counts candidates, and the index may select fewer of
-    the files an earlier run found in its tail: a search with it scans
-    every file. A run made under another match_limit is not reused."""
-    ids, _ = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
-    )
-    s2_hunt.submit(files_limit=5)
-    s2_hunt.drain()
-    limited = s2_hunt.submit(files_limit=5)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(limited)
-    assert job.reused_from is None and job.total_files == 2
-
-    s2_hunt.submit()
-    s2_hunt.drain()
-    monkeypatch.setenv("MQUERY_MATCH_LIMIT", "1")
-    config.app_config.mquery.clear_cache()
-    assert s2_hunt.db.get_job(s2_hunt.submit()).reused_from is None
-
-
-def test_a_path_added_again_is_scanned_again(s2_hunt, fake_s2py):
-    """A raw path registered again gets a new id: the rerun scans it
-    instead of keeping the earlier run's match for it."""
-    ids, paths = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
-    )
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    s2_hunt.add_files([("a", b"clean now")])
     rerun = s2_hunt.submit()
-    full = s2_hunt.submit(full_run=True)
     s2_hunt.drain()
     job = s2_hunt.db.get_job(rerun)
-    # The older row of the path is superseded, not retired: the earlier
-    # run is still reused, and its match for the path is not copied.
-    assert (job.reused_from, job.files_matched, job.files_retired) == (
-        first,
+    assert (job.status, job.total_files, job.candidates_reused) == (
+        JobStatus.done,
+        4,
+        0,
+    )
+    assert s2_hunt.matched(rerun) == {paths[1], str(late)}
+
+
+def test_a_rule_admitted_before_the_ledger_is_run_local(s2_hunt, fake_s2py):
+    ids, _ = s2_hunt.add_files([("a", b"x")], stored=True)
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
+    s2_hunt.submit()
+    s2_hunt.drain()
+    with s2_hunt.db.session() as session:  # As if compiled before it.
+        session.execute(
+            text("UPDATE yaraxruleset SET engine_build_hash = NULL")
+        )
+        session.commit()
+    legacy = s2_hunt.submit()
+    s2_hunt.drain()
+    job = s2_hunt.db.get_job(legacy)
+    assert (job.status, job.total_files, job.candidates_reused) == (
+        JobStatus.done,
         1,
         0,
     )
-    assert s2_hunt.matched(rerun) == s2_hunt.matched(full) == {paths[1]}
+    assert ledger(s2_hunt.db, legacy) == []
 
 
-def test_a_rerun_scans_raw_paths_again(s2_hunt, fake_s2py):
-    """A raw path can be written over after a search: a rerun scans it
-    again rather than keep that search's verdict, either way. Stored
-    samples can't change, and keep theirs."""
-    ids, raw = s2_hunt.add_files([("a", b"HIT a"), ("b", b"nothing")])
-    more, stored = s2_hunt.add_files([("c", b"HIT c")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", more[0], [s2_hunt.segment("g", ids + more)]
+def test_a_retired_file_is_not_answered_from_the_ledger(s2_hunt, fake_s2py):
+    ids, paths = s2_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
     )
-    first = s2_hunt.submit()
+    s2_hunt.db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    )
+    s2_hunt.submit()
     s2_hunt.drain()
-    assert s2_hunt.matched(first) == {raw[0], stored[0]}
-    Path(raw[0]).write_bytes(b"clean now")
-    Path(raw[1]).write_bytes(b"HIT b")
+    assert s2_hunt.db.retire_catalog_files(paths[1:]) == 1
     rerun = s2_hunt.submit()
     s2_hunt.drain()
     job = s2_hunt.db.get_job(rerun)
-    assert job.reused_from == first
-    assert (job.total_files, job.files_processed) == (2, 2)
-    assert s2_hunt.matched(rerun) == {raw[1], stored[0]}
+    assert (job.files_retired, job.candidates_reused) == (1, 1)
+    assert s2_hunt.matched(rerun) == {paths[0]}
 
 
 def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
@@ -1144,58 +1319,46 @@ def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
     rerun = s2_hunt.submit()
     s2_hunt.drain()
     job = s2_hunt.db.get_job(rerun)
-    assert job.reused_from is None and job.total_files == 2
+    assert (job.candidates_reused, job.total_files) == (0, 2)
     assert s2_hunt.matched(rerun) == {paths[0]}
 
 
-@pytest.mark.parametrize("source_kept", [True, False])
-def test_reused_matches_survive_a_retry(s2_hunt, fake_s2py, source_kept):
-    """A retry starts over with nothing kept, so it takes the earlier
-    matches again, or scans every file once that search is gone."""
+@pytest.mark.parametrize("first_blind", [False, True])
+def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
+    s2_hunt, fake_s2py, monkeypatch, first_blind
+):
+    """A worker whose filters change bytes selects every file and leaves
+    the ledger alone: its count, its batches and the matches it takes
+    over agree, so its search is done, and its own range never closes."""
+    db = s2_hunt.db
+    blind = property(lambda self: True)
+    if first_blind:
+        monkeypatch.setattr(tasks.PluginManager, "changes_bytes", blind)
     ids, paths = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+        [("a", b"HIT a"), ("b", b"no")], stored=True
     )
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g1", ids)]
-    )
+    db.publish_generation("default", ids[-1], [s2_hunt.segment("g", ids)])
     first = s2_hunt.submit()
     s2_hunt.drain()
-    ids2, more = s2_hunt.add_files([("c", b"HIT c")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", ids2[0], [s2_hunt.segment("g2", ids + ids2)]
+    assert db.get_job(first).status == JobStatus.done
+    assert ledger(db, first) == (
+        [] if first_blind else [(ids[-1], True, [ids[0]])]
     )
-    select_all, calls = fake_s2py.select, []
-
-    def incomplete_once(segments, ir, deadline_ms=None):
-        calls.append(ir)
-        if len(calls) == 1:
-            return [], False
-        return select_all(segments, ir)
-
-    fake_s2py.select = incomplete_once
+    monkeypatch.setattr(tasks.PluginManager, "changes_bytes", blind)
     second = s2_hunt.submit()
     s2_hunt.drain()
-    job = s2_hunt.db.get_job(second)
-    assert job.status == JobStatus.incomplete and job.reused_from == first
-    if not source_kept:
-        s2_hunt.db.remove_query(first)
-    s2_hunt.db.watch_searches(job.retry_at)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(second)
-    assert job.status == JobStatus.done and job.attempt_no == 2
-    assert s2_hunt.matched(second) == {paths[0], more[0]}
-    if source_kept:
-        assert (job.reused_from, job.total_files, job.files_matched) == (
-            first,
-            1,
-            2,
-        )
-    else:
-        assert (job.reused_from, job.candidates_reused, job.total_files) == (
-            None,
-            0,
-            3,
-        )
+    job = db.get_job(second)
+    assert job.reuse_key is not None
+    assert (job.status, job.error, job.total_files, job.candidates_reused) == (
+        JobStatus.done,
+        None,
+        2,
+        0,
+    )
+    assert s2_hunt.matched(second) == {paths[0]}
+    assert job.certificate["outcome_counts"]["reused"] == 0
+    assert job.certificate["coverage_ok"]
+    assert ledger(db, second) == []
 
 
 def test_s2_without_an_index_refuses_searches(s2_hunt):
@@ -1453,7 +1616,7 @@ def test_route_uses_the_stage2_estimate(monkeypatch):
         assert route.byte_budget == 25
         assert route.estimate["share"] == 0.01
         stage2.assert_called_once_with(
-            scope.session, "s2", None, 2, scope.ir, None, ANY, 0, ANY
+            scope.session, "s2", None, 2, scope.ir, None, ANY, None, ANY
         )
     finally:
         monkeypatch.undo()
@@ -1482,15 +1645,14 @@ def test_route_prices_a_byte_changing_filter_as_every_file(monkeypatch):
         config.app_config.mquery.clear_cache()
 
 
-def test_s2_estimate_prices_only_what_the_reuse_floor_leaves_open():
+def test_s2_estimate_prices_only_what_the_ledger_leaves_open():
     session = MagicMock()
     session.execute.return_value.one.return_value = (2, 3)
     pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
-    assert price(session, pin, '"all"', floor=1) == 3
+    assert price(session, pin, '"all"', ("plan", "build", None)) == 3
     tail = session.execute.call_args.args[0].compile()
-    # Raw paths below the floor are priced too: they are scanned again.
-    assert "catalogfile.source IS NULL" in str(tail)
-    assert list(tail.params.values())[-2:] == [1, 2]
+    assert "huntrange.closed" in str(tail)
+    assert ["plan", "build"] < list(tail.params.values())
 
 
 def test_narrow_select_and_pricing_include_unindexed_ids(
@@ -1512,7 +1674,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
         result = MagicMock()
         ids = query.compile().params.values()
         result.all.return_value = (
-            [(2, "unindexed", True)] if [2] in ids else []
+            [(2, "unindexed", True, True, False)] if [2] in ids else []
         )
         return result
 
@@ -1548,19 +1710,19 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
     monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
     fake_s2py.select = lambda *args: ([1, 3, 4, 5, 6], True)
     catalog = {
-        1: ("raw below reuse floor", True),
-        2: ("unindexed", True),
-        3: ("stored below reuse floor", False),
-        4: ("active", True),
-        5: ("retired", False),
-        6: ("active again", True),
-        7: ("tail", True),
+        1: ("raw", True, True, False),
+        2: ("unindexed", True, True, False),
+        3: ("matched before", True, False, True),
+        4: ("active", True, True, False),
+        5: ("retired", False, False, False),
+        6: ("active again", True, True, False),
+        7: ("tail", True, True, False),
     }
     events = []
     agent = MagicMock(group_id="default")
     agent.plugins.changes_bytes = False
     session = agent.db.session.return_value.__enter__.return_value
-    session.get.return_value = IndexGeneration(
+    generation = IndexGeneration(
         agent_group="default",
         generation=1,
         watermark=6,
@@ -1569,6 +1731,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
         not_indexed=[2],
     )
     job = MagicMock(pinned_ns=10, shared_sweep=False, ursadb_query="narrow")
+    job.reuse_key = "plan"
     claim = SimpleNamespace(
         job=job,
         part=indexbackend.SELECT_PART,
@@ -1576,16 +1739,26 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
         tail_watermark=7,
         timeout=0,
         token="t",
-        reuse_floor=3,
+        dataset_pk=1,
+    )
+
+    admitted = SimpleNamespace(
+        translation={"combined_ir": {"lit": "484954"}},
+        engine_build_hash="build",
+        translator_key=None,
+    )
+    session.get.side_effect = lambda model, id: (
+        admitted if model is YaraxJob else generation
     )
 
     def lookup(query):
         result = MagicMock()
         params = list(query.compile().params.values())
         if "yaraxjob" in str(query):
-            result.first.return_value = SimpleNamespace(
-                translation={"combined_ir": {"lit": "484954"}}
-            )
+            result.first.return_value = admitted
+            return result
+        if "jobdataset" in str(query):  # The select's group binding.
+            result.one.return_value = 1
             return result
         ids = next((p for p in params if isinstance(p, list)), [7])
         rows = [(i, *catalog[i]) for i in ids]
@@ -1598,17 +1771,21 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
         return True
 
     session.exec.side_effect = lookup
+    # The closing order the search began at, and a worker that keeps bytes.
+    session.execute.return_value.one.return_value = (0, None)
     agent.db.stage_batches.side_effect = stage
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [
         ("look up", [1, 2, 3]),
-        ("stage", 0, ["raw below reuse floor", "unindexed"], [1, 2]),
+        ("stage", 0, ["raw", "unindexed"], [1, 2]),
         ("look up", [4, 5, 6]),
         ("stage", 2, ["active", "active again"], [4, 6]),
         ("look up", [7]),
         ("stage", 4, ["tail"], [7]),
     ]
-    agent.db.record_select.assert_called_once_with(job.id, "t", 5, ANY, 0, 2)
+    agent.db.record_select.assert_called_once_with(
+        job.id, "t", 5, ANY, 0, 1, [3]
+    )
 
 
 def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
@@ -1794,7 +1971,7 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
     first = s2_lanes.submit(rule)
     assert db.get_job(first).lane == "sweep"
 
-    # Sweep members have no reusable pins. Finish a direct run as the source.
+    # Finish a direct run, whose outcomes go to the ledger.
     monkeypatch.setenv("LANES_ENABLED", "false")
     config.app_config.lanes.clear_cache()
     clean = s2_lanes.submit(rule)
@@ -1806,15 +1983,18 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
     config.app_config.lanes.clear_cache()
     rerun = s2_lanes.submit(rule)
     job = db.get_job(rerun)
-    assert (job.lane, job.reused_from) == ("interactive", clean)
+    assert job.lane == "interactive"
     assert job.estimate["candidate_bytes"] == 3
     assert job.estimate["corpus_bytes"] == 10_003
     s2_lanes.drain()
-    assert db.get_job(rerun).total_files == 1
+    assert (
+        db.get_job(rerun).total_files,
+        db.get_job(rerun).candidates_reused,
+    ) == (1, 1)
     assert s2_lanes.matched(rerun) == set(paths + new_paths)
 
     full = db.get_job(s2_lanes.submit(rule, full_run=True))
-    assert (full.lane, full.reused_from) == ("sweep", None)
+    assert full.lane == "sweep"
     if rule == RULE:
         # Past the batch boundary on the indexed file, the tail's 3 bytes
         # are not priced: the search goes to the sweep either way.
@@ -2053,111 +2233,6 @@ def test_every_file_is_streamed_and_covered_once(
     assert (dataset.covered, dataset.stream_next) == (len(active), None)
 
 
-def test_every_file_search_reuses_stored_samples_only(s2_hunt, fake_s2py):
-    stored, kept = s2_hunt.add_files([("a", b"x"), ("b", b"x")], stored=True)
-    raw, raw_paths = s2_hunt.add_files([("c", b"x")])
-    s2_hunt.db.publish_generation(
-        "default", raw[0], [s2_hunt.segment("g", stored + raw)]
-    )
-    first = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
-    s2_hunt.drain()
-    _, newer = s2_hunt.add_files([("d", b"x")], stored=True)
-    rerun = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
-    assert job.status == JobStatus.done and job.reused_from == first
-    # The raw path may have been written over: it is scanned again.
-    assert job.total_files == 2
-    assert job.candidates_reused == 2
-    assert s2_hunt.matched(rerun) == set(kept + raw_paths + newer)
-
-
-def test_a_rerun_on_an_unchanged_corpus_counts_reused_files_once(
-    s2_hunt, fake_s2py
-):
-    ids, kept = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"nothing"), ("c", b"HIT c")], stored=True
-    )
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g1", ids)]
-    )
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(first).total_files == 3
-
-    # Nothing changed: every candidate is reused, none is new.
-    again = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(again)
-    assert (job.reused_from, job.candidates_reused) == (first, 3)
-    assert (job.total_files, job.files_processed, job.files_matched) == (
-        0,
-        0,
-        2,
-    )
-
-    # A partly changed corpus: one new candidate, the rest reused.
-    _, more = s2_hunt.add_files([("d", b"HIT d")], stored=True)
-    third = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(third)
-    assert (job.reused_from, job.candidates_reused) == (again, 3)
-    assert (job.total_files, job.files_processed, job.files_matched) == (
-        1,
-        1,
-        3,
-    )
-    assert s2_hunt.matched(third) == {kept[0], kept[2], more[0]}
-
-
-def test_a_rescanned_raw_path_is_not_counted_as_reused(s2_hunt, fake_s2py):
-    stored, kept = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"nothing")], stored=True
-    )
-    raw, raw_paths = s2_hunt.add_files([("c", b"HIT c")])
-    s2_hunt.db.publish_generation(
-        "default", raw[0], [s2_hunt.segment("g", stored + raw)]
-    )
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(first).total_files == 3
-    again = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(again)
-    # The raw path may have been written over: it is scanned again, so it
-    # is a candidate and not a reused one.
-    assert (job.reused_from, job.total_files) == (first, 1)
-    assert job.candidates_reused == 2
-    assert s2_hunt.matched(again) == {kept[0], raw_paths[0]}
-    assert job.certificate["outcome_counts"]["reused"] == 2
-    assert job.certificate["coverage_ok"]
-
-
-def test_a_rerun_does_not_reuse_a_retired_match(s2_hunt, fake_s2py):
-    ids, kept = s2_hunt.add_files(
-        [("a", b"HIT a"), ("b", b"HIT b")], stored=True
-    )
-    db = s2_hunt.db
-    db.publish_generation("default", ids[-1], [s2_hunt.segment("g", ids)])
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.matched(first) == set(kept)
-    assert db.retire_catalog_files(kept[:1]) == 1
-    rerun = s2_hunt.submit()
-    s2_hunt.drain()
-    job = db.get_job(rerun)
-    assert (job.status, job.reused_from, job.files_retired) == (
-        JobStatus.done,
-        None,
-        1,
-    )
-    assert s2_hunt.matched(rerun) == {kept[1]}
-    again = s2_hunt.submit()
-    s2_hunt.drain()
-    assert db.get_job(again).reused_from == rerun
-    assert s2_hunt.matched(again) == {kept[1]}
-
-
 def test_every_file_search_ends_when_the_catalog_changes_under_it(
     s2_hunt, fake_s2py, monkeypatch
 ):
@@ -2198,21 +2273,3 @@ def test_a_step_deadline_is_written_once_a_budget():
     for _ in range(100):
         keep(30)
     assert timer == [30] * 100 and written == [60]
-
-
-def test_retiring_a_superseded_path_turns_reuse_off(s2_hunt, fake_s2py):
-    """The earlier run matched the path's older row; once the path is
-    registered again and then retired, its match must not be copied."""
-    ids, paths = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
-    )
-    s2_hunt.submit()
-    s2_hunt.drain()
-    s2_hunt.add_files([("a", b"HIT again")])
-    assert s2_hunt.db.retire_catalog_files([paths[0]]) == 1
-    rerun = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
-    assert job.reused_from is None
-    assert s2_hunt.matched(rerun) == {paths[1]}

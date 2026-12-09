@@ -1,6 +1,6 @@
 import os
 from collections import Counter
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
@@ -25,7 +25,7 @@ from .models.match import Match
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
-from . import jobqueue, lanes, livehunt, scanworker, sweep
+from . import jobqueue, lanes, livehunt, reuse, scanworker, sweep
 
 
 def job_pin(job: Job) -> int:
@@ -164,6 +164,7 @@ class Agent:
         matches: List[str],
         context: Dict[str, Dict[str, Dict[str, str]]],
         sha256: str,
+        catalog_file_id: Optional[int] = None,
     ) -> Match:
         """Collect the match and its metadata for the batch acknowledgement."""
         meta = match_metadata(self.plugins, job, orig_name, path, sha256)
@@ -172,6 +173,7 @@ class Agent:
             meta=meta,
             matches=matches,
             context=context,
+            catalog_file_id=catalog_file_id,
         )
 
     def records(
@@ -326,20 +328,24 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     started = monotonic_ns()
     results = agent.execute_yara(job, files, lambda: keep(budget))
     scan_ns = monotonic_ns() - started
+    complete = [name for name, _, _ in results] == files
+    ids = claim.ids if complete and claim.ids else [None] * len(results)
     matches = []
-    exceptions: List[List[str]] = []
+    exceptions: List[List[Any]] = []
     outcomes: Counter[str] = Counter()
     filtered = errored = timeouts = scanned_bytes = read_bytes = 0
-    for name, outcome, meta in results:
+    for cid, (name, outcome, meta) in zip(ids, results, strict=True):
         outcomes[outcome.kind if outcome else FILTERED] += 1
         read_bytes += outcome.disk if outcome else 0
         if outcome is None:
             filtered += 1
-            exceptions.append([name, FILTERED])
+            exceptions.append([name, FILTERED, cid])
         elif not outcome.is_verdict:
             errored += 1
             timeouts += outcome.kind == yarax.TIMEOUT
-            exceptions.append([name, f"{outcome.kind}:{outcome.reason}"[:200]])
+            exceptions.append(
+                [name, f"{outcome.kind}:{outcome.reason}"[:200], cid]
+            )
         else:
             scanned_bytes += max(0, outcome.size)
             if outcome.kind == yarax.MATCH:
@@ -349,8 +355,13 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
                         meta=meta or {},
                         matches=list(outcome.rules),
                         context=outcome.context or {},
+                        catalog_file_id=cid,
                     )
                 )
+    vouched = True
+    if job.reuse_key:
+        with agent.db.session() as session:
+            vouched = reuse.vouches(session, job)
     agent.db.acknowledge_batch(
         job.id,
         claim.token,
@@ -364,8 +375,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         scan_ns=scan_ns,
         read_bytes=read_bytes,
         outcome_counts={str(job.internal_id): dict(outcomes)}
-        if [name for name, _, _ in results] == files
+        if complete
         else None,
+        vouched=vouched and complete,
     )
 
 
