@@ -921,14 +921,22 @@ def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
 
 
 def begin_select(
-    session: Session, job: Job, job_agent_id: int, blind: bool
-) -> None:
+    session: Session, db: Any, claim: Any, job_agent_id: int, blind: bool
+) -> bool:
     """Fix which closed ranges the search takes over, at its first
     select: the ones closed by now. Later selects, the take-over of
     matches and the certificate all use the same set. A `blind` select
     (its worker's filters change bytes, so it scans every file) marks its
     group to reuse nothing, and the group's own range will not close:
-    what it scanned is not what the index read."""
+    what it scanned is not what the index read.
+
+    False, and nothing written, when the select no longer holds its
+    lease: a late select must not change the flag of the one that took
+    its place. The search stays locked until the commit, so the lease
+    can't change hands in between."""
+    job = claim.job
+    if not db.holds_select(session, job.id, claim.token):
+        return False
     session.execute(
         update(JobAgent)
         .where(col(JobAgent.id) == job_agent_id)
@@ -972,6 +980,7 @@ def begin_select(
             )
         )
     session.commit()
+    return True
 
 
 def select_dataset(
@@ -1026,7 +1035,8 @@ def select_dataset(
                 JobDataset.id == claim.dataset_pk
             )
         ).one()
-        begin_select(session, job, binding, blind)
+        if not begin_select(session, agent.db, claim, binding, blind):
+            return
         ledger = search_ledger(session, job, binding)
         if ir == ALL:
             expected, known = candidate_count(

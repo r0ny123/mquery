@@ -11,12 +11,14 @@ from pathlib import Path
 from random import Random
 import resource
 from struct import Struct
+import sys
 from threading import Event
 from time import process_time
 from typing import Any, Callable, Iterator, NamedTuple
 
 from sqlalchemy import BigInteger, any_, func, literal, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
 from .config import app_config
@@ -38,6 +40,12 @@ MAX_FILE_BYTES = 16 << 20
 MAX_IDS = 1 << 20
 # Ids checked against the catalog in one query.
 CHECK_SIZE = 1 << 14
+# A catalog draw lists the ids the search answered itself when there are
+# at most this many, in at most LIST_MS of database time; otherwise it
+# tries random ids for at most DRAW_CPU_SECONDS of the audit's CPU.
+LIST_SIZE = 1 << 16
+LIST_MS = 3000
+DRAW_CPU_SECONDS = 0.5
 MAX_ATTEMPTS = 3
 LOCK = 0x6D716361
 ID = Struct("<Q")
@@ -72,6 +80,11 @@ def _at(ids: bytes, i: int) -> int:
 
 
 def _contains(ids: bytes, file_id: int) -> bool:
+    if sys.byteorder == "little":
+        # Search the packed buffer in place, without a key per probe.
+        packed = memoryview(ids).cast("Q")
+        i = bisect_left(packed, file_id)
+        return i < len(packed) and packed[i] == file_id
     end = len(ids) // ID.size
     i = bisect_left(range(end), file_id, key=lambda i: _at(ids, i))
     return i < end and _at(ids, i) == file_id
@@ -167,11 +180,17 @@ def _draw(
     rng: Random,
     *,
     eligible: Callable[[list[int]], set[int]],
-) -> tuple[str, list[int]]:
+    listed: Callable[[int, int], list[int] | None] = lambda low, high: None,
+) -> tuple[str, list[int], bool]:
     """Excluded ids to audit, near misses if the relaxed plan is narrow
-    enough to list. Only `eligible` ids are drawn from: the files the
-    search itself had to answer, not ones the ledger answered for it, so
-    a search that reuses most of its scope still audits its own."""
+    enough to list, and whether the draw came up short: it ran out of
+    budget before it found DRAW_SIZE ids or knew there were no more.
+    Only `eligible` ids are drawn from: the files the search itself had
+    to answer, not ones the ledger answered for it, so a search that
+    reuses most of its scope still audits its own. `listed(low, high)`
+    lists those ids between `low` and `high`, or gives None when there
+    are more than LIST_SIZE or they take too long to list."""
+    short = False
     if _count(segments, ir) > MAX_IDS:
         raise ValueError("the real plan is too wide to audit")
     real = _selection(segments, ir)
@@ -196,41 +215,67 @@ def _draw(
             rng,
         )
     else:
-        # Too wide to list: draw catalog ids that the real plan leaves out,
-        # in random rounds, each twice as wide as the last, until enough
-        # are eligible or MAX_IDS were tried. They need not be near
-        # misses, so this draw is broader.
+        # Too wide to list: draw catalog ids that the real plan leaves out.
+        # They need not be near misses, so this draw is broader.
         low = session.exec(
             select(func.min(CatalogFile.id)).where(
                 CatalogFile.agent_group == group
             )
         ).one()
         span = range(low or 1, watermark + 1)
-        tried: set[int] = set()
-        drawn = []
-        wanted = 8 * DRAW_SIZE
-        while len(drawn) < DRAW_SIZE and len(tried) < MAX_IDS:
-            size = min(len(span), wanted, MAX_IDS - len(tried))
-            fresh = [i for i in rng.sample(span, size) if i not in tried]
-            if not fresh:
-                break
-            tried.update(fresh)
-            excluded = [
+
+        def left_out(ids: list[int]) -> list[int]:
+            return [
                 file_id
-                for file_id in fresh
+                for file_id in ids
                 if file_id not in omitted and not _contains(real, file_id)
             ]
-            found = set()
-            for chunk in _chunks(iter(excluded), CHECK_SIZE):
-                found |= eligible(chunk)
-            drawn += [i for i in excluded if i in found][
-                : DRAW_SIZE - len(drawn)
-            ]
-            wanted *= 2
+
+        # When the search answered few files itself, as a rerun that
+        # reuses most of its scope does, list them all.
+        own = listed(span.start, span.stop - 1) if span else []
+        if own is not None:
+            drawn = _sample(iter(left_out(own)), rng)
+        else:
+            drawn, short = _probe(span, left_out, eligible, rng)
     if faults := _faults(real, relaxed, drawn, rng):
         logging.critical("Unsound canary sample: %s", "; ".join(faults))
         raise ValueError("unsound canary sample: " + "; ".join(faults))
-    return ("relaxed" if relaxed is not None else "catalog"), drawn
+    return ("relaxed" if relaxed is not None else "catalog"), drawn, short
+
+
+def _probe(
+    span: range,
+    left_out: Callable[[list[int]], list[int]],
+    eligible: Callable[[list[int]], set[int]],
+    rng: Random,
+) -> tuple[list[int], bool]:
+    """Random catalog ids, `left_out` and `eligible`, in rounds each twice
+    as wide as the last (up to CHECK_SIZE), until DRAW_SIZE are found,
+    the span is used up, MAX_IDS were tried or DRAW_CPU_SECONDS of CPU
+    went by. Whether it came up short of DRAW_SIZE with ids left."""
+    started = process_time()
+    tried: set[int] = set()
+    drawn: list[int] = []
+    wanted = 8 * DRAW_SIZE
+    while len(drawn) < DRAW_SIZE:
+        if (
+            len(tried) >= MAX_IDS
+            or process_time() - started > DRAW_CPU_SECONDS
+        ):
+            return drawn, len(tried) < len(span)
+        size = min(len(span), wanted, MAX_IDS - len(tried))
+        fresh = [i for i in rng.sample(span, size) if i not in tried]
+        if not fresh:
+            break
+        tried.update(fresh)
+        excluded = left_out(fresh)
+        found = set()
+        for chunk in _chunks(iter(excluded), CHECK_SIZE):
+            found |= eligible(chunk)
+        drawn += [i for i in excluded if i in found][: DRAW_SIZE - len(drawn)]
+        wanted = min(2 * wanted, CHECK_SIZE)
+    return drawn, False
 
 
 def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
@@ -282,8 +327,31 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
         )
         return {file_id for file_id in found if file_id is not None}
 
+    def listed(low: int, high: int) -> list[int] | None:
+        # Those files by id, if few enough, cut off when they take long.
+        try:
+            with session.begin_nested() as attempt:
+                indexbackend.set_statement_timeout(session, LIST_MS)
+                found = session.exec(
+                    select(CatalogFile.id)
+                    .where(
+                        CatalogFile.agent_group == group,
+                        col(CatalogFile.id).between(low, high),
+                        to_scan,
+                    )
+                    # Newest first: a rerun's own files are mostly new.
+                    .order_by(col(CatalogFile.id).desc())
+                    .limit(LIST_SIZE + 1)
+                ).all()
+                # Restore the outer transaction's statement timeout.
+                attempt.rollback()
+        except OperationalError:
+            return None
+        ids = [file_id for file_id in found if file_id is not None]
+        return ids if len(ids) <= LIST_SIZE else None
+
     try:
-        population, drawn = _draw(
+        population, drawn, short = _draw(
             session,
             _segments(session, gen),
             indexbackend.resolve_ursadb_ir(job, admitted),
@@ -292,6 +360,7 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
             set(gen.not_indexed),
             Random(f"{job.id}:{group}"),
             eligible=eligible,
+            listed=listed,
         )
     except ValueError as exc:
         return dict(status="unavailable", reason=str(exc))
@@ -307,13 +376,16 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
     }
     drawn = [file_id for file_id in drawn if file_id in files]
     report: dict[str, Any] = {
-        "status": "complete",
+        # A short draw audited fewer files than it should have.
+        "status": "partial" if short else "complete",
         "population": population,
         "sampled": len(drawn),
         "scanned": 0,
         "skipped": 0,
         "bytes_scanned": 0,
     }
+    if short:
+        report["reason"] = "the draw ran out of budget"
     if not drawn:
         return report
     options = yarax.Options.from_key(compiled.options)

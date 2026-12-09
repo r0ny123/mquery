@@ -2,6 +2,7 @@ from collections import Counter
 from hashlib import sha256
 import json
 from random import Random
+from time import process_time
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -158,7 +159,7 @@ def test_a_wide_relaxed_plan_draws_catalog_ids_without_listing_them(
 
     monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 10)
     session.exec.return_value.one.return_value = 5
-    population, drawn = huntcanary._draw(
+    population, drawn, short = huntcanary._draw(
         session,
         [],
         json.dumps(lit(b"abc")),
@@ -168,7 +169,7 @@ def test_a_wide_relaxed_plan_draws_catalog_ids_without_listing_them(
         Random(1),
         eligible=set,
     )
-    assert listed == [lit(b"abc")] and population == "catalog"
+    assert listed == [lit(b"abc")] and population == "catalog" and not short
     assert drawn and set(drawn) <= set(range(5, 100)) - set(range(10, 20)) - {
         7
     }
@@ -191,7 +192,7 @@ def test_a_catalog_draw_samples_only_eligible_ids(monkeypatch):
 
     # A plan the relaxing widens to every file is drawn by catalog id.
     monkeypatch.setattr(canaryplan, "relax", lambda ir: "all")
-    population, drawn = huntcanary._draw(
+    population, drawn, short = huntcanary._draw(
         session,
         [],
         json.dumps(lit(b"abc")),
@@ -201,10 +202,52 @@ def test_a_catalog_draw_samples_only_eligible_ids(monkeypatch):
         Random(1),
         eligible=eligible,
     )
-    assert population == "catalog"
+    assert population == "catalog" and not short
     assert len(set(drawn)) == len(drawn) == huntcanary.DRAW_SIZE
     assert set(drawn) <= left
     assert sum(checked) <= 100_000
+
+
+@pytest.mark.parametrize("listable", [True, False])
+def test_a_catalog_draw_of_a_rerun_that_reused_nearly_everything_is_bounded(
+    monkeypatch, listable
+):
+    """A wide plan where the ledger answers 99.9% of 5,000,000 files: the
+    draw lists the 5,000 left when it can and finds all 8 misses among
+    them. When it can't, it gives up within its CPU slice and says so."""
+    span, real_count = 5_000_000, 1_000_000
+    real_ids = range(10, 10 + 3 * real_count, 3)
+    real = packed(real_ids)
+    monkeypatch.setattr(huntcanary, "_selection", lambda *args: real)
+    counts = iter([real_count, huntcanary.MAX_IDS + 1])
+    monkeypatch.setattr(huntcanary, "_count", lambda *args: next(counts))
+    session = MagicMock(spec=Session)
+    session.exec.return_value.one.return_value = 1
+    misses = set(range(span - 8 * 7, span, 7))
+    own = sorted(set(real_ids[::201]) | misses)  # 0.1% of the span
+    assert len(own) < span // 990 and not misses & set(real_ids)
+
+    def listed(low, high):
+        return [i for i in own if low <= i <= high] if listable else None
+
+    started = process_time()
+    population, drawn, short = huntcanary._draw(
+        session,
+        [],
+        json.dumps(lit(b"abcdef")),
+        "g",
+        span,
+        set(),
+        Random(1),
+        eligible=lambda ids: set(ids) & set(own),
+        listed=listed,
+    )
+    assert process_time() - started < 1
+    assert population == "catalog" and set(drawn) <= misses
+    if listable:
+        assert sorted(drawn) == sorted(misses) and not short
+    else:
+        assert short
 
 
 def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
@@ -219,7 +262,7 @@ def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
     )
     monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 5000)
     left = {7, 4000, 4999}
-    population, drawn = huntcanary._draw(
+    population, drawn, short = huntcanary._draw(
         MagicMock(spec=Session),
         [],
         json.dumps(lit(b"abcdefgh")),
@@ -230,6 +273,7 @@ def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
         eligible=lambda ids: left & set(ids),
     )
     assert population == "relaxed" and sorted(drawn) == sorted(left)
+    assert not short
 
 
 @pytest.fixture

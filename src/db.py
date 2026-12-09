@@ -1178,6 +1178,14 @@ class Database:
                 return None
         return job, step, dataset
 
+    def holds_select(
+        self, session: Session, job_id: JobId, token: str
+    ) -> bool:
+        """Whether the select `token` still holds its lease. The search
+        and the step stay locked until the caller commits, so what it
+        writes in between is written by the lease holder."""
+        return self._claimed(session, job_id, token, on_time=True) is not None
+
     def _claimed_select(
         self, session: Session, job_id: JobId, token: str, candidates: int
     ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
