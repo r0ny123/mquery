@@ -21,6 +21,7 @@ from heapq import merge
 import importlib
 from itertools import chain, groupby, islice, zip_longest
 import json
+import logging
 from operator import itemgetter
 import os
 from pathlib import Path
@@ -61,6 +62,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
+from ..config import app_config
 from ..models.agentgroup import AgentGroup
 from ..models.generation import CatalogFile, IndexGeneration, VerifiedSegment
 from ..models.huntrange import HuntMatch, HuntRange
@@ -142,6 +144,40 @@ def call_ursadb(what: str, call: Callable[[Any], Any]) -> Any:
         raise BackendError(f"ursadb panicked in {what}") from None
 
 
+def fast_dir(segment: str | Path) -> Optional[Path]:
+    """Where the fast copy of `segment` is kept: under the ursadb_fast_dir
+    setting, in a directory per group, so a group's GC sees only its own
+    copies. None when the setting is empty."""
+    root = app_config.mquery.ursadb_fast_dir
+    return Path(root) / Path(segment).parent.parent.name if root else None
+
+
+def fast_copy(segment: str | Path) -> Optional[Path]:
+    """The path of `segment`'s fast copy, None when there are no copies."""
+    fast = fast_dir(segment)
+    return fast / f"{Path(segment).name}.fast" if fast else None
+
+
+def _copy_identity(path: str) -> Tuple[int, ...]:
+    """Tells a segment's fast copy apart, so that an open made through a
+    copy that was since dropped is not reused. () without a copy."""
+    copy = fast_copy(path)
+    try:
+        info = os.stat(copy) if copy else None
+    except OSError:
+        info = None
+    return (info.st_ino, info.st_ctime_ns) if info else ()
+
+
+def open_segment_file(module: Any, path: str | Path) -> Any:
+    """Open a segment, reading all but its posting lists from its fast
+    copy when it has a current one; ursadb uses the segment otherwise."""
+    fast = fast_dir(path)
+    if fast is None:
+        return module.open(str(path))
+    return module.open(str(path), fast_dir=str(fast))
+
+
 def file_sha256(
     path: str | Path,
     limit: Optional[int] = None,
@@ -190,8 +226,7 @@ def verify_segment(
             f"Cannot read segment {str(path)!r}: {exc}"
         ) from exc
 
-    def check(module: Any) -> Any:
-        segment = module.open(str(path))
+    def check(segment: Any) -> Any:
         if segment.capabilities & CAP_SLICE:
             raise ValueError("it holds only a slice of gram space")
         verify = segment.verify
@@ -200,7 +235,20 @@ def verify_segment(
         verify()
         return segment
 
-    segment = call_ursadb(f"verify of {path}", check)
+    def check_with_copy(module: Any) -> Any:
+        try:
+            return check(open_segment_file(module, path))
+        except (OSError, ValueError, RuntimeError) as exc:
+            copy = fast_copy(path)
+            if copy is None:
+                raise
+            # A bad copy must not fail a good segment: drop the copy.
+            segment = check(module.open(str(path)))
+            copy.unlink(missing_ok=True)
+            logging.warning("Dropped the fast copy of %s: %s", path, exc)
+            return segment
+
+    segment = call_ursadb(f"verify of {path}", check_with_copy)
     if _identity(str(path)) != identity:
         raise BackendError(f"Segment {str(path)!r} changed while verified")
     spec = SegmentSpec(str(path), digest, identity[2])
@@ -471,16 +519,19 @@ def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
         raise BackendError(
             f"Cannot read scrub result for {spec.path!r}"
         ) from exc
+    opened_as = identity + _copy_identity(spec.path)
     with _OPEN_LOCK:
         cached = _OPEN.get(spec.path)
-    if cached is not None and cached[:2] == (identity, spec.sha256):
+    if cached is not None and cached[:2] == (opened_as, spec.sha256):
         return cached[2]
     check_segment(bind, spec, **check)
-    segment = call_ursadb(f"open of {spec.path}", lambda m: m.open(spec.path))
+    segment = call_ursadb(
+        f"open of {spec.path}", lambda m: open_segment_file(m, spec.path)
+    )
     if _identity(spec.path) != identity:
         raise BackendError(f"Segment {spec.path!r} changed while opened")
     with _OPEN_LOCK:
-        _OPEN[spec.path] = (identity, spec.sha256, segment)
+        _OPEN[spec.path] = (opened_as, spec.sha256, segment)
     return segment
 
 
@@ -493,7 +544,7 @@ def open_segments(
     with _OPEN_LOCK:
         for path, (identity, _, _) in list(_OPEN.items()):
             try:
-                if _identity(path) == identity:
+                if _identity(path) + _copy_identity(path) == identity:
                     continue
             except BackendError:
                 pass

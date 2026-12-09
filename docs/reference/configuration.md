@@ -52,6 +52,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
 | `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
 | `scrub_days` | `MQUERY_SCRUB_DAYS` | integer | `30` | Days between full verifications of each index segment. The indexer scrubs by this period (`--scrub-days` overrides it there), and `/api/health` warns about segments overdue by twice this. |
+| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. |
 
 ## yarax
 
