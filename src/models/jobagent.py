@@ -48,8 +48,8 @@ class JobAgent(SQLModel, table=True):
         default=None,
         sa_column=Column(BigInteger, nullable=True),
     )
-    """Catalog ids up to this one have their outcome from the job's
-    reused_from search, and are not selected again."""
+    """Only on searches from before the coverage ledger: catalog ids up
+    to this one had their outcome from the job's reused_from search."""
 
     canary_attempts: Optional[int] = Field(
         default=None, sa_column=Column(SmallInteger)
@@ -57,10 +57,13 @@ class JobAgent(SQLModel, table=True):
     """Attempts at the pending canary audit of this scope; NULL when none
     is pending."""
 
+    blind: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
+    """The group's select ran on a worker whose filters change the bytes
+    it scans: the group takes nothing from the coverage ledger, in its
+    count, its batches or the matches it takes over (see
+    indexbackend.begin_select)."""
+
     start_id: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
-    high_water: Optional[int] = Field(
-        default=None, sa_column=Column(BigInteger)
-    )
     follow: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
     job_id: int = Field(
         sa_column=Column(

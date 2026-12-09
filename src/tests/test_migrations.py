@@ -982,7 +982,7 @@ def test_livehunt_lease_version_up_and_down(tmp_path):
         ).all()
         requeued = c.execute(
             text(
-                "select d.files, d.livehunt_meta from jobdelivery d "
+                "select d.files, d.candidate_ids from jobdelivery d "
                 "join job j on j.internal_id = d.job_id "
                 "where j.id = 'live' and d.part = 1"
             )
@@ -1510,3 +1510,111 @@ def test_hunt_ledger_checks_raw_catalog_identity(tmp_path, hunt_schema):
             )
             == 1
         )
+
+
+HUNT_COVERAGE_PREVIOUS = "b7d2e4c9a1f3"
+
+
+def test_hunt_coverage_moves_a_livehunt_onto_the_stream(tmp_path):
+    """A livehunt's job follows the catalog stream from the group's high
+    water mark, and its open batch keeps its ids; down and up again, the
+    group's own mark comes back and moves once more."""
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", HUNT_COVERAGE_PREVIOUS)
+    with engine.begin() as c:
+        job_id = c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, "
+                "raw_yara, submitted, files_limit, reference, "
+                "files_processed, files_matched, files_in_progress, "
+                "total_files, files_errored, datasets_left, "
+                "total_datasets, agents_left, attempt_no, livehunt) "
+                "values ('live', 'processing', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, 1, 1, 1, 1, true) "
+                "returning internal_id"
+            )
+        ).scalar_one()
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (job_id, agent_id, ursadb_url) "
+                "select internal_id, (select id from agentgroup), 'u' from job"
+            )
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, covered) "
+                "select id, 'livehunt', 0 from jobagent"
+            )
+        )
+        c.execute(
+            text(
+                "insert into livehuntversion (version, rules, job_id, created)"
+                " values (1, '[]', :job, 1)"
+            ),
+            {"job": job_id},
+        )
+        c.execute(
+            text(
+                "insert into livehunt (agent_group, ruleset_version, "
+                "start_id, high_water, job_id, dataset_id) "
+                "select 'g', 1, 5, 12, :job, id from jobdataset"
+            ),
+            {"job": job_id},
+        )
+        c.execute(
+            text(
+                "insert into jobdelivery (dataset_id, job_id, agent_id, "
+                "part, count, timeout, state, queued_at, filtered, "
+                "attempts, files, livehunt_meta) "
+                "select d.id, :job, b.agent_id, 11, 2, 30, 'queued', 1, 0, "
+                "0, json_build_array('a.bin', 'b.bin'), "
+                "json_build_array(11, 12) "
+                "from jobdataset d join jobagent b on b.id = d.job_agent_id"
+            ),
+            {"job": job_id},
+        )
+    stream = text(
+        "select b.follow, b.start_id, d.stream_next, s.candidate_ids "
+        "from jobagent b join jobdataset d on d.job_agent_id = b.id "
+        "join jobdelivery s on s.dataset_id = d.id"
+    )
+    mark = text(
+        "select l.start_id, l.high_water, s.livehunt_meta "
+        "from livehunt l join jobdelivery s on s.dataset_id = l.dataset_id"
+    )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.begin() as c:
+        assert c.execute(stream).one() == (True, 5, 12, [11, 12])
+        assert c.execute(text("select blind from jobagent")).scalar() is None
+        # One place each in the closing order, and its maximum indexed.
+        assert (
+            c.execute(
+                text(
+                    "select indexdef from pg_indexes "
+                    "where indexname = 'ix_huntrange_closed_seq'"
+                )
+            )
+            .scalar_one()
+            .startswith("CREATE UNIQUE INDEX")
+        )
+        c.execute(text("update jobdataset set stream_next = 14"))
+    alembic(tmp_path, "downgrade", HUNT_COVERAGE_PREVIOUS)
+    with engine.begin() as c:
+        assert c.execute(mark).one() == (5, 14, [11, 12])
+        assert c.execute(text("select follow from jobagent")).scalar() is None
+        assert not c.execute(
+            text(
+                "select 1 from information_schema.columns "
+                "where table_name = 'jobagent' and column_name = 'blind'"
+            )
+        ).first()
+        c.execute(text("update livehunt set high_water = 16"))
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        assert c.execute(stream).one() == (True, 5, 16, [11, 12])

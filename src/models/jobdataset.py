@@ -203,10 +203,6 @@ class JobDelivery(SQLModel, table=True):
     here as [name, outcome] (a filter plugin left it out, say)."""
     error: Optional[str] = None
     """Why the step failed, for a failed one."""
-    livehunt_meta: Optional[Any] = Field(
-        default=None, sa_column=Column(JSON(none_as_null=True))
-    )
-    """Ordered catalog IDs of a scan batch, until the batch is recorded."""
     livehunt_version: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )

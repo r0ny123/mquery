@@ -79,6 +79,11 @@ def upgrade() -> None:
         postgresql_where=sa.text("catalog_file_id IS NOT NULL"),
     )
 
+    create_ledger()
+
+
+def create_ledger() -> None:
+    """The outcome ledger, as this revision has it."""
     op.create_table(
         "huntoutcome",
         sa.Column("id", sa.BigInteger(), primary_key=True),

@@ -146,18 +146,90 @@ def test_a_wide_relaxed_plan_draws_catalog_ids_without_listing_them(
     session = MagicMock(spec=Session)
     with pytest.raises(ValueError, match="too wide"):
         huntcanary._draw(
-            session, [], json.dumps(lit(b"abcdef")), "g", 99, set(), Random(1)
+            session,
+            [],
+            json.dumps(lit(b"abcdef")),
+            "g",
+            99,
+            set(),
+            Random(1),
+            eligible=set,
         )
 
     monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 10)
     session.exec.return_value.one.return_value = 5
     population, drawn = huntcanary._draw(
-        session, [], json.dumps(lit(b"abc")), "g", 99, {7}, Random(1)
+        session,
+        [],
+        json.dumps(lit(b"abc")),
+        "g",
+        99,
+        {7},
+        Random(1),
+        eligible=set,
     )
     assert listed == [lit(b"abc")] and population == "catalog"
     assert drawn and set(drawn) <= set(range(5, 100)) - set(range(10, 20)) - {
         7
     }
+
+
+def test_a_catalog_draw_samples_only_eligible_ids(monkeypatch):
+    """Ids the ledger answers are left out before the draw, not after:
+    a wide plan still draws its sample from the few files left."""
+    monkeypatch.setattr(huntcanary, "_selection", lambda *args: packed([]))
+    monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 0)
+    session = MagicMock(spec=Session)
+    session.exec.return_value.one.return_value = 1
+    left = set(range(50_000, 100_000, 1000))  # 50 of 100,000
+    checked = []
+
+    def eligible(ids):
+        checked.append(len(ids))
+        assert len(ids) <= huntcanary.CHECK_SIZE
+        return left & set(ids)
+
+    # A plan the relaxing widens to every file is drawn by catalog id.
+    monkeypatch.setattr(canaryplan, "relax", lambda ir: "all")
+    population, drawn = huntcanary._draw(
+        session,
+        [],
+        json.dumps(lit(b"abc")),
+        "g",
+        100_000,
+        set(),
+        Random(1),
+        eligible=eligible,
+    )
+    assert population == "catalog"
+    assert len(set(drawn)) == len(drawn) == huntcanary.DRAW_SIZE
+    assert set(drawn) <= left
+    assert sum(checked) <= 100_000
+
+
+def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
+    monkeypatch.setattr(
+        huntcanary,
+        "_selection",
+        lambda segments, ir: (
+            packed(range(1, 5001))
+            if json.loads(ir) != lit(b"abcdefgh")
+            else packed([])
+        ),
+    )
+    monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 5000)
+    left = {7, 4000, 4999}
+    population, drawn = huntcanary._draw(
+        MagicMock(spec=Session),
+        [],
+        json.dumps(lit(b"abcdefgh")),
+        "g",
+        5000,
+        set(),
+        Random(1),
+        eligible=lambda ids: left & set(ids),
+    )
+    assert population == "relaxed" and sorted(drawn) == sorted(left)
 
 
 @pytest.fixture
@@ -229,9 +301,10 @@ def test_hunt_audit_scans_relaxed_minus_real_and_reproduces_the_miss(
     session.exec.side_effect = [
         SimpleNamespace(
             one_or_none=lambda: JobAgent(
-                job_id=9, agent_id=1, generation_id=3, tail_watermark=3
+                id=1, job_id=9, agent_id=1, generation_id=3, tail_watermark=3
             )
         ),
+        [1],  # The excluded ids still in the search's scope.
         [files[0]],
     ]
     seen = []

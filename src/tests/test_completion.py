@@ -208,7 +208,7 @@ def test_file_scan_error_costs_that_file_only(hunt):
         hunt.datasets["a"][2],
     ]
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
-    assert batch.exceptions == [
+    assert [e[:2] for e in batch.exceptions] == [
         [hunt.datasets["a"][1], "error:open_failed:None"]
     ]
 
@@ -287,7 +287,7 @@ def test_policy_exclusion_gets_separate_credit(hunt):
     # Outcomes are kept per batch, with the files that were not scanned.
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert (batch.count, batch.filtered, batch.matched) == (2, 1, 1)
-    assert batch.exceptions == [[excluded, "filtered"]]
+    assert [e[:2] for e in batch.exceptions] == [[excluded, "filtered"]]
 
 
 def test_live_plugin_is_required_before_pop(hunt):
@@ -979,7 +979,7 @@ def test_slow_files_together_do_not_time_the_batch_out(
     (match,) = hunt.db.get_job_matches(job_id).matches
     assert match["file"] == after
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
-    assert all(reason.startswith("timeout:") for _, reason in batch.exceptions)
+    assert all(e[1].startswith("timeout:") for e in batch.exceptions)
 
 
 def test_watchdog_must_wait_for_the_engine_timeout(monkeypatch):
@@ -1013,7 +1013,9 @@ def test_file_the_scan_process_overruns_costs_that_file(
     (match,) = hunt.db.get_job_matches(job_id).matches
     assert match["file"] == str(after)
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
-    assert batch.exceptions == [[str(slow), "timeout:watchdog:scan"]]
+    assert [e[:2] for e in batch.exceptions] == [
+        [str(slow), "timeout:watchdog:scan"]
+    ]
 
 
 @pytest.fixture
@@ -1077,7 +1079,9 @@ def test_file_without_a_verdict_is_not_credited(hunt, monkeypatch, outcome):
     assert (job.files_processed, job.files_errored) == (2, 1)
     assert len(hunt.db.get_job_matches(job_id).matches) == 1
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
-    assert batch.exceptions == [[first, f"{outcome.kind}:{outcome.reason}"]]
+    assert [e[:2] for e in batch.exceptions] == [
+        [first, f"{outcome.kind}:{outcome.reason}"]
+    ]
 
 
 def test_rule_yarax_rejects_at_scan_time_ends_the_search(hunt, monkeypatch):

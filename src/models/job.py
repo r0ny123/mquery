@@ -98,14 +98,14 @@ class JobView(SQLModel):
     lane_reason: Optional[str] = None
     """Why the search is in its lane, in words."""
     reused_from: Optional[str] = None
-    """The earlier search, of the same compiled rules, whose results this
-    one took over for the files that search covered."""
+    """Only on searches from before the coverage ledger: the earlier
+    search whose results this one took over."""
     candidates_reused: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, server_default="0"),
     )
-    """Candidates the earlier searches verified, whose outcomes this one
-    took over from `reused_from` instead of scanning them."""
+    """Candidates whose outcomes this search took over from closed
+    ranges of the coverage ledger instead of scanning them."""
 
 
 class Job(JobView, table=True):
@@ -200,6 +200,12 @@ class Job(JobView, table=True):
     reuse_key: Optional[str] = Field(default=None, index=True)
     """What a search's results depend on besides the files (see reuse.py).
     A later search with the same key can take them over."""
+    reuse_seq: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """The closing order of the last range of the ledger that was closed
+    when the search began to select: it takes over the outcomes of no
+    range closed after, so its selects and its certificate agree."""
 
     parent_job_id: Optional[int] = Field(
         default=None,

@@ -13,6 +13,7 @@ from sqlmodel import Session, col, select
 
 from .config import app_config
 from .lib import indexbackend, yarax
+from .reuse import INDEX_SALT
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.yarax import YaraxJob, YaraxRuleset
@@ -33,25 +34,36 @@ def candidate_digest(ids: Iterable[int]) -> str:
 
 SCOPE = """
 WITH pins AS (
-    SELECT b.id, b.agent_id, a.name, b.tail_watermark, b.reuse_floor,
+    SELECT b.id, b.agent_id, a.name, b.tail_watermark,
            b.raw_rechecked_ns, b.generation_id, g.watermark, g.manifest,
-           g.not_indexed,
+           g.not_indexed, b.blind,
            (SELECT min(d.stream_floor) FROM jobdataset d
             WHERE d.job_agent_id = b.id) AS stream_floor
     FROM jobagent b JOIN agentgroup a ON a.id = b.agent_id
     LEFT JOIN indexgeneration g ON g.id = b.generation_id
     WHERE b.job_id = :work AND b.tail_watermark IS NOT NULL
+), ledger AS (
+    SELECT j.reuse_key AS plan_hash, y.engine_build_hash, y.translator_key,
+           coalesce(j.reuse_seq, 0) AS reuse_seq
+    FROM job j JOIN yaraxjob y ON y.job_id = j.internal_id
+    WHERE j.internal_id = :work
 ), omitted AS (
     SELECT p.id AS pin_id, n.id
     FROM pins p CROSS JOIN LATERAL unnest(p.not_indexed) AS n(id)
 ), scope AS (
     SELECT c.id, p.agent_id, c.source IS NULL AS raw,
            coalesce(c.retired_ns <= :pin, c.retired_ns IS NOT NULL) AS retired,
-           c.source IS NOT NULL AND c.id <= coalesce(p.reuse_floor, 0)
-               AS inherited,
+           NOT coalesce(p.blind, false) AND EXISTS (
+               SELECT 1 FROM huntrange r
+               JOIN ledger l USING (plan_hash, engine_build_hash)
+               WHERE r.closed AND r.closed_seq <= l.reuse_seq
+                 AND r.translator_key IS NOT DISTINCT FROM l.translator_key
+                 AND r.index_salt = :salt AND r.agent_group = c.agent_group
+                 AND c.id <= r.last_id AND c.source IS NOT NULL
+                 AND NOT coalesce(c.retired_ns <= r.pinned_ns, false)
+           ) AS inherited,
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL
-               OR p.stream_floor IS NOT NULL AS mandatory,
-           coalesce(p.stream_floor = 0, false) AS scans_inherited
+               OR p.stream_floor IS NOT NULL AS mandatory
     FROM pins p JOIN catalogfile c
       ON c.agent_group = p.name AND c.id <= p.tail_watermark
     LEFT JOIN omitted o ON o.pin_id = p.id AND o.id = c.id
@@ -74,7 +86,7 @@ def catalog_evidence(
 ) -> tuple[dict[str, Any], int, int]:
     """The catalog side of the certificate, read as of the scope pin:
     its fields, the inherited and the required file counts."""
-    params = dict(work=work.internal_id, pin=work.pinned_ns)
+    params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
     connection = session.connection()
     pins = connection.execute(
         text(
@@ -92,7 +104,7 @@ def catalog_evidence(
                    count(*) FILTER (WHERE retired),
                    count(*) FILTER (WHERE inherited AND NOT retired),
                    count(*) FILTER (WHERE mandatory AND NOT retired
-                                    AND (NOT inherited OR scans_inherited))
+                                    AND NOT inherited)
             FROM scope
             """
         ),
@@ -118,7 +130,7 @@ def catalog_evidence(
 
 def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
     """Check the actual queued IDs against the catalog as of the scope pin."""
-    params = dict(work=work.internal_id, pin=work.pinned_ns)
+    params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
     connection = session.connection()
     fields, inherited, required = catalog_evidence(session, work)
     catalog = fields["catalog_files"]
@@ -145,7 +157,7 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
             SCOPE
             + """
             SELECT n.id, s.id IS NOT NULL,
-                   s.mandatory AND (NOT s.inherited OR s.scans_inherited),
+                   s.mandatory AND NOT s.inherited,
                    s.inherited
             FROM jobdelivery d CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
             LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
@@ -267,7 +279,11 @@ def _pending_canary(
                 SCOPE + "SELECT id, name, generation_id FROM pins "
                 "WHERE generation_id IS NOT NULL AND stream_floor IS NULL"
             ),
-            {"work": work.internal_id, "pin": work.pinned_ns},
+            {
+                "work": work.internal_id,
+                "pin": work.pinned_ns,
+                "salt": INDEX_SALT,
+            },
         )
         .all()
     )

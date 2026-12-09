@@ -17,8 +17,6 @@ from .. import admission, reuse, s2indexer, scanworker, sweep
 from ..config import app_config
 from ..lib import filerecord, samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
-from ..models.generation import CatalogFile
-from ..models.huntoutcome import HuntOutcome
 from ..models.job import Job
 from ..models.yarax import YaraxJob, YaraxRuleset
 from ..plugins import PluginManager
@@ -778,23 +776,12 @@ def test_search_reuse_refuses_unclassified_compiled_imports(monkeypatch):
         'import "console"\nrule r { condition: true }'
     )
     assert compiled.imports == ("console",)
-    ruleset = YaraxRuleset(
-        status="compiled",
-        source_sha256="source",
-        engine_version=yarax.engine_version(),
-        options="{}",
-        compiled_sha256="compiled",
-        imports=list(compiled.imports),
-    )
     with Session() as session:
-        monkeypatch.setattr(session, "get", lambda *_: ruleset)
         monkeypatch.setattr(
             session, "exec", lambda _: SimpleNamespace(all=lambda: [])
         )
-        assert (
-            reuse.key(session, 1, None, files_limit=0, required_plugins=[])
-            is None
-        )
+        plan = reuse.plan_hash(session, "c", compiled.imports, "{}", "o")
+        assert plan is None
 
 
 def test_ledger_refuses_byte_changing_filters(tmp_path, monkeypatch):
@@ -825,11 +812,6 @@ def test_ledger_refuses_byte_changing_filters(tmp_path, monkeypatch):
 
     assert scan("") == NO_MATCH
     assert scan(plugin) == MATCH
-    catalog = CatalogFile(id=1, path=str(sample), agent_group="group")
-    assert (
-        observe_outcome(catalog, MATCH, plugins=PluginManager(plugin, db))
-        is None
-    )
     monkeypatch.setenv("MQUERY_PLUGINS", plugin)
     app_config.mquery.clear_cache()
     try:
@@ -838,8 +820,7 @@ def test_ledger_refuses_byte_changing_filters(tmp_path, monkeypatch):
                 session, "exec", lambda _: SimpleNamespace(all=lambda: [])
             )
             assert (
-                reuse.plan_hash(session, "compiled", [], "{}", None, "owner")
-                is None
+                reuse.plan_hash(session, "compiled", [], "{}", "owner") is None
             )
     finally:
         app_config.mquery.clear_cache()
@@ -850,10 +831,9 @@ def test_ledger_refuses_candidate_limited_searches(monkeypatch):
         monkeypatch.setattr(
             session, "exec", lambda _: SimpleNamespace(all=lambda: [])
         )
-        tkey = "same translator build and options"
         assert (
             reuse.plan_hash(
-                session, "compiled", [], "{}", tkey, "owner", files_limit=10
+                session, "compiled", [], "{}", "owner", files_limit=10
             )
             is None
         )
@@ -861,66 +841,17 @@ def test_ledger_refuses_candidate_limited_searches(monkeypatch):
         app_config.mquery.clear_cache()
         try:
             assert (
-                reuse.plan_hash(session, "compiled", [], "{}", tkey, "owner")
-                is None
+                reuse.plan_hash(session, "compiled", [], "{}", "owner") is None
             )
         finally:
             app_config.mquery.clear_cache()
 
 
-def observe_outcome(catalog, kind, *, plan="plan", **overrides):
-    worker = {
-        "worker_plan_hash": plan,
-        "plugins": PluginManager("", SimpleNamespace()),
-    }
-    worker.update(overrides)
-    return HuntOutcome.observe(
-        plan,
-        yarax.engine_build_hash(),
-        catalog,
-        yarax.Outcome(kind),
-        job_id=1,
-        delivery_id=1,
-        attempt=1,
-        member_id="member",
-        reusable=True,
-        **worker,
-    )
-
-
-def test_raw_outcome_cannot_be_reused_after_path_replacement(tmp_path):
-    original = tmp_path / "original"
-    original.write_bytes(b"first")
-    sample = tmp_path / "sample"
-    sample.symlink_to(original)
-    catalog = CatalogFile(
-        id=1,
-        path=str(sample),
-        agent_group="group",
-        raw_stamp=filerecord.stamp(sample.stat()),
-    )
-    with sample.open("rb") as scanned:
-        assert scanned.read() == b"first"
-        sample.unlink()
-        sample.write_bytes(b"second")
-        assert (
-            filerecord.stamp(os.fstat(scanned.fileno())) == catalog.raw_stamp
-        )
-        observation = observe_outcome(
-            catalog, NO_MATCH, raw_fd=scanned.fileno()
-        )
-    assert not observation.reusable
-
-
 @pytest.mark.parametrize("imports", [None, ["time"], ["env"], ["new_module"]])
 def test_unclassified_rulesets_have_no_ledger_plan(imports):
     with Session() as session:
-        plan = reuse.plan_hash(
-            session, "compiled", imports, "{}", None, "owner"
-        )
+        plan = reuse.plan_hash(session, "compiled", imports, "{}", "owner")
     assert plan is None
-    catalog = CatalogFile(id=1, path="file", agent_group="group")
-    assert observe_outcome(catalog, MATCH, plan=plan) is None
 
 
 def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
@@ -933,7 +864,6 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
         def plan(
             artifact="compiled",
             options="{}",
-            translator="translator",
             owner="owner",
             required=("filter",),
         ):
@@ -942,7 +872,6 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
                 artifact,
                 ["hash"],
                 options,
-                translator,
                 owner,
                 required_plugins=required,
             )
@@ -952,14 +881,10 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
         assert plan(required=("filter", "filter")) == original
         assert plan(artifact="changed") != original
         assert plan(options='{"externals": ["filename"]}') != original
-        assert plan(translator="different") != original
         assert plan(owner="other") != original
         plugins[0] = ("filter", "pattern", "new")
         assert plan() != original
         plugins[0] = ("filter", "pattern", "old")
-        catalog = CatalogFile(
-            id=1, path="stored", agent_group="group", source="file"
-        )
         try:
             with monkeypatch.context() as worker:
                 worker.setenv(
@@ -967,35 +892,9 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
                     str(app_config.yarax.max_file_size + 1),
                 )
                 app_config.yarax.clear_cache()
-                assert (
-                    observe_outcome(
-                        catalog, MATCH, plan=original, worker_plan_hash=plan()
-                    )
-                    is None
-                )
+                assert plan() != original
         finally:
             app_config.yarax.clear_cache()
-
-
-def test_outcome_finality_requires_a_verdict_and_raw_recheck(tmp_path):
-    sample = tmp_path / "sample"
-    sample.write_bytes(b"sample")
-    catalog = CatalogFile(id=1, path=str(sample), agent_group="group")
-    expected = filerecord.stamp(sample.stat())
-    assert not observe_outcome(catalog, NO_MATCH).reusable
-    with sample.open("rb") as scanned:
-        fd = scanned.fileno()
-        assert not observe_outcome(catalog, NO_MATCH, raw_fd=fd).reusable
-        catalog.raw_stamp = "different"
-        assert not observe_outcome(catalog, NO_MATCH, raw_fd=fd).reusable
-        catalog.raw_stamp = expected
-        final = observe_outcome(catalog, NO_MATCH, raw_fd=fd)
-        assert final.reusable and final.raw_stamp == expected
-        assert final.raw_checked_ns > 0
-    catalog.source = "original-name"
-    assert observe_outcome(catalog, MATCH).reusable
-    for kind in (ERROR, TIMEOUT, INCOMPLETE, "filtered", "unvisited"):
-        assert not observe_outcome(catalog, kind).reusable
 
 
 def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
