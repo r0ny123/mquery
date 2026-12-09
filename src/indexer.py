@@ -104,13 +104,16 @@ def resolve_ursadb_bin(ursadb_bin: Optional[str] = None) -> str:
     return found
 
 
+def _dir_name(agent_group: str) -> str:
+    return urllib.parse.quote(agent_group, safe="._-")
+
+
 def group_dirs(data_dir: str | Path, agent_group: str) -> Tuple[Path, Path]:
     """`(segments_dir, staging_dir)` of `agent_group`, resolved, so the
     paths stored in manifests do not depend on how data_dir is spelled."""
     if agent_group in ("", ".", ".."):
         raise ValueError(f"Invalid agent group {agent_group!r}")
-    safe = urllib.parse.quote(agent_group, safe="._-")
-    base = Path(os.path.realpath(data_dir)) / safe
+    base = Path(os.path.realpath(data_dir)) / _dir_name(agent_group)
     for sub in ("segments", "staging"):
         (base / sub).mkdir(parents=True, exist_ok=True)
     return base / "segments", base / "staging"
@@ -351,6 +354,22 @@ def _make_segment(
     return placed, built
 
 
+def _make_fast_copy(exe: str, segment: Path, lock_fd: int) -> None:
+    """Give a new segment its fast copy (`ursadb fast-copy`) if the fast
+    dir is set, before it is published, so searches open it with the
+    copy. A copy that fails is only logged: the segment is then read on
+    its own."""
+    copy = indexbackend.fast_copy(segment)
+    if copy is None or copy.exists():
+        return
+    try:
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [exe, "fast-copy", str(segment), str(copy.parent)]
+        _run_ursadb(cmd, lock_fd)
+    except (BackendError, OSError) as exc:
+        logging.warning("No fast copy of %s: %s", segment, exc)
+
+
 def _build_batch(
     exe: str,
     key: str,
@@ -576,6 +595,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             placed, built, skipped = _build_batch(
                 exe, key, batch, dirs, listed, opts
             )
+        if placed is not None:
+            _make_fast_copy(exe, placed, dirs[2])
         checkpoint("before_publish")
         gen = db.publish_generation(
             agent_group,
@@ -935,6 +956,17 @@ def gc_generations(
         if found not in live:
             indexbackend.scrub_receipt(path).unlink(missing_ok=True)
             path.unlink(missing_ok=True)
+    # Copies of deleted segments, and temp files of killed copiers: a
+    # copier holds the group lock, so none is running now.
+    root = app_config.mquery.ursadb_fast_dir
+    fast = Path(root) / _dir_name(agent_group) if root else None
+    names = {f"{Path(spec.path).name}.fast" for spec in kept}
+    try:
+        for path in fast.glob("*.fast*") if fast else ():
+            if path.name not in names:
+                path.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.warning("Not sweeping %s: %s", fast, exc)
     with db.session() as session:
         session.execute(
             delete(VerifiedSegment)

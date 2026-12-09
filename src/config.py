@@ -95,6 +95,9 @@ class MqueryConfig(Config):
     # Every index segment is verified in full this often (days). Used by
     # the indexer, and by the health check to tell what is overdue.
     scrub_days = key(cast=positive_int, required=False, default=30)
+    # Directory on a fast disk for the index segments' fast copies: all
+    # but the posting lists (ursadb fast-copy). Empty: no copies.
+    ursadb_fast_dir = key(cast=str, required=False, default="")
     # Html code to be displayed on the about page.
     about = key(cast=str, required=False, default="")
 

@@ -2030,6 +2030,103 @@ def test_gc_with_the_data_dir_spelled_differently(ursadb_env, tmp_path):
     assert (stray_dir / "x.s2seg").exists()
 
 
+def _fast_dir(monkeypatch, path):
+    monkeypatch.setenv("MQUERY_URSADB_FAST_DIR", str(path))
+    config.app_config.mquery.clear_cache()
+    return path / "default"
+
+
+def test_fast_copies_are_made_used_and_swept(
+    ursadb_env, monkeypatch, tmp_path
+):
+    fast = _fast_dir(monkeypatch, tmp_path / "fast")
+    _, paths = ursadb_env.add_files(
+        [(f"f{i}", f"FAST_{i} common".encode()) for i in range(4)]
+    )
+    opts = ursadb_env.opts(batch_size=1, min_merge=2, keep_generations=1)
+
+    def copies():
+        return {p.name for p in fast.iterdir()}
+
+    def names():
+        specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
+        return {f"{Path(s.path).name}.fast" for s in specs}
+
+    assert indexer.step(ursadb_env.db, "default", opts)
+    assert copies() == names() and len(names()) == 1
+    stale = fast / "gone.s2seg.fast.1-0-0.tmp"
+    stale.write_bytes(b"left by a killed copier")
+    indexer.drain(ursadb_env.db, "default", opts)
+    # Compactions made their copies too; GC removed the others.
+    assert any(name.startswith("compact-") for name in names())
+    assert copies() == names()
+
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
+    for spec in specs:
+        info = subprocess.run(
+            [ursadb_env.ursadb_bin, "info", spec.path, "--fast-dir", fast],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "fast copy\tin use" in info
+    ursadb = conftest.ursadb_or_skip()
+    plain = [ursadb.open(s.path) for s in specs]
+    copied = [indexbackend.open_segment_file(ursadb, s.path) for s in specs]
+    for word in ("FAST_2", "common", "absent"):
+        query = json.dumps({"lit": word.encode().hex()})
+        assert ursadb.select(copied, query) == ursadb.select(plain, query)
+    assert ursadb.select(copied, '"all"') == ursadb.select(plain, '"all"')
+    job = ursadb_env.submit('rule r { strings: $a = "FAST_2" condition: $a }')
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(job) == {paths[2]}
+
+
+def test_a_failed_fast_copy_does_not_fail_the_build(
+    ursadb_env, monkeypatch, tmp_path, caplog
+):
+    # The fast dir is a regular file: no copy can be made, even as root.
+    (tmp_path / "fast").write_bytes(b"")
+    _fast_dir(monkeypatch, tmp_path / "fast")
+    _, paths = ursadb_env.add_files([("a", b"NO_COPY here")])
+    opts = ursadb_env.opts()
+    assert indexer.step(ursadb_env.db, "default", opts)
+    assert "No fast copy of" in caplog.text
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+    job = ursadb_env.submit('rule r { strings: $a = "NO_COPY" condition: $a }')
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(job) == {paths[0]}
+
+
+def test_a_bad_fast_copy_is_dropped_and_the_segment_stays_healthy(
+    ursadb_env, monkeypatch, tmp_path
+):
+    _fast_dir(monkeypatch, tmp_path / "fast")
+    _, paths = ursadb_env.add_files(
+        [("a", b"ROT_ME " * 50), ("b", b"other " * 50)]
+    )
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    (spec,) = indexer._retained_specs(ursadb_env.db, "default")
+    copy = indexbackend.fast_copy(spec.path)
+    job = ursadb_env.submit('rule a { strings: $a = "ROT_ME" condition: $a }')
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(job) == {paths[0]}
+    # Rot every section of the copy, not its header (32 bytes, 24 per
+    # section, an 8-byte checksum), so that the copy is still used.
+    data = bytearray(copy.read_bytes())
+    start = 40 + 24 * int.from_bytes(data[10:12], "little")
+    data[start:] = bytes(byte ^ 0xFF for byte in data[start:])
+    copy.write_bytes(data)
+
+    proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, spec)
+    assert proc.returncode == 0
+    assert not copy.exists()
+    assert not indexbackend.scrub_state(spec.path).stamp
+    job = ursadb_env.submit('rule b { strings: $b = "ROT_ME " condition: $b }')
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(job) == {paths[0]}
+
+
 def test_smoke_web_queue_daemon_on_ursadb(ursadb_env):
     _, indexed_paths = ursadb_env.add_files(
         [("idx1", b"MATCH_ME one"), ("idx2", b"decoy")]
