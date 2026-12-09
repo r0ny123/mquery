@@ -15,12 +15,16 @@ promises.
 """
 
 import hashlib
+from heapq import merge
 import importlib
+from itertools import chain, groupby, islice, zip_longest
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
 import re
 import stat
+from struct import iter_unpack, unpack_from
 import tempfile
 import threading
 from time import monotonic, monotonic_ns, time as wall_time
@@ -29,6 +33,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -569,16 +574,15 @@ def _selected(
     generation_id: Optional[int],
     ir: str,
     remaining_ms: Callable[[], Optional[int]],
-    read: bool = True,
+    estimate: bool = False,
     index_read: Callable[[int], None] = lambda size: None,
-) -> Tuple[int, Optional[List[int]]]:
-    """The pinned generation's watermark and the ids it selects: None
-    for every catalog id up to the watermark, which a search of every
-    file reads from the catalog in id order instead of from s2. Without
-    `read`, fails if a segment has to be read through first. The bytes
-    of index the select read go to `index_read`."""
+) -> Tuple[int, Optional[bytes], List[int]]:
+    """The watermark, packed candidate ids and ids omitted from the index.
+    None in place of the buffer means every id up to the watermark. An
+    estimate skips the buffer on zero matches and requires verified
+    segments. The bytes of index read go to `index_read`."""
     if generation_id is None:
-        return 0, []
+        return 0, b"", []
     gen = session.get(IndexGeneration, generation_id)
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
@@ -586,7 +590,7 @@ def _selected(
         parse_manifest(gen.manifest),
         session.get_bind(),
         remaining_ms=remaining_ms,
-        read=read,
+        read=not estimate,
     )
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
@@ -601,18 +605,41 @@ def _selected(
             raise BackendError(
                 f"s2 catalog is missing {expected - held} file(s)"
             )
-        return gen.watermark, None
-    deadline_ms = remaining_ms()
+        return gen.watermark, None, []
+    if estimate:
+        # Publishing verified that the segments have distinct catalog ids.
+        count, complete = s2py(
+            "select count",
+            lambda m: m.select_count(segments, ir, remaining_ms()),
+        )
+        if not complete:
+            raise BackendError("s2 select ran out of time")
+        if not count:
+            return gen.watermark, b"", gen.not_indexed
     ids, complete, touched = s2py(
         "select",
-        lambda m: m.select(segments, ir, deadline_ms, with_bytes=True),
+        lambda m: m.select_ids(segments, ir, remaining_ms(), with_bytes=True),
     )
     index_read(touched)
     if not complete:
         raise BackendError("s2 select ran out of time")
-    if gen.not_indexed:
-        ids = sorted(set(ids).union(gen.not_indexed))
-    return gen.watermark, ids
+    return gen.watermark, ids, gen.not_indexed
+
+
+def _id_chunks(ids: bytes, omitted: List[int]) -> Iterator[List[int]]:
+    if len(ids) % 8:
+        raise BackendError("s2 returned a truncated id buffer")
+    if omitted:
+        ordered = merge(
+            map(itemgetter(0), iter_unpack("<Q", ids)), sorted(omitted)
+        )
+        distinct = (id for id, _ in groupby(ordered))
+        while chunk := list(islice(distinct, ID_CHUNK)):
+            yield chunk
+    else:
+        for offset in range(0, len(ids), ID_CHUNK * 8):
+            count = min(ID_CHUNK, (len(ids) - offset) // 8)
+            yield list(unpack_from(f"<{count}Q", ids, offset))
 
 
 def candidate_rows(
@@ -628,13 +655,13 @@ def candidate_rows(
     floor: int = 0,
     index_read: Callable[[int], None] = lambda size: None,
     rescanned: Callable[[int], None] = lambda count: None,
-) -> List[Any]:
-    """Read one catalog column for each candidate in the pinned scope
+) -> Iterator[Any]:
+    """Yield one catalog column for each candidate in the pinned scope
     that the search it reuses, up to catalog id `floor`, left open. The
     bytes of index the select read go to `index_read`, and the number of
     candidates at or below `floor` (raw paths, scanned again) to
     `rescanned`."""
-    watermark, ids = _selected(
+    watermark, ids, omitted = _selected(
         session, group, generation_id, ir, remaining_ms, index_read=index_read
     )
     assert ids is not None, "a search of every file is counted, not listed"
@@ -643,24 +670,46 @@ def candidate_rows(
         .where(CatalogFile.agent_group == group)
         .order_by(col(CatalogFile.id))
     )
-    rows = []
-    for start in range(0, len(ids), ID_CHUNK):
-        wanted = literal(ids[start : start + ID_CHUNK], ARRAY(BigInteger))
-        rows += session.exec(
-            files.where(col(CatalogFile.id) == any_(wanted))
-        ).all()
-        progress()
-    missing = set(ids) - {row[0] for row in rows}
-    if missing:
-        raise BackendError(
-            f"s2 catalog is missing {len(missing)} file(s), "
-            f"first id {min(missing)}"
-        )
-    rows += session.exec(
-        files.where(col(CatalogFile.id).between(watermark + 1, tail_watermark))
-    ).all()
-    rescanned(sum(1 for id, _, scan in rows if scan and id <= floor))
-    return [value for _, value, scan in rows if scan]
+
+    def catalog_rows() -> Iterator[Any]:
+        for chunk in _id_chunks(ids, omitted):
+            wanted = literal(chunk, ARRAY(BigInteger))
+            rows = session.exec(
+                files.where(col(CatalogFile.id) == any_(wanted))
+            ).all()
+            if len(rows) != len(chunk):
+                first = next(
+                    id
+                    for id, row in zip_longest(chunk, rows)
+                    if row is None or row[0] != id
+                )
+                raise BackendError(
+                    f"s2 catalog is missing {len(chunk) - len(rows)} file(s), "
+                    f"first id {first}"
+                )
+            progress()
+            yield from rows
+            del rows
+        after = watermark
+        while after < tail_watermark:
+            rows = session.exec(
+                files.where(
+                    col(CatalogFile.id).between(after + 1, tail_watermark)
+                ).limit(ID_CHUNK)
+            ).all()
+            if not rows:
+                break
+            after = rows[-1][0]
+            progress()
+            yield from rows
+            del rows
+
+    raw = 0
+    for id, value, scan in catalog_rows():
+        if scan:
+            raw += id <= floor
+            yield value
+    rescanned(raw)
 
 
 def set_statement_timeout(session: Session, ms: int) -> None:
@@ -731,33 +780,27 @@ def candidate_bytes(
     """The total size of the files `candidate_rows` would list, summed in
     the database, or as much of it as it took for `enough` to hold. An
     estimate has no time to read a segment through: it fails instead."""
-    watermark, ids = _selected(
-        session, group, generation_id, ir, remaining_ms, read=False
+    watermark, ids, omitted = _selected(
+        session, group, generation_id, ir, remaining_ms, estimate=True
     )
     if ids is None:
-        ids, watermark = [], 0  # Every file is in the range below.
-    ids = sorted(set(ids))
+        ids, watermark = b"", 0  # Every file is in the range below.
     totals = sa_select(
         func.count(),
         func.coalesce(
             func.sum(CatalogFile.size).filter(to_scan(pinned_ns, floor)), 0
         ),
     ).where(col(CatalogFile.agent_group) == group)
-    scopes: List[Tuple[Any, Optional[List[int]]]] = [
-        (col(CatalogFile.id) == any_(literal(chunk, ARRAY(BigInteger))), chunk)
-        for chunk in (
-            ids[start : start + ID_CHUNK]
-            for start in range(0, len(ids), ID_CHUNK)
-        )
-    ]
-    if tail_watermark > watermark:
-        scopes.append(
-            (col(CatalogFile.id).between(watermark + 1, tail_watermark), None)
-        )
     total = 0
-    for scope, chunk in scopes:
+    tail = (None,) if tail_watermark > watermark else ()
+    for chunk in chain(_id_chunks(ids, omitted), tail):
         if enough(total):
             break
+        scope = (
+            col(CatalogFile.id).between(watermark + 1, tail_watermark)
+            if chunk is None
+            else col(CatalogFile.id) == any_(literal(chunk, ARRAY(BigInteger)))
+        )
         set_statement_timeout(session, remaining_ms())
         found, size = session.execute(totals.where(scope)).one()
         if chunk is not None and found != len(chunk):
@@ -809,6 +852,7 @@ def select_dataset(
     group = agent.group_id
     blind = agent.plugins.changes_bytes
     floor = 0 if blind else claim.reuse_floor or 0
+    staging_ns = 0
     with agent.db.session() as session:
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
@@ -842,20 +886,22 @@ def select_dataset(
                 index_bytes.append,
                 rescanned.append,
             )
-    lookup_ns = monotonic_ns() - started
+            expected = 0
+            while chunk := list(islice(candidates, pop_size)):
+                staging_started = monotonic_ns()
+                if not agent.db.stage_batches(
+                    job.id, claim.token, expected, chunk
+                ):
+                    return
+                expected += len(chunk)
+                renew()
+                staging_ns += monotonic_ns() - staging_started
+    lookup_ns = monotonic_ns() - started - staging_ns
     if ir == ALL:
         agent.db.open_stream(
             job.id, claim.token, expected, floor, lookup_ns, rescan
         )
         return
-    expected = len(candidates)
-    for position in range(0, expected, pop_size):
-        chunk = candidates[position : position + pop_size]
-        if not agent.db.stage_batches(
-            job.id, claim.token, expected, position, chunk
-        ):
-            return
-        renew()
     agent.db.record_select(
         job.id,
         claim.token,

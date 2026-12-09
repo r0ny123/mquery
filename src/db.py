@@ -1005,18 +1005,16 @@ class Database:
         return job, step, dataset
 
     def _claimed_select(
-        self, session: Session, job_id: JobId, token: str, expected: int
+        self, session: Session, job_id: JobId, token: str, candidates: int
     ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
-        """_claimed for a select of `expected` candidates. Batch rows
-        that a lost earlier lease of it staged are not its own: they are
-        dropped."""
+        """Check the lease and the limit against the candidates found so far."""
         claimed = self._claimed(session, job_id, token, on_time=True)
         if claimed is None:
             return None
         job, step, dataset = claimed
         if step.part != SELECT_PART or dataset.expected is not None:
             raise RuntimeError("Not a pending dataset select")
-        if job.files_limit and job.total_files + expected > job.files_limit:
+        if job.files_limit and job.total_files + candidates > job.files_limit:
             raise PermanentSearchError(
                 f"Too many candidates after prefiltering (limit: {job.files_limit}). "
                 "Try a more precise query."
@@ -1038,7 +1036,6 @@ class Database:
         self,
         job_id: JobId,
         token: str,
-        expected: int,
         start: int,
         files: List[str],
     ) -> bool:
@@ -1053,13 +1050,15 @@ class Database:
         comes in time."""
         if start % BATCH_SIZE:
             raise RuntimeError("Batches must start on a batch boundary")
+        if not files:
+            raise RuntimeError("Invalid batch range")
         with self.session() as session:
-            claimed = self._claimed_select(session, job_id, token, expected)
+            claimed = self._claimed_select(
+                session, job_id, token, start + len(files)
+            )
             if claimed is None:
                 return False
             job, step, dataset = claimed
-            if not files or start + len(files) > expected:
-                raise RuntimeError("Invalid batch range")
             if start == 0:
                 self._drop_stale_batches(session, dataset, token)
             now = self._clock(session)

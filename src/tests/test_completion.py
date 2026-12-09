@@ -556,7 +556,7 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
     # The lost worker carries on with its iterator: too late, it stages
     # nothing more.
     rest = hunt.datasets["a"][50:100]
-    assert not hunt.db.stage_batches(job_id, lost.token, 101, 50, rest)
+    assert not hunt.db.stage_batches(job_id, lost.token, 50, rest)
     assert [step.state for step in hunt.steps(job_id)] == ["queued", "staged"]
     hunt.drain()
     job = hunt.db.get_job(job_id)

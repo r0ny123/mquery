@@ -16,6 +16,7 @@ import time
 import zlib
 from decimal import Decimal
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
@@ -138,6 +139,19 @@ class FakeS2py(SimpleNamespace):
         if name == "select":
             value = _counting(value)
         super().__setattr__(name, value)
+
+    def select_count(self, segments, ir, deadline_ms):
+        ids, complete = self.select(segments, ir, deadline_ms)
+        return len(ids), complete
+
+    def select_ids(self, segments, ir, deadline_ms, *, with_bytes):
+        ids, complete, touched = self.select(
+            segments, ir, deadline_ms, with_bytes=True
+        )
+        packed = struct.pack(f"<{len(ids)}Q", *ids)
+        return (
+            (packed, complete, touched) if with_bytes else (packed, complete)
+        )
 
 
 def _counting(answer):
@@ -1101,8 +1115,9 @@ def test_publish_and_a_check_can_record_a_segment_at_once(s2_hunt, fake_s2py):
         ).all() == [(spec.path, spec.sha256)]
 
 
-def test_real_s2py_end_to_end(s2_hunt, tmp_path):
+def test_real_s2py_end_to_end(s2_hunt, tmp_path, monkeypatch):
     s2py_or_skip()
+    monkeypatch.setattr(indexbackend, "ID_CHUNK", 1)
     files = {**GOLDEN_FILES, 1004: b"hello from tail"}
     with s2_hunt.db.session() as session:
         for cid, data in files.items():
@@ -1117,11 +1132,14 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path):
         session.commit()
     seg = write_golden_segment(tmp_path / "golden.s2seg")
     s2_hunt.db.publish_generation("default", 1003, [seg])
-    job_id = s2_hunt.submit('rule r { strings: $a = "hello" condition: $a }')
+    job_id = s2_hunt.submit(
+        'rule r { strings: $a = "hello" $b = "abc" condition: any of them }'
+    )
     s2_hunt.drain()
     assert s2_hunt.db.get_job(job_id).status == JobStatus.done
     assert s2_hunt.matched(job_id) == {
         str(tmp_path / "f1000"),
+        str(tmp_path / "f1002"),
         str(tmp_path / "f1004"),
     }
 
@@ -1242,15 +1260,97 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
 
     session.exec.side_effect = lookup
     session.execute.return_value.one.return_value = (1, 17)
-    assert indexbackend.candidate_rows(
-        session, "default", 1, 2, '{"lit":"484954"}', None, CatalogFile.path
+    assert list(
+        indexbackend.candidate_rows(
+            session,
+            "default",
+            1,
+            2,
+            '{"lit":"484954"}',
+            None,
+            CatalogFile.path,
+        )
     ) == ["unindexed"]
+    packed = MagicMock(wraps=fake_s2py.select_ids)
+    count = MagicMock(wraps=fake_s2py.select_count)
+    monkeypatch.setattr(fake_s2py, "select_ids", packed)
+    monkeypatch.setattr(fake_s2py, "select_count", count)
     assert (
         indexbackend.candidate_bytes(
             session, "default", 1, 2, '{"lit":"484954"}', None, lambda: 2000
         )
         == 17
     )
+    count.assert_called_once_with([], '{"lit":"484954"}', 2000)
+    packed.assert_not_called()
+
+
+def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
+    monkeypatch.setattr(indexbackend, "ID_CHUNK", 3)
+    monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
+    fake_s2py.select = lambda *args: ([1, 3, 4, 5, 6], True)
+    catalog = {
+        1: ("raw below reuse floor", True),
+        2: ("unindexed", True),
+        3: ("stored below reuse floor", False),
+        4: ("active", True),
+        5: ("retired", False),
+        6: ("active again", True),
+        7: ("tail", True),
+    }
+    events = []
+    agent = MagicMock(group_id="default")
+    agent.plugins.changes_bytes = False
+    session = agent.db.session.return_value.__enter__.return_value
+    session.get.return_value = IndexGeneration(
+        agent_group="default",
+        generation=1,
+        watermark=6,
+        manifest={"version": 1, "base_segments": [], "delta_segments": []},
+        file_count=5,
+        not_indexed=[2],
+    )
+    job = MagicMock(pinned_ns=10, shared_sweep=False, ursadb_query="narrow")
+    claim = SimpleNamespace(
+        job=job,
+        part=indexbackend.SELECT_PART,
+        generation_id=1,
+        tail_watermark=7,
+        timeout=0,
+        token="t",
+        reuse_floor=3,
+    )
+
+    def lookup(query):
+        result = MagicMock()
+        params = list(query.compile().params.values())
+        if "yaraxjob" in str(query):
+            result.first.return_value = SimpleNamespace(
+                translation={"combined_ir": {"lit": "484954"}}
+            )
+            return result
+        ids = next((p for p in params if isinstance(p, list)), [7])
+        rows = [(i, *catalog[i]) for i in ids]
+        result.all.return_value = rows
+        events.append(("look up", ids))
+        return result
+
+    def stage(*args):
+        events.append(("stage", args[-2], args[-1]))
+        return True
+
+    session.exec.side_effect = lookup
+    agent.db.stage_batches.side_effect = stage
+    indexbackend.select_dataset(agent, claim, lambda: None, 2)
+    assert events == [
+        ("look up", [1, 2, 3]),
+        ("stage", 0, ["raw below reuse floor", "unindexed"]),
+        ("look up", [4, 5, 6]),
+        ("stage", 2, ["active", "active again"]),
+        ("look up", [7]),
+        ("stage", 4, ["tail"]),
+    ]
+    agent.db.record_select.assert_called_once_with(job.id, "t", 5, ANY, 0, 2)
 
 
 def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
@@ -1584,22 +1684,28 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     select_all = fake_s2py.select
     selected = []
 
-    def select_with_publish(segments, ir, deadline_ms=None):
+    def narrow(segments, ir, deadline_ms=None):
         if json.loads(ir) == "all":
             return select_all(segments, ir, deadline_ms)
+        return [ids[0]], True
+
+    fake_s2py.select = narrow
+    select_ids = fake_s2py.select_ids
+
+    def select_with_publish(segments, ir, deadline_ms, *, with_bytes):
         selected.append(([s.ids for s in segments], ir))
         if len(selected) == 2:
             db.publish_generation("default", tail[-1], [later])
             s2_lanes.add_files([("after", b"HIT")])
-        return [ids[0]], True
+        return select_ids(segments, ir, deadline_ms, with_bytes=with_bytes)
 
-    fake_s2py.select = select_with_publish
+    monkeypatch.setattr(fake_s2py, "select_ids", select_with_publish)
     batches = []
     stage = db.stage_batches
 
-    def record_batch(job_id, token, expected, position, files):
+    def record_batch(job_id, token, position, files):
         batches.append(list(files))
-        return stage(job_id, token, expected, position, files)
+        return stage(job_id, token, position, files)
 
     monkeypatch.setattr(db, "stage_batches", record_batch)
     monkeypatch.setenv("LANES_ENABLED", "false")
