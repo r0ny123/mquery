@@ -98,8 +98,11 @@ class QueryMonaco extends Component {
                 { raw_yara: model.getValue() },
                 request.signal,
             );
-            if (current())
+            if (current()) {
                 this.setMarkers(data.errors, data.error_count, data.warnings);
+                // One line on what a search of the rule would cost now.
+                this.props.onCost?.(data.cost?.text ?? null);
+            }
         } catch (error) {
             if (!current()) return;
             const status = error.response?.status;

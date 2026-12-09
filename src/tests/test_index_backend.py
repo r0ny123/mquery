@@ -2217,6 +2217,30 @@ def test_corpus_totals_are_counted_once_per_watermark(
     assert eligible(first.id) == 26
 
 
+def test_a_corpus_total_cut_off_goes_on_from_there(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    db = ursadb_hunt.db
+    ids, _ = ursadb_hunt.add_files([(n, b"x" * 10) for n in "abc"])
+    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("1", ids)])
+    monkeypatch.setattr(lanes, "CORPUS_STEP", 1)
+    statements = []
+
+    def two_statements():
+        statements.append(1)
+        if len(statements) > 2:
+            raise indexbackend.BackendError("No time left for the estimate")
+        return 1000
+
+    with db.session() as session:
+        pin = indexbackend.pin(session, "default")
+        with pytest.raises(indexbackend.BackendError):
+            lanes.eligible_bytes(session, "default", pin, None, two_statements)
+        # The ids counted in time are kept.
+        assert lanes._corpus["default"] == (ids[1], 0, 20)
+        assert lanes.eligible_bytes(session, "default", pin, None) == 30
+
+
 @pytest.mark.parametrize(
     "hits,lane,priced,sums",
     [([], "interactive", 0, 0), ([0, 1, 2], "sweep", 1000, 1)],

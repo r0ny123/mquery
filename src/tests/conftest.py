@@ -119,6 +119,7 @@ def forget_corpus_totals():
     """Each test starts on a new catalog, so totals cached for another
     one's ids don't apply."""
     importlib.import_module("..lanes", __package__)._corpus.clear()
+    importlib.import_module("..costestimate", __package__).forget()
 
 
 def reset_database(engine):

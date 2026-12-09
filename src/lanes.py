@@ -200,6 +200,7 @@ class UrsadbScope(NamedTuple):
 # separately using the search's pin.
 _corpus: Dict[str, Tuple[int, int, int]] = {}
 CORPUS_ENTRIES = 64
+CORPUS_STEP = 500_000
 
 
 def _sizes(
@@ -230,9 +231,11 @@ def eligible_bytes(
     group: str,
     pin: indexbackend.PinnedScope,
     pinned_ns: Optional[int],
+    remaining_ms: Optional[Callable[[], int]] = None,
 ) -> Optional[int]:
     """Bytes of the active files in the pinned scope, or None when
-    one of them has no recorded size."""
+    one of them has no recorded size. Each step of the count below the
+    watermark gets what is left of `remaining_ms`, if given."""
     if pin.tail_watermark is None:
         return 0
     watermark = 0
@@ -244,13 +247,18 @@ def eligible_bytes(
     seen, unsized, size = (
         cached if cached and cached[0] <= watermark else (0, 0, 0)
     )
-    if seen < watermark:
-        more = _sizes(session, group, seen, watermark)
-        unsized, size = unsized + more[0], size + more[1]
-        if cached is None or cached[0] < watermark:
+    # Counted CORPUS_STEP ids at a time, each step kept, so a count cut
+    # off by its deadline goes on from there the next time.
+    while seen < watermark:
+        upto = min(seen + CORPUS_STEP, watermark)
+        if remaining_ms is not None:
+            indexbackend.set_statement_timeout(session, remaining_ms())
+        more = _sizes(session, group, seen, upto)
+        seen, unsized, size = upto, unsized + more[0], size + more[1]
+        if cached is None or cached[0] < seen:
             if len(_corpus) >= CORPUS_ENTRIES:
                 _corpus.clear()
-            _corpus[group] = (watermark, unsized, size)
+            _corpus[group] = cached = (seen, unsized, size)
     tail = _sizes(session, group, watermark, pin.tail_watermark)
     retired = _sizes(
         session,
@@ -295,15 +303,18 @@ def _bounded(
 
 
 def estimate(
-    agents: Dict[str, "AgentGroup"], ursadb: UrsadbScope
+    agents: Dict[str, "AgentGroup"],
+    ursadb: UrsadbScope,
+    seconds: Optional[float] = None,
+    every: bool = False,
 ) -> Tuple[Optional[int], Optional[Estimate]]:
     """The eligible bytes across every worker group with coverage, and
-    the estimate of the query on them, all within one window of
-    URSADB_ESTIMATE_SECONDS. The bytes are None when a file has no recorded
+    the estimate of the query on them (`every` file: all of them), all
+    within `seconds` (URSADB_ESTIMATE_SECONDS by default). The bytes are None when a file has no recorded
     size or they can't be counted, the estimate when the candidates
     can't be priced. Pricing stops once the search is past the batch
     boundary, as more candidates can't change its lane."""
-    left = _time_left(URSADB_ESTIMATE_SECONDS)
+    left = _time_left(URSADB_ESTIMATE_SECONDS if seconds is None else seconds)
     total = 0
     for group in agents:
         if ursadb.pins[group].tail_watermark is None:
@@ -317,11 +328,14 @@ def estimate(
                 group,
                 ursadb.pins[group],
                 ursadb.pinned_ns,
+                left,
             ),
         )
         if size is None:
             return None, None
         total += size
+    if every:
+        return total, Estimate(1.0, total, total)
     candidates = 0
 
     def settled(more: int) -> bool:
@@ -393,7 +407,8 @@ def route(
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"
         )
-        corpus = None
+        corpus, found = estimate(agents, ursadb, every=True)
+        record.update(found._asdict() if found else {})
     else:
         corpus, found = estimate(agents, ursadb)
         if found is None:

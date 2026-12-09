@@ -67,6 +67,7 @@ from .models.yarax import (
 )
 from .schema import (
     HuntAccounting,
+    HuntCost,
     JobDetail,
     JobResult,
     MatchesSchema,
@@ -81,7 +82,7 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
-from . import huntcertificate, jobqueue, lanes, reuse
+from . import costestimate, huntcertificate, jobqueue, lanes, reuse
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
@@ -681,7 +682,23 @@ class Database:
                     translate_seconds=seconds(job.translate_ns),
                     admission_seconds=seconds(job.admission_ns),
                 ),
+                cost=self._cost(job, work),
             )
+
+    @staticmethod
+    def _cost(job: Job, work: Job) -> Optional[HuntCost]:
+        predicted = job.estimate or {}
+        if "workers" not in predicted:
+            return None
+        return HuntCost(
+            lane=predicted["lane"],
+            predicted_bytes=predicted["bytes"],
+            predicted_cpu_seconds=predicted["cpu_seconds"],
+            predicted_seconds=predicted["seconds"],
+            bytes=work.bytes_scanned,
+            cpu_seconds=work.scan_cpu_ns / 1e9,
+            seconds=seconds(job.wall_ns),
+        )
 
     def report_workers(self, instance: str, group: str, workers: int) -> None:
         """Renew this daemon's count of live workers for WORKER_TTL
@@ -841,6 +858,7 @@ class Database:
         else:
             job.status = JobStatus.done
             job.finished = int(time())
+            self._took(job)
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
             elif job.index_backend == indexbackend.URSADB:
@@ -1938,6 +1956,12 @@ class Database:
             if reason is not None:
                 self._end_incomplete(member, reason, now)
 
+    @staticmethod
+    def _took(job: Job) -> None:
+        """Keep how long the search took, next to its prediction."""
+        if job.pinned_ns is not None:
+            job.wall_ns = time_ns() - job.pinned_ns
+
     def _end_incomplete(self, job: Job, reason: str, now: int) -> None:
         """End the search for good, incomplete."""
         job.status = JobStatus.incomplete
@@ -1982,6 +2006,7 @@ class Database:
             else:
                 member.status = JobStatus.done
                 member.finished = now
+                self._took(member)
                 session.info.setdefault("certify", set()).add(
                     member.internal_id
                 )
@@ -2486,6 +2511,17 @@ class Database:
                         pinned_ns,
                     ),
                 )
+                if estimate is not None and "candidate_bytes" in estimate:
+                    estimate.update(
+                        costestimate.predict(
+                            session,
+                            estimate,
+                            lane,
+                            lanes.rule_count(raw_yara),
+                            compiled.sweep_cost if compiled else None,
+                            costestimate.workers(self, session, agents, lane),
+                        )
+                    )
             waits = lane == lanes.SWEEP and not shared_sweep
             for group in agents:
                 pinned[group] = (

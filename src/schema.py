@@ -174,5 +174,22 @@ class HuntAccounting(BaseModel):
     admission_seconds: Optional[float] = None
 
 
+class HuntCost(BaseModel):
+    """What the search was predicted to cost when it was submitted, next
+    to what it took. A search in a shared sweep took the sweep's bytes
+    and CPU."""
+
+    lane: str
+    """The lane it was predicted for."""
+    predicted_bytes: int
+    predicted_cpu_seconds: float
+    predicted_seconds: float
+    bytes: int
+    cpu_seconds: float
+    seconds: Optional[float] = None
+    """From submission to the end, once the search is done."""
+
+
 class JobDetail(JobResult):
     accounting: HuntAccounting
+    cost: Optional[HuntCost] = None

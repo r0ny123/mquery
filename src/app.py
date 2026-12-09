@@ -46,7 +46,7 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import display_path, fs_path
-from . import admission, livehunt, metrics, translator
+from . import admission, costestimate, livehunt, metrics, translator
 from .schema import (
     JobDetail,
     JobsSchema,
@@ -691,15 +691,28 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
     of it is refused with, and its warnings about slow loops. Each slow
     pattern or loop says why it is slow, with a faster rewrite where
     one keeps the same files matching. It may refresh the stored
-    explanation of an existing verdict; the verdict itself never changes."""
+    explanation of an existing verdict; the verdict itself never changes.
+    A rule that compiles gets `cost`: what a search of it would scan and
+    take now, and its lane (see costestimate.preview)."""
     try:
-        return admission.check(db, data.raw_yara)
+        answer, translation = admission.check(db, data.raw_yara)
     except yarax.CompileTimeout as exc:
         raise HTTPException(422, "Compiling the rule took too long") from exc
     except yarax.CompileUnavailable as exc:
         raise HTTPException(
             503, "YARA-X could not check the rule right now, try again"
         ) from exc
+    if translation is not None and not answer.get("errors"):
+        query = translator.usable_query(translation) or translator.EVERY_FILE
+        ir = indexbackend.query_ir(query, translation.result)
+        try:
+            cost = costestimate.preview(db, data.raw_yara, query, ir)
+        except Exception:
+            logging.exception("No cost preview for the editor")
+            cost = None
+        if cost is not None:
+            answer["cost"] = cost
+    return answer
 
 
 @app.get(

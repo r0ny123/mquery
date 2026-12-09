@@ -13,14 +13,14 @@ import pytest
 import yara_x
 from sqlmodel import Session, col, select, update
 
-from .. import app, lanes, sweep, tasks
+from .. import app, costestimate, lanes, sweep, tasks
 from .. import db as dbmodule
 from ..jobqueue import StepTimeout
 from ..config import app_config
 from ..lib import indexbackend, samples, yarax
 from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
-from ..schema import QueryRequestSchema
+from ..schema import QueryRequestSchema, RuleCheckSchema
 from .test_completion import WORKER, hunt  # noqa: F401 (fixture)
 
 MATCHING = 'rule r { strings: $a = "candidate" condition: $a }'
@@ -46,7 +46,7 @@ def lane_hunt(hunt, monkeypatch):  # noqa: F811
                 found = count
         return found
 
-    def eligible_bytes(session, group, pin, pinned_ns):
+    def eligible_bytes(session, group, pin, pinned_ns, *args):
         if hunt.thousandths is None:
             return None
         return (pin.tail_watermark or 0) * 1000
@@ -1223,3 +1223,80 @@ def test_estimate_on_an_empty_catalog_is_zero():
     scope = lanes.UrsadbScope(None, {"default": pin}, "{}")
     agents = {"default": SimpleNamespace(id=None)}
     assert lanes.estimate(agents, scope) == (0, lanes.Estimate(0.0, 0, 0))
+
+
+@pytest.fixture
+def costs(lane_hunt):
+    """lane_hunt with 10 indexed files of 1 kB and a literal "xyzw" whose
+    candidates are 1% of them."""
+    lane_hunt.files("a", 10)
+    lane_hunt.thousandths["xyzw"] = 10
+    return lane_hunt
+
+
+def test_a_search_reports_its_predicted_cost_next_to_what_it_took(costs):
+    job_id = costs.submit_rule("xyzw")
+    costs.drain()
+    detail = app.job_info(job_id)
+    cost = detail.cost
+    assert (cost.lane, cost.predicted_bytes) == ("batch", 100)
+    # One rule, on the curve.
+    per_gb = costestimate.FLOOR + costestimate.SLOPE
+    assert cost.predicted_cpu_seconds == pytest.approx(100 / 1e9 * per_gb)
+    assert cost.predicted_seconds == pytest.approx(costestimate.START)
+    assert cost.bytes == detail.accounting.bytes_scanned
+    assert cost.cpu_seconds == detail.accounting.scan_cpu_seconds
+    assert 0 < cost.seconds < 60
+
+
+def test_finished_searches_recalibrate_the_next_predictions(
+    costs, monkeypatch
+):
+    for _ in range(costestimate.FEWEST):
+        costs.submit_rule("xyzw")
+    costs.drain()
+    with Session(costs.db.engine) as session:
+        for job in session.exec(select(Job)).all():
+            # Took 3 s, and half the CPU the curve says.
+            job.wall_ns = 3 * 10**9
+            job.scan_cpu_ns = round(job.estimate["model_cpu_seconds"] * 5e8)
+            session.add(job)
+        session.commit()
+    monkeypatch.setattr(costestimate, "_calibration", (0.0, {}))
+    estimate = costs.db.get_job(costs.submit_rule("xyzw")).estimate
+    assert estimate["cpu_seconds"] == pytest.approx(
+        estimate["model_cpu_seconds"] / 2, rel=1e-2
+    )
+    assert estimate["seconds"] == pytest.approx(3, rel=1e-3)
+
+
+def test_the_editor_check_says_what_a_search_would_cost(costs, monkeypatch):
+    costs.sync()
+
+    def check(literal):
+        rule = f'rule r {{ strings: $a = "{literal}" condition: $a }}'
+        return app.yara_check(RuleCheckSchema(raw_yara=rule))["cost"]
+
+    assert check("xyzw")["text"] == "about 100 bytes, about 1 s, batch lane"
+
+    counts = []
+
+    def slow(*args):
+        counts.append(args)
+        raise indexbackend.BackendError("No time left for the estimate")
+
+    # A count that takes too long gives the corpus size as an upper bound,
+    # and is not tried again on the next keystroke.
+    monkeypatch.setattr(indexbackend, "candidate_bytes", slow)
+    for _ in range(2):
+        cost = check("abcd")
+        assert not cost["exact"]
+        assert (
+            cost["text"] == "at most 10 KB (estimate), about 1 s, batch lane"
+        )
+    assert len(counts) == 1
+    # The count made in time is kept.
+    assert check("xyzw")["exact"]
+    # A query too long to prepare in time is not counted at all.
+    monkeypatch.setattr(costestimate, "PREVIEW_MAX_IR", 10)
+    assert not check("efgh")["exact"] and len(counts) == 1
