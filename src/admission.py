@@ -17,7 +17,7 @@ from sqlmodel import col, select, update
 from . import translator
 from .config import app_config
 from .db import Database
-from .lib import yarax
+from .lib import rulespeed, yarax
 from .models.yarax import YaraxJob, YaraxRuleset
 
 
@@ -45,6 +45,16 @@ class Admission(NamedTuple):
     # Set instead when the compile ran out of yarax.compile_timeout: not
     # stored either, as it depends on the setting, but not worth retrying.
     too_slow: Optional[str] = None
+    # Why parts of the rule are slow, YARA-X's warnings with the reason.
+    slow: Tuple[str, ...] = ()
+
+
+def _slow(ruleset: YaraxRuleset) -> Tuple[str, ...]:
+    warnings = (ruleset.diagnostics or {}).get("warnings") or []
+    return tuple(
+        w["message"].replace("\n", ": ", 1).replace("\n", ". ")
+        for w in warnings
+    )
 
 
 BUSY = "too many YARA-X compiles are running"
@@ -163,43 +173,160 @@ def unused_imports(raw_yara: str) -> List[str]:
 def check(db: Database, raw_yara: str) -> Dict[str, Any]:
     """Return diagnostics from the stored verdict or the check slot."""
     known = _known(db, _ruleset_key(raw_yara, options()))
-    if known is not None:
-        if known.error is None:
-            return {"errors": []}
-        if known.diagnostics is not None:
-            return known.diagnostics
-        # Older verdicts only kept the rendered error, without byte spans.
+    if known is not None and _explained(known):
+        return _shown(known.diagnostics or {})
+    # Older verdicts kept neither the errors' byte spans nor the reasons
+    # why patterns and loops are slow, or older reasons: compile once
+    # more, and keep what this compile says for the next check. That is
+    # a refresh only: when the check slot is busy, or the compile timed
+    # out (it is not tried again for this verdict until the next
+    # rulespeed.VERSION), the stored answer is served.
+    stored = _stored_answer(known)
+    if stored is not None and _refresh_skipped(known):
+        return stored
     try:
-        compile_bounded(raw_yara, _check_slot, keep_blob=False)
+        compiled = compile_bounded(
+            raw_yara, _check_slot, keep_blob=_refused(known)
+        )
     except yarax.RuleRejected as exc:
+        _update_verdict(db, known, "rejected", str(exc), exc.diagnostics())
         return exc.diagnostics()
-    return {"errors": []}
+    except yarax.CompileUnavailable as exc:
+        if stored is None or known is None:
+            raise
+        if isinstance(exc, yarax.CompileTimeout):
+            _refresh_timeouts[_refresh_key(known)] = rulespeed.VERSION
+            if len(_refresh_timeouts) > _REFRESH_TIMEOUTS_MAX:
+                _refresh_timeouts.clear()
+        return stored
+    diagnostics = _compiled_diagnostics(compiled)
+    _update_verdict(
+        db, known, "compiled", None, diagnostics, list(compiled.imports)
+    )
+    return diagnostics
 
 
-def _backfill_imports(
-    db: Database, raw_yara: str, ruleset_id: Optional[int]
-) -> None:
-    """Rules compiled before their imports were kept have None, which
-    turns result reuse off for them: compile them once more and keep
-    the imports, when a compile slot is free (or on a later submit)."""
-    try:
-        compiled = compile_bounded(raw_yara, keep_blob=False)
-    except (
-        yarax.RuleRejected,
-        yarax.CompileUnavailable,
-        yarax.CompileTimeout,
-    ):
-        return
+# Stored verdicts (id -> rulespeed.VERSION) whose refresh timed out in
+# this process: they are not compiled again by a check.
+_refresh_timeouts: Dict[Tuple[Optional[int], str], int] = {}
+_REFRESH_TIMEOUTS_MAX = 4096
+
+
+def _refresh_key(known: YaraxRuleset) -> Tuple[Optional[int], str]:
+    return (known.id, known.source_sha256)
+
+
+def _refresh_skipped(known: Optional[YaraxRuleset]) -> bool:
+    return (
+        known is not None
+        and _refresh_timeouts.get(_refresh_key(known)) == rulespeed.VERSION
+    )
+
+
+def _stored_answer(known: Optional[YaraxRuleset]) -> Optional[Dict[str, Any]]:
+    """What a check answers from a stored verdict alone, if it can: a
+    compiled verdict has no errors, a refused one answers with the
+    diagnostics it kept (older ones kept only the rendered error)."""
+    if known is None:
+        return None
+    if known.error is None:
+        return {"errors": [], **_shown(known.diagnostics or {})}
+    if known.diagnostics is not None:
+        return _shown(known.diagnostics)
+    return None
+
+
+def _compiled_diagnostics(compiled: yarax.Compiled) -> Dict[str, Any]:
+    if not compiled.slow:
+        return {"errors": []}
+    return {"errors": [], "warnings": list(compiled.slow)}
+
+
+# Kept in a stored verdict's diagnostics: the rulespeed.VERSION its
+# reasons come from. Never shown.
+_EXPLAINED = "explained"
+
+
+def _stored(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
+    return {**diagnostics, _EXPLAINED: rulespeed.VERSION}
+
+
+def _shown(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in diagnostics.items() if k != _EXPLAINED}
+
+
+def _explained(ruleset: YaraxRuleset) -> bool:
+    """Whether a stored verdict's reasons are the current ones."""
+    # A newer marker, from a replica running a newer version, is fresh.
+    marker = (ruleset.diagnostics or {}).get(_EXPLAINED)
+    return (
+        isinstance(marker, int)
+        and not isinstance(marker, bool)
+        and marker >= rulespeed.VERSION
+    )
+
+
+def _refused(known: Optional[YaraxRuleset]) -> bool:
+    """Whether a compile for this stored verdict should bring back the
+    refusal's whole message, to keep: only a compile that keeps the blob
+    does (there is none for a refused rule)."""
+    return known is not None and known.status == "rejected"
+
+
+def _update_verdict(
+    db: Database,
+    known: Optional[YaraxRuleset],
+    status: str,
+    error: Optional[str],
+    diagnostics: Dict[str, Any],
+    imports: Optional[List[str]] = None,
+) -> Optional[YaraxRuleset]:
+    """Keep what a new compile of a stored verdict's rule said: its
+    reasons, the message a refusal gives, and the imports when the row
+    has none. The verdict itself never changes here."""
+    if known is None or known.status != status:
+        return known
+    values: Dict[str, Any] = {"diagnostics": _stored(diagnostics)}
+    if status == "rejected":
+        values["error"] = error
+    if imports is not None and known.imports is None:
+        values["imports"] = imports
     with db.session() as session:
         session.execute(
             update(YaraxRuleset)
             .where(
-                col(YaraxRuleset.id) == ruleset_id,
-                col(YaraxRuleset.imports).is_(None),
+                col(YaraxRuleset.id) == known.id,
+                col(YaraxRuleset.status) == status,
             )
-            .values(imports=list(compiled.imports))
+            .values(**values)
         )
         session.commit()
+    for name, value in values.items():
+        setattr(known, name, value)
+    return known
+
+
+def _backfill(db: Database, raw_yara: str, known: YaraxRuleset) -> None:
+    """Rules compiled before their imports were kept have None, which
+    turns result reuse off for them, and verdicts stored before the
+    current reasons give older ones or none: compile them once more and
+    keep what is missing, when a compile slot is free (or on a later
+    submit)."""
+    try:
+        compiled = compile_bounded(raw_yara, keep_blob=_refused(known))
+    except yarax.RuleRejected as exc:
+        _update_verdict(db, known, "rejected", str(exc), exc.diagnostics())
+        return
+    except (yarax.CompileUnavailable, yarax.CompileTimeout):
+        return
+    _update_verdict(
+        db,
+        known,
+        "compiled",
+        None,
+        _compiled_diagnostics(compiled),
+        list(compiled.imports),
+    )
 
 
 def admit(db: Database, raw_yara: str) -> Admission:
@@ -221,13 +348,16 @@ def admit(db: Database, raw_yara: str) -> Admission:
     known = _known(db, key)
     if known is not None:
         translation = None
-        if known.status == "compiled" and known.imports is None:
-            _backfill_imports(db, raw_yara, known.id)
+        stale = known.status == "compiled" and known.imports is None
+        if stale or not _explained(known):
+            _backfill(db, raw_yara, known)
         if known.status == "compiled":
             translation = translate_known(db, raw_yara, opts, wanted, known)
             if translation is None:
                 return Admission(unavailable=BUSY)
-        return Admission(known.id, known.error, None, translation, tkey)
+        return Admission(
+            known.id, known.error, None, translation, tkey, slow=_slow(known)
+        )
     slots = compile_slots()
     if not slots.acquire(blocking=False):
         return Admission(unavailable=BUSY)
@@ -248,14 +378,15 @@ def admit(db: Database, raw_yara: str) -> Admission:
             compiled_sha256=compiled.sha256,
             imports=list(compiled.imports),
             compile_seconds=compiled.seconds,
-            **key,  # type: ignore
+            diagnostics=_stored(_compiled_diagnostics(compiled)),
+            **key,
         )
     except yarax.RuleRejected as exc:
         translation = None
         row = YaraxRuleset(
             status="rejected",
             error=str(exc),
-            diagnostics=exc.diagnostics(),
+            diagnostics=_stored(exc.diagnostics()),
             **key,
         )
     except yarax.CompileTimeout as exc:
@@ -271,12 +402,16 @@ def admit(db: Database, raw_yara: str) -> Admission:
         session.add(row)
         try:
             session.commit()
-            return Admission(row.id, error, None, translation, tkey)
+            return Admission(
+                row.id, error, None, translation, tkey, slow=_slow(row)
+            )
         except IntegrityError:
             # Someone submitted the same rule at the same moment.
             session.rollback()
         known = session.exec(select(YaraxRuleset).filter_by(**key)).one()
-        return Admission(known.id, known.error, None, translation, tkey)
+        return Admission(
+            known.id, known.error, None, translation, tkey, slow=_slow(known)
+        )
 
 
 def _translation_memo(
