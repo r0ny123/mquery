@@ -126,8 +126,8 @@ settings are off by default; turn on both:
 In our tests on held-out malware samples this cut the bytes scanned per
 search 4 to 5 times, for an index 1.1 to 1.25 times larger. On a corpus of
 unpacked malware families it was about 2 times. It never dropped a file
-YARA-X matches. Chunked segments are not compacted yet, so keep batches
-large: the indexer warns once a group has 64 segments.
+YARA-X matches. The indexer merges chunked segments with each other, like
+whole-file ones, as long as they were built with the same `--chunk-bytes`.
 
 ## Roll back the index
 
