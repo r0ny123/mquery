@@ -65,6 +65,8 @@ class Match(SQLModel, table=True):
         sa_column=Column(JSON, nullable=False)
     )
     __table_args__ = (
+        # Moving stored samples repoints their matches by path.
+        Index("ix_match_file", "file", postgresql_using="hash"),
         # Long paths can exceed the btree entry size.
         Index(
             "uq_match_job_file",

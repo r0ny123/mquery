@@ -2,7 +2,10 @@
 # Back up a compose deployment, or restore one into a fresh install: the
 # Postgres database (jobs, results, settings, the index catalog) and the
 # index. Samples are not copied; back them up your own way. The index can
-# always be rebuilt from the samples, the database can't.
+# always be rebuilt from the samples, the database can't. A sample store's
+# packs are only appended to, so a copy of them taken after the database
+# dump holds every sample the dump names, unless `mquery-indexer
+# migrate-store` or `compact-store` ran in between.
 #
 #   deploy/backup.sh backup  /mnt/backups/mquery-2026-12-07
 #   deploy/backup.sh restore /mnt/backups/mquery-2026-12-07

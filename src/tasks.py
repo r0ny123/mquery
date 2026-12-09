@@ -22,7 +22,7 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib import filerecord, indexbackend, yarax
+from .lib import filerecord, indexbackend, samples, yarax
 from .lib.paths import fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, livehunt, reuse, scanworker, sweep
@@ -76,11 +76,15 @@ def check_stamp(
 
 
 @contextmanager
-def opened_once(path: str):
+def opened_once(path: str, stored: bool = False):
     """Open a file once, so that the checks, the scan and the hash all
     look at the same bytes even if the path is pointed at something else
-    meanwhile."""
-    fd = os.open(fs_path(path), os.O_RDONLY)
+    meanwhile. A stored sample opens as samples.open_stored has it."""
+    fd = (
+        samples.open_stored(path)
+        if stored
+        else os.open(fs_path(path), os.O_RDONLY)
+    )
     try:
         yield fd
     finally:
@@ -93,6 +97,7 @@ def candidate(
     pin: int,
     name: str,
     raw_stamp: Optional[str] = None,
+    stored: bool = False,
 ):
     """Fetch a candidate through the filter plugins and open it once.
     Gives (path, fd, fstat of fd), or None when a plugin left
@@ -103,7 +108,7 @@ def candidate(
     if path is None:
         yield None
         return
-    with open_candidate(pin, name, path, raw_stamp) as opened:
+    with open_candidate(pin, name, path, raw_stamp, stored) as opened:
         yield opened
 
 
@@ -113,13 +118,14 @@ def open_candidate(
     name: str,
     path: str,
     raw_stamp: Optional[str] = None,
+    stored: bool = False,
 ):
     """Open a candidate resolved by the filters and verify its identity."""
     raw_name = fs_path(name)
     if path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
         check_stamp(os.stat(raw_name), pin, name, raw_stamp)
-    with opened_once(path) as fd:
+    with opened_once(path, stored) as fd:
         before = os.fstat(fd)
         if path == name:
             check_stamp(before, pin, name, raw_stamp)

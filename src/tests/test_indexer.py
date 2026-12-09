@@ -16,6 +16,7 @@ import hashlib
 import fcntl
 import gzip
 import importlib
+import io
 import json
 from functools import partial
 import os
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -49,7 +51,10 @@ indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
 indexer = importlib.import_module(f"{_pkg}.indexer")
+livehunt = importlib.import_module(f"{_pkg}.livehunt")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
+samplestore = importlib.import_module(f"{_pkg}.samplestore")
+yarax = importlib.import_module(f"{_pkg}.lib.yarax")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 sweep = importlib.import_module(f"{_pkg}.sweep")
 tasks = importlib.import_module(f"{_pkg}.tasks")
@@ -1498,9 +1503,7 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
             ).all()
         found = {}
         for row in active:
-            data = Path(row.path).read_bytes()
-            if row.source is not None:
-                data = samples.decode(data)
+            data = yarax.read_file(row.path, stored=row.source is not None)
             hits = [r.identifier for r in rules.scan(data).matching_rules]
             if hits:
                 found[row.id] = sorted(hits)
@@ -2177,26 +2180,346 @@ def test_an_unpacking_filter_finds_what_the_index_cannot(
     assert ursadb_env.matched(job_id) == {paths[0]}
 
 
-def test_store_sample_is_written_once(tmp_path):
+def test_stored_samples_go_to_packs_once(ursadb_env, tmp_path):
+    db, store = ursadb_env.db, tmp_path / "store"
     raw = tmp_path / "raw"
     raw.write_bytes(b"MATCH_ME " * 1000)
-    store = tmp_path / "store"
-    path = indexer.store_sample(str(raw), str(store))
+    (cid,) = indexer.add_files(db, "default", [str(raw)], str(store))
+    (path,) = _catalog_paths(db, [cid])
     digest = hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert Path(path).parent == store / digest[:2]
-    assert Path(path).name.startswith(digest) and path.endswith(".zst")
-    assert samples.decode(Path(path).read_bytes()) == raw.read_bytes()
-    before = os.stat(path)
-    assert indexer.store_sample(str(raw), str(store)) == path
-    assert os.stat(path).st_ctime_ns == before.st_ctime_ns
+    pack, offset, length = samples.locate(path)
+    assert pack == str(store / "packs" / "00000001.pack")
+    assert Path(path).name == samples.store_filename(digest, str(raw))
+    data = Path(pack).read_bytes()
+    assert samples.decode(data[offset : offset + length]) == raw.read_bytes()
+    assert indexer.add_files(db, "default", [str(raw)], str(store)) == []
+    assert Path(pack).read_bytes() == data
     # The same content under another name is a sample of its own.
     other = tmp_path / "other"
     other.write_bytes(raw.read_bytes())
-    second = indexer.store_sample(str(other), str(store))
-    assert second != path
-    assert sorted(os.listdir(store / digest[:2])) == sorted(
-        [Path(path).name, Path(second).name]
+    (second,) = _catalog_paths(
+        db, indexer.add_files(db, "default", [str(other)], str(store))
     )
+    assert samples.locate(second)[1] > offset + length
+    assert Path(second).name != Path(path).name
+
+
+def _read_stored(path):
+    return yarax.read_file(path, stored=True)
+
+
+def test_packs_keep_catalog_order_and_exact_ranges(
+    ursadb_env, tmp_path, monkeypatch
+):
+    db, store = ursadb_env.db, str(tmp_path / "store")
+    monkeypatch.setattr(samples, "PACK_BYTES", 300)
+    contents = [os.urandom(100 + 50 * i) for i in range(6)]
+    raw = []
+    for i, data in enumerate(contents):
+        raw.append(str(tmp_path / f"s{i}"))
+        Path(raw[-1]).write_bytes(data)
+    ids = indexer.add_files(db, "default", raw[:4], store)
+    ids += indexer.add_files(db, "default", raw[4:], store)
+    paths = _catalog_paths(db, ids)
+    # Catalog id order is pack order; a pack is closed once it is full.
+    located = [samples.locate(path) for path in paths]
+    assert located == sorted(located)
+    assert len({pack for pack, _, _ in located}) > 1
+    assert [_read_stored(path) for path in paths] == contents
+    assert [samples.scan_size(path, True) for path in paths] == [
+        len(data) for data in contents
+    ]
+    # A range off by a byte reads as damaged, never as other bytes: past
+    # its end is the next sample's record.
+    pack, offset, length = located[0]
+    name = Path(paths[0]).name
+    for at, size in [
+        (offset, length - 1),
+        (offset, length + 1),
+        (offset + 1, length),
+    ]:
+        with pytest.raises(yarax.ReadFailed) as failed:
+            _read_stored(f"{pack}/{at}+{size}/{name}")
+        assert failed.value.outcome.reason == "damaged_sample"
+    assert samplestore.verify_store(db, store) == []
+
+
+def _legacy_sample(store, source):
+    """A sample as stores kept them before packs: a file of its own."""
+    data = Path(source).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    path = Path(store) / digest[:2] / samples.store_filename(digest, source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(samples.encode(data))
+    return str(path)
+
+
+def test_migrate_store_resumes_and_scans_the_same(
+    ursadb_env, tmp_path, monkeypatch
+):
+    db, store = ursadb_env.db, str(tmp_path / "store")
+    data_dir = str(ursadb_env.data_dir)
+    raw = []
+    for i in range(7):
+        raw.append(str(ursadb_env.corpus_dir / f"s{i}"))
+        Path(raw[-1]).write_bytes(
+            b"MATCH_ME %d" % i if i % 2 else b"no %d" % i
+        )
+    legacy = {_legacy_sample(store, source): source for source in raw}
+    ids = db.register_catalog_files("default", list(legacy), legacy)
+    db.retire_catalog_files([raw[6]])
+    indexer.drain(db, "default", ursadb_env.opts(batch_size=10))
+    rule = 'rule m { strings: $a = "MATCH_ME" condition: $a }'
+    before = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert len(ursadb_env.matched(before)) == 3
+    # Stopped once before a commit, once after one: the files of the
+    # batch that committed are deleted when it runs again.
+    real_commit, real_unlink = samplestore._commit_moves, samplestore._unlink
+    calls = []
+
+    def commit(*args):
+        calls.append("commit")
+        if len(calls) == 2:
+            raise RuntimeError("stopped")
+        real_commit(*args)
+
+    def unlink(paths):
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(samplestore, "_commit_moves", commit)
+    monkeypatch.setattr(samplestore, "_unlink", unlink)
+    with pytest.raises(RuntimeError):
+        samplestore.migrate_store(db, store, data_dir, batch=2)
+    monkeypatch.setattr(samplestore, "_unlink", real_unlink)
+    with pytest.raises(RuntimeError):
+        samplestore.migrate_store(db, store, data_dir, batch=2)
+    monkeypatch.setattr(samplestore, "_commit_moves", real_commit)
+    assert samplestore.migrate_store(db, store, data_dir, batch=2) == 5
+    assert samplestore.migrate_store(db, store, data_dir) == 0
+    paths = _catalog_paths(db, ids)
+    assert all(samples.locate(path) for path in paths)
+    assert [Path(path).name for path in paths] == [
+        Path(path).name for path in legacy
+    ]
+    assert [_read_stored(path) for path in paths] == [
+        Path(source).read_bytes() for source in raw
+    ]
+    # Nothing but the packs is left of the old layout.
+    assert os.listdir(store) == ["packs"]
+    assert samplestore.verify_store(db, store) == []
+    # Matches follow their samples, and a search finds the same files.
+    assert ursadb_env.matched(before) == {paths[i] for i in range(6) if i % 2}
+    after = ursadb_env.submit(rule.replace("rule m", "rule n"))
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(after) == ursadb_env.matched(before)
+
+
+def test_compact_store_drops_retired_samples(
+    ursadb_env, tmp_path, monkeypatch, capsys
+):
+    db, store = ursadb_env.db, str(tmp_path / "store")
+    raw = []
+    for i in range(6):
+        raw.append(str(ursadb_env.corpus_dir / f"s{i}"))
+        Path(raw[-1]).write_bytes(b"MATCH_ME %d " % i * 100)
+    ids = indexer.add_files(db, "default", raw, store)
+    paths = _catalog_paths(db, ids)
+    rule = 'rule m { strings: $a = "MATCH_ME" condition: $a }'
+    job = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(job) == set(paths)
+    # Not while a search could still hold the old paths.
+    running = ursadb_env.submit(rule.replace("rule m", "rule n"))
+    data_dir = str(ursadb_env.data_dir)
+    indexer.group_dirs(data_dir, "default")
+    with pytest.raises(BackendError, match="search is running"):
+        samplestore.compact_store(db, store, data_dir)
+    db.cancel_job(running)
+    # Too little is retired: the pack stays, and adds still go to it.
+    db.retire_catalog_files([raw[0]])
+    assert samplestore.compact_store(db, store, data_dir) == (0, 0)
+    assert _catalog_paths(db, ids) == paths
+    assert list(samples.pack_numbers(Path(store) / "packs")) == [1]
+    db.retire_catalog_files(raw[1:3])
+    old_pack = samples.locate(paths[0])[0]
+    deleted, freed = samplestore.compact_store(db, store, data_dir)
+    assert deleted == 1 and freed > 0 and not os.path.exists(old_pack)
+    moved = _catalog_paths(db, ids)
+    assert moved[:3] == paths[:3]  # Retired: left naming the old pack.
+    assert all(samples.locate(p)[0] != old_pack for p in moved[3:])
+    assert [samples.locate(p)[1] for p in moved[3:]] == sorted(
+        samples.locate(p)[1] for p in moved[3:]
+    )
+    assert [_read_stored(p) for p in moved[3:]] == [
+        Path(source).read_bytes() for source in raw[3:]
+    ]
+    assert ursadb_env.matched(job) == set(paths[:3] + moved[3:])
+    # A zip of the matches leaves out the retired samples it can't read.
+    targets = db.get_job_download_targets(job)
+    zipped = zipfile.ZipFile(io.BytesIO(b"".join(app.zip_files(targets))))
+    assert len(zipped.namelist()) == 4
+    assert len(zipped.read("MISSING.txt").splitlines()) == 3
+    monkeypatch.setattr(indexer, "Database", lambda: db)
+    indexer.main(["verify-store", store])
+    assert capsys.readouterr().out == ""
+    # The scrub finds a damaged sample.
+    _overwrite(moved[4], -2, b"!!")
+    with pytest.raises(SystemExit) as exited:
+        indexer.main(["verify-store", store])
+    assert exited.value.code == 1
+    assert capsys.readouterr().out.startswith(f"{moved[4]}\tunreadable")
+
+
+def test_store_commands_keep_packs_the_catalog_does_not_name(
+    ursadb_env, tmp_path, monkeypatch
+):
+    db, store = ursadb_env.db, tmp_path / "store"
+    data_dir = str(ursadb_env.data_dir)
+    monkeypatch.setattr(samples, "PACK_BYTES", 300)
+    raw = []
+    for i in range(4):
+        raw.append(str(tmp_path / f"s{i}"))
+        Path(raw[-1]).write_bytes(os.urandom(200))
+    ids = indexer.add_files(db, "default", raw, str(store))
+    paths = _catalog_paths(db, ids)
+    packs = [samples.locate(path)[0] for path in paths]
+    first, last = packs[0], packs[-1]
+    assert first != last
+    with pytest.raises(BackendError, match="No index group"):
+        samplestore.compact_store(db, str(store), data_dir)
+    indexer.group_dirs(data_dir, "default")
+    # The store by another path than the catalog's: no row names a pack.
+    copy = tmp_path / "copy"
+    shutil.copytree(store, copy)
+    with pytest.raises(BackendError, match="No catalog row names a pack"):
+        samplestore.compact_store(db, str(copy), data_dir)
+    assert sorted(os.listdir(copy / "packs")) == sorted(
+        os.listdir(store / "packs")
+    )
+    # A pack the database has no row for is kept, and verify names it,
+    # as it names the active samples of a pack that is gone.
+    gone = [cid for cid, pack in zip(ids, packs, strict=True) if pack == first]
+    with db.session() as session:
+        session.exec(  # type: ignore[call-overload]
+            delete(CatalogFile).where(col(CatalogFile.id).in_(gone))
+        )
+        session.commit()
+    os.unlink(last)
+    assert samplestore.compact_store(db, str(store), data_dir) == (0, 0)
+    assert os.path.exists(first)
+    missing = [p for p, pack in zip(paths, packs, strict=True) if pack == last]
+    assert sorted(samplestore.verify_store(db, str(store))) == sorted(
+        [(first, "no catalog row names this pack")]
+        + [(path, "pack missing") for path in missing]
+    )
+
+
+def test_store_commands_wait_for_index_builds_and_livehunt(
+    ursadb_env, tmp_path, monkeypatch
+):
+    db, store = ursadb_env.db, str(tmp_path / "store")
+    data_dir = str(ursadb_env.data_dir)
+    indexer.group_dirs(data_dir, "default")
+    rule = 'rule r { strings: $a = "MATCH_ME" condition: $a }'
+    livehunt.save_rule(db, name="r", raw_yara=rule, actor="a")
+    with db.session() as session:
+        livehunt.ensure(session, "default")
+        session.commit()
+    raw = []
+    for i in range(3):
+        raw.append(str(ursadb_env.corpus_dir / f"s{i}"))
+        Path(raw[-1]).write_bytes(b"MATCH_ME %d" % i)
+    legacy = {_legacy_sample(store, source): source for source in raw}
+    ids = db.register_catalog_files("default", list(legacy), legacy)
+    # Not while a livehunt step holds the samples.
+    claim = db.lease("default")
+    assert claim.job.livehunt and claim.ids == ids
+    with pytest.raises(BackendError, match="livehunt step holds"):
+        samplestore.migrate_store(db, store, data_dir)
+    tasks.run_claim(db, "default", claim)
+    # An index build that read the old paths is done before they move.
+    real_build, fenced = indexer._build_batch, threading.Event()
+    real_fence = samplestore._fence
+
+    def fence(*args):
+        fenced.set()
+        return real_fence(*args)
+
+    def build(*args):
+        mover.start()
+        assert fenced.wait(30)
+        return real_build(*args)
+
+    moved = []
+    mover = threading.Thread(
+        target=lambda: moved.append(
+            samplestore.migrate_store(db, store, data_dir)
+        )
+    )
+    monkeypatch.setattr(samplestore, "_fence", fence)
+    monkeypatch.setattr(indexer, "_build_batch", build)
+    indexer.drain(db, "default", ursadb_env.opts(batch_size=10))
+    mover.join(30)
+    assert moved == [3]
+    with Session(db.engine) as session:
+        gen = session.exec(
+            select(IndexGeneration).where(col(IndexGeneration.current))
+        ).one()
+    assert gen.not_indexed == [] and gen.file_count == 3
+    paths = _catalog_paths(db, ids)
+    assert all(samples.locate(path) for path in paths)
+    found = livehunt.get_matches(db)["matches"]
+    assert {match["file"] for match in found} == set(paths)
+    # A compaction refused by a held step, or that fails at its commit,
+    # leaves no copy behind; it locks no job but the standing ones.
+    extra = str(ursadb_env.corpus_dir / "s3")
+    Path(extra).write_bytes(b"MATCH_ME 3")
+    indexer.add_files(db, "default", [extra], store)
+    db.retire_catalog_files(raw[:2])
+    claim = db.lease("default")
+    with pytest.raises(BackendError, match="livehunt step holds"):
+        samplestore.compact_store(db, store, data_dir)
+    tasks.run_claim(db, "default", claim)
+    real_repath = samplestore._repath
+
+    def failing(session, moved):
+        with db.engine.connect() as other:
+            other.execute(
+                text(
+                    "SELECT 1 FROM job WHERE livehunt AND status = 'done' "
+                    "FOR UPDATE NOWAIT"
+                )
+            )
+        raise BackendError("stopped")
+
+    monkeypatch.setattr(samplestore, "_repath", failing)
+    with pytest.raises(BackendError, match="stopped"):
+        samplestore.compact_store(db, store, data_dir)
+    monkeypatch.setattr(samplestore, "_repath", real_repath)
+    assert samplestore.verify_store(db, store) == []
+    assert samplestore.compact_store(db, store, data_dir)[0] == 1
+    assert samplestore.verify_store(db, store) == []
+
+
+def test_packs_copied_after_a_database_backup_still_read(ursadb_env, tmp_path):
+    """The database backup comes first and the packs are copied after
+    it: they are only appended to, so every path the backup holds reads
+    the same bytes from the copy."""
+    db, store = ursadb_env.db, tmp_path / "store"
+    raw = []
+    for i in range(4):
+        raw.append(str(tmp_path / f"s{i}"))
+        Path(raw[-1]).write_bytes(os.urandom(1000))
+    backed_up = _catalog_paths(
+        db, indexer.add_files(db, "default", raw[:2], str(store))
+    )
+    indexer.add_files(db, "default", raw[2:], str(store))
+    copy = tmp_path / "copy"
+    shutil.copytree(store / "packs", copy / "packs")
+    for path, source in zip(backed_up, raw, strict=False):
+        restored = str(copy) + path.removeprefix(str(store))
+        assert _read_stored(restored) == Path(source).read_bytes()
 
 
 def test_add_command_skips_a_registered_raw_file(
@@ -2293,8 +2616,9 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     stored = _catalog_paths(db, ids)
     assert db.stored_sources(stored) == dict(zip(stored, raw, strict=False))
     assert db.stored_sources(stored, "other") == {}
-    # A stored sample can't be added as a raw file too.
-    with pytest.raises(BackendError, match="stored sample"):
+    # A stored sample can't be added as a raw file too: its path names
+    # a range of a pack.
+    with pytest.raises(BackendError, match="Not a directory"):
         indexer.add_files(db, "other", stored[:1])
     # A raw zstd archive stays a raw file.
     archive = str(ursadb_env.corpus_dir / "archive.zst")
@@ -2325,7 +2649,7 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     (bad,) = _catalog_paths(
         db, indexer.add_files(db, "default", raw[2:], store)
     )
-    Path(bad).write_bytes(Path(bad).read_bytes()[:-3])
+    _overwrite(bad, -3, b"xyz")
     job_id = ursadb_env.submit(
         'rule m { strings: $a = "MATCH_ME" condition: $a }\n'
         "rule zstd { condition: uint32(0) == 0xFD2FB528 }"
@@ -2339,9 +2663,18 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     got = app.download(job_id, file_path=twin_path, plugins=plugins)
     assert got.body == Path(twin).read_bytes()
     assert got.headers["content-disposition"].endswith("twin_")
-    Path(twin_path).write_bytes(b"damaged")
+    _overwrite(twin_path, 0, b"damaged")
     got = app.download(job_id, file_path=twin_path, plugins=plugins)
     assert got.status_code == 422 and b"damaged_sample" in got.body
+
+
+def _overwrite(path, at, data):
+    """Write `data` over a packed sample's bytes from `at` (from its end
+    when negative)."""
+    pack, offset, length = samples.locate(path)
+    with open(pack, "r+b") as handle:
+        handle.seek(offset + (at if at >= 0 else length + at))
+        handle.write(data)
 
 
 def _catalog_paths(db, ids):

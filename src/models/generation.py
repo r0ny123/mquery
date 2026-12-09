@@ -38,6 +38,12 @@ class CatalogFile(SQLModel, table=True):
             postgresql_where=text("source IS NULL"),
         ),
         Index(
+            "ix_catalogfile_source",
+            "source",
+            postgresql_using="hash",
+            postgresql_where=text("source IS NOT NULL"),
+        ),
+        Index(
             "ix_catalogfile_retired",
             "agent_group",
             "id",

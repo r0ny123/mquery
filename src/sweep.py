@@ -325,7 +325,9 @@ def scan_path(
 
     path, name, pin, max_size, stored, raw_stamp, skip = request
     try:
-        with open_candidate(0 if stored else pin, name, path, raw_stamp) as (
+        with open_candidate(
+            0 if stored else pin, name, path, raw_stamp, stored
+        ) as (
             _,
             fd,
             info,
@@ -704,7 +706,9 @@ def scan_files(
                     entries.append(None)
                     requests.append((request, externals))
                     continue
-                with open_candidate(file_pin, name, path, stamp) as (
+                with open_candidate(
+                    file_pin, name, path, stamp, is_stored
+                ) as (
                     _,
                     fd,
                     info,

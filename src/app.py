@@ -507,7 +507,8 @@ def download_hashes(job_id: str) -> Response:
 
 def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
     """Adds all the samples to a zip archive (replacing original filename
-    with sha256) and returns it as a stream of bytes.
+    with sha256) and returns it as a stream of bytes. The samples it can't
+    read are listed in a MISSING.txt member instead.
     """
     plugins = PluginManager(app_config.mquery.plugins, db)
     entries = list(entries)
@@ -516,20 +517,30 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
     with tempfile.NamedTemporaryFile() as writer:
         with open(writer.name, "rb") as reader:
             with zipfile.ZipFile(writer, mode="w") as zipwriter:
+                missing = []
                 for sha256, raw_path in entries:
                     file_path = plugins.filter(raw_path)
                     if file_path is None:
                         raise RuntimeError("Zipped file excluded by filters")
-                    if raw_path in stored:
-                        data = yarax.read_file(
-                            file_path,
-                            app_config.yarax.max_file_size,
-                            stored=True,
-                        )
-                        zipwriter.writestr(sha256, data)
-                    else:
-                        zipwriter.write(cast(str, fs_path(file_path)), sha256)
+                    try:
+                        if raw_path in stored:
+                            data = yarax.read_file(
+                                file_path,
+                                app_config.yarax.max_file_size,
+                                stored=True,
+                            )
+                            zipwriter.writestr(sha256, data)
+                        else:
+                            zipwriter.write(
+                                cast(str, fs_path(file_path)), sha256
+                            )
+                    except (yarax.ReadFailed, OSError) as exc:
+                        # E.g. a retired sample whose pack was compacted.
+                        logging.warning("Not zipping %s: %s", raw_path, exc)
+                        missing.append(f"{sha256}\t{exc}\n")
                     yield reader.read()
+                if missing:
+                    zipwriter.writestr("MISSING.txt", "".join(missing))
             writer.flush()
             yield reader.read()
 

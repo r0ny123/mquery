@@ -422,7 +422,9 @@ def verify_file(
         source = job.stored.get(name)
         file_pin = 0 if source is not None else job.pin
         raw_stamp = None if source is not None else job.raw_stamps.get(name)
-        with candidate(state.plugins, file_pin, name, raw_stamp) as opened:
+        with candidate(
+            state.plugins, file_pin, name, raw_stamp, source is not None
+        ) as opened:
             if opened is None:
                 return None, None
             path, fd, info = opened

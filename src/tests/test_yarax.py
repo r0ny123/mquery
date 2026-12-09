@@ -13,7 +13,7 @@ import yara_x
 import zstandard
 from sqlmodel import Session, create_engine
 
-from .. import admission, reuse, indexer, scanworker, sweep
+from .. import admission, reuse, scanworker, sweep
 from ..config import app_config
 from ..lib import filerecord, samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
@@ -383,11 +383,14 @@ def test_corpus_scans_the_same_from_the_store(tmp_path):
             for r in yara_x.Scanner(rules).scan(data).matching_rules
         ]
 
-    for path in paths:
-        stored = indexer.store_sample(path, str(tmp_path))
-        decoded = yarax.read_file(stored, stored=True)
-        assert matches(decoded) == matches(yarax.read_file(path)), path
-        os.unlink(stored)
+    with samples.PackWriter(str(tmp_path)) as writer:
+        for path in paths:
+            data = yarax.read_file(path)
+            name = samples.store_filename(sha256(data).hexdigest(), path)
+            stored = writer.append(samples.encode(data), name)
+            writer.sync()
+            decoded = yarax.read_file(stored, stored=True)
+            assert matches(decoded) == matches(data), path
 
 
 # Scanning: outcome mapping
@@ -901,7 +904,10 @@ def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
     payload = b"marker_external_payload"
     raw = tmp_path / "sample.exe"
     raw.write_bytes(payload)
-    stored = indexer.store_sample(str(raw), str(tmp_path / "store"))
+    with samples.PackWriter(str(tmp_path / "store")) as writer:
+        name = samples.store_filename(sha256(payload).hexdigest(), str(raw))
+        stored = writer.append(samples.encode(payload), name)
+        writer.sync()
     monkeypatch.setenv("YARAX_EXTERNALS", "filename")
     app_config.yarax.clear_cache()
     try:
