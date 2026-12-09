@@ -89,6 +89,7 @@ def compile_bounded(
     keep_blob: bool = True,
     *,
     opts: Optional[yarax.Options] = None,
+    translate: Optional[yarax.TranslateRequest] = None,
 ) -> yarax.Compiled:
     """Compile a rule as a search or a livehunt save does, storing
     nothing: in a child process, within compile_timeout, in one of
@@ -103,6 +104,7 @@ def compile_bounded(
             timeout=app_config.yarax.compile_timeout,
             memory=app_config.yarax.compile_memory,
             keep_blob=keep_blob,
+            translate=translate,
         )
     finally:
         slots.release()
@@ -170,11 +172,23 @@ def unused_imports(raw_yara: str) -> List[str]:
     ]
 
 
-def check(db: Database, raw_yara: str) -> Dict[str, Any]:
-    """Return diagnostics from the stored verdict or the check slot."""
-    known = _known(db, _ruleset_key(raw_yara, options()))
+Checked = Tuple[Dict[str, Any], Optional[yarax.Translation]]
+
+
+def check(db: Database, raw_yara: str) -> Checked:
+    """Return diagnostics from the stored verdict or the check slot, and
+    the translation of a rule that compiles, if there is one in time."""
+    opts = options()
+    wanted = translator.request(opts)
+    known = _known(db, _ruleset_key(raw_yara, opts))
+
+    def translated() -> Optional[yarax.Translation]:
+        if known is None or known.status != "compiled":
+            return None
+        return translate_known(db, raw_yara, opts, wanted, known, _check_slot)
+
     if known is not None and _explained(known):
-        return _shown(known.diagnostics or {})
+        return _shown(known.diagnostics or {}), translated()
     # Older verdicts kept neither the errors' byte spans nor the reasons
     # why patterns and loops are slow, or older reasons: compile once
     # more, and keep what this compile says for the next check. That is
@@ -183,14 +197,14 @@ def check(db: Database, raw_yara: str) -> Dict[str, Any]:
     # rulespeed.VERSION), the stored answer is served.
     stored = _stored_answer(known)
     if stored is not None and _refresh_skipped(known):
-        return stored
+        return stored, translated()
     try:
         compiled = compile_bounded(
-            raw_yara, _check_slot, keep_blob=_refused(known)
+            raw_yara, _check_slot, keep_blob=_refused(known), translate=wanted
         )
     except yarax.RuleRejected as exc:
         _update_verdict(db, known, "rejected", str(exc), exc.diagnostics())
-        return exc.diagnostics()
+        return exc.diagnostics(), None
     except yarax.CompileUnavailable as exc:
         if stored is None or known is None:
             raise
@@ -198,12 +212,12 @@ def check(db: Database, raw_yara: str) -> Dict[str, Any]:
             _refresh_timeouts[_refresh_key(known)] = rulespeed.VERSION
             if len(_refresh_timeouts) > _REFRESH_TIMEOUTS_MAX:
                 _refresh_timeouts.clear()
-        return stored
+        return stored, None
     diagnostics = _compiled_diagnostics(compiled)
     _update_verdict(
         db, known, "compiled", None, diagnostics, list(compiled.imports)
     )
-    return diagnostics
+    return diagnostics, compiled.translation
 
 
 # Stored verdicts (id -> rulespeed.VERSION) whose refresh timed out in
@@ -444,6 +458,7 @@ def translate_known(
     opts: yarax.Options,
     wanted: yarax.TranslateRequest,
     ruleset: YaraxRuleset,
+    slots: Optional[threading.BoundedSemaphore] = None,
 ) -> Optional[yarax.Translation]:
     """Translation of a rule that YARA-X compiled on an earlier submit,
     or None when too many compiles are running to ask for one.
@@ -480,7 +495,7 @@ def translate_known(
     memo = _translation_memo(key, wanted)
     if memo in _unavailable_until:
         return yarax.Translation(error=_unavailable_until[memo][1])
-    slots = compile_slots()
+    slots = slots or compile_slots()
     if not slots.acquire(blocking=False):
         return None
     try:

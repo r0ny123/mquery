@@ -1,26 +1,35 @@
-import React from "react";
+import React, { useState } from "react";
 import QueryNavigation from "./QueryNavigation";
 import QueryMonaco from "./QueryMonaco";
 
-const QueryField = (props) => (
-    <div>
-        <QueryNavigation
-            isEditActive={props.readOnly}
-            onSubmitQuery={props.onSubmitQuery}
-            onEditQuery={props.onEditQuery}
-            onParseQuery={props.onParseQuery}
-            forceSlowQueries={props.forceSlowQueries}
-        />
-        <div className="mt-2 monaco-container">
-            <QueryMonaco
-                ref={props.editorRef}
-                readOnly={props.readOnly}
-                rawYara={props.rawYara}
-                onValueChanged={props.onYaraUpdate}
+const QueryField = (props) => {
+    const [cost, setCost] = useState(null);
+    return (
+        <div>
+            <QueryNavigation
+                isEditActive={props.readOnly}
                 onSubmitQuery={props.onSubmitQuery}
+                onEditQuery={props.onEditQuery}
+                onParseQuery={props.onParseQuery}
+                forceSlowQueries={props.forceSlowQueries}
             />
+            <div className="mt-2 monaco-container">
+                <QueryMonaco
+                    ref={props.editorRef}
+                    readOnly={props.readOnly}
+                    rawYara={props.rawYara}
+                    onValueChanged={props.onYaraUpdate}
+                    onSubmitQuery={props.onSubmitQuery}
+                    onCost={setCost}
+                />
+            </div>
+            {cost && !props.readOnly && (
+                <div className="small text-muted mt-1">
+                    Search cost now: {cost}
+                </div>
+            )}
         </div>
-    </div>
-);
+    );
+};
 
 export default QueryField;

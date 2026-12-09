@@ -48,6 +48,8 @@ class CatalogFile(SQLModel, table=True):
             "agent_group",
             "id",
             postgresql_where=text("retired_ns IS NOT NULL"),
+            # Sums of retired sizes read the index alone.
+            postgresql_include=["size", "retired_ns", "superseded_by"],
         ),
     )
 

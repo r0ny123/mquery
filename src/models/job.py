@@ -173,7 +173,10 @@ class Job(JobView, table=True):
     estimate: Optional[Dict[str, Any]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
-    """What the cost guard estimated at submission."""
+    """What the cost guard estimated at submission, and the predicted
+    cost (see costestimate.predict)."""
+    wall_ns: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
+    """Nanoseconds from submission to the end, for a search that is done."""
     shared_sweep: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
