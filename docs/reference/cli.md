@@ -43,7 +43,7 @@ Adds files to the group's catalog. The next `run` indexes them.
 
 ```text
 usage: mquery-indexer add [-h] [--store STORE | --force]
-                             group_id paths [paths ...]
+                          group_id paths [paths ...]
 ```
 
 | Argument | Default | Meaning |
@@ -102,15 +102,15 @@ Indexes new catalog files into `ursadb` segments. Each step either merges segmen
 
 ```text
 usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
-                             [--keep-generations KEEP_GENERATIONS]
-                             [--ursadb-bin URSADB_BIN] [--batch-size BATCH_SIZE]
-                             [--batch-mib BATCH_MIB] [--min-merge MIN_MERGE]
-                             [--run-mib RUN_MIB] [--workers WORKERS]
-                             [--chunk-bytes CHUNK_BYTES]
-                             [--poll-interval POLL_INTERVAL]
-                             [--scrub-days SCRUB_DAYS]
-                             [--scrub-interval SCRUB_INTERVAL] [--once]
-                             [group_id]
+                          [--keep-generations KEEP_GENERATIONS]
+                          [--ursadb-bin URSADB_BIN] [--batch-size BATCH_SIZE]
+                          [--batch-mib BATCH_MIB] [--min-merge MIN_MERGE]
+                          [--run-mib RUN_MIB] [--workers WORKERS]
+                          [--chunk-bytes CHUNK_BYTES]
+                          [--poll-interval POLL_INTERVAL]
+                          [--scrub-days SCRUB_DAYS]
+                          [--scrub-interval SCRUB_INTERVAL] [--once]
+                          [group_id]
 ```
 
 | Argument | Default | Meaning |
@@ -157,8 +157,8 @@ Deletes old generations and the segment files no remaining generation lists. `ru
 
 ```text
 usage: mquery-indexer gc [-h] [--data-dir DATA_DIR]
-                            [--keep-generations KEEP_GENERATIONS]
-                            [group_id]
+                         [--keep-generations KEEP_GENERATIONS]
+                         [group_id]
 ```
 
 | Argument | Default | Meaning |
@@ -177,8 +177,8 @@ Verifies segments in full: every section checksum and the segment's SHA-256. A n
 
 ```text
 usage: mquery-indexer scrub [-h] [--data-dir DATA_DIR]
-                               [--scrub-days SCRUB_DAYS] [--all] [--status]
-                               [group_id]
+                            [--scrub-days SCRUB_DAYS] [--all] [--status]
+                            [group_id]
 ```
 
 | Argument | Default | Meaning |
