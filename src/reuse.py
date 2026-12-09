@@ -19,11 +19,13 @@ import hashlib
 import json
 from typing import AbstractSet, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import select as sa_select, text
+from sqlalchemy import or_, select as sa_select, text
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from . import lanes
 from .config import app_config
+from .lib import indexbackend
 from .models.configentry import ConfigEntry
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile
@@ -33,6 +35,10 @@ from .models.yarax import YaraxRuleset
 
 # Bump when an index fix can change which files it selects as candidates.
 INDEX_SALT = 1
+
+
+# Modules whose answers change from one scan to the next.
+NON_DETERMINISTIC = frozenset({"time", "env"})
 
 
 def key(
@@ -48,10 +54,11 @@ def key(
     in), the engine and its compile options, the translator and its
     options, the scan settings that can change a verdict (scan_timeout,
     max_file_size, match_cap_limit), match_limit and the plugins.
-    None when the rules have no compiled hash, or when
-    files_limit or yara_limit is set: those count candidates, and the
-    index selects fewer of the files an earlier run found in the tail,
-    and when a filter plugin scans other bytes than the index read.
+    None when the rules have no compiled hash, import a module in
+    NON_DETERMINISTIC (or were compiled before their imports were kept),
+    or when files_limit or yara_limit is set: those count candidates,
+    and the index selects fewer of the files an earlier run found in the
+    tail, and when a filter plugin scans other bytes than the index read.
 
     Workers scan with their own configuration, which the web server
     can't see, so these settings are the web server's: keep them the
@@ -63,6 +70,8 @@ def key(
     if ruleset is None or not ruleset.compiled_sha256:
         return None
     if files_limit or app_config.mquery.yara_limit:
+        return None
+    if ruleset.imports is None or NON_DETERMINISTIC & set(ruleset.imports):
         return None
     config, mquery = app_config.yarax, app_config.mquery
     if changes_bytes(load_plugins(parse_plugin_list(mquery.plugins))):
@@ -134,7 +143,22 @@ def plan(
     floors = {agent: watermark or 0 for agent, watermark in covered}
     if floors.keys() != agent_ids:
         return None
-    # A retirement in the reused scope can invalidate a copied match.
+    # A retirement in the reused scope can invalidate a copied match. A
+    # superseded raw row can't while a newer row of its path is active:
+    # that row is scanned again and its old match isn't copied. Once the
+    # path is retired too, the superseded row counts as its retirement.
+    newer = aliased(CatalogFile)
+    replaced = (
+        select(newer.id)
+        .where(
+            newer.agent_group == CatalogFile.agent_group,
+            col(newer.source).is_(None),
+            newer.path == CatalogFile.path,
+            col(newer.id) > CatalogFile.id,
+            ~indexbackend.retired_at(pinned_ns, newer),
+        )
+        .exists()
+    )
     retired = (
         select(CatalogFile.id)
         .join(AgentGroup, col(AgentGroup.name) == CatalogFile.agent_group)
@@ -143,6 +167,7 @@ def plan(
             JobAgent.job_id == earlier.internal_id,
             col(CatalogFile.id) <= col(JobAgent.tail_watermark),
             col(CatalogFile.retired_ns) > (earlier.pinned_ns or 0),
+            or_(col(CatalogFile.superseded_by).is_(None), ~replaced),
         )
     )
     if pinned_ns is not None:

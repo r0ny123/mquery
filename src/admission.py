@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select, col
+from sqlmodel import col, select, update
 
 from . import translator
 from .config import app_config
@@ -162,6 +162,32 @@ def check(db: Database, raw_yara: str) -> Dict[str, Any]:
     return {"errors": []}
 
 
+def _backfill_imports(
+    db: Database, raw_yara: str, ruleset_id: Optional[int]
+) -> None:
+    """Rules compiled before their imports were kept have None, which
+    turns result reuse off for them: compile them once more and keep
+    the imports, when a compile slot is free (or on a later submit)."""
+    try:
+        compiled = compile_bounded(raw_yara, keep_blob=False)
+    except (
+        yarax.RuleRejected,
+        yarax.CompileUnavailable,
+        yarax.CompileTimeout,
+    ):
+        return
+    with db.session() as session:
+        session.execute(
+            update(YaraxRuleset)
+            .where(
+                col(YaraxRuleset.id) == ruleset_id,
+                col(YaraxRuleset.imports).is_(None),
+            )
+            .values(imports=list(compiled.imports))
+        )
+        session.commit()
+
+
 def admit(db: Database, raw_yara: str) -> Admission:
     """Compile a submitted rule with YARA-X, once, remember the result,
     and translate it.
@@ -181,6 +207,8 @@ def admit(db: Database, raw_yara: str) -> Admission:
     known = _known(db, key)
     if known is not None:
         translation = None
+        if known.status == "compiled" and known.imports is None:
+            _backfill_imports(db, raw_yara, known.id)
         if known.status == "compiled":
             translation = translate_known(db, raw_yara, opts, wanted, known)
             if translation is None:
@@ -204,6 +232,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
             status="compiled",
             warnings=compiled.warnings,
             compiled_sha256=compiled.sha256,
+            imports=list(compiled.imports),
             compile_seconds=compiled.seconds,
             **key,  # type: ignore
         )

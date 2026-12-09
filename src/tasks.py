@@ -59,6 +59,21 @@ def file_state(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def check_stamp(
+    info: os.stat_result,
+    pin: int,
+    orig_name: str,
+    raw_stamp: Optional[str] = None,
+) -> None:
+    """Verify that a candidate still matches the bytes the search was
+    pinned to: a raw file's registered stamp when known, else the pin
+    time."""
+    if raw_stamp is not None and filerecord.stamp(info) == raw_stamp:
+        return
+    if pin:
+        check_not_changed(info, pin, orig_name)
+
+
 @contextmanager
 def opened_once(path: str):
     """Open a file once, so that the checks, the scan and the hash all
@@ -72,7 +87,12 @@ def opened_once(path: str):
 
 
 @contextmanager
-def candidate(plugins: PluginManager, pin: int, name: str):
+def candidate(
+    plugins: PluginManager,
+    pin: int,
+    name: str,
+    raw_stamp: Optional[str] = None,
+):
     """Fetch a candidate through the filter plugins and open it once.
     Gives (path, fd, fstat of fd), or None when a plugin left
     the file out. Raises CandidateChanged when the file is not what the
@@ -82,21 +102,26 @@ def candidate(plugins: PluginManager, pin: int, name: str):
     if path is None:
         yield None
         return
-    with open_candidate(pin, name, path) as opened:
+    with open_candidate(pin, name, path, raw_stamp) as opened:
         yield opened
 
 
 @contextmanager
-def open_candidate(pin: int, name: str, path: str):
+def open_candidate(
+    pin: int,
+    name: str,
+    path: str,
+    raw_stamp: Optional[str] = None,
+):
     """Open a candidate resolved by the filters and verify its identity."""
     raw_name = fs_path(name)
-    if pin and path != name and os.path.exists(raw_name):
+    if path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
-        check_not_changed(os.stat(raw_name), pin, name)
+        check_stamp(os.stat(raw_name), pin, name, raw_stamp)
     with opened_once(path) as fd:
         before = os.fstat(fd)
-        if pin and path == name:
-            check_not_changed(before, pin, name)
+        if path == name:
+            check_stamp(before, pin, name, raw_stamp)
         yield path, fd, before
         if file_state(os.fstat(fd)) != file_state(before):
             raise CandidateChanged(f"{name!r} changed while it was scanned")
@@ -180,6 +205,9 @@ class Agent:
                 job.raw_yara,
                 job_pin(job),
                 self.db.stored_sources(files, self.group_id),
+                self.db.raw_stamps(
+                    files, self.group_id, job_internal_id=job.internal_id
+                ),
             ),
             files,
             self.records(job, files),

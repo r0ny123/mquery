@@ -80,6 +80,7 @@ class ScanPath(NamedTuple):
     pin: int
     max_size: int
     stored: bool
+    raw_stamp: Optional[str] = None
 
 
 class ScanResult(NamedTuple):
@@ -309,9 +310,13 @@ def scan_path(
     search."""
     from .tasks import open_candidate
 
-    path, name, pin, max_size, stored = request
+    path, name, pin, max_size, stored, raw_stamp = request
     try:
-        with open_candidate(pin, name, path) as (_, fd, info):
+        with open_candidate(0 if stored else pin, name, path, raw_stamp) as (
+            _,
+            fd,
+            info,
+        ):
             with yarax.scan_open(fd, info, max_size, stored) as data:
                 outcomes = scanner.scan(data, externals)
                 digest = _digest(fd, info, data, outcomes)
@@ -628,6 +633,7 @@ def scan_files(
     names: List[str],
     stored: Mapping[str, str],
     progress: Callable[[], None] = lambda: None,
+    raw_stamps: Optional[Mapping[str, str]] = None,
 ) -> Generator[Tuple[str, Scanned], None, None]:
     """(name, what scan_file gives) for each of `names`, in order;
     `stored` has the sources of those that are stored samples. Local files
@@ -638,6 +644,7 @@ def scan_files(
     from .tasks import job_pin, open_candidate
 
     pin = job_pin(sweep)
+    stamps = raw_stamps or {}
     max_size = app_config.yarax.max_file_size
     options = admission.options()
     for start in range(0, len(names), CHUNK):
@@ -656,14 +663,21 @@ def scan_files(
                     entries.append((None, 0, 0, None, None))
                     continue
                 externals = yarax.externals_for(source or name, options)
+                is_stored = source is not None
+                file_pin = 0 if is_stored else pin
+                stamp = None if is_stored else stamps.get(name)
                 request = ScanPath(
-                    path, name, pin, max_size, source is not None
+                    path, name, file_pin, max_size, is_stored, stamp
                 )
                 if not name.startswith("s3://"):
                     entries.append(None)
                     requests.append((request, externals))
                     continue
-                with open_candidate(pin, name, path) as (_, fd, info):
+                with open_candidate(file_pin, name, path, stamp) as (
+                    _,
+                    fd,
+                    info,
+                ):
                     data, _ = yarax.read_open(
                         fd, info, max_size, stored=request.stored
                     )
@@ -719,6 +733,9 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     # search.
     exceptions: List[List[str]] = []
     stored = agent.db.stored_sources(files, agent.group_id)
+    raw_stamps = agent.db.raw_stamps(
+        files, agent.group_id, tail_watermark=claim.tail_watermark
+    )
     keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     def next_file() -> None:
@@ -732,7 +749,13 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             next_file()
             with closing(
                 scan_files(
-                    agent, sweep, scanner, files[position:], stored, next_file
+                    agent,
+                    sweep,
+                    scanner,
+                    files[position:],
+                    stored,
+                    next_file,
+                    raw_stamps,
                 )
             ) as results:
                 for name, (outcomes, size, disk, path, digest) in results:

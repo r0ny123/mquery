@@ -62,6 +62,7 @@ PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 # Exit code of the scrub child when the segment is corrupt. Any other
 # exit or signal means the check did not run to the end.
 SCRUB_FAILED = 3
+RECHECK_LIMIT = 1000
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,8 @@ class Options:
     # time, at least scrub_interval seconds apart.
     scrub_days: int = app_config.mquery.scrub_days
     scrub_interval: float = 600.0
+    # Raw paths stat'd per step on the rolling freshness check.
+    recheck_limit: int = RECHECK_LIMIT
 
 
 def checkpoint(stage: str) -> None:
@@ -378,6 +381,69 @@ def _build_batch(
     return None, False, sorted(skipped)
 
 
+def recheck_raw(
+    db: Database, agent_group: str, watermark: int, limit: int
+) -> int:
+    """Stat at most `limit` current raw rows of `agent_group` from the
+    cursor kept on the current generation, and register again any path
+    whose stamp moved, or that has a stamp now and had none: the new row
+    lands in the tail and supersedes the old one. A path that can't be
+    stat'd, or that this host sees on another device, is left alone."""
+    if watermark <= 0 or limit <= 0:
+        return 0
+    current = (
+        col(IndexGeneration.agent_group) == agent_group,
+        col(IndexGeneration.current),
+    )
+    with db.session() as session:
+        start = session.exec(
+            select(IndexGeneration.recheck_cursor).where(*current)
+        ).one_or_none()
+        rows: Sequence[Any] = []
+        # From the cursor, and from the start again once it ran off the end.
+        for cursor in dict.fromkeys((start or 0, 0)):
+            rows = session.exec(
+                select(
+                    CatalogFile.id,
+                    CatalogFile.path,
+                    CatalogFile.raw_stamp,
+                )
+                .where(
+                    CatalogFile.agent_group == agent_group,
+                    col(CatalogFile.source).is_(None),
+                    col(CatalogFile.retired_ns).is_(None),
+                    col(CatalogFile.id) > cursor,
+                    col(CatalogFile.id) <= watermark,
+                )
+                .order_by(col(CatalogFile.id))
+                .limit(limit)
+            ).all()
+            if rows:
+                break
+        session.execute(
+            update(IndexGeneration)
+            .where(*current)
+            .values(recheck_cursor=rows[-1][0] if len(rows) == limit else 0)
+        )
+        session.commit()
+    changed: List[str] = []
+    for _, path, raw_stamp in rows:
+        try:
+            info = os.stat(fs_path(path))
+        except OSError:
+            continue
+        if raw_stamp is None or (
+            raw_stamp.split(":", 1)[0] == str(info.st_dev)
+            and filerecord.stamp(info) != raw_stamp
+        ):
+            changed.append(path)
+    if not changed:
+        return 0
+    return len(
+        db.register_catalog_files(agent_group, changed, skip_unchanged=True)
+    )
+
+
 def step(db: Database, agent_group: str, opts: Options) -> bool:
     """Publish one compaction, or else one batch of new catalog files, as
     the group's next generation, then collect garbage. True if it did."""
@@ -426,6 +492,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 )
         batch: Sequence[Any] = []
         if not merge:
+            recheck_raw(db, agent_group, prev, opts.recheck_limit)
             with db.session() as session:
                 batch = session.execute(
                     sa_select(

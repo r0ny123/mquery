@@ -68,6 +68,7 @@ def check_livehunt_invariant(db, group: str = "default", expect=None) -> dict:
                 " FROM catalogfile c LEFT JOIN livehuntoutcome o"
                 " ON o.catalog_file_id = c.id"
                 " WHERE c.agent_group = :group AND c.id >= :start"
+                " AND c.retired_ns IS NULL"
                 " ORDER BY c.id"
             ),
             dict(group=group, start=lh["start_id"]),
@@ -995,3 +996,81 @@ def test_livehunt_edits_stay_exact_across_a_swap(lh_env):
         ["r1_r1:v3"],
     ]
     assert_sound(check_livehunt_invariant(db))
+
+
+def test_livehunt_readded_raw_path_updates_match(lh_env):
+    create("a", 'rule ra { strings: $a = "AAAA_FIRST" condition: $a }')
+    create("b", 'rule rb { strings: $a = "BBBB_SECOND" condition: $a }')
+    lh_env.add_files([("f.bin", b"AAAA_FIRST")])
+    lh_env.drain()
+    first = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["matches"] for m in first] == [["r1_a:ra"]]
+
+    # Same raw path registered again with new content updates the match row.
+    lh_env.add_files([("f.bin", b"BBBB_SECOND")])
+    lh_env.drain()
+    second = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["matches"] for m in second] == [["r2_b:rb"]]
+    since = app.livehunt_matches(None, 10, first[0]["id"], ANON)["matches"]
+    assert [m["matches"] for m in since] == [["r2_b:rb"]]
+
+    # Same raw path added twice in one batch: the newer row supersedes
+    # the other in the same commit, and only it is scanned.
+    lh_env.add_files([("g.bin", b"AAAA_FIRST"), ("g.bin", b"BBBB_SECOND")])
+    lh_env.drain()
+    assert [o[2] for o in outcomes(lh_env.db)] == ["match"] * 3
+    all_matches = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["matches"] for m in all_matches[-2:]] == [
+        ["r2_b:rb"],
+        ["r2_b:rb"],
+    ]
+    assert_sound(check_livehunt_invariant(lh_env.db))
+
+
+def test_livehunt_readded_raw_path_without_match_drops_old_match(lh_env):
+    create("a", 'rule ra { strings: $a = "AAAA_FIRST" condition: $a }')
+    lh_env.add_files([("f.bin", b"AAAA_FIRST")])
+    lh_env.drain()
+    assert len(app.livehunt_matches(None, 10, None, ANON)["matches"]) == 1
+
+    lh_env.add_files([("f.bin", b"clean content now")])
+    lh_env.drain()
+    assert app.livehunt_matches(None, 10, None, ANON)["matches"] == []
+    assert_sound(check_livehunt_invariant(lh_env.db))
+
+
+def test_livehunt_unchanged_rescan_keeps_match_id(lh_env):
+    create("a", 'rule ra { strings: $a = "AAAA_FIRST" condition: $a }')
+    lh_env.add_files([("f.bin", b"AAAA_FIRST")])
+    lh_env.drain()
+    first = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    lh_env.add_files([("f.bin", b"AAAA_FIRST")])
+    lh_env.drain()
+    again = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert [m["id"] for m in again] == [m["id"] for m in first]
+
+
+def test_livehunt_newest_row_of_a_path_in_one_step_wins(lh_env, monkeypatch):
+    """A row queued before its path was registered again stays in its
+    step: when the file changes between the two scans, the newer row's
+    outcome decides the match, whatever order they are scanned in."""
+    create()
+    lh_env.add_files([("f.bin", b"HIT")])
+    claim = lh_env.db.lease("default")
+    (path,) = claim.files
+    (newer,) = lh_env.add_files([("f.bin", b"clean")])
+    contents = [b"clean", b"HIT"]  # The newer row first, then the older.
+    real = sweep.scan_file
+
+    def scan_file(*args, **kwargs):
+        Path(path).write_bytes(contents.pop(0))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sweep, "scan_file", scan_file)
+    claim = claim._replace(
+        files=[path, path], livehunt_ids=[newer, *claim.livehunt_ids]
+    )
+    livehunt.scan_batch(
+        tasks.Agent("default", lh_env.db), claim, lambda *a: None
+    )
+    assert app.livehunt_matches(None, 10, None, ANON)["matches"] == []

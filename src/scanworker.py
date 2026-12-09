@@ -73,6 +73,8 @@ class ScanJob(NamedTuple):
     pin: int  # when the search's datasets were pinned, in ns
     # The batch's stored samples, with the paths they were added from.
     stored: Dict[str, str] = {}
+    # The batch's raw files' registered stamps, when known.
+    raw_stamps: Dict[str, str] = {}
 
 
 class Found(NamedTuple):
@@ -417,12 +419,14 @@ def verify_file(
     deadline = time.monotonic() + settings.hard_timeout
     state.slot.begin(name, deadline)
     try:
-        with candidate(state.plugins, job.pin, name) as opened:
+        source = job.stored.get(name)
+        file_pin = 0 if source is not None else job.pin
+        raw_stamp = None if source is not None else job.raw_stamps.get(name)
+        with candidate(state.plugins, file_pin, name, raw_stamp) as opened:
             if opened is None:
                 return None, None
             path, fd, info = opened
             outcome, digest = None, None
-            source = job.stored.get(name)
             found = records.get(name)
             if modules is not None and found is not None and source is None:
                 state.slot.stage("scan")

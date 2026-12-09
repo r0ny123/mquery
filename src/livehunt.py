@@ -4,6 +4,7 @@ All enabled rule sets compile into one ruleset version. New catalog ids
 above a group's high water mark are queued as ordinary steps, and every
 file gets one final outcome."""
 
+import base64
 import json
 import logging
 import re
@@ -16,7 +17,7 @@ from sqlmodel import Session, col, select
 from . import admission, lanes, sweep
 from .config import app_config
 from .lib import yarax
-from .lib.paths import display_path
+from .lib.paths import display_path, encode_path
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile
 from .models.job import Job, JobStatus
@@ -494,13 +495,43 @@ def _merge(
     return yarax.Outcome(yarax.NO_MATCH, size=size)
 
 
+UPSERT_MATCHES_SQL = text(
+    """
+    INSERT INTO match (job_id, file, meta, matches, context)
+    SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context
+    FROM json_to_recordset(CAST(:matches AS json))
+        AS m(file_b64 text, meta json, matches text[], context json)
+    ON CONFLICT (job_id, md5(file)) DO UPDATE
+    SET id = nextval(pg_get_serial_sequence('match', 'id')),
+        meta = EXCLUDED.meta,
+        matches = EXCLUDED.matches,
+        context = EXCLUDED.context
+    WHERE (match.meta::jsonb, match.matches, match.context::jsonb)
+        IS DISTINCT FROM
+        (EXCLUDED.meta::jsonb, EXCLUDED.matches, EXCLUDED.context::jsonb)
+    """
+)
+
+# A raw file scanned again that matches nothing now keeps no match row.
+DELETE_MATCHES_SQL = text(
+    """
+    DELETE FROM match
+    WHERE job_id = :job
+      AND md5(file) IN (
+        SELECT md5(decode(f, 'base64'))
+        FROM unnest(CAST(:files AS text[])) AS f
+      )
+    """
+)
+
+
 def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     """Scan a livehunt step for every enabled rule set of its version,
     and record one outcome per file. A rule set that times out or
     fails on a file costs only its own result there. A step that fails
     as a whole is tried again, and its files get an error once it has
     lost its lease too often (Database._expire)."""
-    from .db import ADD_MATCHES_SQL, match_rows
+    from .db import match_rows
 
     version, files = claim.livehunt_version, claim.files or []
     ids = claim.livehunt_ids or []
@@ -515,7 +546,9 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     ]
     stored = agent.db.stored_sources(files, agent.group_id)
     outcomes: List[Tuple[int, str, Optional[str]]] = []
-    matches: List[Match] = []
+    # A path's newest row in this step decides its match row: its match,
+    # a delete when it is clean now, or nothing when it has no verdict.
+    newest: Dict[str, Tuple[int, Optional[Match], bool]] = {}
     keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
     try:
         _engine.load(("livehunt", *members), members)
@@ -531,24 +564,33 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
             if found is None:
                 # A filtered file has no scan verdict.
                 outcomes.append((cid, yarax.NO_MATCH, "filtered"))
+                out = None
+            else:
+                out = _merge(found, names)
+                outcomes.append((cid, out.kind, out.reason[:200] or None))
+            if cid < newest.get(name, (cid,))[0]:
                 continue
-            out = _merge(found, names)
-            outcomes.append((cid, out.kind, out.reason[:200] or None))
+            if out is None:
+                newest[name] = (cid, None, False)
+                continue
+            match = None
             if out.rules:
                 assert digest is not None
-                matches.append(
-                    agent.make_match(
-                        claim.job.id,
-                        name,
-                        path or name,
-                        list(out.rules),
-                        out.context or {},
-                        digest,
-                    )
+                match = agent.make_match(
+                    claim.job.id,
+                    name,
+                    path or name,
+                    list(out.rules),
+                    out.context or {},
+                    digest,
                 )
+            gone = out.kind == yarax.NO_MATCH and name not in stored
+            newest[name] = (cid, match, gone)
     finally:
         agent.plugins.cleanup()
 
+    clean = [name for name, (_, _, gone) in newest.items() if gone]
+    matches = [m for _, m, _ in newest.values() if m is not None]
     db = agent.db
     with db.session() as session:
         claimed = db._claimed(session, claim.job.id, claim.token, on_time=True)
@@ -563,9 +605,20 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
             outcomes,
             db._clock(session),
         )
+        if clean:
+            session.execute(
+                DELETE_MATCHES_SQL,
+                {
+                    "job": ver_job,
+                    "files": [
+                        base64.b64encode(encode_path(name)).decode("ascii")
+                        for name in clean
+                    ],
+                },
+            )
         if matches:
             session.execute(
-                text(ADD_MATCHES_SQL),
+                UPSERT_MATCHES_SQL,
                 {"job": ver_job, "matches": match_rows(matches)},
             )
         session.commit()

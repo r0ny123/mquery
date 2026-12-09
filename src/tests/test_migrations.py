@@ -1173,3 +1173,44 @@ def test_catalog_retirement_migration(tmp_path):
     assert "taints" not in column_types(engine)
     alembic(tmp_path, "downgrade", before)
     assert "taints" in column_types(engine)
+
+
+def test_raw_freshness_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    before = "6d8c3a1f2b47"
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", before)
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into indexgeneration "
+                "(agent_group, generation, watermark, manifest, file_count, current) "
+                "values ('g', 1, 1, '{}', 1, true)"
+            )
+        )
+    added = {"imports", "superseded_by", "recheck_cursor"}
+
+    def columns():
+        with engine.connect() as c:
+            return {
+                row[0]
+                for row in c.execute(
+                    text(
+                        "select column_name from information_schema.columns "
+                        "where table_name in "
+                        "('yaraxruleset', 'catalogfile', 'indexgeneration')"
+                    )
+                )
+            }
+
+    assert not added & columns()
+    alembic(tmp_path, "upgrade", "head")
+    assert added <= columns()
+    with engine.connect() as c:
+        cursor = "select recheck_cursor from indexgeneration"
+        assert c.execute(text(cursor)).scalar_one() == 0
+    alembic(tmp_path, "downgrade", before)
+    assert not added & columns()
+    alembic(tmp_path, "upgrade", "head")
