@@ -22,6 +22,9 @@ class LivehuntVersion(SQLModel, table=True):
 
     version: Optional[int] = _bigint(pk=True)
     rules: Dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
+    member_plans: Optional[Dict[str, Dict[str, Optional[str]]]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     # The version's matches are kept under this job.
     job_id: int = Field(
         sa_column=Column(_fk("job.internal_id"), nullable=False, unique=True)

@@ -1,4 +1,11 @@
-from sqlalchemy import DDL, ForeignKey, LargeBinary, TypeDecorator, event
+from sqlalchemy import (
+    BigInteger,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    TypeDecorator,
+    text,
+)
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, JSON, Relationship
 from typing import List, Union, Dict, Any
 
@@ -34,6 +41,14 @@ class Match(SQLModel, table=True):
     file: str = Field(sa_column=Column(FsPath, nullable=False))
     """A file path on one of the daemons"""
 
+    catalog_file_id: Union[int, None] = Field(
+        default=None,
+        sa_column=Column(
+            BigInteger,
+            ForeignKey("catalogfile.id", name="fk_match_catalog_file"),
+        ),
+    )
+
     meta: Dict[str, Any] = Field(sa_column=Column(JSON))
     """A metadata dictionary - contains various tags added by plugins"""
 
@@ -49,16 +64,20 @@ class Match(SQLModel, table=True):
     context: Dict[str, Dict[str, Dict[str, str]]] = Field(
         sa_column=Column(JSON, nullable=False)
     )
-
-
-# A file is one result of a job, however many batches or datasets named
-# it (a file can sit in two datasets).
-# Names can be longer than a btree entry may be, hence the digest.
-MATCH_UNIQUE_INDEX = "uq_match_job_file"
-event.listen(
-    Match.__table__,  # type: ignore
-    "after_create",
-    DDL(
-        f"CREATE UNIQUE INDEX {MATCH_UNIQUE_INDEX} ON match (job_id, md5(file))"
-    ),
-)
+    __table_args__ = (
+        # Long paths can exceed the btree entry size.
+        Index(
+            "uq_match_job_file",
+            "job_id",
+            text("md5(file)"),
+            unique=True,
+            postgresql_where=text("catalog_file_id IS NULL"),
+        ),
+        Index(
+            "uq_match_job_catalog_file",
+            "job_id",
+            "catalog_file_id",
+            unique=True,
+            postgresql_where=text("catalog_file_id IS NOT NULL"),
+        ),
+    )

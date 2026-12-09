@@ -6,10 +6,12 @@ They run on the throwaway Postgres of conftest.py, and wipe it.
 import os
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
 
 import pytest  # type: ignore
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 SRC = Path(__file__).resolve().parents[1]
 
@@ -1214,3 +1216,297 @@ def test_raw_freshness_up_and_down(tmp_path):
     alembic(tmp_path, "downgrade", before)
     assert not added & columns()
     alembic(tmp_path, "upgrade", "head")
+
+
+HUNT_PREVIOUS = "a7c3e5d9b1f2"
+HUNT_OUTCOMES = "91d3f2a6c847"
+
+
+@pytest.fixture
+def hunt_schema(tmp_path, _postgres):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", HUNT_PREVIOUS)
+    with engine.begin() as c:
+        job_id = c.execute(
+            text(
+                "insert into job (id, status, rule_name, rule_author, raw_yara, "
+                "submitted, files_limit, reference, files_processed, files_matched, "
+                "files_in_progress, total_files, files_errored, datasets_left, "
+                "total_datasets, agents_left, attempt_no) "
+                "values ('old', 'done', 'r', 'a', '', 1, 0, '', "
+                "0, 0, 0, 0, 0, 0, 0, 0, 1) returning internal_id"
+            )
+        ).scalar_one()
+        old_match = c.execute(
+            text(
+                "insert into match (job_id, file, meta, matches, context) "
+                "values (:j, :p, '{}', '{r}', '{}') returning id"
+            ),
+            {"j": job_id, "p": b"raw\xff"},
+        ).scalar_one()
+    yield engine, job_id, old_match
+    engine.dispose()
+
+
+def test_hunt_upgrade_preserves_duplicate_job_agents(tmp_path, hunt_schema):
+    engine, job_id, _ = hunt_schema
+    with engine.begin() as c:
+        c.execute(
+            text("insert into agentgroup (name, ursadb_url) values ('g', 'u')")
+        )
+        c.execute(
+            text(
+                "insert into jobagent (job_id, agent_id) "
+                "select :job, id from agentgroup cross join generate_series(1, 2)"
+            ),
+            {"job": job_id},
+        )
+        c.execute(
+            text(
+                "insert into jobdataset (job_agent_id, dataset_id, covered) "
+                "select id, 'ds', 0 from jobagent"
+            )
+        )
+        query = text(
+            "select d.id, b.id from jobdataset d join jobagent b "
+            "on b.id = d.job_agent_id order by d.id"
+        )
+        bindings = c.execute(query).all()
+        assert len(bindings) == 2
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    with engine.connect() as c:
+        assert c.execute(query).all() == bindings
+    alembic(tmp_path, "downgrade", HUNT_PREVIOUS)
+    with engine.connect() as c:
+        assert c.execute(query).all() == bindings
+
+
+def test_hunt_downgrade_keeps_one_match_per_path(tmp_path, hunt_schema):
+    db = import_module("..db", __package__)
+    engine, job_id, old_match = hunt_schema
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    schema = inspect(engine)
+    for table, columns in {
+        "job": {"parent_job_id"},
+        "jobagent": {"start_id", "high_water", "follow"},
+        "jobdelivery": {"pinned_ns", "retry_at"},
+        "yaraxjob": {"plan_hash", "engine_build_hash"},
+        "livehuntversion": {"member_plans"},
+    }.items():
+        assert columns <= {col["name"] for col in schema.get_columns(table)}
+
+    with engine.begin() as c:
+        assert c.execute(text("select * from huntoutcome")).all() == []
+        assert c.execute(
+            text("select id, catalog_file_id from match")
+        ).one() == (
+            old_match,
+            None,
+        )
+        ids = (
+            c.execute(
+                text(
+                    "insert into catalogfile (id, agent_group, path) "
+                    "values (4294967296, 'g', :p), (4294967297, 'g', :p), "
+                    "(4294967298, 'g', :q), (4294967299, 'g', :q) returning id"
+                ),
+                {"p": b"raw\xff", "q": b"catalog\xff"},
+            )
+            .scalars()
+            .all()
+        )
+        for cid, path, count in (
+            (None, "raw\udcff", 0),
+            (ids[0], "raw\udcff", 1),
+            (ids[1], "raw\udcff", 1),
+            (ids[0], "raw\udcff", 0),
+            (ids[2], "catalog\udcff", 1),
+            (ids[3], "catalog\udcff", 1),
+        ):
+            hit = db.Match(
+                job_id=job_id,
+                catalog_file_id=cid,
+                file=path,
+                matches=["g:r"],
+                meta={},
+                context={},
+            )
+            assert (
+                c.execute(
+                    db.ADD_MATCHES,
+                    {"job": job_id, "matches": db.match_rows([hit])},
+                ).rowcount
+                == count
+            )
+        rows = c.execute(
+            text("select id, catalog_file_id from match order by id")
+        ).all()
+        assert [cid for _, cid in rows] == [None, *ids]
+        catalog_match = rows[3].id
+
+    alembic(tmp_path, "downgrade", HUNT_PREVIOUS)
+    assert not inspect(engine).has_table("huntoutcome")
+    with engine.connect() as c:
+        rows = c.execute(text("select id, file from match order by id")).all()
+        assert [(mid, bytes(path)) for mid, path in rows] == [
+            (old_match, b"raw\xff"),
+            (catalog_match, b"catalog\xff"),
+        ]
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+
+
+def test_hunt_ruleset_build_survives_two_downgrades(tmp_path, hunt_schema):
+    admission = import_module("..admission", __package__)
+    yarax = admission.yarax
+    db = admission.Database()
+    db.engine, job_id, _ = hunt_schema
+    source = "rule r { condition: true }"
+    version = yarax.engine_version()
+    build = yarax.engine_build_hash()
+    with db.engine.begin() as c:
+        legacy_id = c.execute(
+            text(
+                "insert into yaraxruleset (source_sha256, engine_version, options, "
+                "status, warnings, compile_seconds, created) "
+                "values ('legacy', :version, '{}', 'compiled', 0, 0, 1) returning id"
+            ),
+            {"version": version},
+        ).scalar_one()
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    with db.engine.connect() as c:
+        assert c.execute(
+            text("select engine_build_hash from yaraxruleset")
+        ).one() == (None,)
+    first = admission.admit(db, source)
+    assert first.ruleset_id and first.error is None
+    with db.engine.begin() as c:
+        c.execute(
+            text(
+                "insert into yaraxjob (job_id, ruleset_id, translator_key, translation) "
+                "values (:job, :rule, :translator, "
+                "json_build_object('combined', '{}', 'combined_ir', 'all'))"
+            ),
+            {
+                "job": job_id,
+                "rule": first.ruleset_id,
+                "translator": first.translator_key,
+            },
+        )
+
+    alembic(tmp_path, "downgrade", HUNT_PREVIOUS)
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    again = admission.admit(db, source)
+    assert again.ruleset_id and again.error is None
+    alembic(tmp_path, "downgrade", HUNT_PREVIOUS)
+    assert again.ruleset_id == first.ruleset_id
+    with db.engine.connect() as c:
+        assert c.execute(
+            text("select id, engine_version from yaraxruleset order by id")
+        ).all() == [
+            (legacy_id, version),
+            (first.ruleset_id, f"{version}:build:{build}"),
+        ]
+        assert (
+            c.execute(text("select ruleset_id from yaraxjob")).scalar_one()
+            == first.ruleset_id
+        )
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    with db.engine.connect() as c:
+        assert c.execute(
+            text(
+                "select id, engine_version, engine_build_hash from yaraxruleset order by id"
+            )
+        ).all() == [
+            (legacy_id, version, None),
+            (first.ruleset_id, version, build),
+        ]
+
+
+def test_hunt_ledger_checks_raw_catalog_identity(tmp_path, hunt_schema):
+    engine, job_id, _ = hunt_schema
+    alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
+    with engine.begin() as c:
+        unstamped, raw, stored = c.execute(
+            text(
+                "insert into catalogfile (agent_group, path, raw_stamp, source) "
+                "values ('g', :p, null, null), ('g', :p, 'registered', null), "
+                "('g', :q, null, :p) returning id"
+            ),
+            {"p": b"raw", "q": b"stored"},
+        ).scalars()
+
+        insert = text(
+            "insert into huntoutcome (plan_hash, engine_build_hash, catalog_file_id, "
+            "job_id, delivery_id, attempt, member_id, kind, reason, rules, context, "
+            "raw, raw_stamp, raw_checked_ns, reusable) values "
+            "('plan', :build, :id, :job, :delivery, :attempt, 'r', :kind, '', '{}', "
+            "'{}', :raw, :stamp, :rechecked, :final) on conflict do nothing"
+        )
+
+        def append(
+            kind,
+            *,
+            attempt=1,
+            delivery=1,
+            build="patched",
+            at=None,
+            final=False,
+            catalog_id=raw,
+            is_raw=True,
+            stamp="registered",
+        ):
+            return c.execute(
+                insert,
+                {
+                    "build": build,
+                    "id": catalog_id,
+                    "job": job_id,
+                    "delivery": delivery,
+                    "attempt": attempt,
+                    "kind": kind,
+                    "raw": is_raw,
+                    "stamp": stamp,
+                    "rechecked": at,
+                    "final": final,
+                },
+            ).rowcount
+
+        assert append("error") == 1
+        assert append("error") == 0
+        assert append("timeout", attempt=2) == 1
+        with pytest.raises(IntegrityError), c.begin_nested():
+            append("no_match", attempt=3, final=True)
+        with pytest.raises(IntegrityError), c.begin_nested():
+            append("timeout", attempt=3, at=1, final=True)
+        for invalid in (
+            {"catalog_id": unstamped},
+            {"stamp": "different"},
+            {"stamp": None},
+            {"is_raw": False},
+            {"catalog_id": stored},
+        ):
+            with pytest.raises(IntegrityError), c.begin_nested():
+                append("no_match", attempt=3, at=1, final=True, **invalid)
+        assert append("no_match", attempt=3, at=1, final=True) == 1
+        with pytest.raises(IntegrityError), c.begin_nested():
+            c.execute(
+                text("update huntoutcome set raw = false where reusable")
+            )
+        assert append("no_match", delivery=2, at=1, final=True) == 0
+        assert (
+            append("no_match", delivery=2, build="other", at=1, final=True)
+            == 1
+        )
+        assert (
+            append(
+                "match",
+                catalog_id=stored,
+                is_raw=False,
+                stamp=None,
+                final=True,
+            )
+            == 1
+        )

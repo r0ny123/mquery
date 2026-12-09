@@ -229,6 +229,7 @@ def match_rows(matches: List[Match]) -> str:
                 meta=match.meta,
                 matches=match.matches,
                 context=match.context,
+                catalog_file_id=match.catalog_file_id,
             )
             for match in matches
         ]
@@ -237,11 +238,12 @@ def match_rows(matches: List[Match]) -> str:
 
 # Add matches, each file once per search. Returns a row for each new one.
 ADD_MATCHES_SQL = """
-    INSERT INTO match (job_id, file, meta, matches, context)
-    SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context
+    INSERT INTO match (job_id, file, meta, matches, context, catalog_file_id)
+    SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context,
+           m.catalog_file_id
     FROM json_to_recordset(CAST(:matches AS json))
-        AS m(file_b64 text, meta json, matches text[], context json)
-    ON CONFLICT (job_id, md5(file)) DO NOTHING
+        AS m(file_b64 text, meta json, matches text[], context json, catalog_file_id bigint)
+    ON CONFLICT DO NOTHING
     RETURNING 1
 """
 ADD_MATCHES = text(ADD_MATCHES_SQL)
@@ -2286,10 +2288,30 @@ class Database:
                 # Tie the job to the exact YARA-X compile it was admitted
                 # with and to the query the translator made for it, in the
                 # same commit that creates it.
+                compiled = (
+                    session.get(YaraxRuleset, yarax_ruleset)
+                    if yarax_ruleset is not None
+                    else None
+                )
+                build = compiled.engine_build_hash if compiled else None
+                plan_hash = None
+                if compiled is not None and build is not None:
+                    plan_hash = reuse.plan_hash(
+                        session,
+                        compiled.compiled_sha256,
+                        compiled.imports,
+                        compiled.options,
+                        (yarax_translator or {}).get("translator_key"),
+                        rule_author,
+                        files_limit=files_limit,
+                        required_plugins=required_plugins,
+                    )
                 session.add(
                     YaraxJob(
                         job_id=obj.internal_id,
                         ruleset_id=yarax_ruleset,
+                        plan_hash=plan_hash,
+                        engine_build_hash=build,
                         **(yarax_translator or {}),
                     )
                 )

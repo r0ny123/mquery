@@ -13,6 +13,7 @@ from mquery.models.jobdataset import JobDelivery, JobDataset  # type: ignore # n
 from mquery.models.match import Match  # type: ignore # noqa
 from mquery.models import yarax as _yarax  # type: ignore # noqa
 from mquery.models import livehunt as _livehunt  # type: ignore # noqa
+from mquery.models import huntoutcome as _huntoutcome  # type: ignore # noqa
 
 
 target_metadata = SQLModel.metadata

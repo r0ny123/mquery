@@ -198,11 +198,15 @@ class JobDelivery(SQLModel, table=True):
     livehunt_meta: Optional[Any] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
-    """Catalog file ids of a livehunt batch, until the batch is recorded."""
+    """Ordered catalog IDs of a scan batch, until the batch is recorded."""
     livehunt_version: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
     """Ruleset version of the current livehunt lease."""
+    pinned_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    retry_at: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     scanned_bytes: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )

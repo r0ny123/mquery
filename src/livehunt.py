@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from . import admission, lanes, sweep
+from . import admission, lanes, reuse, sweep
 from .config import app_config
 from .lib import yarax
 from .lib.paths import display_path, encode_path
@@ -227,13 +227,18 @@ def save_rule(
     # Check the change and compile its rule set first; apply it under
     # the lock to the newest version, again if the source moved meanwhile.
     checked: Optional[str] = None
+    compiled: Optional[yarax.Compiled] = None
+    compile_options = None
     while True:
         with db.session() as session:
             _, _, entry = edit(session)
         if unchecked(entry, checked):
             # In its own namespace it compiles alone just as it does
             # with others.
-            admission.compile_bounded(entry["raw_yara"])
+            compile_options = admission.options()
+            compiled = admission.compile_bounded(
+                entry["raw_yara"], opts=compile_options
+            )
             checked = entry["raw_yara"]
         with db.session() as session:
             db._synchronous(session)
@@ -243,12 +248,35 @@ def save_rule(
                 continue
             if latest is not None and rules == latest.rules:
                 return entry, _number(latest)
+            member_plans = dict(
+                (latest.member_plans if latest else None) or {}
+            )
+            member = str(entry["id"])
+            if (
+                compiled is not None
+                and compile_options is not None
+                and unchecked(entry, None)
+            ):
+                member_plans[member] = dict(
+                    plan_hash=reuse.plan_hash(
+                        session,
+                        compiled.sha256,
+                        compiled.imports,
+                        compile_options.key(),
+                        None,
+                        entry["owner"],
+                    ),
+                    engine_build_hash=yarax.engine_build_hash(),
+                )
+            elif delete or raw_yara is not None:
+                member_plans.pop(member, None)
             job = _new_job(session, "livehunt-version", actor, JobStatus.done)
             assert job.internal_id is not None
             version = _add(
                 session,
                 LivehuntVersion(
                     rules=rules,
+                    member_plans=member_plans,
                     job_id=job.internal_id,
                     created=db._clock(session),
                 ),
@@ -501,7 +529,7 @@ UPSERT_MATCHES_SQL = text(
     SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context
     FROM json_to_recordset(CAST(:matches AS json))
         AS m(file_b64 text, meta json, matches text[], context json)
-    ON CONFLICT (job_id, md5(file)) DO UPDATE
+    ON CONFLICT (job_id, md5(file)) WHERE catalog_file_id IS NULL DO UPDATE
     SET id = nextval(pg_get_serial_sequence('match', 'id')),
         meta = EXCLUDED.meta,
         matches = EXCLUDED.matches,
@@ -517,6 +545,7 @@ DELETE_MATCHES_SQL = text(
     """
     DELETE FROM match
     WHERE job_id = :job
+      AND catalog_file_id IS NULL
       AND md5(file) IN (
         SELECT md5(decode(f, 'base64'))
         FROM unnest(CAST(:files AS text[])) AS f

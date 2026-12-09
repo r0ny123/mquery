@@ -2579,9 +2579,13 @@ def test_reuse_key_follows_compiled_imports(s2_env):
 
     assert reuse_key("rule plain { condition: true }") is not None
     assert reuse_key('import "time"\nrule t { condition: true }') is None
+    console = 'import "console"\nrule c { condition: true }'
+    assert reuse_key(console) is None
+    rerun = s2_env.db.get_job(s2_env.submit(console))
+    assert rerun.reused_from is None
     with s2_env.db.session() as session:
         rows = session.exec(select(YaraxRuleset.imports)).all()
-    assert sorted(map(tuple, rows)) == [(), ("time",)]
+    assert sorted(map(tuple, rows)) == [(), ("console",), ("time",)]
 
 
 def _catalog_rows(db):

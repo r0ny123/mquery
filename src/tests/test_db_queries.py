@@ -5,12 +5,14 @@ The first test only compiles the query. The rest run on Postgres
 """
 
 import importlib
+import json
 import sys
 from pathlib import Path
 
 import pytest  # type: ignore
 from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex
 
 # src/ is a package, but its name depends on where it was copied to.
 _src = Path(__file__).resolve().parents[1]
@@ -31,6 +33,38 @@ def test_matches_query_is_ordered_and_keyset():
     assert "ORDER BY match.id" in plain and "OFFSET" in plain
     keyset = sql(db.job_matches_query(job, limit=5, after=7))
     assert "match.id >" in keyset and "OFFSET" not in keyset
+
+
+def test_match_keys_distinguish_catalog_hits_from_legacy_paths():
+    indexes = {
+        index.name: sql(CreateIndex(index))
+        for index in Match.__table__.indexes
+    }
+    assert (
+        "(job_id, md5(file)) WHERE catalog_file_id IS NULL"
+        in indexes["uq_match_job_file"]
+    )
+    assert (
+        "(job_id, catalog_file_id) WHERE catalog_file_id IS NOT NULL"
+        in indexes["uq_match_job_catalog_file"]
+    )
+    hits = [
+        Match(file="sample", meta={}, matches=["x:r"], context={}, job_id=1),
+        Match(
+            file="sample",
+            meta={},
+            matches=["x:r"],
+            context={},
+            job_id=1,
+            catalog_file_id=2**32,
+        ),
+    ]
+    assert [
+        row["catalog_file_id"] for row in json.loads(db.match_rows(hits))
+    ] == [
+        None,
+        2**32,
+    ]
 
 
 @pytest.fixture
