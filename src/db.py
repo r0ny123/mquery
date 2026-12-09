@@ -2876,7 +2876,7 @@ class Database:
             source = sources.get(path)
             size, stamp = None, None
             if source is not None:
-                size = samples.scan_size(fs_path(path), stored=True)
+                size = samples.scan_size(path, stored=True)
             else:
                 try:
                     info = os.stat(fs_path(path))

@@ -14,7 +14,7 @@ from sqlalchemy import inspect
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session
 
-from .. import huntcanary, huntcertificate, indexer
+from .. import huntcanary, huntcertificate
 from ..lib import canaryplan, filerecord, samples, yarax
 from ..models.generation import CatalogFile, IndexGeneration
 from ..models.job import Job, JobStatus
@@ -382,7 +382,12 @@ def test_read_requires_the_registered_file_identity(tmp_path):
     raw.write_bytes(b"new content")
     assert huntcanary._read(file) is None
 
-    stored_path = indexer.store_sample(str(raw), str(tmp_path / "store"))
+    with samples.PackWriter(str(tmp_path / "store")) as writer:
+        name = samples.store_filename(
+            sha256(b"new content").hexdigest(), str(raw)
+        )
+        stored_path = writer.append(samples.encode(b"new content"), name)
+        writer.sync()
     stored_file = CatalogFile(
         agent_group="g", path=stored_path, source=str(raw)
     )

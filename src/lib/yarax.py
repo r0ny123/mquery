@@ -933,7 +933,7 @@ def read_file_stat(
     error, never a shorter file. `max_size` then bounds the decoded
     length, and `expected_size` the file itself.
     """
-    with _open_read(path) as (fd, before):
+    with _open_read(path, stored) as (fd, before):
         return read_open(fd, before, max_size, expected_size, stored)
 
 
@@ -960,13 +960,18 @@ def read_open(
 
 
 @contextmanager
-def _open_read(path: str) -> Generator[Tuple[int, os.stat_result], None, None]:
+def _open_read(
+    path: str, stored: bool = False
+) -> Generator[Tuple[int, os.stat_result], None, None]:
     try:
         # O_NONBLOCK so that a FIFO at this path can't hang the open. It
         # makes no difference for a regular file.
-        fd = os.open(
-            fs_path(path),
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+        fd = (
+            samples.open_stored(path)
+            if stored
+            else os.open(
+                fs_path(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+            )
         )
     except FileNotFoundError:
         raise ReadFailed(Outcome(ERROR, "missing_file")) from None

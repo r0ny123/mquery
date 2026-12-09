@@ -145,7 +145,7 @@ def _read(file: CatalogFile) -> tuple[bytes, str | None] | None:
     if file.size is not None and file.size > limit:
         return None
     try:
-        with yarax._open_read(file.path) as (fd, info):
+        with yarax._open_read(file.path, stored) as (fd, info):
             if stored:
                 if info.st_size > limit + (1 << 20):
                     return None

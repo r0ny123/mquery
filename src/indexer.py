@@ -30,11 +30,11 @@ import stat
 from struct import Struct, error as StructError
 import subprocess
 import sys
-import tempfile
 from time import sleep, time, time_ns
 from typing import (
     Any,
     Collection,
+    Dict,
     Iterator,
     List,
     Optional,
@@ -49,6 +49,7 @@ from sqlmodel import col, delete, select, update
 
 from .config import app_config
 from .db import Database, unfinished
+from . import samplestore
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import encodable, fs_path
@@ -152,6 +153,10 @@ def _write_manifest(
         for cid, path in batch:
             _check_manifest_path(path)
             marker = ":zstd" if cid in stored else ""
+            packed = samples.locate(path) if cid in stored else None
+            if packed is not None:
+                path, offset, length = packed
+                marker += f"@{offset}+{length}"
             handle.write(f"{cid}{marker}\t{path}\n".encode("utf-8"))
         handle.flush()
         os.fsync(handle.fileno())
@@ -356,12 +361,14 @@ def _build_batch(
 ) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
+    names: Dict[int, str] = {}
     for cid, path, source, _, retired_ns in batch:
         if retired_ns is not None:
             skipped.append(cid)
             continue
+        packed = samples.locate(path) if source is not None else None
         try:
-            _check_input(path)
+            _check_input(path if packed is None else packed[0])
         except BackendError as exc:
             logging.warning("Skipping index input %d: %s", cid, exc)
             skipped.append(cid)
@@ -369,6 +376,9 @@ def _build_batch(
         inputs[cid] = path
         if source is not None:
             stored.add(cid)
+        if packed is not None:
+            # How ursadb names a range of a pack in its errors.
+            names[cid] = "{}@{}+{}".format(*packed)
     staging = dirs[1]
     while inputs:
         build_key = key
@@ -397,7 +407,7 @@ def _build_batch(
             bad = [
                 cid
                 for cid, path in inputs.items()
-                if detail.startswith(f"{path}: ")
+                if detail.startswith(f"{names.get(cid, path)}: ")
             ]
             if not bad:
                 raise
@@ -940,40 +950,6 @@ def gc_generations(
     return deleted
 
 
-def store_sample(source: str, store_dir: str) -> str:
-    """Write the file at `source` into the sample store, once: gives the
-    path of the stored sample, `<store_dir>/<sha256[:2]>/<sha256>-<tag>.zst`
-    where the tag stands for the source path. So a stored path belongs to
-    one source, and the same content under another name is a sample of
-    its own: rules see each name."""
-    try:
-        with open(fs_path(source), "rb") as handle:
-            data = handle.read()
-    except OSError as exc:
-        raise BackendError(f"Cannot read {source!r}: {exc}") from exc
-    digest = hashlib.sha256(data).hexdigest()
-    folder = Path(os.path.realpath(store_dir)) / digest[:2]
-    path = folder / samples.store_filename(digest, source)
-    _check_manifest_path(str(path))
-    if path.exists():
-        return str(path)
-    folder.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(samples.encode(data))
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(tmp, path)  # Never replaces a sample once written.
-        except FileExistsError:
-            pass
-    finally:
-        os.unlink(tmp)
-    _fsync_dir(folder)
-    return str(path)
-
-
 def add_files(
     db: Database,
     agent_group: str,
@@ -1010,11 +986,7 @@ def add_files(
                 filerecord.save(db, path, app_config.yarax.max_file_size)
         return ids
     _check_manifest_path(store_dir)
-    sources = {store_sample(source, store_dir): source for source in raw}
-    known = db.stored_sources(list(sources), agent_group, active_only=True)
-    return db.register_catalog_files(
-        agent_group, [path for path in sources if path not in known], sources
-    )
+    return samplestore.store_samples(db, agent_group, raw, store_dir)
 
 
 def pick_sample_group(sample_roots: dict[str, str]) -> str:
@@ -1125,7 +1097,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     add_p.add_argument("paths", nargs="+")
     add_options = add_p.add_mutually_exclusive_group()
     add_options.add_argument(
-        "--store", default=None, help="Keep them zstd-compressed in this dir."
+        "--store",
+        default=None,
+        help="Keep them zstd-compressed in the packs of this sample store.",
     )
     add_options.add_argument(
         "--force",
@@ -1215,6 +1189,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         action="store_true",
         help="print failed and overdue segments, and exit 1 on a failure",
     )
+    store_help = {
+        "migrate-store": "Move the samples of a store kept a file each into "
+        "its packs. Stopped, it carries on when run again.",
+        "compact-store": "Rewrite the packs of a store that are mostly "
+        "retired samples, and delete them.",
+        "verify-store": "Check every packed sample of a store against its "
+        "name and catalog size; exit 1 on a failure.",
+    }
+    for name, about in store_help.items():
+        store_p = sub.add_parser(name, help=about, description=about)
+        store_p.add_argument("store")
+        if name != "verify-store":
+            store_p.add_argument(
+                "--data-dir",
+                default=defaults.data_dir,
+                help="The indexer's data dir: builds in progress are waited for.",
+            )
     verify_p = sub.add_parser("scrub-verify", help=argparse.SUPPRESS)
     verify_p.add_argument("path")
     verify_p.add_argument("--sha256", required=True)
@@ -1279,6 +1270,26 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             sys.exit(1 if report["failed"] else 0)
         done = scrub_all(db, args.group_id, scrub_opts, args.all)
         print(f"group={args.group_id} scrubbed={done}")
+    elif args.command in store_help:
+        try:
+            if args.command == "migrate-store":
+                moved = samplestore.migrate_store(
+                    Database(), args.store, args.data_dir
+                )
+                print(f"moved={moved}")
+            elif args.command == "compact-store":
+                packs, freed = samplestore.compact_store(
+                    Database(), args.store, args.data_dir
+                )
+                print(f"deleted_packs={packs} freed_bytes={freed}")
+            else:
+                bad = samplestore.verify_store(Database(), args.store)
+                for path, problem in bad:
+                    print(f"{path}\t{problem}")
+                if bad:
+                    sys.exit(1)
+        except BackendError as exc:
+            parser.error(str(exc))
     elif args.command == "rollback":
         gen = rollback_generation(Database(), args.group_id, args.generation)
         print(f"group={args.group_id} current_generation={gen.generation}")
