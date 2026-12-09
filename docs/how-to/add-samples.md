@@ -33,8 +33,13 @@ docker compose exec indexer sh -c \
 Files are indexed in place. `add` skips a file it already registered if
 its device, inode, size and times are unchanged, so running the same
 `find` again only picks up new and changed files. `--force` registers
-them all again. If you change a file without adding it again, searches
-can miss the new content.
+them all again.
+
+If you change a file in place, the running indexer notices on its own: it
+checks the stamps of up to 1000 registered files in each step, in a
+rolling pass, and indexes the changed ones again. Until the pass reaches
+a changed file, searches can miss its new content. Add it again to have
+it picked up at once.
 
 `add` checks every path before it registers any of them. If one is not a
 readable regular file, or its name holds a newline, carriage return, NUL
