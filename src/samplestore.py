@@ -32,6 +32,10 @@ from .models.jobdataset import JobDelivery
 # A pack is rewritten once this share of it holds no live sample.
 DEAD_SHARE = 0.25
 JOURNAL = "migrating"
+UNNAMED = (
+    "no catalog row names this pack (safe to delete once you have checked "
+    "that no row names it by another path)"
+)
 
 
 def store_samples(
@@ -261,20 +265,23 @@ def migrate_store(
         _finish_journal(db, journal)
         while rows := _legacy_rows(db, root, after, batch):
             after = rows[-1][0]
+            with db.session() as session:
+                _refuse_if_held(session, [cid for cid, _ in rows])
             moved: Dict[str, str] = {}
-            for _, path in rows:
-                if path in moved:
-                    continue
-                try:
-                    with open(fs_path(path), "rb") as handle:
-                        data = handle.read()
-                except OSError as exc:
-                    logging.warning("Not moving %s: %s", path, exc)
-                    continue
-                moved[path] = writer.append(data, Path(path).name)
-            _write_journal(journal, moved)
-            writer.sync()  # The packs, and the journal's directory.
-            _commit_moves(db, moved, groups)
+            with _undo_copies(db, writer, moved):
+                for _, path in rows:
+                    if path in moved:
+                        continue
+                    try:
+                        with open(fs_path(path), "rb") as handle:
+                            data = handle.read()
+                    except OSError as exc:
+                        logging.warning("Not moving %s: %s", path, exc)
+                        continue
+                    moved[path] = writer.append(data, Path(path).name)
+                _write_journal(journal, moved)
+                writer.sync()  # The packs, and the journal's directory.
+                _commit_moves(db, moved, groups)
             _unlink(list(moved))
             journal.unlink()
             total += len(moved)
@@ -310,6 +317,29 @@ def _has_row(db: Database, path: str) -> bool:
         return session.exec(found.limit(1)).first() is not None
 
 
+def _require_named(db: Database, root: str, numbers: Sequence[int]) -> None:
+    if numbers and not _named(db, root):
+        raise BackendError(
+            f"No catalog row names a pack of {root}: give the store by "
+            "the path it was added with, and check the database"
+        )
+
+
+@contextmanager
+def _undo_copies(
+    db: Database, writer: samples.PackWriter, moved: Dict[str, str]
+) -> Generator[None, None, None]:
+    """Drop what the block appended to the packs if it fails, unless a row
+    names the copies: the commit can fail after it is made."""
+    mark = writer.number, writer.size
+    try:
+        yield
+    except BaseException:
+        if not moved or not _has_row(db, next(iter(moved.values()))):
+            writer.rewind(*mark)
+        raise
+
+
 def _by_offset(paths: Iterator[str]) -> List[Tuple[str, int, int]]:
     found = []
     for path in paths:
@@ -334,11 +364,7 @@ def compact_store(
     deleted = freed = 0
     with samples.PackWriter(root) as writer:
         numbers = sorted(samples.pack_numbers(writer.dir))
-        if numbers and not _named(db, root):
-            raise BackendError(
-                f"No catalog row names a pack of {root}: give the store by "
-                "the path it was added with, and check the database"
-            )
+        _require_named(db, root, numbers)
         for number in numbers:
             pack = str(writer.dir / f"{number:08d}.pack")
             size = os.stat(fs_path(pack)).st_size
@@ -360,9 +386,8 @@ def compact_store(
                 # Past the last pack, so that a deleted pack's number,
                 # which retired rows may still name, is never given again.
                 writer.fresh()
-            mark = writer.number, writer.size
             moved: Dict[str, str] = {}
-            try:
+            with _undo_copies(db, writer, moved):
                 fd = os.open(fs_path(pack), os.O_RDONLY)
                 try:
                     for path, offset, length in live:
@@ -372,12 +397,6 @@ def compact_store(
                     os.close(fd)
                 writer.sync()
                 _commit_moves(db, moved, groups)
-            except BaseException:
-                # Drop the copies, unless a row names them: the commit
-                # can fail after it is made.
-                if not moved or not _has_row(db, next(iter(moved.values()))):
-                    writer.rewind(*mark)
-                raise
             os.unlink(fs_path(pack))
             deleted += 1
             freed += size - used
@@ -405,7 +424,7 @@ def verify_store(db: Database, store_dir: str) -> List[Tuple[str, str]]:
                 ).all()
             )
         if not sizes and os.stat(fs_path(pack)).st_size:
-            bad.append((pack, "no catalog row names this pack"))
+            bad.append((pack, UNNAMED))
         fd = os.open(fs_path(pack), os.O_RDONLY)
         try:
             for path, offset, length in _by_offset(iter(sizes)):
