@@ -39,7 +39,7 @@ def candidate_digest(ids: Iterable[int]) -> str:
 
 SCOPE = """
 WITH pins AS (
-    SELECT b.id, b.agent_id, a.name, b.tail_watermark,
+    SELECT b.id, b.agent_id, a.name, b.tail_watermark, b.reuse_floor,
            b.raw_rechecked_ns, b.generation_id, g.watermark, g.manifest,
            g.not_indexed, b.blind,
            (SELECT min(d.stream_floor) FROM jobdataset d
@@ -58,6 +58,7 @@ WITH pins AS (
 ), scope AS (
     SELECT c.id, p.agent_id, c.source IS NULL AS raw,
            coalesce(c.retired_ns <= :pin, c.retired_ns IS NOT NULL) AS retired,
+           c.id <= coalesce(p.reuse_floor, 0) OR
            NOT coalesce(p.blind, false) AND EXISTS (
                SELECT 1 FROM huntrange r
                JOIN ledger l USING (plan_hash, engine_build_hash)

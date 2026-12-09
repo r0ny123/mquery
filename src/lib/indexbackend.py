@@ -722,18 +722,32 @@ def _selected(
     remaining_ms: Callable[[], Optional[int]],
     estimate: bool = False,
     index_read: Callable[[int], None] = lambda size: None,
+    floor: int = 0,
 ) -> Tuple[int, Optional[bytes], List[int]]:
     """The watermark, packed candidate ids and ids omitted from the index.
     None in place of the buffer means every id up to the watermark. An
     estimate skips the buffer on zero matches and requires verified
-    segments. The bytes of index read go to `index_read`."""
+    segments. The bytes of index read go to `index_read`. With a `floor`,
+    the segments of a generation that ends at or below it are left out:
+    they hold no id above it."""
     if generation_id is None:
         return 0, b"", []
     gen = session.get(IndexGeneration, generation_id)
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
+    below = (
+        floor
+        and session.execute(
+            sa_select(col(IndexGeneration.manifest))
+            .where(col(IndexGeneration.agent_group) == group)
+            .where(col(IndexGeneration.watermark) <= floor)
+            .order_by(col(IndexGeneration.id).desc())
+            .limit(1)
+        ).scalar()
+    )
+    old = set(parse_manifest(below)) if below else set()
     segments = open_segments(
-        parse_manifest(gen.manifest),
+        [s for s in parse_manifest(gen.manifest) if s not in old],
         session.get_bind(),
         remaining_ms=remaining_ms,
         read=not estimate,
@@ -803,15 +817,22 @@ def candidate_rows(
     reused: Callable[[int, List[int]], Any] = lambda count, ids: None,
     *,
     with_ids: bool = False,
+    floor: int = 0,
 ) -> Iterator[Any]:
     """Yield one catalog column for each candidate in the pinned scope
-    that the `ledger` does not answer. The bytes of index the select
-    read go to `index_read`, and the number of candidates the ledger
-    answers, with the IDs of those that matched, to `reused`. With
-    `with_ids`, yield the catalog ID alongside the value.
+    above `floor` that the `ledger` does not answer. The bytes of index
+    the select read go to `index_read`, and the number of candidates the
+    ledger answers, with the IDs of those that matched, to `reused`.
+    With `with_ids`, yield the catalog ID alongside the value.
     """
     watermark, ids, omitted = _selected(
-        session, group, generation_id, ir, remaining_ms, index_read=index_read
+        session,
+        group,
+        generation_id,
+        ir,
+        remaining_ms,
+        index_read=index_read,
+        floor=floor,
     )
     assert ids is not None, "a search of every file is counted, not listed"
     files = (
@@ -827,7 +848,9 @@ def candidate_rows(
     )
 
     def catalog_rows() -> Iterator[Any]:
-        for chunk in _id_chunks(ids, omitted):
+        for every in _id_chunks(ids, omitted):
+            if not (chunk := [id for id in every if id > floor]):
+                continue
             wanted = literal(chunk, ARRAY(BigInteger))
             rows = session.exec(
                 files.where(col(CatalogFile.id) == any_(wanted))
@@ -845,7 +868,7 @@ def candidate_rows(
             progress()
             yield from rows
             del rows
-        after = watermark
+        after = max(watermark, floor)
         while after < tail_watermark:
             rows = session.exec(
                 files.where(
@@ -916,6 +939,7 @@ def candidate_count(
     pinned_ns: Optional[int],
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     ledger: Ledger = None,
+    floor: int = 0,
 ) -> Tuple[int, int]:
     """How many files a search of every file scans, the catalog files of
     the active pinned scope, and how many of those the `ledger` answers
@@ -931,7 +955,7 @@ def candidate_count(
             func.count().filter(to_scan(pinned_ns, ledger)),
         ).where(
             col(CatalogFile.agent_group) == group,
-            col(CatalogFile.id) <= tail_watermark,
+            col(CatalogFile.id).between(floor + 1, tail_watermark),
         )
     ).one()
     return scan, active - scan
@@ -1119,11 +1143,12 @@ def select_dataset(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).first()
         ir = ALL if blind else resolve_ursadb_ir(job, yarax_job)
-        binding = session.exec(
-            select(JobDataset.job_agent_id).where(
-                JobDataset.id == claim.dataset_pk
-            )
+        binding, floor = session.exec(
+            select(JobDataset.job_agent_id, JobAgent.reuse_floor)
+            .join(JobAgent)
+            .where(JobDataset.id == claim.dataset_pk)
         ).one()
+        floor = floor or 0
         if not begin_select(session, agent.db, claim, binding, blind):
             return
         ledger = search_ledger(session, job, binding)
@@ -1136,6 +1161,7 @@ def select_dataset(
                 job.pinned_ns,
                 remaining_ms,
                 ledger,
+                floor,
             )
             reused.append(known)
         else:
@@ -1153,6 +1179,7 @@ def select_dataset(
                 index_bytes.append,
                 lambda count, ids: (reused.append(count), matched.extend(ids)),
                 with_ids=True,
+                floor=floor,
             )
             expected = 0
             while chunk := list(islice(candidates, pop_size)):

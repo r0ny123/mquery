@@ -142,6 +142,11 @@ def _cancel(job_id: str) -> _Op:
     return "DELETE", _job_path(job_id), {}, _ok
 
 
+def _keep_live(job_id: str, live: bool) -> _Op:
+    path = _job_path(job_id) + "/live"
+    return "POST", path, {"json": {"live": live}}, _ok
+
+
 def _download(job_id: str, match_id: int) -> _Op:
     params = {"job_id": job_id, "match_id": match_id}
     return (
@@ -260,6 +265,11 @@ class Client:
     def cancel(self, job_id: str) -> None:
         self._run(_cancel(job_id))
 
+    def keep_live(self, job_id: str, live: bool = True) -> None:
+        """Keep a done hunt searching new files as they are indexed, or
+        stop (`live=False`). It is done between its passes."""
+        self._run(_keep_live(job_id, live))
+
     def download(self, job_id: str, match_id: int) -> bytes:
         """Download the bytes for a match by its numeric ID."""
         return self._run(_download(job_id, match_id))
@@ -361,6 +371,9 @@ class AsyncClient:
 
     async def cancel(self, job_id: str) -> None:
         await self._run(_cancel(job_id))
+
+    async def keep_live(self, job_id: str, live: bool = True) -> None:
+        await self._run(_keep_live(job_id, live))
 
     async def download(self, job_id: str, match_id: int) -> bytes:
         return await self._run(_download(job_id, match_id))

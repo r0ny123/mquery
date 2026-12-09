@@ -33,6 +33,7 @@ class QueryPageInner extends Component {
         this.handleEditQuery = this.handleEditQuery.bind(this);
         this.handleParseQuery = this.handleParseQuery.bind(this);
         this.handleCancelJob = this.handleCancelJob.bind(this);
+        this.handleKeepLive = this.handleKeepLive.bind(this);
     }
 
     componentDidMount() {
@@ -88,6 +89,12 @@ class QueryPageInner extends Component {
 
     async handleCancelJob() {
         await api.delete(`/job/${this.queryHash}`);
+    }
+
+    async handleKeepLive(live) {
+        await api.post(`/job/${this.queryHash}/live`, { live });
+        this.cancelJobReload();
+        this.trackJob();
     }
 
     handlePageChange(pageNumber) {
@@ -220,6 +227,7 @@ class QueryPageInner extends Component {
                     matches={this.state.matches}
                     pagination={pagination}
                     onCancel={this.handleCancelJob}
+                    onKeepLive={this.handleKeepLive}
                     onSubmitQuery={this.handleSubmitQuery}
                     onEditQuery={this.handleEditQuery}
                     onParseQuery={this.handleParseQuery}

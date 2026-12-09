@@ -34,6 +34,10 @@ def api(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"status": "ok"})
         assert request.method == "GET"
         return httpx.Response(200, json=JOB)
+    if path == "/mquery/api/job/hunt/live":
+        assert request.method == "POST"
+        assert json.loads(request.content) in ({"live": True}, {"live": False})
+        return httpx.Response(200, json={"status": "ok"})
     if path == "/mquery/api/matches/hunt":
         assert request.method == "GET"
         params = dict(request.url.params)
@@ -94,6 +98,7 @@ def test_sync_client():
         assert list(client.matches(job_id, page_size=1)) == [FIRST, SECOND]
         assert client.download(job_id, 7) == b"sample\x00"
         client.cancel(job_id)
+        client.keep_live(job_id)
         rule = client.live_add(RULE, name="watch", enabled=False)
         assert client.live_list()["rules"] == [rule]
         client.live_remove(rule["id"])
@@ -125,6 +130,7 @@ def test_async_client():
             ]
             assert await client.download(job_id, 7) == b"sample\x00"
             await client.cancel(job_id)
+            await client.keep_live(job_id, False)
             rule = await client.live_add(RULE, name="watch", enabled=False)
             assert (await client.live_list())["rules"] == [rule]
             await client.live_remove(rule["id"])
@@ -333,6 +339,16 @@ def test_cli_live_add_and_list(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == "1\n"
     assert cli.main(["live", "ls"]) == 0
     assert json.loads(capsys.readouterr().out) == listing
+
+
+def test_cli_live_keep(monkeypatch):
+    monkeypatch.setenv("MQUERY_URL", "https://example.test/mquery")
+    monkeypatch.setenv("MQUERY_TOKEN", "token")
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(api))
+    )
+    assert cli.main(["live", "keep", "hunt"]) == 0
+    assert cli.main(["live", "keep", "hunt", "--off"]) == 0
 
 
 def test_cli_usage_error_exits_one(capsys):
