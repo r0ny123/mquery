@@ -32,12 +32,20 @@ class YaraxRuleset(SQLModel, table=True):
     """
 
     __table_args__ = (
-        UniqueConstraint("source_sha256", "engine_version", "options"),
+        UniqueConstraint(
+            "source_sha256",
+            "engine_version",
+            "options",
+            "engine_build_hash",
+            name="uq_yaraxruleset_build",
+            postgresql_nulls_not_distinct=True,
+        ),
     )
 
     id: Union[int, None] = Field(default=None, primary_key=True)
     source_sha256: str = Field(index=True)
     engine_version: str
+    engine_build_hash: Optional[str] = None
     options: str
     """Canonical JSON of lib.yarax.Options."""
 
@@ -79,6 +87,8 @@ class YaraxJob(SQLModel, table=True):
     ruleset_id: Optional[int] = Field(
         default=None, foreign_key="yaraxruleset.id", index=True
     )
+    plan_hash: Optional[str] = None
+    engine_build_hash: Optional[str] = None
     translator_key: Optional[str] = None
     """Translator version and options, as JSON."""
     translation: Any = Field(

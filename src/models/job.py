@@ -198,6 +198,17 @@ class Job(JobView, table=True):
     """What a search's results depend on besides the files (see reuse.py).
     A later search with the same key can take them over."""
 
+    parent_job_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            ForeignKey(
+                "job.internal_id", name="fk_job_parent", ondelete="SET NULL"
+            ),
+            unique=True,
+        ),
+    )
+    """Finished search that this follower was created from."""
+
     internal_id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique job database ID."""
 

@@ -306,6 +306,20 @@ def test_submission_ties_the_job_to_its_ruleset(env, monkeypatch):
     assert len(env.rows(YaraxRuleset)) == 2
 
 
+def test_submission_records_plan_and_separates_engine_builds(env, monkeypatch):
+    first = env.db.get_job(submit(env, monkeypatch, RULE).query_hash)
+    monkeypatch.setattr(yarax, "engine_build_hash", lambda: "other-build")
+    second = env.db.get_job(submit(env, monkeypatch, RULE).query_hash)
+    links = {row.job_id: row for row in env.rows(YaraxJob)}
+    old, new = links[first.internal_id], links[second.internal_id]
+    assert old.plan_hash and new.plan_hash
+    assert old.engine_build_hash != new.engine_build_hash == "other-build"
+    assert old.ruleset_id != new.ruleset_id
+    assert {row.engine_version for row in env.rows(YaraxRuleset)} == {
+        yarax.engine_version()
+    }
+
+
 def test_syntax_only_yarax_reads_is_just_accepted(env, monkeypatch):
     xor = RULE.replace(" condition", " xor fullword condition")
     job = env.db.get_job(submit(env, monkeypatch, xor).query_hash)

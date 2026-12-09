@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from functools import cache
 from importlib import metadata
 from mmap import ACCESS_READ, mmap
 from typing import (
@@ -78,6 +79,23 @@ CAP_BOUND_CHECKED_FOR = "1.25.0"
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
     return metadata.version("yara-x").removesuffix("+mquery.1")
+
+
+@cache
+def _engine_build_hash(version: str) -> str:
+    binding = importlib.import_module("yara_x.yara_x")
+    path = binding.__file__
+    if path is None:
+        raise RuntimeError("YARA-X binding has no on-disk build")
+    with open(path, "rb") as native:
+        digest = hashlib.file_digest(native, "sha256")
+    digest.update(b"\0" + version.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def engine_build_hash() -> str:
+    """Fingerprint the native binding and its full distribution version."""
+    return _engine_build_hash(metadata.version("yara-x"))
 
 
 class Options(NamedTuple):

@@ -17,7 +17,7 @@ shared sweep has no pins of its own.
 
 import hashlib
 import json
-from typing import AbstractSet, Dict, List, NamedTuple, Optional
+from typing import AbstractSet, Any, Dict, List, NamedTuple, Optional, Sequence
 
 from sqlalchemy import or_, select as sa_select, text
 from sqlalchemy.orm import aliased
@@ -37,8 +37,93 @@ from .models.yarax import YaraxRuleset
 INDEX_SALT = 1
 
 
-# Modules whose answers change from one scan to the next.
-NON_DETERMINISTIC = frozenset({"time", "env"})
+# Only modules whose answers are fixed by the file and scan inputs.
+DETERMINISTIC_MODULES = frozenset(
+    {
+        "crx",
+        "dex",
+        "dotnet",
+        "elf",
+        "hash",
+        "lnk",
+        "macho",
+        "math",
+        "pe",
+        "string",
+        "zip",
+    }
+)
+
+
+def _deterministic(imports: Optional[Sequence[str]]) -> bool:
+    return imports is not None and DETERMINISTIC_MODULES.issuperset(imports)
+
+
+def _verdict_settings(
+    session: Session, required_plugins: Sequence[str]
+) -> Dict[str, Any]:
+    from .db import MQUERY_PLUGIN_NAME
+
+    config, mquery = app_config.yarax, app_config.mquery
+    plugin_config = session.exec(
+        select(ConfigEntry.plugin, ConfigEntry.key, ConfigEntry.value).where(
+            ConfigEntry.plugin != MQUERY_PLUGIN_NAME
+        )
+    ).all()
+    return {
+        "index": INDEX_SALT,
+        "scan": [
+            config.scan_timeout,
+            config.max_file_size,
+            config.match_cap_limit,
+        ],
+        "match_limit": mquery.match_limit,
+        "required_plugins": sorted(set(required_plugins)),
+        "plugins": mquery.plugins,
+        "plugin_config": sorted(list(row) for row in plugin_config),
+    }
+
+
+def _hash(parts: Dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(parts, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def plan_hash(
+    session: Session,
+    compiled_sha256: Optional[str],
+    imports: Optional[Sequence[str]],
+    options: str,
+    translator_key: Optional[str],
+    author: str,
+    *,
+    files_limit: int = 0,
+    required_plugins: Sequence[str] = (),
+) -> Optional[str]:
+    """Identify one admitted member. A missing plan keeps it run-local."""
+    from .plugins import parse_plugin_list
+
+    if (
+        not compiled_sha256
+        or not _deterministic(imports)
+        # A fallback to a full scan can exhaust a candidate limit.
+        or files_limit
+        or app_config.mquery.yara_limit
+        or parse_plugin_list(app_config.mquery.plugins)
+    ):
+        return None
+    settings = _verdict_settings(session, required_plugins)
+    return _hash(
+        {
+            **settings,
+            "rules": compiled_sha256,
+            "options": options,
+            "translator": translator_key,
+            "author": author,
+            "hard_timeout": app_config.yarax.hard_timeout,
+        }
+    )
 
 
 def key(
@@ -54,8 +139,8 @@ def key(
     in), the engine and its compile options, the translator and its
     options, the scan settings that can change a verdict (scan_timeout,
     max_file_size, match_cap_limit), match_limit and the plugins.
-    None when the rules have no compiled hash, import a module in
-    NON_DETERMINISTIC (or were compiled before their imports were kept),
+    None when the rules have no compiled hash, import a module outside the
+    deterministic allowlist (or were compiled before their imports were kept),
     or when files_limit or yara_limit is set: those count candidates,
     and the index selects fewer of the files an earlier run found in the
     tail, and when a filter plugin scans other bytes than the index read.
@@ -63,7 +148,6 @@ def key(
     Workers scan with their own configuration, which the web server
     can't see, so these settings are the web server's: keep them the
     same everywhere."""
-    from .db import MQUERY_PLUGIN_NAME
     from .plugins import changes_bytes, load_plugins, parse_plugin_list
 
     ruleset = session.get(YaraxRuleset, ruleset_id) if ruleset_id else None
@@ -71,34 +155,21 @@ def key(
         return None
     if files_limit or app_config.mquery.yara_limit:
         return None
-    if ruleset.imports is None or NON_DETERMINISTIC & set(ruleset.imports):
+    if not _deterministic(ruleset.imports):
         return None
-    config, mquery = app_config.yarax, app_config.mquery
-    if changes_bytes(load_plugins(parse_plugin_list(mquery.plugins))):
+    if changes_bytes(
+        load_plugins(parse_plugin_list(app_config.mquery.plugins))
+    ):
         return None  # Every search scans every file (see select_dataset).
-    plugin_config = session.exec(
-        select(ConfigEntry.plugin, ConfigEntry.key, ConfigEntry.value).where(
-            ConfigEntry.plugin != MQUERY_PLUGIN_NAME
-        )
-    ).all()
-    parts = {
-        "rules": ruleset.compiled_sha256,
-        "engine": ruleset.engine_version,
-        "options": ruleset.options,
-        "translator": translator_key,
-        "index": INDEX_SALT,
-        "scan": [
-            config.scan_timeout,
-            config.max_file_size,
-            config.match_cap_limit,
-        ],
-        "match_limit": mquery.match_limit,
-        "required_plugins": sorted(set(required_plugins)),
-        "plugins": mquery.plugins,
-        "plugin_config": sorted(list(row) for row in plugin_config),
-    }
-    blob = json.dumps(parts, sort_keys=True).encode()
-    return hashlib.sha256(blob).hexdigest()
+    return _hash(
+        {
+            **_verdict_settings(session, required_plugins),
+            "rules": ruleset.compiled_sha256,
+            "engine": ruleset.engine_version,
+            "options": ruleset.options,
+            "translator": translator_key,
+        }
+    )
 
 
 class Plan(NamedTuple):
@@ -214,7 +285,7 @@ def take_over(
                     AND (c.retired_ns IS NULL OR c.retired_ns > :pinned_ns)
                 WHERE b.job_id = :job AND c.path = m.file
             )
-            ON CONFLICT (job_id, md5(file)) DO NOTHING
+            ON CONFLICT (job_id, md5(file)) WHERE catalog_file_id IS NULL DO NOTHING
             """
         ),
         {

@@ -1,5 +1,4 @@
-"""Livehunt tests. The database ones need Postgres, as in conftest, and
-fail without it."""
+"""Livehunt tests. The database ones need Postgres, as in conftest."""
 
 import importlib
 import sys
@@ -317,6 +316,24 @@ def create(name="r", raw=HIT, user=ANON, **kw):
 def update(rule_id, user=ANON, **kw):
     data = schema.LivehuntRuleSchema(**kw)
     return app.livehunt_update_rule(rule_id, data, user)
+
+
+def test_livehunt_records_each_admitted_member_build(lh_env):
+    regular = create("regular")["rule"]
+    volatile = create("volatile", 'import "time" rule t { condition: true }')[
+        "rule"
+    ]
+    with lh_env.db.session() as session:
+        first = session.get(livehunt.LivehuntVersion, 1)
+        second = session.get(livehunt.LivehuntVersion, 2)
+    regular_id, volatile_id = str(regular["id"]), str(volatile["id"])
+    assert first.member_plans[regular_id]["plan_hash"]
+    assert second.member_plans[regular_id] == first.member_plans[regular_id]
+    assert second.member_plans[volatile_id] == {
+        "plan_hash": None,
+        "engine_build_hash": yarax.engine_build_hash(),
+    }
+    assert "plan_hash" not in regular
 
 
 def test_livehunt_api_crud(lh_env):

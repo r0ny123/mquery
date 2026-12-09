@@ -77,6 +77,8 @@ def compile_bounded(
     source: str,
     slots: Optional[threading.BoundedSemaphore] = None,
     keep_blob: bool = True,
+    *,
+    opts: Optional[yarax.Options] = None,
 ) -> yarax.Compiled:
     """Compile a rule as a search or a livehunt save does, storing
     nothing: in a child process, within compile_timeout, in one of
@@ -87,7 +89,7 @@ def compile_bounded(
     try:
         return yarax.compile_isolated(
             source,
-            options(),
+            opts if opts is not None else options(),
             timeout=app_config.yarax.compile_timeout,
             memory=app_config.yarax.compile_memory,
             keep_blob=keep_blob,
@@ -100,13 +102,25 @@ def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, str]:
     return dict(
         source_sha256=yarax.source_sha256(raw_yara),
         engine_version=yarax.engine_version(),
+        engine_build_hash=yarax.engine_build_hash(),
         options=opts.key(),
     )
 
 
 def _known(db: Database, key: Dict[str, str]) -> Optional[YaraxRuleset]:
+    # An old verdict can still admit a search without a ledger identity.
+    build = col(YaraxRuleset.engine_build_hash)
     with db.session() as session:
-        return session.exec(select(YaraxRuleset).filter_by(**key)).first()
+        return session.exec(
+            select(YaraxRuleset)
+            .filter_by(
+                source_sha256=key["source_sha256"],
+                engine_version=key["engine_version"],
+                options=key["options"],
+            )
+            .where((build == key["engine_build_hash"]) | build.is_(None))
+            .order_by(build.is_(None))
+        ).first()
 
 
 # What may come before the first rule: blanks, comments, imports and
@@ -270,7 +284,7 @@ def _translation_memo(
 ) -> Tuple[str, str, str]:
     return (
         key["source_sha256"],
-        key["engine_version"],
+        key["engine_build_hash"],
         f"translate:{key['options']}:{translator.request_key(wanted)}",
     )
 
@@ -325,7 +339,7 @@ def translate_known(
         return yarax.Translation(result=earlier.translation)
     key = dict(
         source_sha256=ruleset.source_sha256,
-        engine_version=ruleset.engine_version,
+        engine_build_hash=ruleset.engine_build_hash or "",
         options=ruleset.options,
     )
     memo = _translation_memo(key, wanted)

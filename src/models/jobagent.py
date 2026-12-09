@@ -1,4 +1,9 @@
-from sqlalchemy import BigInteger, ForeignKey, Integer
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Integer,
+)
 from sqlmodel import SQLModel, Field, Relationship, Column
 from typing import Optional, Union, TYPE_CHECKING
 
@@ -31,6 +36,11 @@ class JobAgent(SQLModel, table=True):
     """Catalog ids up to this one have their outcome from the job's
     reused_from search, and are not selected again."""
 
+    start_id: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
+    high_water: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    follow: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
     job_id: int = Field(
         sa_column=Column(
             ForeignKey("job.internal_id", ondelete="CASCADE"), nullable=False
