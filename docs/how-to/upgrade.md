@@ -26,6 +26,11 @@ fails, and the daemon and indexer do not start.
 4. Check that the services are healthy (`docker compose ps`) and run a
    search.
 
+Some migrations rebuild an index on a large table, and writes to that
+table wait while it runs, so the web service takes longer to come up. The
+cost estimates added in December 2026 rebuild an index on the file
+catalog: about 1 second per 18 million catalog rows.
+
 Running searches are not lost: their steps are leased from Postgres, and a
 step whose worker stopped is picked up again by the new workers.
 
