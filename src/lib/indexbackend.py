@@ -14,6 +14,8 @@ stored IR widens to a full scan. Never fewer candidates than the index
 promises.
 """
 
+from array import array
+from bisect import bisect_left
 import hashlib
 from heapq import merge
 import importlib
@@ -24,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from struct import iter_unpack, unpack_from
 import tempfile
 import threading
@@ -813,6 +816,41 @@ def candidate_rows(
         if scan:
             yield (id, value) if with_ids else value
     reused(known, matched)
+
+
+def admits(
+    session: Session,
+    group: str,
+    generation_id: Optional[int],
+    ir: str,
+    remaining_ms: Callable[[], Optional[int]] = lambda: None,
+) -> Tuple[Callable[[int], bool], int]:
+    """Whether a search with the IR `ir` pinned on the generation would
+    select a catalog id, before retirements and the ledger: an index
+    candidate, an id the generation omits, or one above its watermark
+    (the tail). With the bytes of ids that answer holds."""
+    if ir == ALL:
+        return (lambda id: True), 0
+    watermark, ids, omitted = _selected(
+        session, group, generation_id, ir, remaining_ms
+    )
+    assert ids is not None
+    if len(ids) % 8:
+        raise BackendError("ursadb returned a truncated id buffer")
+    if sys.byteorder == "little":
+        sorted_ids: Any = memoryview(ids).cast("Q")
+    else:
+        sorted_ids = array("Q", ids)
+        sorted_ids.byteswap()
+    extra = frozenset(omitted)
+
+    def selected(id: int) -> bool:
+        if id > watermark or id in extra:
+            return True
+        at = bisect_left(sorted_ids, id)
+        return at < len(sorted_ids) and sorted_ids[at] == id
+
+    return selected, len(ids)
 
 
 def set_statement_timeout(session: Session, ms: int) -> None:

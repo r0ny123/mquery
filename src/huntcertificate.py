@@ -19,6 +19,11 @@ from .models.jobagent import JobAgent
 from .models.yarax import YaraxJob, YaraxRuleset
 
 
+# Files of a shared sweep's batch that a member's own select leaves out,
+# in the member's outcome counts.
+INDEX_EXCLUDED = "index_excluded"
+
+
 def _json_hash(value: Any) -> str:
     return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -62,6 +67,7 @@ WITH pins AS (
                  AND c.id <= r.last_id AND c.source IS NOT NULL
                  AND NOT coalesce(c.retired_ns <= r.pinned_ns, false)
            ) AS inherited,
+           c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL AS unindexed,
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL
                OR p.stream_floor IS NOT NULL AS mandatory
     FROM pins p JOIN catalogfile c
@@ -79,13 +85,15 @@ class ScopeEvidence(NamedTuple):
     exact_candidates: bool
     inherited: int
     excluded: int
+    unindexed: int = 0
 
 
 def catalog_evidence(
     session: Session, work: Job
-) -> tuple[dict[str, Any], int, int]:
+) -> tuple[dict[str, Any], int, int, int]:
     """The catalog side of the certificate, read as of the scope pin:
-    its fields, the inherited and the required file counts."""
+    its fields, the inherited, the required and the active unindexed
+    file counts."""
     params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
     connection = session.connection()
     pins = connection.execute(
@@ -95,7 +103,7 @@ def catalog_evidence(
         ),
         params,
     ).all()
-    catalog, raw, retired, inherited, required = connection.execute(
+    catalog, raw, retired, inherited, required, unindexed = connection.execute(
         text(
             SCOPE
             + """
@@ -104,6 +112,8 @@ def catalog_evidence(
                    count(*) FILTER (WHERE retired),
                    count(*) FILTER (WHERE inherited AND NOT retired),
                    count(*) FILTER (WHERE mandatory AND NOT retired
+                                    AND NOT inherited),
+                   count(*) FILTER (WHERE unindexed AND NOT retired
                                     AND NOT inherited)
             FROM scope
             """
@@ -125,14 +135,14 @@ def catalog_evidence(
         not_indexed_count=len(omitted_ids),
         not_indexed_sha256=candidate_digest(omitted_ids),
     )
-    return fields, inherited, required
+    return fields, inherited, required, unindexed
 
 
 def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
     """Check the actual queued IDs against the catalog as of the scope pin."""
     params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
     connection = session.connection()
-    fields, inherited, required = catalog_evidence(session, work)
+    fields, inherited, required, unindexed = catalog_evidence(session, work)
     catalog = fields["catalog_files"]
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     covered_batches: Counter[str] = Counter()
@@ -200,6 +210,7 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
         and required_seen == required,
         inherited,
         catalog - valid - inherited,
+        unindexed,
     )
 
 
@@ -231,24 +242,36 @@ def build(
             )
         )
     member = str(job.internal_id)
+    tally = scope.counts.get(member, {})
     counts = {
-        kind: scope.counts.get(member, {}).get(kind, 0)
-        for kind in (*yarax.OUTCOMES, "filtered")
+        kind: tally.get(kind, 0) for kind in (*yarax.OUTCOMES, "filtered")
     }
+    # A sweep member's candidates are those of the shared pass that its
+    # own select holds. Files the index never read are always its own:
+    # leaving them out can't be covered. Its own ids are not recorded,
+    # so it has no digest of them.
+    left_out = tally.get(INDEX_EXCLUDED, 0)
+    candidates = scope.fields["candidate_count"] - left_out
+    digest = None if left_out else scope.fields.get("candidate_digest")
     covered = (
         scope.exact_candidates
+        and left_out <= scope.fields["candidate_count"] - scope.unindexed
         and scope.covered_batches[member] == scope.batches
-        and sum(counts.values()) == scope.fields["candidate_count"]
+        and sum(counts.values()) == candidates
         and scope.inherited >= 0
         and scope.excluded >= 0
     )
     certificate = dict(
         version=1,
-        **scope.fields,
+        **dict(
+            scope.fields, candidate_count=candidates, candidate_digest=digest
+        ),
         rule_plan_hash=plan_hash,
         engine_build_hash=admitted.engine_build_hash if admitted else None,
         outcome_counts=dict(
-            counts, reused=scope.inherited, index_excluded=scope.excluded
+            counts,
+            reused=scope.inherited,
+            index_excluded=scope.excluded + left_out,
         ),
         coverage_ok=covered,
     )
@@ -302,7 +325,8 @@ def _pending_canary(
 def verify(session: Session, job_id: str) -> bool:
     """Replay the catalog scope of a finished job and check the stored
     counts against it. The candidate IDs are not kept once the certificate
-    is stored (only their digest), so those are not replayed."""
+    is stored (only their digest), so those are not replayed. A sweep
+    member the index narrowed has no digest: its own IDs are not kept."""
     job = session.exec(select(Job).where(Job.id == job_id)).one_or_none()
     if job is None or job.status != JobStatus.done or job.certificate is None:
         return False
@@ -310,7 +334,7 @@ def verify(session: Session, job_id: str) -> bool:
     if work is None:
         return False
     cert = job.certificate
-    fields, _, _ = catalog_evidence(session, work)
+    fields, *_ = catalog_evidence(session, work)
     counts = cert["outcome_counts"]
     reused, excluded = counts["reused"], counts["index_excluded"]
     return (

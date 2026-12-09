@@ -120,7 +120,7 @@ def test_verify_rejects_a_changed_certificate_count(monkeypatch):
     job = Job(status=JobStatus.done, certificate=record)
     session.exec.return_value.one_or_none.return_value = job
     monkeypatch.setattr(
-        huntcertificate, "catalog_evidence", lambda *args: (evidence, 0, 0)
+        huntcertificate, "catalog_evidence", lambda *args: (evidence, 0, 0, 0)
     )
     assert huntcertificate.verify(session, "job")
     job.certificate = {**record, "candidate_count": 3}

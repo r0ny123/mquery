@@ -2500,43 +2500,198 @@ def test_search_waits_for_a_shard_worker_to_return(
     assert set(paths) == expected
 
 
-def test_shared_sweep_only_scans_each_workers_shard(
-    ursadb_env, shards, monkeypatch
-):
+@pytest.fixture
+def sweep_lane(monkeypatch):
+    """Every search waits for the sweep, which starts at once, on a
+    sweep engine of this test. Gives the files read per (group, name)."""
     monkeypatch.setenv("LANES_ENABLED", "true")
     monkeypatch.setenv("LANES_SWEEP_INTERVAL", "0")
     config.app_config.lanes.clear_cache()
-    db = ursadb_env.db
     engine = sweep.Engine()
     monkeypatch.setattr(sweep, "_engine", engine)
-    scans = Counter()
+    reads = Counter()
     scan_files = sweep.scan_files
 
     def record(agent, job, scanner, names, *rest):
         for name in names:
-            scans[agent.group_id, name] += 1
+            reads[agent.group_id, name] += 1
         return scan_files(agent, job, scanner, names, *rest)
 
     monkeypatch.setattr(sweep, "scan_files", record)
-    try:
-        jobs = [
-            ursadb_env.submit(f"rule {name} {{ condition: true }}")
-            for name in ("a", "b")
-        ]
-        db.watch_searches(db.now())
-        for group in shards:
-            _drain_group(db, group)
-        assert scans == Counter(
-            (group, path) for group, files in shards.items() for path in files
-        )
-        first, second = (db.get_job(job_id) for job_id in jobs)
-        assert first.sweep_id == second.sweep_id and first.sweep_id is not None
-        for job in (first, second):
-            assert job.status == JobStatus.done
-            assert ursadb_env.matched(job.id) == {path for _, path in scans}
-    finally:
-        engine.stop()
-        config.app_config.lanes.clear_cache()
+    yield reads
+    engine.stop()
+    config.app_config.lanes.clear_cache()
+
+
+def test_shared_sweep_only_scans_each_workers_shard(
+    ursadb_env, shards, sweep_lane
+):
+    db = ursadb_env.db
+    jobs = [
+        ursadb_env.submit(f"rule {name} {{ condition: true }}")
+        for name in ("a", "b")
+    ]
+    db.watch_searches(db.now())
+    for group in shards:
+        _drain_group(db, group)
+    assert sweep_lane == Counter(
+        (group, path) for group, files in shards.items() for path in files
+    )
+    first, second = (db.get_job(job_id) for job_id in jobs)
+    assert first.sweep_id == second.sweep_id and first.sweep_id is not None
+    for job in (first, second):
+        assert job.status == JobStatus.done
+        assert ursadb_env.matched(job.id) == {path for _, path in sweep_lane}
+
+
+UNION_RULES = {
+    "a": 'rule a { strings: $a = "NEEDLE_UNION_AAAA" condition: $a }',
+    "b": 'rule b { strings: $b = "NEEDLE_UNION_BBBB" condition: $b }',
+    "ab": (
+        'rule ab { strings: $a = "NEEDLE_UNION_AAAA" '
+        '$b = "NEEDLE_UNION_BBBB" condition: $a and $b }'
+    ),
+    # No index query: every file is its candidate.
+    "every": "rule n { condition: uint8(0) == 0x4E }",
+}
+
+
+def _union_corpus(ursadb_env, tmp_path):
+    """Raw and stored files with either needle, both or none, a retired
+    one, and a tail above the generation's watermark."""
+    db, store = ursadb_env.db, tmp_path / "store"
+    a, b = b"NEEDLE_UNION_AAAA", b"NEEDLE_UNION_BBBB"
+    raw = [("ra", b"r" * 900 + a), ("rb", b"s" * 900 + b)]
+    raw += [("rab", b"t" * 900 + a + b), ("rgone", b"u" * 900 + a)]
+    raw += [(f"plain{i}", f"plain {i} ".encode() * 90) for i in range(4)]
+    raw += [("N-plain", b"N" + b"v" * 900)]
+    _, paths = ursadb_env.add_files(raw)
+    for name, content in [("sa", a + b"w" * 900), ("sx", b"x" * 901)]:
+        src = ursadb_env.corpus_dir / name
+        src.write_bytes(content)
+        indexer.add_files(db, "default", [str(src)], str(store))
+    indexer.drain(db, "default", ursadb_env.opts())
+    db.retire_catalog_files([paths[3]])
+    ursadb_env.add_files([("tail-a", b"y" * 900 + a), ("tail", b"z" * 900)])
+
+
+def _union_result(ursadb_env, job_id):
+    verify = importlib.import_module(f"{_pkg}.huntcertificate").verify
+
+    db = ursadb_env.db
+    job = db.get_job(job_id)
+    cert = db.get_job_detail(job_id).certificate
+    with db.session() as session:
+        assert verify(session, job_id)
+    counts = cert["outcome_counts"]
+    return (
+        job.status,
+        job.files_errored,
+        frozenset(
+            (m["file"], tuple(m["matches"]))
+            for m in db.get_job_matches(job_id, limit=1000).matches
+        ),
+        cert["candidate_count"],
+        {kind: counts.get(kind, 0) for kind in ("match", "no_match")},
+        counts["index_excluded"] + counts["reused"],
+    )
+
+
+def _alone(ursadb_env, monkeypatch, keys):
+    monkeypatch.setenv("LANES_ENABLED", "false")
+    config.app_config.lanes.clear_cache()
+    results = {}
+    for key in keys:
+        job_id = ursadb_env.submit(UNION_RULES[key])
+        ursadb_env.drain_jobs()
+        results[key] = _union_result(ursadb_env, job_id)
+        assert results[key][0] == JobStatus.done
+    return results
+
+
+def _together(ursadb_env, monkeypatch, keys):
+    """The searches of `keys` in one sweep, by key."""
+    db = ursadb_env.db
+    monkeypatch.setenv("LANES_ENABLED", "true")
+    monkeypatch.setenv("LANES_INTERACTIVE", "0")
+    monkeypatch.setenv("LANES_BATCH", "0")
+    config.app_config.lanes.clear_cache()
+    jobs = {key: ursadb_env.submit(UNION_RULES[key]) for key in keys}
+    db.watch_searches(db.now())
+    assert len({db.get_job(j).sweep_id for j in jobs.values()}) == 1
+    ursadb_env.drain_jobs()
+    assert all(db.get_job(j).sweep_id for j in jobs.values())
+    return jobs
+
+
+@pytest.mark.parametrize(
+    "together", [("a", "b", "ab"), ("a", "b", "ab", "every")]
+)
+def test_shared_sweep_reads_the_union_and_matches_each_search_alone(
+    ursadb_env, monkeypatch, tmp_path, together, sweep_lane
+):
+    _union_corpus(ursadb_env, tmp_path)
+    alone = _alone(ursadb_env, monkeypatch, together)
+    # Run alone, the stored samples' ranges closed: the next run of a
+    # plan reuses them.
+    rerun = ursadb_env.submit(UNION_RULES["a"])
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(rerun).candidates_reused > 0
+    assert _union_result(ursadb_env, rerun)[2] == alone["a"][2]
+
+    # Alone, the sweep lane is off; it is on from here.
+    jobs = _together(ursadb_env, monkeypatch, together)
+    for key, job_id in jobs.items():
+        assert _union_result(ursadb_env, job_id) == alone[key]
+    # Each file read once, and only if a member's own select holds it.
+    read = Counter({Path(name).name: n for (_, name), n in sweep_lane.items()})
+    assert set(read.values()) == {1}
+    union = {"ra", "rb", "rab", "sa", "tail-a", "tail"}
+    if "every" in together:
+        union |= {f"plain{i}" for i in range(4)} | {"N-plain", "sx"}
+    stored = {"sa", "sx"} & union
+    assert len(read) == len(union)
+    assert {name for name in read if name in union - stored} == union - stored
+
+
+@pytest.mark.parametrize("fallback", ["select fails", "over the bytes kept"])
+def test_a_member_without_its_select_takes_every_file(
+    ursadb_env, monkeypatch, tmp_path, sweep_lane, fallback
+):
+    _union_corpus(ursadb_env, tmp_path)
+    alone = _alone(ursadb_env, monkeypatch, ("a", "b"))
+    admits = indexbackend.admits
+
+    def failing(session, group, generation, ir, *rest):
+        if b"AAAA".hex() in ir:  # rule a's needle
+            raise indexbackend.BackendError("ursadb select ran out of time")
+        return admits(session, group, generation, ir, *rest)
+
+    if fallback == "select fails":
+        monkeypatch.setattr(indexbackend, "admits", failing)
+    else:
+        monkeypatch.setattr(sweep, "ADMITS_BYTES", 0)
+    jobs = _together(ursadb_env, monkeypatch, ("a", "b"))
+    for key, job_id in jobs.items():
+        status, errored, matches, count, outcomes, _ = alone[key]
+        result = _union_result(ursadb_env, job_id)
+        assert result[:3] == (status, errored, matches)
+        assert result[4]["match"] == outcomes["match"]
+    # Rule a took every active file, so all 12 were read.
+    assert len(sweep_lane) == 12
+
+
+def test_a_member_that_leaves_out_unindexed_files_is_not_covered(
+    ursadb_env, monkeypatch, tmp_path, sweep_lane
+):
+    _union_corpus(ursadb_env, tmp_path)
+    monkeypatch.setattr(
+        indexbackend, "admits", lambda *args: ((lambda id: False), 0)
+    )
+    job_id = _together(ursadb_env, monkeypatch, ("a",))["a"]
+    certificate = ursadb_env.db.get_job_detail(job_id).certificate
+    assert not certificate["coverage_ok"]
+    assert certificate["candidate_digest"] is None
 
 
 def test_raw_file_changed_after_indexing_is_not_missed(ursadb_env):
