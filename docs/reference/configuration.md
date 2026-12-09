@@ -90,7 +90,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 
 | Key | Environment variable | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `enabled` | `CANARY_ENABLED` | boolean | `false` | After each search, scan a small sample of the files the index left out, against a relaxed version of the search's plan, within about 10 seconds of CPU. A match there means the index wrongly excluded a file, and it is recorded with the search. An audit that can't run is retried up to 3 times, then shown as unavailable. |
+| `enabled` | `CANARY_ENABLED` | boolean | `false` | After each search, scan a small sample of the files the index left out, against a relaxed version of the search's plan, within about 10 seconds of CPU. A match there means the index wrongly excluded a file, and it is recorded with the search. An audit that can't run is retried up to 3 times, then shown as unavailable. One that can't draw its full sample within its share of that time is shown as partial. |
 
 ## Other environment variables
 

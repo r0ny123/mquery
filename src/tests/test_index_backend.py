@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
 import pytest
-from sqlalchemy import create_engine, event, text, update
+from sqlalchemy import and_, create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, col, select
 
@@ -35,6 +35,7 @@ app = importlib.import_module(f"{_pkg}.app")
 config = importlib.import_module(f"{_pkg}.config")
 dbmodule = importlib.import_module(f"{_pkg}.db")
 huntcanary = importlib.import_module(f"{_pkg}.huntcanary")
+canaryplan = importlib.import_module(f"{_pkg}.lib.canaryplan")
 huntcertificate = importlib.import_module(f"{_pkg}.huntcertificate")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
@@ -726,12 +727,72 @@ def test_completed_catalog_hunt_records_a_canary_miss(
     assert huntcanary._claim(db, "default") is None
 
 
-def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
+def test_a_canary_whose_draw_runs_out_of_budget_is_partial(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    """The audit draws only from the files the search itself excluded:
-    600 the ledger answers do not crowd out 8 new real misses."""
+    ids, _ = ursadb_hunt.add_files([("lost", b"needle"), ("real", b"needlex")])
     db = ursadb_hunt.db
+    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("s", ids)])
+    assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    real = {"lit": b"needlex".hex()}
+    fake_ursadb.select = lambda segments, ir, deadline: (
+        ids[1:] if json.loads(ir) == real else ids,
+        True,
+    )
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
+    )
+    monkeypatch.setattr(
+        indexbackend, "resolve_ursadb_ir", lambda *args: json.dumps(real)
+    )
+    # Too wide to list, too many to list, and no CPU left to try ids.
+    monkeypatch.setattr(canaryplan, "relax", lambda ir: "all")
+    monkeypatch.setattr(huntcanary, "LIST_SIZE", 0)
+    monkeypatch.setattr(huntcanary, "DRAW_CPU_SECONDS", -1)
+    monkeypatch.setattr(
+        huntcanary, "_bounded", lambda audit: huntcanary._run(db, audit)
+    )
+    job_id = ursadb_hunt.submit(
+        'rule r { strings: $a = "needle" condition: $a }'
+    )
+    ursadb_hunt.drain()
+    huntcanary._tick(db, "default")
+    report = db.get_job_detail(job_id).certificate["canary"]["default"]
+    assert (report["status"], report["sampled"]) == ("partial", 0)
+    assert report["reason"] == "the draw ran out of budget"
+
+
+@pytest.mark.parametrize(
+    "wide, list_size", [(False, None), (True, None), (True, 0), (True, "slow")]
+)
+def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
+    ursadb_hunt, fake_ursadb, monkeypatch, wide, list_size
+):
+    """The audit draws only from the files the search itself excluded:
+    600 the ledger answers do not crowd out 8 new real misses. A relaxed
+    plan too wide to list draws catalog ids: it lists the few the search
+    answered itself, or, when there are too many to list, tries random
+    ones."""
+    db = ursadb_hunt.db
+    if wide:
+        monkeypatch.setattr(canaryplan, "relax", lambda ir: "all")
+    if list_size == "slow":
+        # Every catalog query takes a few ms: the listing is cut off.
+        monkeypatch.setattr(huntcanary, "LIST_MS", 1)
+        to_scan = indexbackend.to_scan
+        slow = text("(SELECT count(*) FROM generate_series(1, 300000)) > 0")
+        monkeypatch.setattr(
+            indexbackend, "to_scan", lambda *args: and_(to_scan(*args), slow)
+        )
+    elif list_size is not None:
+        monkeypatch.setattr(huntcanary, "LIST_SIZE", list_size)
+    probes = []
+    probe = huntcanary._probe
+    monkeypatch.setattr(
+        huntcanary, "_probe", lambda *args: probes.append(1) or probe(*args)
+    )
     content = {}
     root = ursadb_hunt.segment("probe", []).parent
 
@@ -788,7 +849,9 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
         huntcanary._tick(db, "default")
         report = db.get_job_detail(job_id).certificate["canary"]["default"]
         assert report["status"] == "miss" and report["sampled"] == 8
+        assert report["population"] == ("catalog" if wide else "relaxed")
         assert report["miss"]["catalog_file_id"] in new
+        assert bool(probes) == (list_size is not None)
         # The next search reuses the first one's range, not this one's.
         with db.session() as session:
             session.execute(
@@ -1381,6 +1444,80 @@ def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
     assert job.certificate["outcome_counts"]["reused"] == 0
     assert job.certificate["coverage_ok"]
     assert ledger(db, second) == []
+
+
+def _late_select(db, job_id, before, after, monkeypatch):
+    """Run a search's first select twice: its lease runs out, a worker of
+    the `before` kind takes it over and selects, then the first worker
+    (of the `after` kind) runs late."""
+    late = db.lease("default")
+    assert late.part == indexbackend.SELECT_PART
+    with db.session() as session:
+        job = db._job_for_update(session, job_id)
+        step = session.exec(
+            select(JobDelivery).where(JobDelivery.token == late.token)
+        ).one()
+        db._expire(session, job, step, db._clock(session))
+        session.commit()
+    live = db.lease("default")
+    assert live.part == indexbackend.SELECT_PART
+    for claim, blind in ((live, before), (late, after)):
+        changes = property(lambda self, blind=blind: blind)
+        monkeypatch.setattr(tasks.PluginManager, "changes_bytes", changes)
+        tasks.run_claim(db, "default", claim)
+    changes = property(lambda self: before)
+    monkeypatch.setattr(tasks.PluginManager, "changes_bytes", changes)
+
+
+def test_a_late_blind_select_leaves_the_live_one_its_ledger(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A select whose lease ran out, run late on a worker whose filters
+    change bytes, must not mark the group blind under the select that
+    took its place: that one left answered files out."""
+    db = ursadb_hunt.db
+    ids, paths = ursadb_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"no")], stored=True
+    )
+    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("g", ids)])
+    ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    _, more = ursadb_hunt.add_files([("c", b"HIT c")], stored=True)
+    second = ursadb_hunt.submit()
+    _late_select(db, second, False, True, monkeypatch)
+    ursadb_hunt.drain()
+    job = db.get_job(second)
+    assert (job.status, job.candidates_reused) == (JobStatus.done, 2)
+    assert job.certificate["outcome_counts"]["reused"] == 2
+    assert job.certificate["coverage_ok"]
+    with db.session() as session:
+        assert huntcertificate.verify(session, second)
+    assert ursadb_hunt.matched(second) == {paths[0], more[0]}
+
+
+def test_a_late_plain_select_leaves_a_blind_stream_whole(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """The other way round: a late select on a plain worker must not
+    clear the flag of a blind select whose stream reads every file."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    db = ursadb_hunt.db
+    ids, paths = ursadb_hunt.add_files(
+        [(f"f{i}", b"HIT" if i % 2 else b"no") for i in range(6)],
+        stored=True,
+    )
+    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("g", ids)])
+    ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    second = ursadb_hunt.submit()
+    _late_select(db, second, True, False, monkeypatch)
+    ursadb_hunt.drain()
+    job = db.get_job(second)
+    assert (job.status, job.error) == (JobStatus.done, None)
+    assert (job.total_files, job.candidates_reused) == (6, 0)
+    assert job.certificate["coverage_ok"]
+    assert ursadb_hunt.matched(second) == set(paths[1::2])
 
 
 def test_ursadb_without_an_index_refuses_searches(ursadb_hunt):
