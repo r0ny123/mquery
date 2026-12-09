@@ -86,6 +86,12 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `sweep_max_rules` | `LANES_SWEEP_MAX_RULES` | integer, more than 0 | `1000` | A search with more rules than this is treated as slow, and a sweep of slow searches holds at most this many rules. |
 | `reserved_workers` | `LANES_RESERVED_WORKERS` | integer | `-1` | Workers of each `mquery-daemon` process (out of its `--scale`) that take interactive steps only. `-1` means half, rounded down. One worker of each process always takes every lane. Only used when `enabled` is `true`. |
 
+## canary
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `enabled` | `CANARY_ENABLED` | boolean | `false` | After each search, scan a small sample of the files the index left out, against a relaxed version of the search's plan, within about 10 seconds of CPU. A match there means the index wrongly excluded a file, and it is recorded with the search. An audit that can't run is retried up to 3 times, then shown as unavailable. |
+
 ## Other environment variables
 
 | Variable | Used by | Meaning |
