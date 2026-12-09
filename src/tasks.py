@@ -132,7 +132,7 @@ class Agent:
     def __init__(self, group_id: str, db: Optional[Database] = None) -> None:
         """Creates a new agent instance. Every agents belongs to some group
         (identified by the group_id). There may be multiple agent workers in a
-        single group, but they must all work on the same s2 index.
+        single group, but they must all work on the same ursadb index.
         Reads plugins from the global config.
         """
         self.group_id = group_id

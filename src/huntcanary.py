@@ -49,8 +49,8 @@ class Audit(NamedTuple):
 
 
 def _count(segments: list[Any], ir: str) -> int:
-    count, complete = indexbackend.s2py(
-        "canary count", lambda s2: s2.select_count(segments, ir, None)
+    count, complete = indexbackend.call_ursadb(
+        "canary count", lambda ursadb: ursadb.select_count(segments, ir, None)
     )
     if not complete:
         raise indexbackend.BackendError("Incomplete canary count")
@@ -58,9 +58,9 @@ def _count(segments: list[Any], ir: str) -> int:
 
 
 def _selection(segments: list[Any], ir: str) -> bytes:
-    ids, complete = indexbackend.s2py(
+    ids, complete = indexbackend.call_ursadb(
         "canary select",
-        lambda s2: s2.select_ids(segments, ir, None, with_bytes=False),
+        lambda ursadb: ursadb.select_ids(segments, ir, None, with_bytes=False),
     )
     if not complete or len(ids) % ID.size:
         raise indexbackend.BackendError("Incomplete canary selection")
@@ -286,7 +286,7 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
         population, drawn = _draw(
             session,
             _segments(session, gen),
-            indexbackend.resolve_s2_ir(job, admitted),
+            indexbackend.resolve_ursadb_ir(job, admitted),
             group,
             min(gen.watermark, binding.tail_watermark),
             set(gen.not_indexed),

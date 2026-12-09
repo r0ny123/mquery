@@ -29,15 +29,15 @@ Layers:
 Python binding.
 
 --near-span T asks the translator for `near` nodes for patterns of at most T
-bytes. They are evaluated on the sample cut as an s2 segment cuts it (average
+bytes. They are evaluated on the sample cut as an ursadb segment cuts it (average
 --cdc-avg bytes) with a seam of W-1 bytes on either side of every cut, for
-each segment window W in --window (default T); literals are then taken as s2
+each segment window W in --window (default T); literals are then taken as ursadb
 takes them, gram by gram. A window under T is how a span reported too short
 shows. A small T and average put cuts into the small generated samples. The
 mutation layer then also plants "near ignores the span" and "the span is one
 byte short".
 
-s2_coverage.py is the next layer: the same question asked of a real ursadb
+ursadb_coverage.py is the next layer: the same question asked of a real ursadb
 index, rule by rule and file by file.
 """
 

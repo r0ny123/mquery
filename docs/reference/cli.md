@@ -1,11 +1,11 @@
 # Command line
 
-mquery installs two programs: `mquery-daemon`, which runs the scan workers, and `mquery-s2-indexer`, which adds samples to the catalog and builds the index. The web server has no program of its own; run it with `uvicorn mquery.app:app`. All of them read the settings described in [Configuration](configuration.md).
+mquery installs two programs: `mquery-daemon`, which runs the scan workers, and `mquery-indexer`, which adds samples to the catalog and builds the index. The web server has no program of its own; run it with `uvicorn mquery.app:app`. All of them read the settings described in [Configuration](configuration.md).
 
 In a compose deployment, run them inside the containers, for example:
 
 ```sh
-docker compose exec indexer mquery-s2-indexer add default /mnt/samples/sample.exe
+docker compose exec indexer mquery-indexer add default /mnt/samples/sample.exe
 ```
 
 ## mquery-daemon
@@ -27,12 +27,14 @@ The daemon refuses to start when `yarax.hard_timeout` is not larger than `yarax.
 mquery-daemon --scale 4
 ```
 
-## mquery-s2-indexer
+## mquery-indexer
 
-Manages the catalog of samples and the stage-2 (`s2`) index generations built from it. Each command works on one agent group.
+The program was called `mquery-s2-indexer` before. The old name still works, with a warning.
+
+Manages the catalog of samples and the ursadb index generations built from it. Each command works on one agent group.
 
 ```text
-usage: mquery-s2-indexer [-h] {add,retire,place,run,rollback,gc,scrub} ...
+usage: mquery-indexer [-h] {add,retire,place,run,rollback,gc,scrub} ...
 ```
 
 ### add
@@ -40,7 +42,7 @@ usage: mquery-s2-indexer [-h] {add,retire,place,run,rollback,gc,scrub} ...
 Adds files to the group's catalog. The next `run` indexes them.
 
 ```text
-usage: mquery-s2-indexer add [-h] [--store STORE | --force]
+usage: mquery-indexer add [-h] [--store STORE | --force]
                              group_id paths [paths ...]
 ```
 
@@ -56,7 +58,7 @@ Without `--store`, files are indexed where they are. A raw file whose device, in
 Every path is checked before any is registered. A path that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, stops the command with an error, and nothing from that call is added.
 
 ```sh
-find /mnt/samples -type f -print0 | xargs -0 mquery-s2-indexer add default
+find /mnt/samples -type f -print0 | xargs -0 mquery-indexer add default
 ```
 
 ### retire
@@ -64,7 +66,7 @@ find /mnt/samples -type f -print0 | xargs -0 mquery-s2-indexer add default
 Excludes files from searches: a retired file is no longer a candidate, swept or reused, in any group. It works on every registration of each path. Prints the number of registrations retired.
 
 ```text
-usage: mquery-s2-indexer retire [-h] paths [paths ...]
+usage: mquery-indexer retire [-h] paths [paths ...]
 ```
 
 | Argument | Default | Meaning |
@@ -74,7 +76,7 @@ usage: mquery-s2-indexer retire [-h] paths [paths ...]
 Files that are missing from disk are never retired on their own.
 
 ```sh
-mquery-s2-indexer retire /mnt/samples/a.exe
+mquery-indexer retire /mnt/samples/a.exe
 ```
 
 ### place
@@ -82,7 +84,7 @@ mquery-s2-indexer retire /mnt/samples/a.exe
 Adds files to the sample store of the group whose disk has the most free space. A file that is already placed stays in its group. The files are stored zstd-compressed under the chosen root.
 
 ```text
-usage: mquery-s2-indexer place [-h] --sample-root GROUP DIR paths [paths ...]
+usage: mquery-indexer place [-h] --sample-root GROUP DIR paths [paths ...]
 ```
 
 | Argument | Default | Meaning |
@@ -91,17 +93,17 @@ usage: mquery-s2-indexer place [-h] --sample-root GROUP DIR paths [paths ...]
 | `--sample-root GROUP DIR` | required | An existing sample store directory and the group it belongs to. Give it once per group. |
 
 ```sh
-mquery-s2-indexer place --sample-root disk1 /srv/disk1 --sample-root disk2 /srv/disk2 new/*.exe
+mquery-indexer place --sample-root disk1 /srv/disk1 --sample-root disk2 /srv/disk2 new/*.exe
 ```
 
 ### run
 
-Indexes new catalog files into `s2` segments. Each step either merges segments or builds one batch of new files, publishes the result as the group's next generation, then deletes old generations. Without `--once` it keeps polling for new files. Every step is safe to kill and restart.
+Indexes new catalog files into `ursadb` segments. Each step either merges segments or builds one batch of new files, publishes the result as the group's next generation, then deletes old generations. Without `--once` it keeps polling for new files. Every step is safe to kill and restart.
 
 ```text
-usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
+usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
                              [--keep-generations KEEP_GENERATIONS]
-                             [--s2-bin S2_BIN] [--batch-size BATCH_SIZE]
+                             [--ursadb-bin URSADB_BIN] [--batch-size BATCH_SIZE]
                              [--batch-mib BATCH_MIB] [--min-merge MIN_MERGE]
                              [--run-mib RUN_MIB] [--workers WORKERS]
                              [--chunk-bytes CHUNK_BYTES]
@@ -116,12 +118,12 @@ usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
 | `group_id` | `default` | Agent group to index. |
 | `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. Each group gets a subdirectory. It must be on a local filesystem, since the group lock is an `flock`. |
 | `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. |
-| `--s2-bin S2_BIN` | `$MQUERY_S2_BIN`, else `s2` on `PATH` | Path of the `s2` program. |
+| `--ursadb-bin URSADB_BIN` | `$MQUERY_URSADB_BIN`, else `ursadb` on `PATH` | Path of the `ursadb` program. The old `--s2-bin` still works, with a warning. |
 | `--batch-size N` | `100000` | Most files in one batch. |
 | `--batch-mib N` | `32768` (32 GiB) | End a batch once its files hold this many MiB. At least 1. |
 | `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
-| `--run-mib N` | not passed | Passed to `s2 build --run-mib`. |
-| `--workers N` | not passed | Passed to `s2 build --workers`. |
+| `--run-mib N` | not passed | Passed to `ursadb build --run-mib`. |
+| `--workers N` | not passed | Passed to `ursadb build --workers`. |
 | `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
 | `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
 | `--scrub-days N` | `scrub_days` setting, `30` | Days between full verifications of each segment. |
@@ -129,7 +131,7 @@ usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
 | `--once` | off | Index everything that is waiting, then exit. |
 
 ```sh
-mquery-s2-indexer run default --once
+mquery-indexer run default --once
 ```
 
 ### rollback
@@ -137,7 +139,7 @@ mquery-s2-indexer run default --once
 Makes an older generation of the group current again. Searches use it at once.
 
 ```text
-usage: mquery-s2-indexer rollback [-h] [--generation GENERATION] [group_id]
+usage: mquery-indexer rollback [-h] [--generation GENERATION] [group_id]
 ```
 
 | Argument | Default | Meaning |
@@ -146,7 +148,7 @@ usage: mquery-s2-indexer rollback [-h] [--generation GENERATION] [group_id]
 | `--generation N` | the previous one | Generation to make current. By default, the one that was current before the current one was published. |
 
 ```sh
-mquery-s2-indexer rollback default --generation 41
+mquery-indexer rollback default --generation 41
 ```
 
 ### gc
@@ -154,7 +156,7 @@ mquery-s2-indexer rollback default --generation 41
 Deletes old generations and the segment files no remaining generation lists. `run` does this after every step, so you rarely need it.
 
 ```text
-usage: mquery-s2-indexer gc [-h] [--data-dir DATA_DIR]
+usage: mquery-indexer gc [-h] [--data-dir DATA_DIR]
                             [--keep-generations KEEP_GENERATIONS]
                             [group_id]
 ```
@@ -166,7 +168,7 @@ usage: mquery-s2-indexer gc [-h] [--data-dir DATA_DIR]
 | `--keep-generations N` | `3` | Newest generations to keep. The current generation and generations used by unfinished searches are always kept. At least 1. |
 
 ```sh
-mquery-s2-indexer gc default --keep-generations 2
+mquery-indexer gc default --keep-generations 2
 ```
 
 ### scrub
@@ -174,7 +176,7 @@ mquery-s2-indexer gc default --keep-generations 2
 Verifies segments in full: every section checksum and the segment's SHA-256. A new segment gets only a quick check when it is published, and `run` scrubs each segment once every `--scrub-days` in a separate process that holds no lock. This command does the same on demand.
 
 ```text
-usage: mquery-s2-indexer scrub [-h] [--data-dir DATA_DIR]
+usage: mquery-indexer scrub [-h] [--data-dir DATA_DIR]
                                [--scrub-days SCRUB_DAYS] [--all] [--status]
                                [group_id]
 ```
@@ -188,5 +190,5 @@ usage: mquery-s2-indexer scrub [-h] [--data-dir DATA_DIR]
 | `--status` | off | Scrub nothing. Print the failed and overdue segments of every group as JSON, and exit with status 1 if any segment failed. |
 
 ```sh
-mquery-s2-indexer scrub default --status
+mquery-indexer scrub default --status
 ```

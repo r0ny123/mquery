@@ -1,4 +1,4 @@
-"""Measure exact stage-2 candidates against YARA-X matches."""
+"""Measure exact ursadb candidates against YARA-X matches."""
 
 import argparse
 import hashlib
@@ -371,7 +371,7 @@ def main(argv=None):
         "--compare-engine",
         type=Path,
         metavar="DUMP",
-        help="compare s2 dump-rules JSONL using the same rule keys and file IDs",
+        help="compare ursadb dump-rules JSONL using the same rule keys and file IDs",
     )
     parser.add_argument(
         "--allow-extras",

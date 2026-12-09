@@ -212,7 +212,7 @@ def add_files_to_index(check_operational):
         "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
     )
     from ..db import Database
-    from ..s2indexer import add_files
+    from ..indexer import add_files
 
     paths = [f"/mnt/samples/file{n}.txt" for n in range(1, num + 1)]
     assert len(add_files(Database(), "default", paths)) == num

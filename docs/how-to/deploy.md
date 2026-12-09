@@ -16,12 +16,12 @@ new sample once.
 
 | Data | Variable | Disk | Size |
 |---|---|---|---|
-| Index | `S2_DIR` | Fastest you have (NVMe) | A fraction of the sample size, plus room to build the next segment |
+| Index | `URSADB_DIR` | Fastest you have (NVMe) | A fraction of the sample size, plus room to build the next segment |
 | Postgres | `POSTGRES_DIR` | Fast (SSD) | Small; grows with the number of files and matches |
 | Samples | `SAMPLES_DIR` | Large, slow disks are fine | Your collection |
 
 Searches read the index at random and the samples once per candidate
-file, so the index and Postgres gain most from a fast disk. Keep `S2_DIR`
+file, so the index and Postgres gain most from a fast disk. Keep `URSADB_DIR`
 on a local filesystem: the indexer locks it with `flock`, which NFS does
 not keep reliably.
 
@@ -74,7 +74,7 @@ back to an older tag is how you roll back; see [Upgrade](upgrade.md).
 
 ## Checklist
 
-- [ ] `S2_DIR` and `POSTGRES_DIR` on fast local disks.
+- [ ] `URSADB_DIR` and `POSTGRES_DIR` on fast local disks.
 - [ ] Memory ceilings and `MQUERY_WORKERS` sized for the machine.
 - [ ] Authentication on, `auth_default_roles` set (see [Enable authentication](enable-auth.md)).
 - [ ] TLS reverse proxy in front, `MQUERY_BIND` left at `127.0.0.1`.

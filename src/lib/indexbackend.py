@@ -1,5 +1,5 @@
-"""The stage-2 ("s2") index: an immutable generation of segments, queried
-in-process with s2py, plus a direct scan of the catalog files above the
+"""The ursadb index: an immutable generation of segments, queried
+in-process with ursadb, plus a direct scan of the catalog files above the
 generation's watermark (the tail).
 
 A segment's contents are checked against its manifest digest when it is
@@ -67,14 +67,16 @@ from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from .paths import fs_path
 
-S2 = "s2"
+# Stored in job.index_backend and jobagent.ursadb_url. The value dates from
+# when the engine was called s2; it stays so that existing rows still match.
+URSADB = "s2"
 EVERY_FILE = "{}"
 # The IR of a search that selects every file.
 ALL = json.dumps("all")
 MANIFEST_VERSION = 1
-# s2core's capability bit of a segment built from only part of gram space.
+# ursadb-core's capability bit of a segment built from only part of gram space.
 CAP_SLICE = 16
-# s2core's capability bit of a chunked segment.
+# ursadb-core's capability bit of a chunked segment.
 CAP_UNITS = 32
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
@@ -124,17 +126,17 @@ class SegmentSpec(NamedTuple):
     size: Optional[int] = None
 
 
-def s2py(what: str, call: Callable[[Any], Any]) -> Any:
-    """Run `call` on the s2py module. Any failure of the binding, a Rust
+def call_ursadb(what: str, call: Callable[[Any], Any]) -> Any:
+    """Run `call` on the ursadb module. Any failure of the binding, a Rust
     panic included, is a BackendError."""
     try:
-        return call(importlib.import_module("s2py"))
+        return call(importlib.import_module("ursadb"))
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
-        raise BackendError(f"s2py {what} failed: {exc}") from exc
+        raise BackendError(f"ursadb {what} failed: {exc}") from exc
     except BaseException as exc:
         if type(exc).__name__ != "PanicException":
             raise
-        raise BackendError(f"s2py panicked in {what}") from None
+        raise BackendError(f"ursadb panicked in {what}") from None
 
 
 def file_sha256(
@@ -195,7 +197,7 @@ def verify_segment(
         verify()
         return segment
 
-    segment = s2py(f"verify of {path}", check)
+    segment = call_ursadb(f"verify of {path}", check)
     if _identity(str(path)) != identity:
         raise BackendError(f"Segment {str(path)!r} changed while verified")
     spec = SegmentSpec(str(path), digest, identity[2])
@@ -471,7 +473,7 @@ def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
     if cached is not None and cached[:2] == (identity, spec.sha256):
         return cached[2]
     check_segment(bind, spec, **check)
-    segment = s2py(f"open of {spec.path}", lambda m: m.open(spec.path))
+    segment = call_ursadb(f"open of {spec.path}", lambda m: m.open(spec.path))
     if _identity(spec.path) != identity:
         raise BackendError(f"Segment {spec.path!r} changed while opened")
     with _OPEN_LOCK:
@@ -509,7 +511,7 @@ def query_ir(query: Optional[str], translation: Any) -> str:
     return json.dumps(translation["combined_ir"])
 
 
-def resolve_s2_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
+def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     """The yx2ursa JSON IR for `job`, or '"all"' for a full scan."""
     return query_ir(
         None if job.shared_sweep else job.ursadb_query,
@@ -559,7 +561,9 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
         raise BackendError(f"The current generation of {group} kept changing")
     if generation is None and top == 0:
         return PinnedScope([])
-    label = f"s2:gen:{generation}" if generation is not None else "s2:tail"
+    label = (
+        f"ursadb:gen:{generation}" if generation is not None else "ursadb:tail"
+    )
     return PinnedScope([label], generation, int(top))
 
 
@@ -691,32 +695,32 @@ def _selected(
         expected = gen.file_count + len(gen.not_indexed)
         if held != expected:
             raise BackendError(
-                f"s2 catalog is missing {expected - held} file(s)"
+                f"ursadb catalog is missing {expected - held} file(s)"
             )
         return gen.watermark, None, []
     if estimate:
         # Publishing verified that the segments have distinct catalog ids.
-        count, complete = s2py(
+        count, complete = call_ursadb(
             "select count",
             lambda m: m.select_count(segments, ir, remaining_ms()),
         )
         if not complete:
-            raise BackendError("s2 select ran out of time")
+            raise BackendError("ursadb select ran out of time")
         if not count:
             return gen.watermark, b"", gen.not_indexed
-    ids, complete, touched = s2py(
+    ids, complete, touched = call_ursadb(
         "select",
         lambda m: m.select_ids(segments, ir, remaining_ms(), with_bytes=True),
     )
     index_read(touched)
     if not complete:
-        raise BackendError("s2 select ran out of time")
+        raise BackendError("ursadb select ran out of time")
     return gen.watermark, ids, gen.not_indexed
 
 
 def _id_chunks(ids: bytes, omitted: List[int]) -> Iterator[List[int]]:
     if len(ids) % 8:
-        raise BackendError("s2 returned a truncated id buffer")
+        raise BackendError("ursadb returned a truncated id buffer")
     if omitted:
         ordered = merge(
             map(itemgetter(0), iter_unpack("<Q", ids)), sorted(omitted)
@@ -781,7 +785,7 @@ def candidate_rows(
                     if row is None or row[0] != id
                 )
                 raise BackendError(
-                    f"s2 catalog is missing {len(chunk) - len(rows)} file(s), "
+                    f"ursadb catalog is missing {len(chunk) - len(rows)} file(s), "
                     f"first id {first}"
                 )
             progress()
@@ -883,7 +887,7 @@ def candidate_bytes(
         found, size = session.execute(totals.where(scope)).one()
         if chunk is not None and found != len(chunk):
             raise BackendError(
-                f"s2 catalog is missing {len(chunk) - found} file(s)"
+                f"ursadb catalog is missing {len(chunk) - found} file(s)"
             )
         total += int(size)
     return total
@@ -984,7 +988,7 @@ def select_dataset(
     if claim.part != SELECT_PART:
         raise RuntimeError("Not a dataset select")
     if claim.tail_watermark is None:
-        raise BackendError("The search was not pinned on an s2 index")
+        raise BackendError("The search was not pinned on an ursadb index")
     deadline = 0.0
 
     def progress() -> None:
@@ -996,12 +1000,12 @@ def select_dataset(
         agent.db.renew_deadline(claim.token, claim.timeout)
 
     def remaining_ms() -> Optional[int]:
-        # s2py blocks in Rust, past the step's alarm.
+        # ursadb blocks in Rust, past the step's alarm.
         if claim.timeout <= 0:
             return None
         ms = int((deadline - monotonic()) * 1000)
         if ms <= 0:
-            raise BackendError("No time left for the s2 select")
+            raise BackendError("No time left for the ursadb select")
         return ms
 
     started = monotonic_ns()
@@ -1016,7 +1020,7 @@ def select_dataset(
         yarax_job = session.exec(
             select(YaraxJob).where(YaraxJob.job_id == job.internal_id)
         ).first()
-        ir = ALL if blind else resolve_s2_ir(job, yarax_job)
+        ir = ALL if blind else resolve_ursadb_ir(job, yarax_job)
         binding = session.exec(
             select(JobDataset.job_agent_id).where(
                 JobDataset.id == claim.dataset_pk

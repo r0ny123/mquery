@@ -2,10 +2,10 @@
 with a checksum, in a file of its own named `<sha256>.zst`.
 
 Whether a catalog file is a stored sample is its catalog row's to say
-(CatalogFile.source, set only by `s2indexer add --store`), never its
+(CatalogFile.source, set only by `indexer add --store`), never its
 name: a raw file may well be a zstd archive. A stored sample is the
 bytes its frames hold. The scan worker and the sweep read it once and
-decode it, YARA-X's `filesize` is the decoded length, and `s2 build`
+decode it, YARA-X's `filesize` is the decoded length, and `ursadb build`
 indexes the decoded bytes too.
 """
 

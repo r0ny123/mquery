@@ -15,7 +15,7 @@ from canary_gate import (
     within_budget,
 )
 from irev import Chunker, ev_ir
-from s2_coverage import Unit
+from ursadb_coverage import Unit
 
 
 def lit(data):

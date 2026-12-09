@@ -1,6 +1,6 @@
 """Rule-level result reuse through the coverage ledger.
 
-A done search of a plan (see plan_hash) on the s2 index closes one range
+A done search of a plan (see plan_hash) on the ursadb index closes one range
 per worker group: the catalog ids up to its pinned tail, with a row for
 each match and each file without a plain verdict. Catalog ids commit in
 order and a stored sample is written once, so any other stored sample of

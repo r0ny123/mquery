@@ -11,9 +11,9 @@ through them.
 |---|---|---|
 | Web | `uvicorn mquery.app:app` (the `web` service) | Serves the React UI and the HTTP API. Checks each submitted rule and puts the search in the queue. Runs database migrations at start. |
 | Daemon | `mquery-daemon --scale N` (the `daemon` service) | Starts N worker processes. Each one leases a step of a search from the queue, runs it and reports the result. The parent process hands the steps of dead workers back to the queue. |
-| Indexer | `mquery-s2-indexer run` (the `indexer` service) | Indexes newly added files into s2 segments, merges small segments, and publishes each new state of the index as a generation. |
+| Indexer | `mquery-indexer run` (the `indexer` service) | Indexes newly added files into ursadb segments, merges small segments, and publishes each new state of the index as a generation. |
 | Postgres | `postgres:17` | Holds everything that is not file content: searches, matches, the work queue, the catalog of indexed files, index generations, settings. |
-| s2 index | files under `S2_DIR` | Immutable segment files with the n-grams of every indexed file. Written only by the indexer, read by the workers and by the web service. |
+| ursadb index | files under `URSADB_DIR` | Immutable segment files with the n-grams of every indexed file. Written only by the indexer, read by the workers and by the web service. |
 | Samples | files under `SAMPLES_DIR` | The files being searched, read only. Kept where they are, or copied into a zstd-compressed sample store. |
 
 There is no message broker. Postgres is the queue: a worker takes a step
@@ -28,15 +28,15 @@ sequenceDiagram
     participant Web
     participant PG as Postgres
     participant W as Worker
-    participant S2 as s2 index
+    participant IDX as ursadb index
     participant FS as Samples
 
     You->>Web: submit a YARA rule
     Web->>Web: compile with YARA-X, translate to an index query
     Web->>PG: store the search, pin the current index generation
     W->>PG: lease the select step
-    W->>S2: run the index query
-    S2-->>W: candidate files
+    W->>IDX: run the index query
+    IDX-->>W: candidate files
     W->>PG: queue candidates in batches
     loop each batch
         W->>PG: lease a batch
@@ -97,7 +97,7 @@ in one Postgres transaction. Searches pin the generation that was current
 when they started. A generation is deleted only when it is not current,
 not among the newest `--keep-generations`, and not pinned by an unfinished
 search. A bad generation
-can be undone with `mquery-s2-indexer rollback`.
+can be undone with `mquery-indexer rollback`.
 
 ## Worker groups
 

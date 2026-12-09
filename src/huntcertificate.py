@@ -268,8 +268,8 @@ def _pending_canary(
 ) -> dict[str, Any]:
     if (
         job.sweep_id is not None
-        or job.index_backend != indexbackend.S2
-        or indexbackend.resolve_s2_ir(job, admitted) == indexbackend.ALL
+        or job.index_backend != indexbackend.URSADB
+        or indexbackend.resolve_ursadb_ir(job, admitted) == indexbackend.ALL
     ):
         return {}
     pins = (

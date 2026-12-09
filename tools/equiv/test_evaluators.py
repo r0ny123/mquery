@@ -115,7 +115,7 @@ def test_near_needs_a_unit_model():
 
 
 def test_literals_as_grams():
-    # s2 has every g4 gram of ABCDE in ABCDxBCDE, not the string
+    # ursadb has every g4 gram of ABCDE in ABCDxBCDE, not the string
     assert has(b"ABCDE", b"ABCDxBCDE") and not has(
         b"ABCDE", b"ABCDxBCDE", False
     )

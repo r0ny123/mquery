@@ -1,6 +1,10 @@
 #!/usr/bin/env python
 
-import mquery.s2indexer
+import logging
+
+import mquery.indexer
 
 
-mquery.s2indexer.main()
+logging.basicConfig()
+logging.warning("mquery-s2-indexer is deprecated; use mquery-indexer")
+mquery.indexer.main()

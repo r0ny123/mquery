@@ -31,7 +31,7 @@ text{font-family:Excalifont,"Comic Neue",sans-serif;fill:#4c1d95}
 <rect x="480" y="300" width="480" height="180" rx="12" fill="#faf5ff" stroke="#6d28d9" stroke-width="2" stroke-dasharray="8 6"/>
 <text x="500" y="330" class="h" text-anchor="start">fast disk (NVMe SSD)</text>
 <rect x="500" y="360" width="210" height="90" rx="12" fill="url(#hatch)" stroke="#6d28d9" stroke-width="2"/>
-<text x="605.0" y="397.0" class="t" text-anchor="middle">S2_DIR</text>
+<text x="605.0" y="397.0" class="t" text-anchor="middle">URSADB_DIR</text>
 <text x="605.0" y="419.0" class="s" text-anchor="middle">the index</text>
 <rect x="730" y="360" width="210" height="90" rx="12" fill="url(#hatch)" stroke="#6d28d9" stroke-width="2"/>
 <text x="835.0" y="397.0" class="t" text-anchor="middle">POSTGRES_DIR</text>

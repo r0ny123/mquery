@@ -163,7 +163,7 @@ class HuntAccounting(BaseModel):
     """Bytes read from disk for them: a stored sample's compressed size,
     nothing for a file answered from its record."""
     index_bytes: int
-    """Bytes of index pages the selects read: s2 directory nodes and
+    """Bytes of index pages the selects read: ursadb directory nodes and
     blocks, posting lists, sizes and catalog ids, each page once per
     select, which is what they cost from disk with a cold page cache."""
     timeouts: int

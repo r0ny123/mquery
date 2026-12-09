@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import s2_coverage as coverage
+import ursadb_coverage as coverage
 import faults
 import plant
 from check import compile_yx, matching

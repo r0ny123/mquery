@@ -15,9 +15,9 @@ from .match import FsPath
 
 
 class CatalogFile(SQLModel, table=True):
-    """A file registered in the stage-2 catalog.
+    """A file registered in the catalog.
 
-    `id` is the catalog id stored inside stage-2 segments. Files with
+    `id` is the catalog id stored inside segments. Files with
     `id > generation.watermark` are above the generation's watermark and
     are scanned directly (the tail). Every insert must go through
     `Database.register_catalog_files`, which holds the catalog lock so ids
@@ -71,7 +71,7 @@ class CatalogFile(SQLModel, table=True):
 
 
 class IndexGeneration(SQLModel, table=True):
-    """A published stage-2 index generation for one agent group.
+    """A published index generation for one agent group.
 
     The segments and `not_indexed` together cover every catalog file up
     to `watermark`. A search pins the generation current at its start.

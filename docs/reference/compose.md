@@ -10,7 +10,7 @@ All mquery services run the same image, `mquery:${MQUERY_TAG:-local}`, built fro
 | --- | --- | --- | --- | --- |
 | `web` | `uvicorn mquery.app:app --host 0.0.0.0 --port 5000 --proxy-headers` (image default) | `${MQUERY_BIND:-127.0.0.1}:${MQUERY_PORT:-80}` to 5000 | `${WEB_MEMORY:-3g}` | `postgres` healthy, `volume-init` finished |
 | `daemon` | `mquery-daemon --scale ${MQUERY_WORKERS:-4}` | none | `${DAEMON_MEMORY:-6g}` | as `web`, plus `web` healthy |
-| `indexer` | `mquery-s2-indexer run` | none | `${INDEXER_MEMORY:-4g}` | as `web`, plus `web` healthy |
+| `indexer` | `mquery-indexer run` | none | `${INDEXER_MEMORY:-4g}` | as `web`, plus `web` healthy |
 | `postgres` | `postgres -c shared_buffers=${PG_SHARED_BUFFERS:-1GB}` | none | `${POSTGRES_MEMORY:-3g}` | nothing |
 | `volume-init` | `chown -R 10001:0 /var/lib/mquery/s2`, then exits | none | none | nothing |
 
@@ -44,10 +44,10 @@ All storage is bind mounts of host directories.
 | Host directory | Container path | web | daemon | indexer | postgres | volume-init |
 | --- | --- | --- | --- | --- | --- | --- |
 | `${SAMPLES_DIR:-./samples}` | `/mnt/samples` | read-only | read-only | read-only | | |
-| `${S2_DIR:-./s2}` | `/var/lib/mquery/s2` | read-only | read-only | read-write | | read-write |
+| `${URSADB_DIR:-${S2_DIR:-./s2}}` | `/var/lib/mquery/s2` | read-only | read-only | read-write | | read-write |
 | `${POSTGRES_DIR:-./postgres}` | `/var/lib/postgresql/data` | | | | read-write | |
 
-Since the samples are mounted read-only, `mquery-s2-indexer add --store` and `mquery-s2-indexer place` need a separate writable mount. See [Add and index samples](../how-to/add-samples.md#keep-samples-compressed).
+Since the samples are mounted read-only, `mquery-indexer add --store` and `mquery-indexer place` need a separate writable mount. See [Add and index samples](../how-to/add-samples.md#keep-samples-compressed).
 
 ## Secrets
 
@@ -72,7 +72,7 @@ Copy `.env.example` to `.env` and edit it. Every variable has a default in `comp
 | --- | --- | --- |
 | `POSTGRES_PASSWORD_FILE` | `./secrets/postgres_password` | File with the Postgres password. Postgres only reads it when its data directory is first created; for an existing database, put the current password in the file. |
 | `SAMPLES_DIR` | `./samples` | Host directory with the samples. |
-| `S2_DIR` | `./s2` | Host directory for the index. Put it on your fastest disk. |
+| `URSADB_DIR` | `./s2` | Host directory for the index. Put it on your fastest disk. The old name `S2_DIR` is read when `URSADB_DIR` is not set. The default stays `./s2`, so an existing index keeps its place. |
 | `POSTGRES_DIR` | `./postgres` | Host directory for the Postgres data. Put it on your fastest disk. |
 | `MQUERY_BIND` | `127.0.0.1` | Address the web UI is published on. Keep `127.0.0.1` until authentication is on. |
 | `MQUERY_PORT` | `80` | Port the web UI is published on. |
@@ -102,7 +102,7 @@ The UI with hot reload is on `http://localhost:3000` and the API on `http://loca
 | `web`, `daemon`, `indexer` | Image `mquery:dev`, built from the `deps` stage. Run as root, not read-only, with default capabilities. The repository is mounted at `/usr/src/app` and installed into the image's virtualenv when the container starts. |
 | `web` | `uvicorn mquery.app:app --host 0.0.0.0 --port 5000 --reload --reload-dir src`, published only on `127.0.0.1:5000`. |
 | `daemon` | `mquery-daemon --scale 2`. Restarts when files under `./src` change, except `mqueryfront/`, `tests/` and `e2etests/`. |
-| `indexer` | `mquery-s2-indexer run`. |
+| `indexer` | `mquery-indexer run`. |
 | `volume-init` | Image `mquery:dev`. |
 | `frontend` | New. The React dev server from the `frontend` stage, on `127.0.0.1:3000`, with `./src/mqueryfront/src` mounted and `API_URL=http://web:5000/`. |
 | `keycloak` | New, only with `--profile auth`. Keycloak `26.8.2` in `start-dev` mode on `127.0.0.1:8080`, admin user `admin`, password `admin`. |

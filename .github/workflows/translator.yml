@@ -83,7 +83,7 @@ jobs:
           py="$RUNNER_TEMP/wheel-test/bin/python"
           "$py" -m pip install yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl "$(grep -o 'yara-x==[0-9.]*' pyproject.toml)"
           "$py" yx2ursa/py/tests/smoke.py
-      - name: Stage-2 coverage oracle
+      - name: Coverage oracle
         run: |
           py="$RUNNER_TEMP/wheel-test/bin/python"
           "$py" -m pip install numpy pytest

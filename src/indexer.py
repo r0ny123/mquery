@@ -1,4 +1,4 @@
-"""Stage-2 ("s2") indexer, compaction, rollback, and pin-aware GC.
+"""The ursadb indexer, compaction, rollback, and pin-aware GC.
 
 Each group's state lives in PostgreSQL (`catalogfile` and `indexgeneration`)
 and on disk under `<data_dir>/<group>/` on one filesystem: `segments/` holds
@@ -7,11 +7,11 @@ holds the manifest, scratch and output of the one build or compaction in
 progress, and `lock` serializes the indexer and GC of the group. The data
 dir must be local: the lock is an flock, which NFS does not keep reliably.
 
-Every step is safe to kill with SIGKILL and restart: `s2 build` resumes from
+Every step is safe to kill with SIGKILL and restart: `ursadb build` resumes from
 its scratch directory, a finished staged or placed segment is checked and
 reused, and publishing a generation is one PostgreSQL transaction that
 refuses if another generation became current (say, by a rollback) since the
-step read it. The `s2` child inherits the group lock, so an orphaned child
+step read it. The `ursadb` child inherits the group lock, so an orphaned child
 keeps the group locked until it exits.
 """
 
@@ -67,7 +67,7 @@ RECHECK_LIMIT = 1000
 @dataclass(frozen=True)
 class Options:
     data_dir: str | Path = "/var/lib/mquery/s2"
-    s2_bin: Optional[str] = None
+    ursadb_bin: Optional[str] = None
     # A batch ends at this many files or once it holds batch_mib MiB.
     batch_size: int = 100_000
     batch_mib: Optional[int] = 32 * 1024
@@ -90,11 +90,16 @@ def checkpoint(stage: str) -> None:
     """Called where tests kill or interleave a step."""
 
 
-def resolve_s2_bin(s2_bin: Optional[str] = None) -> str:
-    """The `s2` CLI: the argument, else $MQUERY_S2_BIN, else on PATH."""
-    found = s2_bin or os.environ.get("MQUERY_S2_BIN") or shutil.which("s2")
+def resolve_ursadb_bin(ursadb_bin: Optional[str] = None) -> str:
+    """The `ursadb` CLI: the argument, else $MQUERY_URSADB_BIN, else on PATH.
+    The old $MQUERY_S2_BIN still works, with a warning."""
+    from_env = os.environ.get("MQUERY_URSADB_BIN")
+    if not from_env and os.environ.get("MQUERY_S2_BIN"):
+        logging.warning("MQUERY_S2_BIN is deprecated; use MQUERY_URSADB_BIN")
+        from_env = os.environ["MQUERY_S2_BIN"]
+    found = ursadb_bin or from_env or shutil.which("ursadb")
     if not found:
-        raise FileNotFoundError("Cannot find `s2`; pass --s2-bin")
+        raise FileNotFoundError("Cannot find `ursadb`; pass --ursadb-bin")
     return found
 
 
@@ -115,7 +120,7 @@ def group_lock(
     data_dir: str | Path, agent_group: str
 ) -> Iterator[Tuple[Path, Path, int]]:
     """Hold the group's lock; gives its dirs and the lock fd. The flock
-    belongs to the open file, so an `s2` child that inherits the fd keeps
+    belongs to the open file, so an `ursadb` child that inherits the fd keeps
     the group locked even if this process is killed."""
     segments_dir, staging_dir = group_dirs(data_dir, agent_group)
     lock = fs_path(str(segments_dir.parent / "lock"))
@@ -140,7 +145,7 @@ def _write_manifest(
     batch: Sequence[Tuple[int, str]],
     stored: Collection[int] = (),
 ) -> None:
-    """List `batch` for `s2 build`; the ids in `stored` are samples of
+    """List `batch` for `ursadb build`; the ids in `stored` are samples of
     the store, which it reads decoded."""
     tmp = manifest_path.with_suffix(".manifest.tmp")
     with open(fs_path(os.fspath(tmp)), "wb") as handle:
@@ -178,7 +183,7 @@ def _check_input(path: str, *, probe_open: bool = False) -> None:
         raise BackendError(f"Cannot open {path!r}: {exc}") from exc
 
 
-class _S2CommandError(BackendError):
+class _UrsadbCommandError(BackendError):
     def __init__(self, cmd: List[str], code: int, detail: str):
         self.detail = detail
         super().__init__(
@@ -186,7 +191,7 @@ class _S2CommandError(BackendError):
         )
 
 
-def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
+def _run_ursadb(cmd: List[str], lock_fd: Optional[int] = None) -> None:
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -197,7 +202,7 @@ def _run_s2(cmd: List[str], lock_fd: Optional[int] = None) -> None:
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
-        raise _S2CommandError(cmd, proc.returncode, detail)
+        raise _UrsadbCommandError(cmd, proc.returncode, detail)
 
 
 def _holds(segment: Path, ids: List[int]) -> bool:
@@ -211,7 +216,7 @@ def _holds(segment: Path, ids: List[int]) -> bool:
         return True
 
     try:
-        return indexbackend.s2py("verify recovered segment", check)
+        return indexbackend.call_ursadb("verify recovered segment", check)
     except BackendError:
         return False
 
@@ -272,7 +277,7 @@ def _compaction_kind(
     spec, segment = entry
     if not segment.capabilities & indexbackend.CAP_UNITS:
         return None
-    # The s2 v1 header gives the section count and table. The units
+    # The ursadb v1 header gives the section count and table. The units
     # section (9) starts with the window, min, average and max chunk sizes.
     header = Struct("<8sHH20x")
     section = Struct("<I4xQQ")
@@ -315,17 +320,17 @@ def _make_segment(
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
 ) -> Tuple[Path, bool]:
-    """Run `s2 <args[0]> <staged> <args[1:]>` and move its output into
+    """Run `ursadb <args[0]> <staged> <args[1:]>` and move its output into
     the segments dir, reusing what a killed run of `key` finished. Never
     reuses a segment a generation lists: it may be one rolled back.
-    Returns the path and whether `s2` built it during this step."""
+    Returns the path and whether `ursadb` built it during this step."""
     segments_dir, staging_dir, lock_fd = dirs
     for placed in sorted(segments_dir.glob(f"{key}-*.s2seg")):
         if str(placed) not in listed and _holds(placed, ids):
             return placed, False
     staged = staging_dir / f"{key}.s2seg"
     if staged.exists():
-        # s2 renames its output into place, so it is complete; a killed
+        # ursadb renames its output into place, so it is complete; a killed
         # run may have left the scratch dir behind.
         if not _holds(staged, ids):
             staged.unlink()
@@ -333,7 +338,7 @@ def _make_segment(
     built = not staged.exists()
     if built:
         cmd = [exe, args[0], str(staged), *args[1:]]
-        _run_s2([*cmd, "--scratch", str(staging_dir)], lock_fd)
+        _run_ursadb([*cmd, "--scratch", str(staging_dir)], lock_fd)
     # One filesystem: the rename is atomic and leaves the file unchanged.
     placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
     os.rename(fs_path(str(staged)), fs_path(str(placed)))
@@ -385,10 +390,10 @@ def _build_batch(
             placed, built = _make_segment(
                 exe, args, build_key, list(inputs), dirs, listed
             )
-        except _S2CommandError as exc:
-            # s2 prefixes open, read and decode errors with the input path.
+        except _UrsadbCommandError as exc:
+            # ursadb prefixes open, read and decode errors with the input path.
             # Scratch, output and configuration failures must still fail the step.
-            detail = exc.detail.removeprefix("s2: ")
+            detail = exc.detail.removeprefix("ursadb: ")
             bad = [
                 cid
                 for cid, path in inputs.items()
@@ -480,7 +485,7 @@ def recheck_raw(
 def step(db: Database, agent_group: str, opts: Options) -> bool:
     """Publish one compaction, or else one batch of new catalog files, as
     the group's next generation, then collect garbage. True if it did."""
-    exe = resolve_s2_bin(opts.s2_bin)
+    exe = resolve_ursadb_bin(opts.ursadb_bin)
     with group_lock(opts.data_dir, agent_group) as dirs:
         with db.session() as session:
             current = session.exec(
@@ -540,7 +545,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             key = f"compact-{prev}-{digest.hexdigest()[:12]}"
             _clean_staging(dirs[1], key)
             inputs = indexbackend.open_segments(merge, db.engine)
-            ids, _ = indexbackend.s2py(
+            ids, _ = indexbackend.call_ursadb(
                 "select", lambda m: m.select(inputs, '"all"')
             )
             args = ["compact", *(s.path for s in merge)]
@@ -1090,7 +1095,7 @@ def positive_int(text: str) -> int:
     return value
 
 
-# s2 needs chunks of at least a quarter of the average to cover its
+# ursadb needs chunks of at least a quarter of the average to cover its
 # 256-byte window.
 MIN_CHUNK_BYTES = 1020
 
@@ -1099,7 +1104,7 @@ def chunk_bytes(text: str) -> int:
     value = int(text)
     if value < MIN_CHUNK_BYTES:
         raise argparse.ArgumentTypeError(
-            f"must be at least {MIN_CHUNK_BYTES} (s2 needs chunks of "
+            f"must be at least {MIN_CHUNK_BYTES} (ursadb needs chunks of "
             "at least the 256-byte window)"
         )
     return value
@@ -1107,9 +1112,7 @@ def chunk_bytes(text: str) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     defaults = Options()
-    parser = argparse.ArgumentParser(
-        description="Manage stage-2 index generations."
-    )
+    parser = argparse.ArgumentParser(description="Manage index generations.")
     sub = parser.add_subparsers(dest="command", required=True)
     add_p = sub.add_parser(
         "add",
@@ -1147,7 +1150,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         metavar=("GROUP", "DIR"),
         help="Existing sample root, once per group.",
     )
-    run_p = sub.add_parser("run", help="Index new catalog files into s2.")
+    run_p = sub.add_parser("run", help="Index new catalog files into ursadb.")
     rb_p = sub.add_parser("rollback", help="Make an older generation current.")
     gc_p = sub.add_parser("gc", help="Delete unpinned old generations.")
     for p in (run_p, rb_p, gc_p):
@@ -1157,7 +1160,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         p.add_argument(
             "--keep-generations", type=int, default=defaults.keep_generations
         )
-    run_p.add_argument("--s2-bin", default=None)
+    run_p.add_argument("--ursadb-bin", default=None)
+    run_p.add_argument(
+        "--s2-bin", dest="old_ursadb_bin", default=None, help=argparse.SUPPRESS
+    )
     run_p.add_argument("--batch-size", type=int, default=defaults.batch_size)
     run_p.add_argument(
         "--batch-mib",
@@ -1241,9 +1247,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for group, ids in place_files(Database(), roots, args.paths).items():
             print(f"group={group} added={len(ids)}")
     elif args.command == "run":
+        if args.old_ursadb_bin:
+            logging.warning("--s2-bin is deprecated; use --ursadb-bin")
         opts = Options(
             data_dir=args.data_dir,
-            s2_bin=args.s2_bin,
+            ursadb_bin=args.ursadb_bin or args.old_ursadb_bin,
             batch_size=args.batch_size,
             batch_mib=args.batch_mib,
             min_merge=args.min_merge,

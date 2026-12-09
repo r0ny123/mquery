@@ -13,13 +13,13 @@ from sqlalchemy import inspect
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session
 
-from .. import huntcanary, huntcertificate, s2indexer
+from .. import huntcanary, huntcertificate, indexer
 from ..lib import canaryplan, filerecord, samples, yarax
 from ..models.generation import CatalogFile, IndexGeneration
 from ..models.job import Job, JobStatus
 from ..models.jobagent import JobAgent
 from ..models.yarax import YaraxJob, YaraxRuleset
-from .conftest import s2py_or_skip
+from .conftest import ursadb_or_skip
 
 
 RULE = 'rule r { strings: $a = "needle" condition: $a }'
@@ -234,10 +234,10 @@ def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
 
 @pytest.fixture
 def indexed(tmp_path, monkeypatch):
-    s2 = shutil.which("s2")
-    if s2 is None:
-        raise pytest.skip.Exception("s2 CLI is required")
-    s2py = s2py_or_skip()
+    cli = shutil.which("ursadb")
+    if cli is None:
+        raise pytest.skip.Exception("ursadb CLI is required")
+    ursadb = ursadb_or_skip()
     sample_bytes = [b"needle", b"needlex", b"none"]
     files = []
     for file_id, data in enumerate(sample_bytes, 1):
@@ -256,12 +256,12 @@ def indexed(tmp_path, monkeypatch):
     manifest.write_text("".join(f"{f.id}\t{f.path}\n" for f in files))
     segment = tmp_path / "segment.s2seg"
     subprocess.run(
-        [s2, "build", str(segment), str(manifest), "--workers", "1"],
+        [cli, "build", str(segment), str(manifest), "--workers", "1"],
         check=True,
         capture_output=True,
     )
     monkeypatch.setattr(
-        huntcanary, "_segments", lambda *args: [s2py.open(segment)]
+        huntcanary, "_segments", lambda *args: [ursadb.open(segment)]
     )
     return files, IndexGeneration(
         id=3, generation=1, manifest={}, watermark=3, agent_group="g"
@@ -338,7 +338,7 @@ def test_read_requires_the_registered_file_identity(tmp_path):
     raw.write_bytes(b"new content")
     assert huntcanary._read(file) is None
 
-    stored_path = s2indexer.store_sample(str(raw), str(tmp_path / "store"))
+    stored_path = indexer.store_sample(str(raw), str(tmp_path / "store"))
     stored_file = CatalogFile(
         agent_group="g", path=stored_path, source=str(raw)
     )
@@ -452,7 +452,7 @@ def test_a_canary_that_cannot_be_queued_keeps_the_certificate(monkeypatch):
         {"candidate_count": 0}, {}, Counter(), 0, True, 0, 1
     )
     monkeypatch.setattr(
-        huntcertificate.indexbackend, "resolve_s2_ir", lambda *args: "{}"
+        huntcertificate.indexbackend, "resolve_ursadb_ir", lambda *args: "{}"
     )
     result = huntcertificate.build(session, job, job, scope)
     assert result["coverage_ok"] and "canary" not in result

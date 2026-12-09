@@ -1,4 +1,4 @@
-"""Fault cases: whole searches through a scratch s2 index, a Postgres queue,
+"""Fault cases: whole searches through a scratch ursadb index, a Postgres queue,
 the mquery web server and its daemon, each with one fault injected.
 
 Each case says how its search has to end: done with exactly the files
@@ -6,7 +6,7 @@ YARA-X matches, or incomplete with an error that names the fault. So a
 fault that never fires fails its case, and so does a search that ends done
 short of the YARA-X matches, matches a file YARA-X does not, or never ends.
 
-  python tools/equiv/s2_coverage.py faults --s2 ~/ursadb/target/release/s2 \\
+  python tools/equiv/ursadb_coverage.py faults --ursadb ~/ursadb/target/release/ursadb \\
       --work /tmp/faults --database-url postgresql://localhost/mquery_faults
 
 Everything in that database is dropped. The corpus is generated, and files
@@ -28,7 +28,7 @@ from typing import Callable, Dict, NamedTuple, Optional
 import yara_x
 
 from check import REPO
-from s2_coverage import free_port
+from ursadb_coverage import free_port
 
 PROBE = b"mquery-fault-probe"
 # A regex with a one byte atom: YARA-X takes a few seconds on a batch of
@@ -375,18 +375,18 @@ def verdict(case, job, found, expected, injected):
     return problems
 
 
-def _build_s2_segments(s2_bin, work, paths):
+def _build_ursadb_segments(ursadb_bin, work, paths):
     """Build a base segment and a delta segment covering `paths`."""
-    s2dir = os.path.join(work, "s2db")
-    os.makedirs(s2dir, exist_ok=True)
+    ursadb_dir = os.path.join(work, "ursadb-index")
+    os.makedirs(ursadb_dir, exist_ok=True)
     mid = len(paths) // 2
     built = []
     for label, group, start_id in (
         ("base", paths[:mid], 1),
         ("delta", paths[mid:], mid + 1),
     ):
-        manifest = os.path.join(s2dir, f"{label}.manifest")
-        seg_path = os.path.join(s2dir, f"{label}.s2seg")
+        manifest = os.path.join(ursadb_dir, f"{label}.manifest")
+        seg_path = os.path.join(ursadb_dir, f"{label}.s2seg")
         if os.path.exists(seg_path):
             os.remove(seg_path)
         with open(
@@ -395,7 +395,7 @@ def _build_s2_segments(s2_bin, work, paths):
             for offset, path in enumerate(group):
                 fh.write(f"{start_id + offset}\t{path}\n")
         subprocess.run(
-            [s2_bin, "build", seg_path, manifest],
+            [ursadb_bin, "build", seg_path, manifest],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -403,8 +403,8 @@ def _build_s2_segments(s2_bin, work, paths):
     return built[0], built[1]
 
 
-def _seed_s2_database(work, database_url, paths, s2_segments):
-    """Register `paths` in catalogfile and publish the s2 generation."""
+def _seed_ursadb_database(work, database_url, paths, ursadb_segments):
+    """Register `paths` in catalogfile and publish the ursadb generation."""
     import sqlalchemy
 
     pkg = os.path.join(work, "pkg")
@@ -420,8 +420,8 @@ def _seed_s2_database(work, database_url, paths, s2_segments):
         db.publish_generation(
             "default",
             len(paths),
-            [s2_segments[0]],
-            [s2_segments[1]],
+            [ursadb_segments[0]],
+            [ursadb_segments[1]],
         )
     finally:
         db.engine.dispose()
@@ -433,7 +433,7 @@ def run_case(
     database_url,
     expected,
     paths,
-    s2_segments,
+    ursadb_segments,
 ):
     t0 = time.time()
     sql(database_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
@@ -446,7 +446,7 @@ def run_case(
         if case.stuck:
             os.mkfifo(case.stuck)
         stack = Stack(work, case.name, database_url, dict(case.env))
-        _seed_s2_database(work, database_url, paths, s2_segments)
+        _seed_ursadb_database(work, database_url, paths, ursadb_segments)
         job_id = stack.submit(RULES[case.rule])
         injected = case.inject(stack, job_id) if case.inject else True
         deadline = time.time() + FINISH_WITHIN
@@ -478,7 +478,7 @@ def run_case(
     )
 
 
-def run(s2_bin, work, database_url, seed=20261206):
+def run(ursadb_bin, work, database_url, seed=20261206):
     """Run every case. Returns their results, one dict each, and keeps
     WORK/faults.json up to date as they come in."""
     work = os.path.abspath(work)
@@ -486,7 +486,7 @@ def run(s2_bin, work, database_url, seed=20261206):
     paths = make_corpus(os.path.join(work, "corpus"), seed)
     expected = positives(paths)
     results = []
-    s2_segments = _build_s2_segments(s2_bin, work, paths)
+    ursadb_segments = _build_ursadb_segments(ursadb_bin, work, paths)
     for case in cases(paths):
         try:
             res = run_case(
@@ -495,7 +495,7 @@ def run(s2_bin, work, database_url, seed=20261206):
                 database_url,
                 expected[case.rule],
                 paths,
-                s2_segments,
+                ursadb_segments,
             )
         except Exception as e:
             res = dict(case=case.name, ok=False, problems=[repr(e)])

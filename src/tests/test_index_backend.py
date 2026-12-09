@@ -1,5 +1,5 @@
-"""Tests for the s2 index: generations, pins, delta segments, the tail
-scan, and the soundness rules. Most run on a fake s2py whose segments are
+"""Tests for the ursadb index: generations, pins, delta segments, the tail
+scan, and the soundness rules. Most run on a fake ursadb whose segments are
 JSON lists of catalog ids; the rest use the real binding when it is
 installed, on a golden segment. The database tests use the throwaway
 Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
@@ -42,10 +42,10 @@ metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
-s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
+indexer = importlib.import_module(f"{_pkg}.indexer")
 yarax = importlib.import_module(f"{_pkg}.lib.yarax")
 conftest = importlib.import_module(f"{_pkg}.tests.conftest")
-s2py_or_skip = conftest.s2py_or_skip
+ursadb_or_skip = conftest.ursadb_or_skip
 
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
@@ -63,7 +63,7 @@ IndexGeneration = importlib.import_module(
 ).IndexGeneration
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 
-# Golden stage-2 v1 segment from s2core: catalog ids 1000..1003 hold
+# Golden v1 segment from ursadb-core: catalog ids 1000..1003 hold
 # "hello stage two", UTF-16LE "wide text", "abc", and an empty file.
 GOLDEN_V1_ZLIB_B64 = (
     "eNrNWFtME0EUndltoQUClWCLglABFQsiYAWMr6KiIZpoxH6pJPURMJoQQyOIPxgf/Gnim6"
@@ -128,7 +128,7 @@ def test_verify_rejects_a_changed_certificate_count(monkeypatch):
 
 def price(session, pin, ir, ledger=None):
     """The candidate bytes the cost guard prices for `pin`."""
-    remaining_ms = lanes._time_left(lanes.S2_ESTIMATE_SECONDS)
+    remaining_ms = lanes._time_left(lanes.URSADB_ESTIMATE_SECONDS)
     return indexbackend.candidate_bytes(
         session,
         "default",
@@ -147,7 +147,7 @@ def write_golden_segment(path: Path) -> Path:
 
 
 class FakeSegment:
-    """A fake s2py segment: a JSON list of the catalog ids it holds."""
+    """A fake ursadb segment: a JSON list of the catalog ids it holds."""
 
     def __init__(self, path):
         self.ids = json.loads(Path(path).read_text())
@@ -166,9 +166,9 @@ FAKE_PAGE = 4096
 """The index bytes the fake says a select read, per segment."""
 
 
-class FakeS2py(SimpleNamespace):
+class FakeUrsadb(SimpleNamespace):
     """A `select` a test sets answers `(ids, complete)`; the fake takes
-    `with_bytes` as s2py does and then adds FAKE_PAGE per segment."""
+    `with_bytes` as ursadb does and then adds FAKE_PAGE per segment."""
 
     def __setattr__(self, name, value):
         if name == "select":
@@ -200,18 +200,18 @@ def _counting(answer):
 
 
 @pytest.fixture
-def fake_s2py(monkeypatch):
-    """A fake s2py. `select` returns every id its segments hold, unless
+def fake_ursadb(monkeypatch):
+    """A fake ursadb. `select` returns every id its segments hold, unless
     a test sets `fake.select` to something else; `seen` records the
     segment ids and IR of each call."""
-    fake = FakeS2py(open=FakeSegment, seen=[])
+    fake = FakeUrsadb(open=FakeSegment, seen=[])
 
     def select_all(segments, ir, deadline_ms=None):
         fake.seen.append(([s.ids for s in segments], json.loads(ir)))
         return sorted({i for s in segments for i in s.ids}), True
 
     fake.select = select_all
-    monkeypatch.setitem(sys.modules, "s2py", fake)
+    monkeypatch.setitem(sys.modules, "ursadb", fake)
     return fake
 
 
@@ -249,7 +249,7 @@ def test_parse_manifest():
             indexbackend.parse_manifest(bad)
 
 
-def test_resolve_s2_ir():
+def test_resolve_ursadb_ir():
     job = Job(
         id="j1",
         status=JobStatus.processing,
@@ -270,13 +270,15 @@ def test_resolve_s2_ir():
         ursadb_query="{616263}",
     )
     yx = YaraxJob(job_id=1, translation={"combined_ir": {"lit": "616263"}})
-    assert json.loads(indexbackend.resolve_s2_ir(job, yx)) == {"lit": "616263"}
+    assert json.loads(indexbackend.resolve_ursadb_ir(job, yx)) == {
+        "lit": "616263"
+    }
     # Without a stored IR it is a full scan, never a narrower one.
-    assert indexbackend.resolve_s2_ir(job, None) == '"all"'
+    assert indexbackend.resolve_ursadb_ir(job, None) == '"all"'
     empty = YaraxJob(job_id=1, translation={})
-    assert indexbackend.resolve_s2_ir(job, empty) == '"all"'
+    assert indexbackend.resolve_ursadb_ir(job, empty) == '"all"'
     every = Job(**{**job.model_dump(), "ursadb_query": "{}"})
-    assert indexbackend.resolve_s2_ir(every, yx) == '"all"'
+    assert indexbackend.resolve_ursadb_ir(every, yx) == '"all"'
 
 
 @pytest.fixture
@@ -291,8 +293,8 @@ def engine(database_url):
     engine.dispose()
 
 
-def _count_opens(fake_s2py, monkeypatch):
-    """Record each s2py open and each time a segment is read through."""
+def _count_opens(fake_ursadb, monkeypatch):
+    """Record each ursadb open and each time a segment is read through."""
     opened, hashed = [], []
     real_hash = indexbackend.file_sha256
 
@@ -304,13 +306,13 @@ def _count_opens(fake_s2py, monkeypatch):
         hashed.append(path)
         return real_hash(path, *args, **kwargs)
 
-    fake_s2py.open = counting_open
+    fake_ursadb.open = counting_open
     monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
     return opened, hashed
 
 
 def test_open_segments_reads_through_only_a_file_that_changed(
-    fake_s2py, tmp_path, monkeypatch, engine
+    fake_ursadb, tmp_path, monkeypatch, engine
 ):
     with pytest.raises(BackendError, match="Cannot read segment"):
         indexbackend.open_segments(
@@ -319,7 +321,7 @@ def test_open_segments_reads_through_only_a_file_that_changed(
     path = tmp_path / "seg"
     path.write_text("[1, 2]")
     spec, _, _ = indexbackend.verify_segment(path)
-    opened, hashed = _count_opens(fake_s2py, monkeypatch)
+    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
     with pytest.raises(BackendError, match="size mismatch"):
         indexbackend.open_segments([spec._replace(size=1)], engine)
 
@@ -368,12 +370,12 @@ def test_open_segments_reads_through_only_a_file_that_changed(
 
 
 def test_a_check_keeps_to_its_deadline(
-    fake_s2py, tmp_path, monkeypatch, engine
+    fake_ursadb, tmp_path, monkeypatch, engine
 ):
     path = tmp_path / "seg"
     path.write_text("[1, 2]")
     spec, _, _ = indexbackend.verify_segment(path)
-    opened, hashed = _count_opens(fake_s2py, monkeypatch)
+    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
 
     # It does not wait past it for a process that reads the file.
     with Session(engine) as reader:
@@ -407,14 +409,14 @@ def test_a_check_keeps_to_its_deadline(
 
 
 def test_admission_and_worker_share_one_open(
-    fake_s2py, tmp_path, monkeypatch, engine
+    fake_ursadb, tmp_path, monkeypatch, engine
 ):
     path = tmp_path / "base"
     path.write_text("[1]")
     spec, _, _ = indexbackend.verify_segment(path)
     indexbackend.check_segment(engine, spec)
     entry = spec._asdict()
-    opened, hashed = _count_opens(fake_s2py, monkeypatch)
+    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
     session = MagicMock()
     session.get_bind.return_value = engine
     session.get.return_value = SimpleNamespace(
@@ -431,7 +433,7 @@ def test_admission_and_worker_share_one_open(
     session.execute.return_value.one.return_value = (1, Decimal(10))
     # The catalog's count up to the watermark.
     session.execute.return_value.scalar_one.return_value = 1
-    pin = indexbackend.PinnedScope(["s2:gen:1"], 1, 1)
+    pin = indexbackend.PinnedScope(["ursadb:gen:1"], 1, 1)
     assert price(session, pin, '"all"') == 10
     session.execute.return_value.one.return_value = (1, 1)  # all active
 
@@ -452,14 +454,14 @@ def test_admission_and_worker_share_one_open(
     assert opened == [str(path)] and not hashed
 
 
-def test_real_s2py_segment(tmp_path, engine):
-    s2py = s2py_or_skip()
+def test_real_ursadb_segment(tmp_path, engine):
+    ursadb = ursadb_or_skip()
     path = write_golden_segment(tmp_path / "v1.s2seg")
     spec, verified, _ = indexbackend.verify_segment(path)
     assert verified.file_count == 4 and verified.capabilities == 15
     (segment,) = indexbackend.open_segments([spec], engine)
-    assert s2py.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
-    ids, complete, touched = s2py.select(
+    assert ursadb.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
+    ids, complete, touched = ursadb.select(
         [segment], '{"lit":"68656c6c"}', with_bytes=True
     )
     assert (ids, complete) == ([1000], True) and touched > 0
@@ -487,7 +489,7 @@ def test_real_s2py_segment(tmp_path, engine):
 
 
 @pytest.fixture
-def s2_hunt(database_url, monkeypatch, tmp_path):
+def ursadb_hunt(database_url, monkeypatch, tmp_path):
     db = dbmodule.Database()
     db.engine = create_engine(database_url, pool_size=20)
     with db.engine.begin() as conn:
@@ -576,9 +578,9 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
 
 
 def test_finished_hunt_certificate_replays_its_pinned_coverage(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    ids, paths = s2_hunt.add_files(
+    ids, paths = ursadb_hunt.add_files(
         [
             ("match", b"HIT"),
             ("excluded", b"no"),
@@ -586,22 +588,22 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
             ("old", b"HIT"),
         ]
     )
-    db = s2_hunt.db
+    db = ursadb_hunt.db
     generation = db.publish_generation(
         "default",
         ids[-1],
-        [s2_hunt.segment("seg", [ids[0], ids[1], ids[3]])],
+        [ursadb_hunt.segment("seg", [ids[0], ids[1], ids[3]])],
         not_indexed=[ids[2]],
     )
-    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
     assert db.retire_catalog_files([paths[-1]]) == 1
     monkeypatch.setattr(
-        indexbackend, "resolve_s2_ir", lambda *args: '{"lit":"484954"}'
+        indexbackend, "resolve_ursadb_ir", lambda *args: '{"lit":"484954"}'
     )
-    fake_s2py.select = lambda *args: ([ids[0]], True)
-    job_id = s2_hunt.submit(full_run=True)
-    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
-    s2_hunt.drain()
+    fake_ursadb.select = lambda *args: ([ids[0]], True)
+    job_id = ursadb_hunt.submit(full_run=True)
+    assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    ursadb_hunt.drain()
     detail = app.job_info(job_id)
     assert detail.status == JobStatus.done
     cert = detail.certificate
@@ -655,14 +657,14 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
 
 
 def test_finished_hunt_certificate_digest_survives_rebatching(
-    s2_hunt, monkeypatch
+    ursadb_hunt, monkeypatch
 ):
-    ids, _ = s2_hunt.add_files([(str(i), b"HIT") for i in range(3)])
+    ids, _ = ursadb_hunt.add_files([(str(i), b"HIT") for i in range(3)])
     job_ids = []
     for size in (1, 2):
         monkeypatch.setattr(dbmodule, "BATCH_SIZE", size)
-        job_ids.append(s2_hunt.submit(full_run=True))
-        s2_hunt.drain()
+        job_ids.append(ursadb_hunt.submit(full_run=True))
+        ursadb_hunt.drain()
     left, right = [app.job_info(job_id).certificate for job_id in job_ids]
     assert left is not None and right is not None
     assert left["coverage_ok"] and right["coverage_ok"]
@@ -671,14 +673,14 @@ def test_finished_hunt_certificate_digest_survives_rebatching(
 
 
 def test_completed_catalog_hunt_records_a_canary_miss(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    ids, _ = s2_hunt.add_files([("lost", b"needle"), ("real", b"needlex")])
-    db = s2_hunt.db
+    ids, _ = ursadb_hunt.add_files([("lost", b"needle"), ("real", b"needlex")])
+    db = ursadb_hunt.db
     gen = db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("seg", ids)]
+        "default", ids[-1], [ursadb_hunt.segment("seg", ids)]
     )
-    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
     real = {"lit": b"needlex".hex()}
 
     def select_ids(segments, ir, deadline):
@@ -686,13 +688,13 @@ def test_completed_catalog_hunt_records_a_canary_miss(
             return ids[1:], True
         return ids, True
 
-    fake_s2py.select = select_ids
+    fake_ursadb.select = select_ids
     monkeypatch.setattr(
         huntcertificate,
         "app_config",
         SimpleNamespace(canary=SimpleNamespace(enabled=True)),
     )
-    job_id = s2_hunt.submit(
+    job_id = ursadb_hunt.submit(
         'rule r { strings: $a = "needle" condition: $a }', full_run=True
     )
     with db.session() as session:
@@ -702,7 +704,7 @@ def test_completed_catalog_hunt_records_a_canary_miss(
         admitted.translation = {"combined_ir": real}
         job.ursadb_query = "{6e6565646c6578}"
         session.commit()
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     certificate = db.get_job_detail(job_id).certificate
     assert certificate["canary"] == {
         "default": {"status": "pending", "generation_id": gen.id}
@@ -725,13 +727,13 @@ def test_completed_catalog_hunt_records_a_canary_miss(
 
 
 def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     """The audit draws only from the files the search itself excluded:
     600 the ledger answers do not crowd out 8 new real misses."""
-    db = s2_hunt.db
+    db = ursadb_hunt.db
     content = {}
-    root = s2_hunt.segment("probe", []).parent
+    root = ursadb_hunt.segment("probe", []).parent
 
     def add(specs):
         entries, sources = [], {}
@@ -752,7 +754,7 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
             return [i for i in every if content[i] == b"needlex"], True
         return every, True
 
-    fake_s2py.select = select_ids
+    fake_ursadb.select = select_ids
     monkeypatch.setattr(
         huntcertificate,
         "app_config",
@@ -762,24 +764,24 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
         huntcanary, "_bounded", lambda audit: huntcanary._run(db, audit)
     )
     monkeypatch.setattr(
-        indexbackend, "resolve_s2_ir", lambda *args: json.dumps(real)
+        indexbackend, "resolve_ursadb_ir", lambda *args: json.dumps(real)
     )
     rule = 'rule r { strings: $a = "needle" condition: $a }'
     old = add(
         [("f0", b"needlex")] + [(f"o{i}", b"zzz%d" % i) for i in range(600)]
     )
-    db.publish_generation("default", old[-1], [s2_hunt.segment("g1", old)])
-    first = s2_hunt.submit(rule)
-    s2_hunt.drain()
+    db.publish_generation("default", old[-1], [ursadb_hunt.segment("g1", old)])
+    first = ursadb_hunt.submit(rule)
+    ursadb_hunt.drain()
     huntcanary._tick(db, "default")
     assert ledger(db, first)[0][1]  # Its range is closed.
     new = add([(f"n{i}", b"needle lost %d" % i) for i in range(8)])
     db.publish_generation(
-        "default", new[-1], [s2_hunt.segment("g2", old + new)]
+        "default", new[-1], [ursadb_hunt.segment("g2", old + new)]
     )
     for _ in range(3):
-        job_id = s2_hunt.submit(rule)
-        s2_hunt.drain()
+        job_id = ursadb_hunt.submit(rule)
+        ursadb_hunt.drain()
         job = db.get_job(job_id)
         counts = job.certificate["outcome_counts"]
         assert (job.candidates_reused, counts["index_excluded"]) == (1, 8)
@@ -797,22 +799,24 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
-    s2_hunt, fake_s2py, monkeypatch, caplog
+    ursadb_hunt, fake_ursadb, monkeypatch, caplog
 ):
-    ids, _ = s2_hunt.add_files([("one", b"needle"), ("two", b"other")])
-    db = s2_hunt.db
-    db.publish_generation("default", ids[-1], [s2_hunt.segment("seg", ids)])
-    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
-    fake_s2py.select = lambda segments, ir, deadline: (ids[:1], True)
+    ids, _ = ursadb_hunt.add_files([("one", b"needle"), ("two", b"other")])
+    db = ursadb_hunt.db
+    db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("seg", ids)]
+    )
+    assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    fake_ursadb.select = lambda segments, ir, deadline: (ids[:1], True)
     monkeypatch.setattr(
         huntcertificate,
         "app_config",
         SimpleNamespace(canary=SimpleNamespace(enabled=True)),
     )
-    first = s2_hunt.submit(
+    first = ursadb_hunt.submit(
         'rule r { strings: $a = "needle" condition: $a }', full_run=True
     )
-    second = s2_hunt.submit(
+    second = ursadb_hunt.submit(
         'rule s { strings: $a = "needle" condition: $a }', full_run=True
     )
     internal = {}
@@ -825,7 +829,7 @@ def test_a_canary_that_keeps_failing_is_given_up(
             admitted.translation = {"combined_ir": {"lit": b"needle".hex()}}
             job.ursadb_query = "{6e6565646c65}"
         session.commit()
-    s2_hunt.drain()
+    ursadb_hunt.drain()
 
     def poison(audit):
         if audit.job_id == internal[first]:
@@ -852,14 +856,14 @@ def test_a_canary_that_keeps_failing_is_given_up(
     assert huntcanary._claim(db, "default") is None
 
 
-def test_unsuccessful_hunts_have_no_certificate(s2_hunt):
-    _, (path,) = s2_hunt.add_files([("missing", b"HIT")])
+def test_unsuccessful_hunts_have_no_certificate(ursadb_hunt):
+    _, (path,) = ursadb_hunt.add_files([("missing", b"HIT")])
     os.unlink(path)
-    cancelled = s2_hunt.submit()
-    s2_hunt.db.cancel_job(cancelled)
-    incomplete = s2_hunt.submit()
-    s2_hunt.drain()
-    with s2_hunt.db.session() as session:
+    cancelled = ursadb_hunt.submit()
+    ursadb_hunt.db.cancel_job(cancelled)
+    incomplete = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    with ursadb_hunt.db.session() as session:
         for job_id, status in (
             (cancelled, JobStatus.cancelled),
             (incomplete, JobStatus.incomplete),
@@ -870,10 +874,12 @@ def test_unsuccessful_hunts_have_no_certificate(s2_hunt):
             assert not huntcertificate.verify(session, job_id)
 
 
-def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
+def test_pinned_generation_survives_publish_and_retry(
+    ursadb_hunt, fake_ursadb
+):
     """A search pinned on generation N, base and delta segments plus its
     tail, stays on N after N+1 is published, on a retry too."""
-    ids, paths = s2_hunt.add_files(
+    ids, paths = ursadb_hunt.add_files(
         [
             ("base", b"HIT base"),
             ("delta", b"HIT delta"),
@@ -881,11 +887,11 @@ def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
             ("decoy", b"nothing"),
         ]
     )
-    base = s2_hunt.segment("base.seg", ids[:1])
-    delta = s2_hunt.segment("delta.seg", ids[1:2])
-    s2_hunt.db.publish_generation("default", ids[1], [base], [delta])
+    base = ursadb_hunt.segment("base.seg", ids[:1])
+    delta = ursadb_hunt.segment("delta.seg", ids[1:2])
+    ursadb_hunt.db.publish_generation("default", ids[1], [base], [delta])
 
-    select_all, calls = fake_s2py.select, []
+    select_all, calls = fake_ursadb.select, []
 
     def incomplete_once(segments, ir, deadline_ms=None):
         if deadline_ms is None:  # A publish.
@@ -896,25 +902,25 @@ def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
             return [], False
         return select_all(segments, ir)
 
-    fake_s2py.select = incomplete_once
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(first)
+    fake_ursadb.select = incomplete_once
+    first = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(first)
     assert job.status == JobStatus.incomplete and job.retry_at is not None
 
-    more, new_paths = s2_hunt.add_files([("new", b"HIT gen2")])
-    gen2 = s2_hunt.segment("gen2.seg", [ids[2], ids[3], more[0]])
-    s2_hunt.db.publish_generation("default", more[0], [base, delta, gen2])
-    second = s2_hunt.submit()
-    s2_hunt.db.watch_searches(job.retry_at)
-    s2_hunt.drain()
+    more, new_paths = ursadb_hunt.add_files([("new", b"HIT gen2")])
+    gen2 = ursadb_hunt.segment("gen2.seg", [ids[2], ids[3], more[0]])
+    ursadb_hunt.db.publish_generation("default", more[0], [base, delta, gen2])
+    second = ursadb_hunt.submit()
+    ursadb_hunt.db.watch_searches(job.retry_at)
+    ursadb_hunt.drain()
 
-    job = s2_hunt.db.get_job(first)
+    job = ursadb_hunt.db.get_job(first)
     assert job.status == JobStatus.done and job.attempt_no == 2
     assert job.total_files == 4
-    assert s2_hunt.matched(first) == set(paths[:3])
-    assert s2_hunt.db.get_job(second).status == JobStatus.done
-    assert s2_hunt.matched(second) == set(paths[:3] + new_paths)
+    assert ursadb_hunt.matched(first) == set(paths[:3])
+    assert ursadb_hunt.db.get_job(second).status == JobStatus.done
+    assert ursadb_hunt.matched(second) == set(paths[:3] + new_paths)
     assert len(calls) == 3 and calls.count([ids[:1], ids[1:2]]) == 2
 
 
@@ -922,10 +928,10 @@ def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
     "fault",
     ["deadline", "error", "panic", "missing_catalog", "rewritten", "unpinned"],
 )
-def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
-    ids, _ = s2_hunt.add_files([("sample", b"HIT")])
-    seg = s2_hunt.segment("seg", ids)
-    s2_hunt.db.publish_generation("default", ids[0], [seg])
+def test_ursadb_faults_never_complete(ursadb_hunt, fake_ursadb, fault):
+    ids, _ = ursadb_hunt.add_files([("sample", b"HIT")])
+    seg = ursadb_hunt.segment("seg", ids)
+    ursadb_hunt.db.publish_generation("default", ids[0], [seg])
 
     def fail(*args):
         if fault == "error":
@@ -938,46 +944,48 @@ def test_s2_faults_never_complete(s2_hunt, fake_s2py, fault):
         seg.chmod(0o644)
         seg.write_text(json.dumps(ids + [5]))
     elif fault != "unpinned":
-        fake_s2py.select = fail
-    job_id = s2_hunt.submit()
+        fake_ursadb.select = fail
+    job_id = ursadb_hunt.submit()
     if fault == "unpinned":
-        # A search the s2 path takes without an s2 pin must not pass for
+        # A search the ursadb path takes without an ursadb pin must not pass for
         # one that found nothing.
-        with s2_hunt.db.session() as session:
+        with ursadb_hunt.db.session() as session:
             session.execute(text("UPDATE jobagent SET tail_watermark = NULL"))
             session.commit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(job_id)
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(job_id)
     assert job.status == JobStatus.incomplete
     assert job.error
 
 
 def test_retired_files_are_excluded_from_indexed_and_tail_candidates(
-    s2_hunt, fake_s2py
+    ursadb_hunt, fake_ursadb
 ):
-    ids, paths = s2_hunt.add_files([(str(i), b"HIT") for i in range(4)])
-    seg = s2_hunt.segment("seg", ids[:2])
-    s2_hunt.db.publish_generation("default", ids[1], [seg])
-    assert s2_hunt.db.retire_catalog_files(paths[::2]) == 2
-    job_id = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(job_id)
+    ids, paths = ursadb_hunt.add_files([(str(i), b"HIT") for i in range(4)])
+    seg = ursadb_hunt.segment("seg", ids[:2])
+    ursadb_hunt.db.publish_generation("default", ids[1], [seg])
+    assert ursadb_hunt.db.retire_catalog_files(paths[::2]) == 2
+    job_id = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(job_id)
     assert (job.status, job.files_retired) == (JobStatus.done, 2)
-    assert s2_hunt.matched(job_id) == set(paths[1::2])
+    assert ursadb_hunt.matched(job_id) == set(paths[1::2])
 
 
-def test_a_hunt_records_the_bytes_it_read_from_disk(s2_hunt, fake_s2py):
+def test_a_hunt_records_the_bytes_it_read_from_disk(ursadb_hunt, fake_ursadb):
     """What a search reads is the files' size on disk (a stored sample
     compressed), apart from the bytes it scans (decoded)."""
     padding = b"x" * 5000
-    ids, paths = s2_hunt.add_files([("a", b"HIT a" + padding)])
-    more, stored = s2_hunt.add_files([("b", b"HIT b" + padding)], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", more[-1], [s2_hunt.segment("g1", ids + more)]
+    ids, paths = ursadb_hunt.add_files([("a", b"HIT a" + padding)])
+    more, stored = ursadb_hunt.add_files(
+        [("b", b"HIT b" + padding)], stored=True
     )
-    job_id = s2_hunt.submit()
-    s2_hunt.drain()
-    detail = s2_hunt.db.get_job_detail(job_id)
+    ursadb_hunt.db.publish_generation(
+        "default", more[-1], [ursadb_hunt.segment("g1", ids + more)]
+    )
+    job_id = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    detail = ursadb_hunt.db.get_job_detail(job_id)
     assert detail.status == JobStatus.done and detail.files_matched == 2
     compressed = Path(stored[0]).stat().st_size
     on_disk = Path(paths[0]).stat().st_size + compressed
@@ -987,17 +995,19 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(s2_hunt, fake_s2py):
     assert detail.accounting.bytes_read < detail.accounting.bytes_scanned
 
 
-def test_a_hunt_records_the_index_bytes_its_selects_read(s2_hunt, fake_s2py):
-    """Each select adds the index bytes s2 says it read."""
-    ids, _ = s2_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
-    base = s2_hunt.segment("base", ids[:1])
-    delta = s2_hunt.segment("delta", ids[1:])
-    s2_hunt.db.publish_generation("default", ids[-1], [base], [delta])
-    job_id = s2_hunt.submit()
-    s2_hunt.drain()
-    detail = s2_hunt.db.get_job_detail(job_id)
+def test_a_hunt_records_the_index_bytes_its_selects_read(
+    ursadb_hunt, fake_ursadb
+):
+    """Each select adds the index bytes ursadb says it read."""
+    ids, _ = ursadb_hunt.add_files([("a", b"HIT a"), ("b", b"HIT b")])
+    base = ursadb_hunt.segment("base", ids[:1])
+    delta = ursadb_hunt.segment("delta", ids[1:])
+    ursadb_hunt.db.publish_generation("default", ids[-1], [base], [delta])
+    job_id = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    detail = ursadb_hunt.db.get_job_detail(job_id)
     assert detail.status == JobStatus.done and detail.files_matched == 2
-    selects = [call for call in fake_s2py.seen if call[1] != "all"]
+    selects = [call for call in fake_ursadb.seen if call[1] != "all"]
     assert len(selects) == 1
     assert detail.accounting.index_bytes == 2 * FAKE_PAGE
 
@@ -1031,28 +1041,30 @@ def ledger(db, job_id):
         ]
 
 
-def test_a_rerun_reuses_final_outcomes_of_stored_samples(s2_hunt, fake_s2py):
+def test_a_rerun_reuses_final_outcomes_of_stored_samples(
+    ursadb_hunt, fake_ursadb
+):
     """A done search closes its range, with a row for each match. A
     rerun of the same plan takes over the outcomes of stored samples, a
     match with its match row, and scans new files and raw paths, which
     can be written over. It finds what a full run finds."""
-    ids, stored = s2_hunt.add_files(
+    ids, stored = ursadb_hunt.add_files(
         [("a", b"HIT a"), ("b", b"nothing"), ("c", b"nothing")], stored=True
     )
-    raw_ids, raw = s2_hunt.add_files([("d", b"nothing"), ("e", b"HIT e")])
-    s2_hunt.db.publish_generation(
-        "default", raw_ids[-1], [s2_hunt.segment("g1", ids + raw_ids)]
+    raw_ids, raw = ursadb_hunt.add_files([("d", b"nothing"), ("e", b"HIT e")])
+    ursadb_hunt.db.publish_generation(
+        "default", raw_ids[-1], [ursadb_hunt.segment("g1", ids + raw_ids)]
     )
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    assert ledger(s2_hunt.db, first) == [
+    first = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    assert ledger(ursadb_hunt.db, first) == [
         (raw_ids[-1], True, [ids[0], raw_ids[1]])
     ]
-    new, more = s2_hunt.add_files([("f", b"HIT f")], stored=True)
+    new, more = ursadb_hunt.add_files([("f", b"HIT f")], stored=True)
     Path(raw[0]).write_bytes(b"HIT d")
-    rerun, full = s2_hunt.submit(), s2_hunt.submit(full_run=True)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
+    rerun, full = ursadb_hunt.submit(), ursadb_hunt.submit(full_run=True)
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(rerun)
     assert (job.status, job.total_files, job.candidates_reused) == (
         JobStatus.done,
         3,
@@ -1060,9 +1072,9 @@ def test_a_rerun_reuses_final_outcomes_of_stored_samples(s2_hunt, fake_s2py):
     )
     assert job.certificate["outcome_counts"]["reused"] == 3
     assert job.certificate["coverage_ok"]
-    assert s2_hunt.db.get_job(full).total_files == 6
-    assert s2_hunt.matched(rerun) == s2_hunt.matched(full)
-    with s2_hunt.db.session() as session:
+    assert ursadb_hunt.db.get_job(full).total_files == 6
+    assert ursadb_hunt.matched(rerun) == ursadb_hunt.matched(full)
+    with ursadb_hunt.db.session() as session:
         attributed = session.execute(
             text("SELECT DISTINCT catalog_file_id, file FROM match")
         ).all()
@@ -1074,56 +1086,60 @@ def test_a_rerun_reuses_final_outcomes_of_stored_samples(s2_hunt, fake_s2py):
     }
 
 
-def test_a_range_pinned_later_answers_in_the_certificate(s2_hunt, fake_s2py):
+def test_a_range_pinned_later_answers_in_the_certificate(
+    ursadb_hunt, fake_ursadb
+):
     """A search that waits while a later one of the same plan closes its
     range takes over that range's outcomes, and its certificate counts
     them as reused, a tail file the index never saw included."""
-    db = s2_hunt.db
-    ids, paths = s2_hunt.add_files(
+    db = ursadb_hunt.db
+    ids, paths = ursadb_hunt.add_files(
         [("a", b"HIT a"), ("b", b"nothing")], stored=True
     )
-    db.publish_generation("default", ids[0], [s2_hunt.segment("g", ids[:1])])
-    early = s2_hunt.submit()
+    db.publish_generation(
+        "default", ids[0], [ursadb_hunt.segment("g", ids[:1])]
+    )
+    early = ursadb_hunt.submit()
     held = db.lease("default")
-    late = s2_hunt.submit()
-    s2_hunt.drain()
+    late = ursadb_hunt.submit()
+    ursadb_hunt.drain()
     assert db.get_job(late).status == JobStatus.done
     tasks.run_claim(db, "default", held)
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     job = db.get_job(early)
     assert (job.status, job.candidates_reused) == (JobStatus.done, 2)
-    assert s2_hunt.matched(early) == {paths[0]}
+    assert ursadb_hunt.matched(early) == {paths[0]}
     assert job.certificate["outcome_counts"]["reused"] == 2
     assert job.certificate["coverage_ok"]
 
 
 def test_a_range_closed_after_the_select_is_not_reused(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     """A search that selected before a later one of the same plan closed
     its range had no outcome of them to take over: its certificate counts
     a file its index left out as excluded, not as reused."""
-    db = s2_hunt.db
-    ids, paths = s2_hunt.add_files(
+    db = ursadb_hunt.db
+    ids, paths = ursadb_hunt.add_files(
         [("a", b"HIT a"), ("b", b"nothing")], stored=True
     )
-    db.publish_generation("default", ids[1], [s2_hunt.segment("g", ids)])
+    db.publish_generation("default", ids[1], [ursadb_hunt.segment("g", ids)])
     monkeypatch.setattr(
-        indexbackend, "resolve_s2_ir", lambda *args: '{"lit":"484954"}'
+        indexbackend, "resolve_ursadb_ir", lambda *args: '{"lit":"484954"}'
     )
-    fake_s2py.select = lambda *args: ([ids[0]], True)
-    early = s2_hunt.submit()
+    fake_ursadb.select = lambda *args: ([ids[0]], True)
+    early = ursadb_hunt.submit()
     tasks.run_claim(db, "default", db.lease("default"))
     held = db.lease("default")
     assert held is not None and held.part != indexbackend.SELECT_PART
-    late = s2_hunt.submit()
-    s2_hunt.drain()
+    late = ursadb_hunt.submit()
+    ursadb_hunt.drain()
     assert db.get_job(late).status == JobStatus.done
     tasks.run_claim(db, "default", held)
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     job = db.get_job(early)
     assert (job.status, job.candidates_reused) == (JobStatus.done, 0)
-    assert s2_hunt.matched(early) == {paths[0]}
+    assert ursadb_hunt.matched(early) == {paths[0]}
     counts = job.certificate["outcome_counts"]
     assert counts["reused"] == 0
     # The file the index left out is excluded, not reused.
@@ -1131,20 +1147,22 @@ def test_a_range_closed_after_the_select_is_not_reused(
     assert job.certificate["coverage_ok"]
 
 
-def test_ledger_reuse_needs_the_same_plan(s2_hunt, fake_s2py, monkeypatch):
+def test_ledger_reuse_needs_the_same_plan(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
     """Other rules, another author, another index salt, a counted limit
     or another match limit is another plan: nothing is reused."""
-    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    ids, _ = ursadb_hunt.add_files([("a", b"x"), ("b", b"y")], stored=True)
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
     )
-    s2_hunt.submit(user="alice")
-    s2_hunt.drain()
+    ursadb_hunt.submit(user="alice")
+    ursadb_hunt.drain()
 
     def reused(**kwargs):
-        job_id = s2_hunt.submit(**kwargs)
-        s2_hunt.drain()
-        return s2_hunt.db.get_job(job_id).candidates_reused
+        job_id = ursadb_hunt.submit(**kwargs)
+        ursadb_hunt.drain()
+        return ursadb_hunt.db.get_job(job_id).candidates_reused
 
     assert reused(user="alice") == 2
     assert reused(user="bob") == 0
@@ -1157,18 +1175,18 @@ def test_ledger_reuse_needs_the_same_plan(s2_hunt, fake_s2py, monkeypatch):
     assert reused(user="alice") == 0
 
 
-def test_a_range_counts_the_rows_its_pin_covers(s2_hunt, fake_s2py):
+def test_a_range_counts_the_rows_its_pin_covers(ursadb_hunt, fake_ursadb):
     """A range records the rows of its generation, not indexed ones
     included, and of the tail, without counting the catalog below the
     watermark. A row there that no generation holds keeps it open."""
-    db = s2_hunt.db
-    ids, _ = s2_hunt.add_files(
+    db = ursadb_hunt.db
+    ids, _ = ursadb_hunt.add_files(
         [(name, b"nothing") for name in "abcd"], stored=True
     )
     db.publish_generation(
         "default",
         ids[2],
-        [s2_hunt.segment("g", ids[:2])],
+        [ursadb_hunt.segment("g", ids[:2])],
         not_indexed=[ids[2]],
     )
     with db.session() as session:
@@ -1187,38 +1205,38 @@ def test_a_range_counts_the_rows_its_pin_covers(s2_hunt, fake_s2py):
             session, "default", pin.generation_id, ids[3]
         ) == len(ids)
         session.commit()
-    job = s2_hunt.submit()
-    s2_hunt.drain()
+    job = ursadb_hunt.submit()
+    ursadb_hunt.drain()
     assert db.get_job(job).status == JobStatus.done
     assert ledger(db, job) == []
 
 
-def test_an_incomplete_run_closes_no_range(s2_hunt, fake_s2py):
+def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
     """A file without a verdict leaves the range open, and a catalog row
     of the range committed after the pin drops it: a rerun scans all."""
-    ids, paths = s2_hunt.add_files(
+    ids, paths = ursadb_hunt.add_files(
         [("a", b"nothing"), ("b", b"nothing")], stored=True
     )
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
     )
     Path(paths[1]).unlink()
-    broken = s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(broken).status == JobStatus.incomplete
-    assert ledger(s2_hunt.db, broken) == [(ids[-1], False, [])]
+    broken = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    assert ursadb_hunt.db.get_job(broken).status == JobStatus.incomplete
+    assert ledger(ursadb_hunt.db, broken) == [(ids[-1], False, [])]
     Path(paths[1]).write_bytes(samples.encode(b"HIT b"))
     late = Path(paths[0]).with_name("late.zst")
     late.write_bytes(samples.encode(b"HIT late"))
-    with s2_hunt.db.session() as session:
+    with ursadb_hunt.db.session() as session:
         session.execute(text("SELECT setval('catalogfile_id_seq', 100)"))
         session.commit()
-    more, _ = s2_hunt.add_files([("c", b"nothing")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", more[-1], [s2_hunt.segment("g2", ids + more)]
+    more, _ = ursadb_hunt.add_files([("c", b"nothing")], stored=True)
+    ursadb_hunt.db.publish_generation(
+        "default", more[-1], [ursadb_hunt.segment("g2", ids + more)]
     )
-    racing = s2_hunt.submit()
-    with s2_hunt.db.session() as session:  # Committed under the pin.
+    racing = ursadb_hunt.submit()
+    with ursadb_hunt.db.session() as session:  # Committed under the pin.
         session.execute(
             text(
                 "INSERT INTO catalogfile (id, agent_group, path, source)"
@@ -1227,65 +1245,69 @@ def test_an_incomplete_run_closes_no_range(s2_hunt, fake_s2py):
             {"path": os.fsencode(late)},
         )
         session.commit()
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(racing).status == JobStatus.done
-    assert ledger(s2_hunt.db, racing) == []
-    s2_hunt.db.publish_generation(
-        "default", more[-1], [s2_hunt.segment("g3", [*ids, 50, *more])]
+    ursadb_hunt.drain()
+    assert ursadb_hunt.db.get_job(racing).status == JobStatus.done
+    assert ledger(ursadb_hunt.db, racing) == []
+    ursadb_hunt.db.publish_generation(
+        "default", more[-1], [ursadb_hunt.segment("g3", [*ids, 50, *more])]
     )
-    rerun = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
+    rerun = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(rerun)
     assert (job.status, job.total_files, job.candidates_reused) == (
         JobStatus.done,
         4,
         0,
     )
-    assert s2_hunt.matched(rerun) == {paths[1], str(late)}
+    assert ursadb_hunt.matched(rerun) == {paths[1], str(late)}
 
 
-def test_a_rule_admitted_before_the_ledger_is_run_local(s2_hunt, fake_s2py):
-    ids, _ = s2_hunt.add_files([("a", b"x")], stored=True)
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+def test_a_rule_admitted_before_the_ledger_is_run_local(
+    ursadb_hunt, fake_ursadb
+):
+    ids, _ = ursadb_hunt.add_files([("a", b"x")], stored=True)
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
     )
-    s2_hunt.submit()
-    s2_hunt.drain()
-    with s2_hunt.db.session() as session:  # As if compiled before it.
+    ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    with ursadb_hunt.db.session() as session:  # As if compiled before it.
         session.execute(
             text("UPDATE yaraxruleset SET engine_build_hash = NULL")
         )
         session.commit()
-    legacy = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(legacy)
+    legacy = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(legacy)
     assert (job.status, job.total_files, job.candidates_reused) == (
         JobStatus.done,
         1,
         0,
     )
-    assert ledger(s2_hunt.db, legacy) == []
+    assert ledger(ursadb_hunt.db, legacy) == []
 
 
-def test_a_retired_file_is_not_answered_from_the_ledger(s2_hunt, fake_s2py):
-    ids, paths = s2_hunt.add_files(
+def test_a_retired_file_is_not_answered_from_the_ledger(
+    ursadb_hunt, fake_ursadb
+):
+    ids, paths = ursadb_hunt.add_files(
         [("a", b"HIT a"), ("b", b"nothing")], stored=True
     )
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
     )
-    s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.db.retire_catalog_files(paths[1:]) == 1
-    rerun = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
+    ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    assert ursadb_hunt.db.retire_catalog_files(paths[1:]) == 1
+    rerun = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(rerun)
     assert (job.files_retired, job.candidates_reused) == (1, 1)
-    assert s2_hunt.matched(rerun) == {paths[0]}
+    assert ursadb_hunt.matched(rerun) == {paths[0]}
 
 
 def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     """The gzip filter scans bytes it unpacks, which the index never
     read: its worker selects every file, and no search reuses another."""
@@ -1298,11 +1320,11 @@ def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
     monkeypatch.setattr(tasks.PluginManager, "__init__", gzip_only)
     monkeypatch.setenv("MQUERY_PLUGINS", f"{_pkg}.plugins.archive:GzipPlugin")
     config.app_config.mquery.clear_cache()
-    ids, paths = s2_hunt.add_files(
+    ids, paths = ursadb_hunt.add_files(
         [("a.gz", gzip.compress(b"HIT a")), ("b", b"nothing")]
     )
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("g", ids)]
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
     )
     irs = []
 
@@ -1311,42 +1333,42 @@ def test_an_unpacking_filter_turns_off_narrowing_and_reuse(
         irs.append(json.loads(ir))
         return (ids if irs[-1] == "all" else []), True
 
-    fake_s2py.select = narrow
-    first = s2_hunt.submit()
-    s2_hunt.drain()
-    assert irs == []  # Every file, read from the catalog: s2 isn't asked.
-    assert s2_hunt.matched(first) == {paths[0]}
-    rerun = s2_hunt.submit()
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(rerun)
+    fake_ursadb.select = narrow
+    first = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    assert irs == []  # Every file, read from the catalog: ursadb isn't asked.
+    assert ursadb_hunt.matched(first) == {paths[0]}
+    rerun = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(rerun)
     assert (job.candidates_reused, job.total_files) == (0, 2)
-    assert s2_hunt.matched(rerun) == {paths[0]}
+    assert ursadb_hunt.matched(rerun) == {paths[0]}
 
 
 @pytest.mark.parametrize("first_blind", [False, True])
 def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
-    s2_hunt, fake_s2py, monkeypatch, first_blind
+    ursadb_hunt, fake_ursadb, monkeypatch, first_blind
 ):
     """A worker whose filters change bytes selects every file and leaves
     the ledger alone: its count, its batches and the matches it takes
     over agree, so its search is done, and its own range never closes."""
-    db = s2_hunt.db
+    db = ursadb_hunt.db
     blind = property(lambda self: True)
     if first_blind:
         monkeypatch.setattr(tasks.PluginManager, "changes_bytes", blind)
-    ids, paths = s2_hunt.add_files(
+    ids, paths = ursadb_hunt.add_files(
         [("a", b"HIT a"), ("b", b"no")], stored=True
     )
-    db.publish_generation("default", ids[-1], [s2_hunt.segment("g", ids)])
-    first = s2_hunt.submit()
-    s2_hunt.drain()
+    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("g", ids)])
+    first = ursadb_hunt.submit()
+    ursadb_hunt.drain()
     assert db.get_job(first).status == JobStatus.done
     assert ledger(db, first) == (
         [] if first_blind else [(ids[-1], True, [ids[0]])]
     )
     monkeypatch.setattr(tasks.PluginManager, "changes_bytes", blind)
-    second = s2_hunt.submit()
-    s2_hunt.drain()
+    second = ursadb_hunt.submit()
+    ursadb_hunt.drain()
     job = db.get_job(second)
     assert job.reuse_key is not None
     assert (job.status, job.error, job.total_files, job.candidates_reused) == (
@@ -1355,27 +1377,29 @@ def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
         2,
         0,
     )
-    assert s2_hunt.matched(second) == {paths[0]}
+    assert ursadb_hunt.matched(second) == {paths[0]}
     assert job.certificate["outcome_counts"]["reused"] == 0
     assert job.certificate["coverage_ok"]
     assert ledger(db, second) == []
 
 
-def test_s2_without_an_index_refuses_searches(s2_hunt):
-    with pytest.raises(Exception, match="no s2 index"):
-        s2_hunt.submit()
+def test_ursadb_without_an_index_refuses_searches(ursadb_hunt):
+    with pytest.raises(Exception, match="no ursadb index"):
+        ursadb_hunt.submit()
 
 
 @pytest.mark.parametrize(
     "fault",
     ["count", "past", "back", "corrupt", "overlap", "foreign", "slice"],
 )
-def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
-    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"y"), ("c", b"z")])
-    (foreign,) = s2_hunt.db.register_catalog_files("other", ["x"])
-    ids += s2_hunt.add_files([("d", b"w")])[0]
-    s2_hunt.db.publish_generation(
-        "default", ids[1], [s2_hunt.segment("ab", ids[:2])]
+def test_publish_refuses_a_generation_with_a_gap(
+    ursadb_hunt, fake_ursadb, fault
+):
+    ids, _ = ursadb_hunt.add_files([("a", b"x"), ("b", b"y"), ("c", b"z")])
+    (foreign,) = ursadb_hunt.db.register_catalog_files("other", ["x"])
+    ids += ursadb_hunt.add_files([("d", b"w")])[0]
+    ursadb_hunt.db.publish_generation(
+        "default", ids[1], [ursadb_hunt.segment("ab", ids[:2])]
     )
     # Each case but corrupt and slice holds as many files as the catalog
     # has up to the watermark.
@@ -1388,7 +1412,9 @@ def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
         "foreign": (ids[3], [ids[:2], [foreign, ids[3]]]),
         "slice": (ids[2], [ids[:3]]),
     }[fault]
-    segs = [s2_hunt.segment(f"new{n}", part) for n, part in enumerate(held)]
+    segs = [
+        ursadb_hunt.segment(f"new{n}", part) for n, part in enumerate(held)
+    ]
     if fault == "corrupt":
         segs[0].write_text("not json")
     if fault == "slice":
@@ -1398,17 +1424,19 @@ def test_publish_refuses_a_generation_with_a_gap(s2_hunt, fake_s2py, fault):
             segment.capabilities = indexbackend.CAP_SLICE
             return segment
 
-        fake_s2py.open = sliced
+        fake_ursadb.open = sliced
     with pytest.raises(BackendError):
-        s2_hunt.db.publish_generation("default", watermark, segs[:1], segs[1:])
-    assert s2_hunt.db.generation_files() == {"default:gen:1": 2}
+        ursadb_hunt.db.publish_generation(
+            "default", watermark, segs[:1], segs[1:]
+        )
+    assert ursadb_hunt.db.generation_files() == {"default:gen:1": 2}
 
 
-def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
+def test_catalog_ids_commit_in_order(ursadb_hunt, fake_ursadb):
     """Ids come from a sequence: without the lock a later id could commit
     first, a generation could be published up to it, and the earlier id
     would then be below the watermark and in no segment."""
-    db = s2_hunt.db
+    db = ursadb_hunt.db
     later = []
     with db.engine.connect() as first:
         tx = first.begin()
@@ -1435,58 +1463,58 @@ def test_catalog_ids_commit_in_order(s2_hunt, fake_s2py):
     assert later[0] > early
     with pytest.raises(BackendError, match="hold 1 files"):
         db.publish_generation(
-            "default", later[0], [s2_hunt.segment("later", later)]
+            "default", later[0], [ursadb_hunt.segment("later", later)]
         )
     db.publish_generation(
-        "default", later[0], [s2_hunt.segment("both", [early, *later])]
+        "default", later[0], [ursadb_hunt.segment("both", [early, *later])]
     )
 
 
 def test_a_segment_replaced_after_publishing_fails_the_search(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    ids, (sample, _) = s2_hunt.add_files(
+    ids, (sample, _) = ursadb_hunt.add_files(
         [("sample", b"HIT"), ("other", b"no")]
     )
-    seg = s2_hunt.segment("seg", ids)
-    s2_hunt.db.publish_generation("default", ids[1], [seg])
-    _, hashed = _count_opens(fake_s2py, monkeypatch)
+    seg = ursadb_hunt.segment("seg", ids)
+    ursadb_hunt.db.publish_generation("default", ids[1], [seg])
+    _, hashed = _count_opens(fake_ursadb, monkeypatch)
 
     def search():
         # By a process that has not opened the segment yet.
         indexbackend._OPEN.clear()
-        job_id = s2_hunt.submit()
-        s2_hunt.drain()
+        job_id = ursadb_hunt.submit()
+        ursadb_hunt.drain()
         return job_id
 
     # Publishing read the file through: a search does not.
-    assert s2_hunt.matched(search()) == {str(sample)}
+    assert ursadb_hunt.matched(search()) == {str(sample)}
     assert not hashed
 
     # As long and as valid as the published one, without the sample.
-    new = s2_hunt.segment("new", [ids[1], ids[1]])
+    new = ursadb_hunt.segment("new", [ids[1], ids[1]])
     assert new.stat().st_size == seg.stat().st_size
     os.replace(new, seg)
     job_id = search()
-    job = s2_hunt.db.get_job(job_id)
+    job = ursadb_hunt.db.get_job(job_id)
     assert job.status == JobStatus.incomplete
     assert "sha256 mismatch" in job.error
 
 
 def test_an_estimate_leaves_reading_a_segment_through_to_the_worker(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    ids, (sample,) = s2_hunt.add_files([("sample", b"HIT")])
-    s2_hunt.db.publish_generation(
-        "default", ids[0], [s2_hunt.segment("seg", ids)]
+    ids, (sample,) = ursadb_hunt.add_files([("sample", b"HIT")])
+    ursadb_hunt.db.publish_generation(
+        "default", ids[0], [ursadb_hunt.segment("seg", ids)]
     )
     # As after an upgrade, or in a process that finds the file changed.
-    with s2_hunt.db.session() as session:
+    with ursadb_hunt.db.session() as session:
         session.execute(text("DELETE FROM verifiedsegment"))
         session.commit()
     indexbackend._OPEN.clear()
-    _, hashed = _count_opens(fake_s2py, monkeypatch)
-    with s2_hunt.db.session() as session:
+    _, hashed = _count_opens(fake_ursadb, monkeypatch)
+    with ursadb_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         with pytest.raises(BackendError, match="not verified yet"):
             indexbackend.candidate_bytes(
@@ -1500,22 +1528,24 @@ def test_an_estimate_leaves_reading_a_segment_through_to_the_worker(
             )
     assert not hashed
 
-    job_id = s2_hunt.submit()
-    s2_hunt.drain()
-    assert s2_hunt.matched(job_id) == {str(sample)}
+    job_id = ursadb_hunt.submit()
+    ursadb_hunt.drain()
+    assert ursadb_hunt.matched(job_id) == {str(sample)}
     assert len(hashed) == 1
 
 
-def test_publish_and_a_check_can_record_a_segment_at_once(s2_hunt, fake_s2py):
-    ids, _ = s2_hunt.add_files([("sample", b"HIT")])
-    seg = s2_hunt.segment("seg", ids)
+def test_publish_and_a_check_can_record_a_segment_at_once(
+    ursadb_hunt, fake_ursadb
+):
+    ids, _ = ursadb_hunt.add_files([("sample", b"HIT")])
+    seg = ursadb_hunt.segment("seg", ids)
     raced = []
 
     def record_first(conn, cursor, statement, params, context, many):
         # What a search that checked the file would commit just now.
         if statement.startswith("INSERT INTO verifiedsegment") and not raced:
             raced.append(statement)
-            other = s2_hunt.db.engine.raw_connection()
+            other = ursadb_hunt.db.engine.raw_connection()
             other.cursor().execute(
                 "INSERT INTO verifiedsegment VALUES (%s, 'other', 'other')",
                 (str(seg),),
@@ -1523,24 +1553,26 @@ def test_publish_and_a_check_can_record_a_segment_at_once(s2_hunt, fake_s2py):
             other.commit()
             other.close()
 
-    event.listen(s2_hunt.db.engine, "before_cursor_execute", record_first)
+    event.listen(ursadb_hunt.db.engine, "before_cursor_execute", record_first)
     try:
-        gen = s2_hunt.db.publish_generation("default", ids[0], [seg])
+        gen = ursadb_hunt.db.publish_generation("default", ids[0], [seg])
     finally:
-        event.remove(s2_hunt.db.engine, "before_cursor_execute", record_first)
+        event.remove(
+            ursadb_hunt.db.engine, "before_cursor_execute", record_first
+        )
     assert raced
     (spec,) = indexbackend.parse_manifest(gen.manifest)
-    with s2_hunt.db.session() as session:
+    with ursadb_hunt.db.session() as session:
         assert session.execute(
             text("SELECT path, sha256 FROM verifiedsegment")
         ).all() == [(spec.path, spec.sha256)]
 
 
-def test_real_s2py_end_to_end(s2_hunt, tmp_path, monkeypatch):
-    s2py_or_skip()
+def test_real_ursadb_end_to_end(ursadb_hunt, tmp_path, monkeypatch):
+    ursadb_or_skip()
     monkeypatch.setattr(indexbackend, "ID_CHUNK", 1)
     files = {**GOLDEN_FILES, 1004: b"hello from tail"}
-    with s2_hunt.db.session() as session:
+    with ursadb_hunt.db.session() as session:
         for cid, data in files.items():
             (tmp_path / f"f{cid}").write_bytes(data)
             session.add(
@@ -1552,13 +1584,13 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path, monkeypatch):
             )
         session.commit()
     seg = write_golden_segment(tmp_path / "golden.s2seg")
-    s2_hunt.db.publish_generation("default", 1003, [seg])
-    job_id = s2_hunt.submit(
+    ursadb_hunt.db.publish_generation("default", 1003, [seg])
+    job_id = ursadb_hunt.submit(
         'rule r { strings: $a = "hello" $b = "abc" condition: any of them }'
     )
-    s2_hunt.drain()
-    assert s2_hunt.db.get_job(job_id).status == JobStatus.done
-    assert s2_hunt.matched(job_id) == {
+    ursadb_hunt.drain()
+    assert ursadb_hunt.db.get_job(job_id).status == JobStatus.done
+    assert ursadb_hunt.matched(job_id) == {
         str(tmp_path / "f1000"),
         str(tmp_path / "f1002"),
         str(tmp_path / "f1004"),
@@ -1573,50 +1605,50 @@ def test_real_s2py_end_to_end(s2_hunt, tmp_path, monkeypatch):
         (False, True, None),
     ],
 )
-def test_s2_estimate_uses_the_pinned_catalog(
-    s2_hunt, fake_s2py, retire_tail, unknown, expected
+def test_ursadb_estimate_uses_the_pinned_catalog(
+    ursadb_hunt, fake_ursadb, retire_tail, unknown, expected
 ):
-    ids, _ = s2_hunt.add_files([("hit", b"H" * 90), ("miss", b"")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("base", ids)]
+    ids, _ = ursadb_hunt.add_files([("hit", b"H" * 90), ("miss", b"")])
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("base", ids)]
     )
-    tail, paths = s2_hunt.add_files([("tail", b"T" * 10)])
+    tail, paths = ursadb_hunt.add_files([("tail", b"T" * 10)])
     if retire_tail:
-        assert s2_hunt.db.retire_catalog_files(paths) == 1
+        assert ursadb_hunt.db.retire_catalog_files(paths) == 1
     if unknown:
-        with s2_hunt.db.session() as session:
+        with ursadb_hunt.db.session() as session:
             session.execute(
                 update(CatalogFile)
                 .where(CatalogFile.id == ids[0])
                 .values(size=None)
             )
             session.commit()
-    fake_s2py.select = lambda segments, ir, deadline_ms: ([ids[0]], True)
-    with s2_hunt.db.session() as session:
+    fake_ursadb.select = lambda segments, ir, deadline_ms: ([ids[0]], True)
+    with ursadb_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         assert pin.tail_watermark == tail[-1]
-        scope = lanes.S2Scope(session, {"default": pin}, '"all"')
+        scope = lanes.UrsadbScope(session, {"default": pin}, '"all"')
         agents = {"default": SimpleNamespace(id=None)}
         assert lanes.estimate(agents, scope)[1] == expected
 
 
-def test_route_uses_the_stage2_estimate(monkeypatch):
+def test_route_uses_the_ursadb_estimate(monkeypatch):
     app_config = config.app_config
     monkeypatch.setenv("LANES_ENABLED", "true")
     app_config.lanes.clear_cache()
     try:
         monkeypatch.setattr(lanes, "eligible_bytes", lambda *args: 1000)
-        stage2 = MagicMock(return_value=10)
-        monkeypatch.setattr(indexbackend, "candidate_bytes", stage2)
-        agents = {"s2": SimpleNamespace(id=1)}
-        pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
-        scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
-        route = lanes.route(agents, "{484954}", s2=scope)
+        estimate = MagicMock(return_value=10)
+        monkeypatch.setattr(indexbackend, "candidate_bytes", estimate)
+        agents = {"g": SimpleNamespace(id=1)}
+        pin = indexbackend.PinnedScope(["ursadb:tail"], None, 2)
+        scope = lanes.UrsadbScope(MagicMock(), {"g": pin}, '"all"')
+        route = lanes.route(agents, "{484954}", ursadb=scope)
         assert route.lane == "batch"
         assert route.byte_budget == 25
         assert route.estimate["share"] == 0.01
-        stage2.assert_called_once_with(
-            scope.session, "s2", None, 2, scope.ir, None, ANY, None, ANY
+        estimate.assert_called_once_with(
+            scope.session, "g", None, 2, scope.ir, None, ANY, None, ANY
         )
     finally:
         monkeypatch.undo()
@@ -1632,23 +1664,23 @@ def test_route_prices_a_byte_changing_filter_as_every_file(monkeypatch):
     config.app_config.mquery.clear_cache()
     assert archive.GzipPlugin.is_filter
     try:
-        stage2 = MagicMock(return_value=10)
-        monkeypatch.setattr(indexbackend, "candidate_bytes", stage2)
-        agents = {"s2": SimpleNamespace(id=1)}
-        pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
-        scope = lanes.S2Scope(MagicMock(), {"s2": pin}, '"all"')
-        assert lanes.route(agents, "{484954}", s2=scope).lane == "sweep"
-        stage2.assert_not_called()
+        estimate = MagicMock(return_value=10)
+        monkeypatch.setattr(indexbackend, "candidate_bytes", estimate)
+        agents = {"g": SimpleNamespace(id=1)}
+        pin = indexbackend.PinnedScope(["ursadb:tail"], None, 2)
+        scope = lanes.UrsadbScope(MagicMock(), {"g": pin}, '"all"')
+        assert lanes.route(agents, "{484954}", ursadb=scope).lane == "sweep"
+        estimate.assert_not_called()
     finally:
         monkeypatch.undo()
         config.app_config.lanes.clear_cache()
         config.app_config.mquery.clear_cache()
 
 
-def test_s2_estimate_prices_only_what_the_ledger_leaves_open():
+def test_ursadb_estimate_prices_only_what_the_ledger_leaves_open():
     session = MagicMock()
     session.execute.return_value.one.return_value = (2, 3)
-    pin = indexbackend.PinnedScope(["s2:tail"], None, 2)
+    pin = indexbackend.PinnedScope(["ursadb:tail"], None, 2)
     assert price(session, pin, '"all"', ("plan", "build", None)) == 3
     tail = session.execute.call_args.args[0].compile()
     assert "huntrange.closed" in str(tail)
@@ -1656,7 +1688,7 @@ def test_s2_estimate_prices_only_what_the_ledger_leaves_open():
 
 
 def test_narrow_select_and_pricing_include_unindexed_ids(
-    fake_s2py, monkeypatch
+    fake_ursadb, monkeypatch
 ):
     monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
     session = MagicMock()
@@ -1668,7 +1700,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
         file_count=0,
         not_indexed=[2],
     )
-    fake_s2py.select = lambda *args: ([], True)
+    fake_ursadb.select = lambda *args: ([], True)
 
     def lookup(query):
         result = MagicMock()
@@ -1691,10 +1723,10 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
             CatalogFile.path,
         )
     ) == ["unindexed"]
-    packed = MagicMock(wraps=fake_s2py.select_ids)
-    count = MagicMock(wraps=fake_s2py.select_count)
-    monkeypatch.setattr(fake_s2py, "select_ids", packed)
-    monkeypatch.setattr(fake_s2py, "select_count", count)
+    packed = MagicMock(wraps=fake_ursadb.select_ids)
+    count = MagicMock(wraps=fake_ursadb.select_count)
+    monkeypatch.setattr(fake_ursadb, "select_ids", packed)
+    monkeypatch.setattr(fake_ursadb, "select_count", count)
     assert (
         indexbackend.candidate_bytes(
             session, "default", 1, 2, '{"lit":"484954"}', None, lambda: 2000
@@ -1705,10 +1737,12 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
     packed.assert_not_called()
 
 
-def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
+def test_narrow_select_stages_before_the_next_id_chunk(
+    fake_ursadb, monkeypatch
+):
     monkeypatch.setattr(indexbackend, "ID_CHUNK", 3)
     monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
-    fake_s2py.select = lambda *args: ([1, 3, 4, 5, 6], True)
+    fake_ursadb.select = lambda *args: ([1, 3, 4, 5, 6], True)
     catalog = {
         1: ("raw", True, True, False),
         2: ("unindexed", True, True, False),
@@ -1788,7 +1822,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
     )
 
 
-def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
+def test_ursadb_estimate_sets_remaining_statement_timeout(monkeypatch):
     """Counting the corpus and pricing the candidates share one deadline."""
     session = MagicMock()
     # The corpus, the retirements, then the candidates.
@@ -1797,11 +1831,11 @@ def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
         (0, 0, 0),
         (1, 10),
     ]
-    pin = indexbackend.PinnedScope(["s2:tail"], None, 1)
+    pin = indexbackend.PinnedScope(["ursadb:tail"], None, 1)
     clock = iter([0, 0.5, 1.0, 1.5]).__next__
     monkeypatch.setattr(lanes, "monotonic", clock)
     agents = {"default": SimpleNamespace(id=None)}
-    scope = lanes.S2Scope(session, {"default": pin}, '"all"')
+    scope = lanes.UrsadbScope(session, {"default": pin}, '"all"')
     assert lanes.estimate(agents, scope) == (
         10,
         lanes.Estimate(1.0, 10, 10),
@@ -1813,12 +1847,12 @@ def test_s2_estimate_sets_remaining_statement_timeout(monkeypatch):
     ] == [1500, 1000, 500]
 
 
-def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
-    s2_hunt, fake_s2py
+def test_ursadb_estimate_has_a_deadline_and_needs_every_candidate(
+    ursadb_hunt, fake_ursadb
 ):
-    ids, _ = s2_hunt.add_files([("a", b"HIT")])
-    s2_hunt.db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("base", ids)]
+    ids, _ = ursadb_hunt.add_files([("a", b"HIT")])
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("base", ids)]
     )
     deadlines = []
 
@@ -1826,14 +1860,14 @@ def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
         deadlines.append(deadline_ms)
         return [], False
 
-    fake_s2py.select = out_of_time
+    fake_ursadb.select = out_of_time
     narrow = '{"lit":"484954"}'
-    with s2_hunt.db.session() as session:
+    with ursadb_hunt.db.session() as session:
         pin = indexbackend.pin(session, "default")
         with pytest.raises(BackendError, match="ran out of time"):
             price(session, pin, narrow)
-        assert 0 < deadlines[0] <= lanes.S2_ESTIMATE_SECONDS * 1000
-        fake_s2py.select = lambda *args: ([ids[0], ids[0] + 1], True)
+        assert 0 < deadlines[0] <= lanes.URSADB_ESTIMATE_SECONDS * 1000
+        fake_ursadb.select = lambda *args: ([ids[0], ids[0] + 1], True)
         with pytest.raises(BackendError, match="missing 1 file"):
             price(session, pin, narrow)
         # Every file is counted in the catalog, which must still hold
@@ -1844,15 +1878,17 @@ def test_s2_estimate_has_a_deadline_and_needs_every_candidate(
             price(session, pin, '"all"')
 
 
-def test_retained_pin_waits_out_a_rollback(s2_hunt, fake_s2py):
+def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb):
     """Admission pins the generation a rollback makes current, even when
     it has to wait for the rollback's row locks."""
-    db = s2_hunt.db
-    ids, _ = s2_hunt.add_files([("a", b"A"), ("b", b"B")])
+    db = ursadb_hunt.db
+    ids, _ = ursadb_hunt.add_files([("a", b"A"), ("b", b"B")])
     old = db.publish_generation(
-        "default", ids[0], [s2_hunt.segment("1", ids[:1])]
+        "default", ids[0], [ursadb_hunt.segment("1", ids[:1])]
     )
-    new = db.publish_generation("default", ids[1], [s2_hunt.segment("2", ids)])
+    new = db.publish_generation(
+        "default", ids[1], [ursadb_hunt.segment("2", ids)]
+    )
     pinned = []
 
     def locked(gen):
@@ -1903,7 +1939,7 @@ def test_retained_pin_waits_out_a_rollback(s2_hunt, fake_s2py):
         admission.join(10)
     assert new.id != old.id
     assert pinned == [
-        indexbackend.PinnedScope([f"s2:gen:{old.id}"], old.id, ids[1]),
+        indexbackend.PinnedScope([f"ursadb:gen:{old.id}"], old.id, ids[1]),
         (True, False),
     ]
 
@@ -1922,10 +1958,12 @@ def test_scan_size_uses_the_decoded_length_for_stored_samples(tmp_path):
 
 
 @pytest.fixture
-def s2_lanes(request, monkeypatch):
+def ursadb_lanes(request, monkeypatch):
     if not os.environ.get("MQUERY_TEST_DATABASE_URL"):
-        pytest.skip("Set MQUERY_TEST_DATABASE_URL for the s2 routing tests")
-    hunt = request.getfixturevalue("s2_hunt")
+        pytest.skip(
+            "Set MQUERY_TEST_DATABASE_URL for the ursadb routing tests"
+        )
+    hunt = request.getfixturevalue("ursadb_hunt")
     monkeypatch.setenv("LANES_ENABLED", "true")
     config.app_config.lanes.clear_cache()
     yield hunt
@@ -1940,18 +1978,20 @@ def s2_lanes(request, monkeypatch):
         ([0], True, ("batch", None, None)),
     ],
 )
-def test_s2_routes_by_catalog_bytes(
-    s2_lanes, fake_s2py, hits, unknown, expected
+def test_ursadb_routes_by_catalog_bytes(
+    ursadb_lanes, fake_ursadb, hits, unknown, expected
 ):
-    db = s2_lanes.db
-    ids, _ = s2_lanes.add_files([("a", b"HIT"), ("b", b"x" * 9997)])
-    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
+    db = ursadb_lanes.db
+    ids, _ = ursadb_lanes.add_files([("a", b"HIT"), ("b", b"x" * 9997)])
+    db.publish_generation(
+        "default", ids[-1], [ursadb_lanes.segment("base", ids)]
+    )
     if unknown:
         with db.session() as session:
             session.execute(update(CatalogFile).values(size=None))
             session.commit()
-    fake_s2py.select = lambda *args: ([ids[i] for i in hits], True)
-    job = db.get_job(s2_lanes.submit())
+    fake_ursadb.select = lambda *args: ([ids[i] for i in hits], True)
+    job = db.get_job(ursadb_lanes.submit())
     assert (
         job.lane,
         job.estimate.get("candidate_bytes"),
@@ -1960,40 +2000,42 @@ def test_s2_routes_by_catalog_bytes(
 
 
 @pytest.mark.parametrize("rule", [RULE, "rule all_files { condition: true }"])
-def test_s2_routes_reruns_by_new_candidate_bytes(
-    s2_lanes, fake_s2py, monkeypatch, rule
+def test_ursadb_routes_reruns_by_new_candidate_bytes(
+    ursadb_lanes, fake_ursadb, monkeypatch, rule
 ):
-    db = s2_lanes.db
-    ids, paths = s2_lanes.add_files(
+    db = ursadb_lanes.db
+    ids, paths = ursadb_lanes.add_files(
         [("old", b"HIT" + b"x" * 9997)], stored=True
     )
-    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
-    first = s2_lanes.submit(rule)
+    db.publish_generation(
+        "default", ids[-1], [ursadb_lanes.segment("base", ids)]
+    )
+    first = ursadb_lanes.submit(rule)
     assert db.get_job(first).lane == "sweep"
 
     # Finish a direct run, whose outcomes go to the ledger.
     monkeypatch.setenv("LANES_ENABLED", "false")
     config.app_config.lanes.clear_cache()
-    clean = s2_lanes.submit(rule)
-    s2_lanes.drain()
+    clean = ursadb_lanes.submit(rule)
+    ursadb_lanes.drain()
     assert db.get_job(clean).status == JobStatus.done
-    _, new_paths = s2_lanes.add_files([("new", b"HIT")], stored=True)
+    _, new_paths = ursadb_lanes.add_files([("new", b"HIT")], stored=True)
 
     monkeypatch.setenv("LANES_ENABLED", "true")
     config.app_config.lanes.clear_cache()
-    rerun = s2_lanes.submit(rule)
+    rerun = ursadb_lanes.submit(rule)
     job = db.get_job(rerun)
     assert job.lane == "interactive"
     assert job.estimate["candidate_bytes"] == 3
     assert job.estimate["corpus_bytes"] == 10_003
-    s2_lanes.drain()
+    ursadb_lanes.drain()
     assert (
         db.get_job(rerun).total_files,
         db.get_job(rerun).candidates_reused,
     ) == (1, 1)
-    assert s2_lanes.matched(rerun) == set(paths + new_paths)
+    assert ursadb_lanes.matched(rerun) == set(paths + new_paths)
 
-    full = db.get_job(s2_lanes.submit(rule, full_run=True))
+    full = db.get_job(ursadb_lanes.submit(rule, full_run=True))
     assert full.lane == "sweep"
     if rule == RULE:
         # Past the batch boundary on the indexed file, the tail's 3 bytes
@@ -2001,11 +2043,13 @@ def test_s2_routes_reruns_by_new_candidate_bytes(
         assert full.estimate["candidate_bytes"] == 10_000
 
 
-def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
-    db = s2_hunt.db
-    ids, _ = s2_hunt.add_files([("a", b"A" * 10), ("b", b"B" * 20)])
+def test_corpus_totals_are_counted_once_per_watermark(
+    ursadb_hunt, fake_ursadb
+):
+    db = ursadb_hunt.db
+    ids, _ = ursadb_hunt.add_files([("a", b"A" * 10), ("b", b"B" * 20)])
     first = db.publish_generation(
-        "default", ids[-1], [s2_hunt.segment("1", ids)]
+        "default", ids[-1], [ursadb_hunt.segment("1", ids)]
     )
 
     def eligible(generation_id=None):
@@ -2024,11 +2068,11 @@ def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
         )
         session.commit()
     assert eligible() == 30
-    tail, _ = s2_hunt.add_files([("c", b"C" * 5)])
+    tail, _ = ursadb_hunt.add_files([("c", b"C" * 5)])
     assert eligible() == 35
     # A new watermark adds only the rows above the one counted.
     db.publish_generation(
-        "default", tail[-1], [s2_hunt.segment("2", [*ids, *tail])]
+        "default", tail[-1], [ursadb_hunt.segment("2", [*ids, *tail])]
     )
     assert eligible() == 35
     assert lanes._corpus["default"] == (tail[-1], 0, 35)
@@ -2040,22 +2084,24 @@ def test_corpus_totals_are_counted_once_per_watermark(s2_hunt, fake_s2py):
     "hits,lane,priced,sums",
     [([], "interactive", 0, 0), ([0, 1, 2], "sweep", 1000, 1)],
 )
-def test_s2_pricing_stops_once_the_lane_is_certain(
-    s2_lanes, fake_s2py, monkeypatch, hits, lane, priced, sums
+def test_ursadb_pricing_stops_once_the_lane_is_certain(
+    ursadb_lanes, fake_ursadb, monkeypatch, hits, lane, priced, sums
 ):
-    db = s2_lanes.db
-    ids, _ = s2_lanes.add_files([(name, b"x" * 1000) for name in "abc"])
-    db.publish_generation("default", ids[-1], [s2_lanes.segment("base", ids)])
+    db = ursadb_lanes.db
+    ids, _ = ursadb_lanes.add_files([(name, b"x" * 1000) for name in "abc"])
+    db.publish_generation(
+        "default", ids[-1], [ursadb_lanes.segment("base", ids)]
+    )
     # One aggregate per candidate.
     monkeypatch.setattr(indexbackend, "ID_CHUNK", 1)
-    fake_s2py.select = lambda *args: ([ids[i] for i in hits], True)
+    fake_ursadb.select = lambda *args: ([ids[i] for i in hits], True)
     statements = []
 
     @event.listens_for(db.engine, "before_cursor_execute")
     def record(conn, cursor, statement, params, context, many):
         statements.append(statement)
 
-    job = db.get_job(s2_lanes.submit())
+    job = db.get_job(ursadb_lanes.submit())
     assert (job.lane, job.estimate["candidate_bytes"]) == (lane, priced)
     assert sum("sum(catalogfile.size) FILTER" in s for s in statements) == sums
     # Stopped past the batch boundary, it records what it counted: a
@@ -2072,12 +2118,12 @@ def test_s2_pricing_stops_once_the_lane_is_certain(
         ("FILTER", 3, 1),
     ],
 )
-def test_s2_catalog_statement_timeout_routes_to_batch(
-    s2_lanes, monkeypatch, slow, corpus, budget
+def test_ursadb_catalog_statement_timeout_routes_to_batch(
+    ursadb_lanes, monkeypatch, slow, corpus, budget
 ):
-    db = s2_lanes.db
-    s2_lanes.add_files([("sample", b"HIT")])
-    monkeypatch.setattr(lanes, "S2_ESTIMATE_SECONDS", 0.05)
+    db = ursadb_lanes.db
+    ursadb_lanes.add_files([("sample", b"HIT")])
+    monkeypatch.setattr(lanes, "URSADB_ESTIMATE_SECONDS", 0.05)
     errors = []
 
     @event.listens_for(db.engine, "before_cursor_execute", retval=True)
@@ -2093,7 +2139,7 @@ def test_s2_catalog_statement_timeout_routes_to_batch(
     def record_error(context):
         errors.append(context.original_exception.pgcode)
 
-    job_id = s2_lanes.submit()
+    job_id = ursadb_lanes.submit()
     job = db.get_job(job_id)
     assert (
         job.lane == "batch"
@@ -2102,24 +2148,26 @@ def test_s2_catalog_statement_timeout_routes_to_batch(
     assert errors == ["57014"]  # query_canceled
     assert job.estimate["corpus_bytes"] == corpus
     assert job.byte_budget == budget
-    s2_lanes.drain()
+    ursadb_lanes.drain()
     assert db.get_job(job_id).status == JobStatus.done
 
 
-def test_s2_routing_keeps_admission_candidates_and_matches(
-    s2_lanes, fake_s2py, monkeypatch
+def test_ursadb_routing_keeps_admission_candidates_and_matches(
+    ursadb_lanes, fake_ursadb, monkeypatch
 ):
-    db = s2_lanes.db
-    ids, paths = s2_lanes.add_files([("hit", b"HIT"), ("miss", b"x" * 10_000)])
-    first = db.publish_generation(
-        "default", ids[-1], [s2_lanes.segment("base", ids)]
+    db = ursadb_lanes.db
+    ids, paths = ursadb_lanes.add_files(
+        [("hit", b"HIT"), ("miss", b"x" * 10_000)]
     )
-    tail, tail_paths = s2_lanes.add_files(
+    first = db.publish_generation(
+        "default", ids[-1], [ursadb_lanes.segment("base", ids)]
+    )
+    tail, tail_paths = ursadb_lanes.add_files(
         [("tail", b"HIT"), ("other", b"HIT")]
     )
     assert db.retire_catalog_files(tail_paths[1:]) == 1
-    later = s2_lanes.segment("later", [*ids, *tail])
-    select_all = fake_s2py.select
+    later = ursadb_lanes.segment("later", [*ids, *tail])
+    select_all = fake_ursadb.select
     selected = []
 
     def narrow(segments, ir, deadline_ms=None):
@@ -2127,17 +2175,17 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
             return select_all(segments, ir, deadline_ms)
         return [ids[0]], True
 
-    fake_s2py.select = narrow
-    select_ids = fake_s2py.select_ids
+    fake_ursadb.select = narrow
+    select_ids = fake_ursadb.select_ids
 
     def select_with_publish(segments, ir, deadline_ms, *, with_bytes):
         selected.append(([s.ids for s in segments], ir))
         if len(selected) == 2:
             db.publish_generation("default", tail[-1], [later])
-            s2_lanes.add_files([("after", b"HIT")])
+            ursadb_lanes.add_files([("after", b"HIT")])
         return select_ids(segments, ir, deadline_ms, with_bytes=with_bytes)
 
-    monkeypatch.setattr(fake_s2py, "select_ids", select_with_publish)
+    monkeypatch.setattr(fake_ursadb, "select_ids", select_with_publish)
     batches = []
     stage = db.stage_batches
 
@@ -2148,17 +2196,17 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     monkeypatch.setattr(db, "stage_batches", record_batch)
     monkeypatch.setenv("LANES_ENABLED", "false")
     config.app_config.lanes.clear_cache()
-    baseline = s2_lanes.submit()
-    s2_lanes.drain()
+    baseline = ursadb_lanes.submit()
+    ursadb_lanes.drain()
     monkeypatch.setenv("LANES_ENABLED", "true")
     config.app_config.lanes.clear_cache()
     # A full run, so it is not served from the baseline's results.
-    routed = s2_lanes.submit(full_run=True)
+    routed = ursadb_lanes.submit(full_run=True)
     claim = db.lease("default")
     assert claim is not None
     assert (claim.generation_id, claim.tail_watermark) == (first.id, tail[-1])
     tasks.run_claim(db, "default", claim)
-    s2_lanes.drain()
+    ursadb_lanes.drain()
     job = db.get_job(routed)
     assert job.lane == "interactive"
     assert job.estimate["candidate_bytes"] == 6
@@ -2167,8 +2215,8 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     assert len(selected) == 3 and selected[0] == selected[1] == selected[2]
     assert batches == [[paths[0], tail_paths[0]]] * 2
     assert (
-        s2_lanes.matched(baseline)
-        == s2_lanes.matched(routed)
+        ursadb_lanes.matched(baseline)
+        == ursadb_lanes.matched(routed)
         == {
             paths[0],
             tail_paths[0],
@@ -2180,7 +2228,7 @@ EVERY_FILE_RULE = "rule r { condition: true }"
 
 
 def test_every_file_is_streamed_and_covered_once(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     """A search of every file reads its batches from the catalog a window
     at a time, never as one list, and covers each catalog file of its
@@ -2188,14 +2236,16 @@ def test_every_file_is_streamed_and_covered_once(
     ran out included."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
-    db = s2_hunt.db
-    ids, paths = s2_hunt.add_files([(f"f{i}", b"x") for i in range(14)])
-    db.publish_generation("default", ids[8], [s2_hunt.segment("g", ids[:9])])
+    db = ursadb_hunt.db
+    ids, paths = ursadb_hunt.add_files([(f"f{i}", b"x") for i in range(14)])
+    db.publish_generation(
+        "default", ids[8], [ursadb_hunt.segment("g", ids[:9])]
+    )
     assert db.retire_catalog_files(paths[::3]) == 5
     active = [path for i, path in enumerate(paths) if i % 3]
-    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    job_id = ursadb_hunt.submit(raw_yara=EVERY_FILE_RULE)
     # Above the pinned tail: not the search's.
-    s2_hunt.add_files([("late", b"x")])
+    ursadb_hunt.add_files([("late", b"x")])
 
     tasks.run_claim(db, "default", db.lease("default"))
     with db.session() as session:
@@ -2207,17 +2257,17 @@ def test_every_file_is_streamed_and_covered_once(
     assert lost is not None and lost.files == active[:2]
     # A later retirement must not change the file count of this stream.
     assert db.retire_catalog_files(active[-1:]) == 1
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     assert db.get_job(job_id).status == JobStatus.processing
     db.watch_searches(db.now() + dbmodule.lease_seconds() + 1)
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     assert not db.acknowledge_batch(job_id, lost.token, [], 0)
 
     job = db.get_job(job_id)
     assert job.status == JobStatus.done
     assert job.files_retired == 5
     assert job.total_files == job.files_processed == len(active)
-    assert s2_hunt.matched(job_id) == set(active)
+    assert ursadb_hunt.matched(job_id) == set(active)
     with db.session() as session:
         batches = session.exec(
             select(JobDelivery)
@@ -2234,36 +2284,36 @@ def test_every_file_is_streamed_and_covered_once(
 
 
 def test_every_file_search_ends_when_the_catalog_changes_under_it(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
-    ids, _ = s2_hunt.add_files([("a", b"x"), ("b", b"x")])
-    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
-    db = s2_hunt.db
+    ids, _ = ursadb_hunt.add_files([("a", b"x"), ("b", b"x")])
+    job_id = ursadb_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    db = ursadb_hunt.db
     tasks.run_claim(db, "default", db.lease("default"))
     with db.session() as session:
         session.execute(
             text("DELETE FROM catalogfile WHERE id = :id"), {"id": ids[1]}
         )
         session.commit()
-    s2_hunt.drain()
+    ursadb_hunt.drain()
     job = db.get_job(job_id)
     assert job.status == JobStatus.incomplete
     assert "catalog changed" in job.error
 
 
 def test_a_streamed_select_refills_its_window_until_the_end(
-    s2_hunt, fake_s2py, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch
 ):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 2)
-    _, paths = s2_hunt.add_files([(f"f{i}", b"x") for i in range(40)])
-    job_id = s2_hunt.submit(raw_yara=EVERY_FILE_RULE)
-    s2_hunt.drain()
-    job = s2_hunt.db.get_job(job_id)
+    _, paths = ursadb_hunt.add_files([(f"f{i}", b"x") for i in range(40)])
+    job_id = ursadb_hunt.submit(raw_yara=EVERY_FILE_RULE)
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job(job_id)
     assert (job.status, job.files_processed) == (JobStatus.done, 40)
-    assert s2_hunt.matched(job_id) == set(paths)
+    assert ursadb_hunt.matched(job_id) == set(paths)
 
 
 def test_a_step_deadline_is_written_once_a_budget():

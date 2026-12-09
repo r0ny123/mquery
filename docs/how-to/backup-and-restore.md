@@ -42,7 +42,7 @@ mv s2 s2.old
 deploy/backup.sh restore /mnt/backups/mquery-2026-12-08
 ```
 
-Use the `POSTGRES_DIR` and `S2_DIR` paths from your `.env` in place of
+Use the `POSTGRES_DIR` and `URSADB_DIR` paths from your `.env` in place of
 `postgres` and `s2`. The script starts Postgres, checks that the database
 and index are empty, restores both and starts every service.
 

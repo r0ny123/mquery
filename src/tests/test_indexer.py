@@ -1,8 +1,8 @@
-"""Tests for the stage-2 indexer: batch indexing, size-tiered compaction,
+"""Tests for the indexer: batch indexing, size-tiered compaction,
 resumability across SIGKILL, rollback, pin-aware GC, and the inventory
 invariant.
 
-Unit tests run standalone with the real `s2` CLI and `s2py` binding.
+Unit tests run standalone with the real `ursadb` CLI and `ursadb` binding.
 Database tests and drills run against Postgres when
 `MQUERY_TEST_DATABASE_URL` is set (or a local throwaway server can start)
 and skip cleanly otherwise. The Malpedia drill runs only when
@@ -48,7 +48,7 @@ dbmodule = importlib.import_module(f"{_pkg}.db")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
-s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
+indexer = importlib.import_module(f"{_pkg}.indexer")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 sweep = importlib.import_module(f"{_pkg}.sweep")
@@ -65,21 +65,23 @@ QueryRequestSchema = importlib.import_module(
     f"{_pkg}.schema"
 ).QueryRequestSchema
 BackendError = indexbackend.BackendError
-Options = s2indexer.Options
+Options = indexer.Options
 
 
-def _find_s2() -> str:
+def _find_ursadb() -> str:
     try:
-        return s2indexer.resolve_s2_bin()
+        return indexer.resolve_ursadb_bin()
     except FileNotFoundError:
-        if conftest.REQUIRE_S2:
+        if conftest.REQUIRE_URSADB:
             raise
-        pytest.skip("s2 CLI binary not found")
+        pytest.skip("ursadb CLI binary not found")
         raise
 
 
-def _build(s2_bin, segment, manifest, *extra):
-    s2indexer._run_s2([s2_bin, "build", str(segment), str(manifest), *extra])
+def _build(ursadb_bin, segment, manifest, *extra):
+    indexer._run_ursadb(
+        [ursadb_bin, "build", str(segment), str(manifest), *extra]
+    )
 
 
 def check_inventory(db, group="default"):
@@ -97,7 +99,7 @@ def check_inventory(db, group="default"):
             watermark = current.watermark
             specs = indexbackend.parse_manifest(current.manifest)
             segments = indexbackend.open_segments(specs, db.engine)
-            ids, complete = indexbackend.s2py(
+            ids, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(segments, '"all"')
             )
             assert complete
@@ -142,9 +144,9 @@ def pg_database_url(request):
 
 
 @pytest.fixture
-def s2_env(pg_database_url, monkeypatch, tmp_path):
-    s2_bin = _find_s2()
-    conftest.s2py_or_skip()
+def ursadb_env(pg_database_url, monkeypatch, tmp_path):
+    ursadb_bin = _find_ursadb()
+    conftest.ursadb_or_skip()
     db = dbmodule.Database()
     db.engine = create_engine(pg_database_url, pool_size=20)
     with db.engine.begin() as conn:
@@ -159,7 +161,7 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
-    monkeypatch.setenv("MQUERY_S2_BIN", s2_bin)
+    monkeypatch.setenv("MQUERY_URSADB_BIN", ursadb_bin)
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
 
@@ -181,7 +183,7 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
     db.register_active_agent("default", {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
-    data_dir = tmp_path / "s2data"
+    data_dir = tmp_path / "ursadbdata"
     corpus_dir = tmp_path / "corpus"
     corpus_dir.mkdir()
 
@@ -214,13 +216,13 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
         return {m["file"] for m in found}
 
     def opts(**kwargs):
-        return Options(data_dir=data_dir, s2_bin=s2_bin, **kwargs)
+        return Options(data_dir=data_dir, ursadb_bin=ursadb_bin, **kwargs)
 
     yield SimpleNamespace(
         db=db,
         opts=opts,
         db_url=pg_database_url,
-        s2_bin=s2_bin,
+        ursadb_bin=ursadb_bin,
         data_dir=data_dir,
         corpus_dir=corpus_dir,
         add_files=add_files,
@@ -235,36 +237,46 @@ def s2_env(pg_database_url, monkeypatch, tmp_path):
 # --- Unit tests (no Postgres required) ---
 
 
-def test_group_dirs_and_resolve_s2_bin(tmp_path, monkeypatch):
-    seg_dir, stg_dir = s2indexer.group_dirs(tmp_path, "grp/1")
+def test_group_dirs_and_resolve_ursadb_bin(tmp_path, monkeypatch):
+    seg_dir, stg_dir = indexer.group_dirs(tmp_path, "grp/1")
     assert seg_dir.is_dir() and stg_dir.is_dir()
     assert seg_dir.parent == stg_dir.parent
     assert "grp%2F1" in str(seg_dir)
     for bad in ("", ".", ".."):
         with pytest.raises(ValueError):
-            s2indexer.group_dirs(tmp_path, bad)
+            indexer.group_dirs(tmp_path, bad)
     # Any spelling of the data dir gives the same absolute paths.
     real = tmp_path / "real"
     real.mkdir()
     (tmp_path / "link").symlink_to(real)
     monkeypatch.chdir(tmp_path)
-    resolved = s2indexer.group_dirs(real.resolve(), "g")
-    assert s2indexer.group_dirs("link", "g") == resolved
-    assert s2indexer.group_dirs("./real/../real", "g") == resolved
+    resolved = indexer.group_dirs(real.resolve(), "g")
+    assert indexer.group_dirs("link", "g") == resolved
+    assert indexer.group_dirs("./real/../real", "g") == resolved
     assert resolved[0].is_absolute()
-    monkeypatch.setenv("MQUERY_S2_BIN", "/x/s2")
-    assert s2indexer.resolve_s2_bin() == "/x/s2"
-    assert s2indexer.resolve_s2_bin("/y/s2") == "/y/s2"
+    monkeypatch.setenv("MQUERY_URSADB_BIN", "/x/ursadb")
+    assert indexer.resolve_ursadb_bin() == "/x/ursadb"
+    assert indexer.resolve_ursadb_bin("/y/ursadb") == "/y/ursadb"
+
+
+def test_the_old_ursadb_bin_names_still_work(monkeypatch, caplog):
+    monkeypatch.delenv("MQUERY_URSADB_BIN", raising=False)
+    monkeypatch.setenv("MQUERY_S2_BIN", "/old/s2")
+    assert indexer.resolve_ursadb_bin() == "/old/s2"
+    assert "MQUERY_S2_BIN is deprecated" in caplog.text
+    # The new name wins when both are set.
+    monkeypatch.setenv("MQUERY_URSADB_BIN", "/new/ursadb")
+    assert indexer.resolve_ursadb_bin() == "/new/ursadb"
 
 
 def test_write_manifest_and_rejects_bad_paths(tmp_path):
     manifest = tmp_path / "m.manifest"
-    s2indexer._write_manifest(manifest, [(1, "/tmp/a"), (2, "/tmp/b")])
+    indexer._write_manifest(manifest, [(1, "/tmp/a"), (2, "/tmp/b")])
     assert manifest.read_text() == "1\t/tmp/a\n2\t/tmp/b\n"
     assert not manifest.with_suffix(".manifest.tmp").exists()
     for bad in ("/tmp/a\nb", "/tmp/a\rb", "/tmp/a\x00b", "/tmp/\udcff"):
         with pytest.raises(BackendError):
-            s2indexer._write_manifest(manifest, [(1, bad)])
+            indexer._write_manifest(manifest, [(1, bad)])
 
 
 @pytest.mark.parametrize(
@@ -285,31 +297,31 @@ def test_add_rejects_paths_that_cannot_be_indexed(
         path.write_bytes(b"sample")
     db = MagicMock()
     with pytest.raises(BackendError, match=error):
-        s2indexer.add_files(db, "default", [str(path)])
+        indexer.add_files(db, "default", [str(path)])
     db.register_catalog_files.assert_not_called()
 
 
-def test_mistyped_add_does_not_leave_searches_incomplete(s2_env):
-    typo = s2_env.corpus_dir / "no-such-file.bin"
+def test_mistyped_add_does_not_leave_searches_incomplete(ursadb_env):
+    typo = ursadb_env.corpus_dir / "no-such-file.bin"
     with pytest.raises(BackendError, match="Cannot open"):
-        s2indexer.add_files(s2_env.db, "default", [str(typo)])
-    good = s2_env.corpus_dir / "good.bin"
+        indexer.add_files(ursadb_env.db, "default", [str(typo)])
+    good = ursadb_env.corpus_dir / "good.bin"
     good.write_bytes(b"NEEDLE good sample")
-    ids = s2indexer.add_files(s2_env.db, "default", [str(good)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    assert _current(s2_env.db).watermark == ids[-1]
+    ids = indexer.add_files(ursadb_env.db, "default", [str(good)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    assert _current(ursadb_env.db).watermark == ids[-1]
     for literal, matches in (("NEEDLE", {str(good)}), ("other text", set())):
-        job = s2_env.submit(
+        job = ursadb_env.submit(
             f'rule r {{ strings: $a = "{literal}" condition: $a }}'
         )
-        s2_env.drain_jobs()
-        assert s2_env.db.get_job(job).status == JobStatus.done
-        assert s2_env.matched(job) == matches
+        ursadb_env.drain_jobs()
+        assert ursadb_env.db.get_job(job).status == JobStatus.done
+        assert ursadb_env.matched(job) == matches
 
 
 def test_a_decoding_error_does_not_block_the_rest_of_a_build(tmp_path):
-    s2_bin = _find_s2()
-    conftest.s2py_or_skip()
+    ursadb_bin = _find_ursadb()
+    conftest.ursadb_or_skip()
     bad = tmp_path / "bad.zst"
     bad.write_bytes(b"invalid zstd data")
     good = tmp_path / "good"
@@ -332,71 +344,72 @@ def test_a_decoding_error_does_not_block_the_rest_of_a_build(tmp_path):
 
     session.exec.side_effect = select_rows
     session.execute.side_effect = select_rows
-    opts = Options(data_dir=tmp_path, s2_bin=s2_bin, workers=1)
-    assert s2indexer.step(db, "default", opts)
+    opts = Options(data_dir=tmp_path, ursadb_bin=ursadb_bin, workers=1)
+    assert indexer.step(db, "default", opts)
     args, kwargs = db.publish_generation.call_args
     assert args[:2] == ("default", 2)
     assert kwargs["not_indexed"] == [1]
     (segment,) = args[2]
-    assert s2indexer._holds(segment, [2])
+    assert indexer._holds(segment, [2])
 
 
 def test_deleted_build_input_stays_searchable_and_later_files_are_indexed(
-    s2_env,
+    ursadb_env,
 ):
-    ids, paths = s2_env.add_files(
+    ids, paths = ursadb_env.add_files(
         [("gone.bin", b"NEEDLE gone"), ("stay.bin", b"NEEDLE stay")]
     )
     os.unlink(paths[0])
     assert (
-        s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=1)) == 2
+        indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_size=1))
+        == 2
     )
-    gen = _current(s2_env.db)
+    gen = _current(ursadb_env.db)
     assert (gen.watermark, gen.not_indexed, gen.file_count) == (
         ids[-1],
         ids[:1],
         1,
     )
     rule = 'rule r { strings: $a = "NEEDLE" condition: $a }'
-    job = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    result = s2_env.db.get_job(job)
+    job = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    result = ursadb_env.db.get_job(job)
     assert (result.status, result.files_errored, result.total_files) == (
         JobStatus.incomplete,
         1,
         2,
     )
-    assert s2_env.matched(job) == {paths[1]}
+    assert ursadb_env.matched(job) == {paths[1]}
     Path(paths[0]).write_bytes(b"NEEDLE restored")
-    job = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(job).status == JobStatus.done
-    assert s2_env.matched(job) == set(paths)
+    job = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(job).status == JobStatus.done
+    assert ursadb_env.matched(job) == set(paths)
 
 
-def test_retire_deleted_file_from_selects_and_streams(s2_env, monkeypatch):
-    _, paths = s2_env.add_files(
+def test_retire_deleted_file_from_selects_and_streams(ursadb_env, monkeypatch):
+    _, paths = ursadb_env.add_files(
         [("gone.bin", b"NEEDLE gone"), ("stay.bin", b"NEEDLE stay")]
     )
-    db = s2_env.db
-    s2indexer.drain(db, "default", s2_env.opts())
+    db = ursadb_env.db
+    indexer.drain(db, "default", ursadb_env.opts())
     os.unlink(paths[0])
     narrowed = 'rule r { strings: $a = "NEEDLE" condition: $a }'
-    before = s2_env.submit(narrowed)
-    s2_env.drain_jobs()
+    before = ursadb_env.submit(narrowed)
+    ursadb_env.drain_jobs()
     assert db.get_job(before).status == JobStatus.incomplete
-    monkeypatch.setattr(s2indexer, "Database", lambda: db)
-    s2indexer.main(["retire", paths[0]])
+    monkeypatch.setattr(indexer, "Database", lambda: db)
+    indexer.main(["retire", paths[0]])
     for rule in (narrowed, "rule r { condition: true }"):
-        job = s2_env.submit(rule)
-        s2_env.drain_jobs()
+        job = ursadb_env.submit(rule)
+        ursadb_env.drain_jobs()
         result = db.get_job(job)
         assert (result.status, result.files_retired, result.total_files) == (
             JobStatus.done,
             1,
             1,
         )
-        assert s2_env.matched(job) == {paths[1]}
+        assert ursadb_env.matched(job) == {paths[1]}
 
 
 def test_retire_command_passes_missing_paths_to_the_catalog(
@@ -404,9 +417,9 @@ def test_retire_command_passes_missing_paths_to_the_catalog(
 ):
     db = MagicMock()
     db.retire_catalog_files.return_value = 2
-    monkeypatch.setattr(s2indexer, "Database", lambda: db)
+    monkeypatch.setattr(indexer, "Database", lambda: db)
     monkeypatch.chdir(tmp_path)
-    s2indexer.main(["retire", "gone.bin", "other.bin"])
+    indexer.main(["retire", "gone.bin", "other.bin"])
     db.retire_catalog_files.assert_called_once_with(
         [str(tmp_path / "gone.bin"), str(tmp_path / "other.bin")]
     )
@@ -431,13 +444,13 @@ def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
     def spec(size):
         return indexbackend.SegmentSpec("/s", "a" * 64, size)
 
-    assert s2indexer.compaction_inputs([spec(8), spec(1)], 2) == []
-    assert s2indexer.compaction_inputs([spec(1), spec(1)], 2) == [
+    assert indexer.compaction_inputs([spec(8), spec(1)], 2) == []
+    assert indexer.compaction_inputs([spec(1), spec(1)], 2) == [
         spec(1),
         spec(1),
     ]
-    assert s2indexer.compaction_inputs([spec(1)] * 3, 4) == []
-    picked = s2indexer.compaction_inputs(
+    assert indexer.compaction_inputs([spec(1)] * 3, 4) == []
+    picked = indexer.compaction_inputs(
         [spec(1), spec(9), spec(1), spec(4), spec(1), spec(1), spec(1)], 4
     )
     assert picked == [spec(1)] * 4
@@ -451,7 +464,7 @@ def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
     sizes, written = [], batches
     for _ in range(batches):
         sizes.append(spec(full))
-        while merge := s2indexer.compaction_inputs(sizes, opts.min_merge):
+        while merge := indexer.compaction_inputs(sizes, opts.min_merge):
             for segment in merge:
                 sizes.remove(segment)
             merged = sum(s.size for s in merge)
@@ -472,8 +485,8 @@ def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
 def test_compacts_compatible_segment_runs(
     chunk_sizes, picked, tmp_path, monkeypatch
 ):
-    s2_bin = _find_s2()
-    s2py = conftest.s2py_or_skip()
+    ursadb_bin = _find_ursadb()
+    ursadb = conftest.ursadb_or_skip()
     yx2ursa = pytest.importorskip("yx2ursa")
     fill = random.Random(1).randbytes
     left, right = fill(8192), fill(8192)
@@ -489,10 +502,10 @@ def test_compacts_compatible_segment_runs(
         path.write_bytes(data)
         files[cid] = path
         manifest_path = tmp_path / f"sample-{cid}.manifest"
-        s2indexer._write_manifest(manifest_path, [(cid, str(path))])
+        indexer._write_manifest(manifest_path, [(cid, str(path))])
         segment = tmp_path / f"sample-{cid}.s2seg"
         extra = ("--chunk-bytes", str(chunk_size)) if chunk_size else ()
-        _build(s2_bin, segment, manifest_path, "--workers", "1", *extra)
+        _build(ursadb_bin, segment, manifest_path, "--workers", "1", *extra)
         spec, _, _ = indexbackend.verify_segment(segment)
         specs.append(spec)
 
@@ -510,9 +523,9 @@ def test_compacts_compatible_segment_runs(
     ]
     session.execute.return_value.all.return_value = []
     monkeypatch.setattr(indexbackend, "check_segment", lambda *a, **kw: None)
-    monkeypatch.setattr(s2indexer, "gc_generations", MagicMock())
-    compact = MagicMock(wraps=s2indexer._run_s2)
-    monkeypatch.setattr(s2indexer, "_run_s2", compact)
+    monkeypatch.setattr(indexer, "gc_generations", MagicMock())
+    compact = MagicMock(wraps=indexer._run_ursadb)
+    monkeypatch.setattr(indexer, "_run_ursadb", compact)
 
     rule = 'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
     scanner = yara_x.compile(rule)
@@ -527,14 +540,14 @@ def test_compacts_compatible_segment_runs(
         ]
     )
     assert '"near"' in ir
-    before, complete = s2py.select([spec.path for spec in specs], ir)
+    before, complete = ursadb.select([spec.path for spec in specs], ir)
     assert complete
     assert expected <= set(before)
 
     opts = Options(
-        data_dir=tmp_path, s2_bin=s2_bin, min_merge=2, recheck_limit=0
+        data_dir=tmp_path, ursadb_bin=ursadb_bin, min_merge=2, recheck_limit=0
     )
-    assert s2indexer.step(db, "default", opts)
+    assert indexer.step(db, "default", opts)
     cmd, _ = compact.call_args.args
     assert cmd[1] == "compact"
     assert cmd[3:-2] == [specs[n].path for n in picked]
@@ -544,13 +557,13 @@ def test_compacts_compatible_segment_runs(
         spec for n, spec in enumerate(specs) if n not in picked
     ]
     merged = str(published[-1])
-    assert s2py.select([merged], indexbackend.ALL) == (
+    assert ursadb.select([merged], indexbackend.ALL) == (
         [n + 1 for n in picked],
         True,
     )
     paths = [spec.path for spec in published[:-1]] + [merged]
-    assert s2py.select(paths, indexbackend.ALL) == (list(files), True)
-    assert s2py.select(paths, ir) == (before, True)
+    assert ursadb.select(paths, indexbackend.ALL) == (list(files), True)
+    assert ursadb.select(paths, ir) == (before, True)
 
 
 def test_small_size_classes_merge_early_and_a_trickle_stays_small(
@@ -562,13 +575,13 @@ def test_small_size_classes_merge_early_and_a_trickle_stays_small(
     mib = 1 << 20
     # Four small segments of one class merge without waiting for 32...
     four = [spec(mib, n) for n in range(4)]
-    assert s2indexer.compaction_inputs(four, 32) == four
-    assert s2indexer.compaction_inputs(four[:3], 32) == []
+    assert indexer.compaction_inputs(four, 32) == four
+    assert indexer.compaction_inputs(four[:3], 32) == []
     # ...but not once they are no longer small.
     big = [spec(1 << 29, n) for n in range(4)]
-    assert s2indexer.compaction_inputs(big, 32) == []
+    assert indexer.compaction_inputs(big, 32) == []
     # A full class still goes first.
-    assert len(s2indexer.compaction_inputs(four + [spec(1 << 40)], 2)) == 2
+    assert len(indexer.compaction_inputs(four + [spec(1 << 40)], 2)) == 2
 
     # A year of a trickle: 100 files (100 MiB) in one segment a day, or
     # 20 MiB a day in hourly segments.
@@ -576,7 +589,7 @@ def test_small_size_classes_merge_early_and_a_trickle_stays_small(
         live, peak, written = [], 0, 0
         for n in range(365 * per_day):
             live.append(spec(day_mib * mib // per_day, n))
-            while merge := s2indexer.compaction_inputs(live, 32):
+            while merge := indexer.compaction_inputs(live, 32):
                 for segment in merge:
                     live.remove(segment)
                 merged = sum(s.size for s in merge)
@@ -589,14 +602,14 @@ def test_small_size_classes_merge_early_and_a_trickle_stays_small(
     assert peak_live(1, 100) <= 36
     assert peak_live(24, 20) <= 36
     assert peak_live(100, 10) <= 36  # a segment per file
-    monkeypatch.setattr(s2indexer, "SMALL_MERGE_BYTES", 0)
+    monkeypatch.setattr(indexer, "SMALL_MERGE_BYTES", 0)
     assert peak_live(100, 10) > 80  # what it was before
 
 
 @pytest.fixture
 def scrub_env(tmp_path, monkeypatch):
     """Two segment files listed by the one retained generation."""
-    segments, _ = s2indexer.group_dirs(tmp_path, "g")
+    segments, _ = indexer.group_dirs(tmp_path, "g")
     specs = []
     for name in ("a", "b"):
         path = segments / f"{name}.s2seg"
@@ -607,7 +620,7 @@ def scrub_env(tmp_path, monkeypatch):
             )
         )
     listed = list(specs)
-    monkeypatch.setattr(s2indexer, "_retained_specs", lambda db, g: listed)
+    monkeypatch.setattr(indexer, "_retained_specs", lambda db, g: listed)
     return SimpleNamespace(
         opts=Options(data_dir=tmp_path), specs=specs, listed=listed
     )
@@ -631,15 +644,15 @@ def test_scrub_verifies_without_the_group_lock(scrub_env, monkeypatch):
         seen.append(_lock_is_free(scrub_env.opts.data_dir))
         return _Proc()
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
-    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 2
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
+    assert indexer.scrub_all(None, "g", scrub_env.opts) == 2
     assert seen == [True, True]
     for spec in scrub_env.specs:
         assert indexbackend.scrub_state(spec.path).last > 0
         assert not indexbackend.scrub_state(spec.path).stamp
     # Nothing is due again soon.
-    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 0
-    assert s2indexer.scrub_all(None, "g", scrub_env.opts, force=True) == 2
+    assert indexer.scrub_all(None, "g", scrub_env.opts) == 0
+    assert indexer.scrub_all(None, "g", scrub_env.opts, force=True) == 2
 
 
 def test_scrub_result_of_a_segment_that_went_away_is_dropped(
@@ -650,10 +663,10 @@ def test_scrub_result_of_a_segment_that_went_away_is_dropped(
     def launch(self, spec):
         # An ingest step's gc retires the segment during the verify.
         scrub_env.listed.clear()
-        return _Proc(s2indexer.SCRUB_FAILED, "gone")
+        return _Proc(indexer.SCRUB_FAILED, "gone")
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
-    s2indexer.scrub_all(None, "g", scrub_env.opts)
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
+    indexer.scrub_all(None, "g", scrub_env.opts)
     assert not indexbackend.scrub_receipt(spec.path).exists()
 
 
@@ -664,10 +677,10 @@ def test_scrub_result_of_a_replaced_file_is_dropped(scrub_env, monkeypatch):
         path = Path(spec.path)
         path.rename(path.with_name("old"))
         path.write_bytes(b"another file")
-        return _Proc(s2indexer.SCRUB_FAILED, "bad")
+        return _Proc(indexer.SCRUB_FAILED, "bad")
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
-    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
+    scrubber = indexer.Scrubber(None, "g", scrub_env.opts)
     assert scrubber.start(spec)
     scrubber._finish()
     assert not indexbackend.scrub_receipt(spec.path).exists()
@@ -678,12 +691,12 @@ def test_a_failed_scrub_fails_closed_and_shows(scrub_env, monkeypatch, caplog):
 
     def launch(self, s):
         if s.path == spec.path:
-            return _Proc(s2indexer.SCRUB_FAILED, "bad directory")
+            return _Proc(indexer.SCRUB_FAILED, "bad directory")
         return _Proc()
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
     monkeypatch.setattr(indexbackend, "_OPEN", {})
-    s2indexer.scrub_all(None, "g", scrub_env.opts)
+    indexer.scrub_all(None, "g", scrub_env.opts)
     assert "bad directory" in caplog.text
     state = indexbackend.scrub_state(spec.path)
     assert state.failure.endswith("bad directory")
@@ -700,9 +713,9 @@ def test_a_verifier_that_did_not_finish_says_nothing_of_the_segment(
     scrub_env, monkeypatch, caplog, code
 ):
     monkeypatch.setattr(
-        s2indexer.Scrubber, "_launch", lambda self, s: _Proc(code, "oom\n")
+        indexer.Scrubber, "_launch", lambda self, s: _Proc(code, "oom\n")
     )
-    assert s2indexer.scrub_all(None, "g", scrub_env.opts) == 0
+    assert indexer.scrub_all(None, "g", scrub_env.opts) == 0
     for spec in scrub_env.specs:
         assert not indexbackend.scrub_receipt(spec.path).exists()
     assert "did not finish" in caplog.text
@@ -718,8 +731,8 @@ def test_a_verifier_that_keeps_dying_does_not_starve_the_others(
         launched.append(spec.path)
         return _Proc(-9 if spec.path == first.path else 0)
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
-    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
+    scrubber = indexer.Scrubber(None, "g", scrub_env.opts)
     now = time.time()
     for n in range(3):
         scrubber.tick(now + n * 1000)
@@ -735,20 +748,20 @@ def fresh_health(monkeypatch):
 
 
 def test_health_and_scrub_status_report_a_failed_scrub(
-    s2_env, monkeypatch, fresh_health, capsys
+    ursadb_env, monkeypatch, fresh_health, capsys
 ):
-    s2_env.add_files([("a.bin", b"abcdef" * 50)])
-    opts = s2_env.opts()
-    s2indexer.drain(s2_env.db, "default", opts)
+    ursadb_env.add_files([("a.bin", b"abcdef" * 50)])
+    opts = ursadb_env.opts()
+    indexer.drain(ursadb_env.db, "default", opts)
     assert app.health().status_code == 200
     assert app.health().body == b"ok\n"
 
     monkeypatch.setattr(
-        s2indexer.Scrubber,
+        indexer.Scrubber,
         "_launch",
-        lambda self, s: _Proc(s2indexer.SCRUB_FAILED, "bad postings"),
+        lambda self, s: _Proc(indexer.SCRUB_FAILED, "bad postings"),
     )
-    assert s2indexer.scrub_all(s2_env.db, "default", opts, force=True) == 1
+    assert indexer.scrub_all(ursadb_env.db, "default", opts, force=True) == 1
     assert app.health().status_code == 200  # cached
     monkeypatch.setattr(app, "_scrub_health", None)
     response = app.health()
@@ -757,16 +770,16 @@ def test_health_and_scrub_status_report_a_failed_scrub(
     # Neither paths nor reasons for callers who are not logged in.
     assert b"bad postings" not in response.body
     assert b".s2seg" not in response.body
-    report = indexbackend.scrub_report(s2_env.db)
+    report = indexbackend.scrub_report(ursadb_env.db)
     assert [f["failure"] for f in report["failed"]] == ["bad postings"]
-    monkeypatch.setattr(s2indexer, "Database", lambda: s2_env.db)
+    monkeypatch.setattr(indexer, "Database", lambda: ursadb_env.db)
     with pytest.raises(SystemExit):
-        s2indexer.main(
+        indexer.main(
             [
                 "scrub",
                 "default",
                 "--data-dir",
-                str(s2_env.data_dir),
+                str(ursadb_env.data_dir),
                 "--status",
             ]
         )
@@ -774,7 +787,7 @@ def test_health_and_scrub_status_report_a_failed_scrub(
     assert "bad postings" in out and ".s2seg" in out
 
 
-def test_health_caches_the_scrub_report(s2_env, monkeypatch, fresh_health):
+def test_health_caches_the_scrub_report(ursadb_env, monkeypatch, fresh_health):
     calls = []
     real = indexbackend.scrub_report
 
@@ -793,25 +806,25 @@ def test_health_caches_the_scrub_report(s2_env, monkeypatch, fresh_health):
     assert len(calls) == 2
     # The same setting as the indexer's.
     assert calls[0] == (app.app_config.mquery.scrub_days,)
-    assert s2indexer.Options().scrub_days == app.app_config.mquery.scrub_days
+    assert indexer.Options().scrub_days == app.app_config.mquery.scrub_days
 
 
-def test_health_warns_about_overdue_scrubs(s2_env):
-    s2_env.add_files([("a.bin", b"abcdef" * 50)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+def test_health_warns_about_overdue_scrubs(ursadb_env):
+    ursadb_env.add_files([("a.bin", b"abcdef" * 50)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
     now = time.time() + 61 * 86400
-    report = indexbackend.scrub_report(s2_env.db, now=now)
+    report = indexbackend.scrub_report(ursadb_env.db, now=now)
     assert report["overdue"] == 1 and not report["failed"]
 
 
-def test_scrub_verify_command_checks_a_real_segment(s2_env, capsys):
-    s2_env.add_files([("a.bin", b"abcdef" * 50)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    (spec,) = s2indexer._retained_specs(s2_env.db, "default")
-    s2indexer.main(["scrub-verify", spec.path, "--sha256", spec.sha256])
+def test_scrub_verify_command_checks_a_real_segment(ursadb_env, capsys):
+    ursadb_env.add_files([("a.bin", b"abcdef" * 50)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    (spec,) = indexer._retained_specs(ursadb_env.db, "default")
+    indexer.main(["scrub-verify", spec.path, "--sha256", spec.sha256])
     with pytest.raises(SystemExit) as stop:
-        s2indexer.main(["scrub-verify", spec.path, "--sha256", "0" * 64])
-    assert stop.value.code == s2indexer.SCRUB_FAILED
+        indexer.main(["scrub-verify", spec.path, "--sha256", "0" * 64])
+    assert stop.value.code == indexer.SCRUB_FAILED
     assert "sha256 mismatch" in capsys.readouterr().err
 
 
@@ -827,10 +840,10 @@ class _Proc:
         return "", self.err
 
 
-def _real_scrub(s2_env, monkeypatch, tmp_path, spec, kill=False):
+def _real_scrub(ursadb_env, monkeypatch, tmp_path, spec, kill=False):
     """Launch the real child from another directory, and finish it."""
     monkeypatch.chdir(tmp_path)
-    scrubber = s2indexer.Scrubber(s2_env.db, "default", s2_env.opts())
+    scrubber = indexer.Scrubber(ursadb_env.db, "default", ursadb_env.opts())
     assert scrubber.start(spec)
     proc = scrubber.running[0]
     if kill:
@@ -841,28 +854,28 @@ def _real_scrub(s2_env, monkeypatch, tmp_path, spec, kill=False):
 
 
 def test_the_real_scrub_child_passes_fails_and_is_killed(
-    s2_env, monkeypatch, tmp_path
+    ursadb_env, monkeypatch, tmp_path
 ):
-    s2_env.add_files([("a.bin", b"abcdef" * 50)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    (spec,) = s2indexer._retained_specs(s2_env.db, "default")
+    ursadb_env.add_files([("a.bin", b"abcdef" * 50)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    (spec,) = indexer._retained_specs(ursadb_env.db, "default")
     receipt = indexbackend.scrub_receipt(spec.path)
 
     # Killed (an OOM kill, a container stop): no receipt.
-    proc = _real_scrub(s2_env, monkeypatch, tmp_path, spec, kill=True)
+    proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, spec, kill=True)
     assert proc.returncode == -signal.SIGKILL
     assert not receipt.exists()
 
     # Passed.
-    proc = _real_scrub(s2_env, monkeypatch, tmp_path, spec)
+    proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, spec)
     assert proc.returncode == 0
     assert receipt.exists() and not indexbackend.scrub_state(spec.path).stamp
 
     # Corrupt (here: not the checksum the manifest has).
     bad = spec._replace(sha256="0" * 64)
-    monkeypatch.setattr(s2indexer, "_retained_specs", lambda db, g: [bad])
-    proc = _real_scrub(s2_env, monkeypatch, tmp_path, bad)
-    assert proc.returncode == s2indexer.SCRUB_FAILED
+    monkeypatch.setattr(indexer, "_retained_specs", lambda db, g: [bad])
+    proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, bad)
+    assert proc.returncode == indexer.SCRUB_FAILED
     state = indexbackend.scrub_state(spec.path)
     assert "sha256 mismatch" in state.failure
     assert state.stamp == indexbackend._stamp(
@@ -879,7 +892,7 @@ def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
         launched.append(spec)
         return _Proc()
 
-    monkeypatch.setattr(s2indexer.Scrubber, "_launch", launch)
+    monkeypatch.setattr(indexer.Scrubber, "_launch", launch)
     opts = replace(scrub_env.opts, scrub_interval=600.0)
     clock = [time.time()]
     steps = []
@@ -891,11 +904,11 @@ def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
             raise KeyboardInterrupt
         return True  # always more to index
 
-    monkeypatch.setattr(s2indexer, "step", busy_step)
-    monkeypatch.setattr(s2indexer, "time", lambda: clock[0])
-    monkeypatch.setattr(s2indexer, "Database", lambda: None)
+    monkeypatch.setattr(indexer, "step", busy_step)
+    monkeypatch.setattr(indexer, "time", lambda: clock[0])
+    monkeypatch.setattr(indexer, "Database", lambda: None)
     with pytest.raises(KeyboardInterrupt):
-        s2indexer.indexer_main("g", opts, 5.0, once=False)
+        indexer.indexer_main("g", opts, 5.0, once=False)
     # Both segments were scrubbed though the indexer never went idle; one
     # started per interval, not one per poll.
     assert {s.path for s in launched} == {s.path for s in scrub_env.specs}
@@ -906,11 +919,11 @@ def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
 
 def test_scrubber_records_a_failed_child(scrub_env, monkeypatch):
     monkeypatch.setattr(
-        s2indexer.Scrubber,
+        indexer.Scrubber,
         "_launch",
-        lambda self, spec: _Proc(s2indexer.SCRUB_FAILED, "bad CRC\n"),
+        lambda self, spec: _Proc(indexer.SCRUB_FAILED, "bad CRC\n"),
     )
-    scrubber = s2indexer.Scrubber(None, "g", scrub_env.opts)
+    scrubber = indexer.Scrubber(None, "g", scrub_env.opts)
     now = time.time()
     scrubber.tick(now)
     assert scrubber.running is not None
@@ -925,17 +938,17 @@ def test_batches_end_at_a_byte_bound():
     rows = [
         (i, f"f{i}", None, size) for i, size in enumerate([mib, None, mib])
     ]
-    assert s2indexer.bounded(rows, None) == rows
-    assert s2indexer.bounded(rows, 3) == rows
-    assert s2indexer.bounded(rows, 2) == rows
-    assert s2indexer.bounded(rows, 1) == rows[:1]
-    assert s2indexer.bounded(rows[1:2], 1) == rows[1:2]
-    assert s2indexer.bounded([], 1) == []
+    assert indexer.bounded(rows, None) == rows
+    assert indexer.bounded(rows, 3) == rows
+    assert indexer.bounded(rows, 2) == rows
+    assert indexer.bounded(rows, 1) == rows[:1]
+    assert indexer.bounded(rows[1:2], 1) == rows[1:2]
+    assert indexer.bounded([], 1) == []
 
 
-def test_s2_build_resumes_after_sigkill(tmp_path):
-    s2_bin = _find_s2()
-    s2py = conftest.s2py_or_skip()
+def test_ursadb_build_resumes_after_sigkill(tmp_path):
+    ursadb_bin = _find_ursadb()
+    ursadb = conftest.ursadb_or_skip()
     # Enough unique 4-grams so `--run-mib 1` spills runs during shingle.
     payload = os.urandom(96 * 1024)
     files = []
@@ -946,12 +959,12 @@ def test_s2_build_resumes_after_sigkill(tmp_path):
     staging = tmp_path / "staging"
     staging.mkdir()
     manifest = staging / "delta-0-24.manifest"
-    s2indexer._write_manifest(manifest, files)
+    indexer._write_manifest(manifest, files)
     staged = staging / "delta-0-24.s2seg"
     scratch = staging / "s2-build-delta-0-24.s2seg"
     args = ["--scratch", str(staging), "--run-mib", "1", "--workers", "1"]
     proc = subprocess.Popen(
-        [s2_bin, "build", str(staged), str(manifest), *args]
+        [ursadb_bin, "build", str(staged), str(manifest), *args]
     )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not scratch.exists():
@@ -962,25 +975,25 @@ def test_s2_build_resumes_after_sigkill(tmp_path):
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait()
 
-    _build(s2_bin, staged, manifest, *args)
+    _build(ursadb_bin, staged, manifest, *args)
     assert not scratch.exists()
-    assert s2indexer._holds(staged, list(range(1, 25)))
-    assert not s2indexer._holds(staged, list(range(1, 24)))
+    assert indexer._holds(staged, list(range(1, 25)))
+    assert not indexer._holds(staged, list(range(1, 24)))
     clean = tmp_path / "clean.s2seg"
-    _build(s2_bin, clean, manifest, *args)
+    _build(ursadb_bin, clean, manifest, *args)
     assert staged.read_bytes() == clean.read_bytes()
-    assert s2py.select([str(staged)], '"all"') == (list(range(1, 25)), True)
+    assert ursadb.select([str(staged)], '"all"') == (list(range(1, 25)), True)
 
 
 def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
-    s2_bin = _find_s2()
-    s2py = conftest.s2py_or_skip()
+    ursadb_bin = _find_ursadb()
+    ursadb = conftest.ursadb_or_skip()
     sample = tmp_path / "sample"
     sample.write_bytes(b"hello world")
     manifest = tmp_path / "m.manifest"
     manifest.write_text(f"1\t{sample}\n")
     seg = tmp_path / "seg.s2seg"
-    _build(s2_bin, seg, manifest)
+    _build(ursadb_bin, seg, manifest)
 
     # Already read-only: os.chmod must not be invoked (read-only mounts EROFS).
     seg.chmod(0o444)
@@ -995,13 +1008,13 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
 
     db = dbmodule.Database()
     events = []
-    real_select = s2py.select
+    real_select = ursadb.select
 
     def tracking_select(*args, **kwargs):
         events.append("select")
         return real_select(*args, **kwargs)
 
-    monkeypatch.setattr(s2py, "select", tracking_select)
+    monkeypatch.setattr(ursadb, "select", tracking_select)
 
     class FakeSession:
         def __enter__(self):
@@ -1056,77 +1069,77 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
             return True
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(s2indexer, "Database", lambda: None)
-    monkeypatch.setattr(s2indexer, "step", step)
-    monkeypatch.setattr(s2indexer, "sleep", sleeps.append)
+    monkeypatch.setattr(indexer, "Database", lambda: None)
+    monkeypatch.setattr(indexer, "step", step)
+    monkeypatch.setattr(indexer, "sleep", sleeps.append)
     with pytest.raises(KeyboardInterrupt):
-        s2indexer.indexer_main("g", Options(), 5.0, once=False)
+        indexer.indexer_main("g", Options(), 5.0, once=False)
     assert sleeps == [10.0, 20.0, 10.0]
 
 
-# --- Postgres + real s2/s2py tests and drills ---
+# --- Postgres + real ursadb tests and drills ---
 
 
-def test_publish_merge_compare_and_file_count(s2_env, tmp_path):
-    ids, _ = s2_env.add_files(
+def test_publish_merge_compare_and_file_count(ursadb_env, tmp_path):
+    ids, _ = ursadb_env.add_files(
         [("f1", b"alpha"), ("f2", b"beta"), ("f3", b"gamma")]
     )
-    (foreign,) = s2_env.db.register_catalog_files(
-        "other", [str(s2_env.corpus_dir / "f1")]
+    (foreign,) = ursadb_env.db.register_catalog_files(
+        "other", [str(ursadb_env.corpus_dir / "f1")]
     )
     manifest = tmp_path / "m.manifest"
     manifest.write_text(
-        f"{ids[0]}\t{s2_env.corpus_dir / 'f1'}\n"
-        f"{ids[2]}\t{s2_env.corpus_dir / 'f3'}\n"
+        f"{ids[0]}\t{ursadb_env.corpus_dir / 'f1'}\n"
+        f"{ids[2]}\t{ursadb_env.corpus_dir / 'f3'}\n"
     )
     bad_seg = tmp_path / "gap.s2seg"
-    _build(s2_env.s2_bin, bad_seg, manifest)
+    _build(ursadb_env.ursadb_bin, bad_seg, manifest)
     with pytest.raises(BackendError, match=f"at id {ids[1]}"):
-        s2_env.db.publish_generation("default", ids[2], [bad_seg])
+        ursadb_env.db.publish_generation("default", ids[2], [bad_seg])
 
     foreign_m = tmp_path / "foreign.manifest"
     foreign_m.write_text(
-        f"{ids[0]}\t{s2_env.corpus_dir / 'f1'}\n"
-        f"{ids[1]}\t{s2_env.corpus_dir / 'f2'}\n"
-        f"{foreign}\t{s2_env.corpus_dir / 'f1'}\n"
+        f"{ids[0]}\t{ursadb_env.corpus_dir / 'f1'}\n"
+        f"{ids[1]}\t{ursadb_env.corpus_dir / 'f2'}\n"
+        f"{foreign}\t{ursadb_env.corpus_dir / 'f1'}\n"
     )
     foreign_seg = tmp_path / "foreign.s2seg"
-    _build(s2_env.s2_bin, foreign_seg, foreign_m)
+    _build(ursadb_env.ursadb_bin, foreign_seg, foreign_m)
     with pytest.raises(BackendError, match=f"at id {foreign}"):
-        s2_env.db.publish_generation("default", ids[1], [foreign_seg])
+        ursadb_env.db.publish_generation("default", ids[1], [foreign_seg])
 
-    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=3))
-    assert s2_env.db.generation_files() == {"default:gen:1": 3}
-    assert _current(s2_env.db).file_count == 3
-    report = check_inventory(s2_env.db)
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_size=3))
+    assert ursadb_env.db.generation_files() == {"default:gen:1": 3}
+    assert _current(ursadb_env.db).file_count == 3
+    report = check_inventory(ursadb_env.db)
     assert report["total_files"] == 3 and report["tail_files"] == 0
 
 
-def _segment(s2_env, tmp_path, name, ids):
+def _segment(ursadb_env, tmp_path, name, ids):
     """A segment of catalog `ids`, all of the same tiny file."""
     manifest = tmp_path / f"{name}.manifest"
     manifest.write_text(
-        "".join(f"{i}\t{s2_env.corpus_dir / 'a'}\n" for i in ids)
+        "".join(f"{i}\t{ursadb_env.corpus_dir / 'a'}\n" for i in ids)
     )
     segment = tmp_path / f"{name}.s2seg"
-    _build(s2_env.s2_bin, segment, manifest)
+    _build(ursadb_env.ursadb_bin, segment, manifest)
     return segment
 
 
-def test_publish_checks_the_appended_ids(s2_env, tmp_path):
-    opts = s2_env.opts(batch_size=2, min_merge=100)
-    old, _ = s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
-    s2indexer.drain(s2_env.db, "default", opts)
-    gen = _current(s2_env.db)
+def test_publish_checks_the_appended_ids(ursadb_env, tmp_path):
+    opts = ursadb_env.opts(batch_size=2, min_merge=100)
+    old, _ = ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    indexer.drain(ursadb_env.db, "default", opts)
+    gen = _current(ursadb_env.db)
     specs = indexbackend.parse_manifest(gen.manifest)
-    new, _ = s2_env.add_files([("c", b"3"), ("d", b"4"), ("e", b"5")])
-    (foreign,) = s2_env.db.register_catalog_files(
-        "other", [str(s2_env.corpus_dir / "a")]
+    new, _ = ursadb_env.add_files([("c", b"3"), ("d", b"4"), ("e", b"5")])
+    (foreign,) = ursadb_env.db.register_catalog_files(
+        "other", [str(ursadb_env.corpus_dir / "a")]
     )
 
     def publish(name, ids):
-        segment = _segment(s2_env, tmp_path, name, ids)
-        s2_env.db.publish_generation(
+        segment = _segment(ursadb_env, tmp_path, name, ids)
+        ursadb_env.db.publish_generation(
             "default", new[-1], [*specs, segment], expected=gen.id
         )
 
@@ -1139,27 +1152,27 @@ def test_publish_checks_the_appended_ids(s2_env, tmp_path):
         publish("foreign", [*new, foreign])
     # Kept segments listed twice get the full check.
     with pytest.raises(BackendError, match="distinct"):
-        s2_env.db.publish_generation(
+        ursadb_env.db.publish_generation(
             "default", old[-1], [*specs, *specs], expected=gen.id
         )
-    assert _current(s2_env.db).id == gen.id
+    assert _current(ursadb_env.db).id == gen.id
 
     publish("ok", new)
-    assert _current(s2_env.db).file_count == 5
-    assert check_inventory(s2_env.db)["tail_files"] == 0
+    assert _current(ursadb_env.db).file_count == 5
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
 
 
-def test_publish_checks_a_compaction_against_its_inputs(s2_env, tmp_path):
-    opts = s2_env.opts(batch_size=1, min_merge=100)
-    ids, _ = s2_env.add_files([("a", b"ONE"), ("b", b"TWO"), ("c", b"3")])
-    s2indexer.drain(s2_env.db, "default", opts)
-    gen = _current(s2_env.db)
+def test_publish_checks_a_compaction_against_its_inputs(ursadb_env, tmp_path):
+    opts = ursadb_env.opts(batch_size=1, min_merge=100)
+    ids, _ = ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO"), ("c", b"3")])
+    indexer.drain(ursadb_env.db, "default", opts)
+    gen = _current(ursadb_env.db)
     specs = indexbackend.parse_manifest(gen.manifest)
     assert len(specs) == 3
 
     def compact(name, held):
-        segment = _segment(s2_env, tmp_path, name, held)
-        s2_env.db.publish_generation(
+        segment = _segment(ursadb_env, tmp_path, name, held)
+        ursadb_env.db.publish_generation(
             "default", gen.watermark, [specs[0], segment], expected=gen.id
         )
 
@@ -1168,15 +1181,15 @@ def test_publish_checks_a_compaction_against_its_inputs(s2_env, tmp_path):
         compact("short", ids[1:2])
     with pytest.raises(BackendError, match=f"replace at id {ids[0]}"):
         compact("overlap", ids)
-    assert _current(s2_env.db).id == gen.id
+    assert _current(ursadb_env.db).id == gen.id
 
     compact("ok", ids[1:])
-    assert _current(s2_env.db).file_count == 3
-    assert check_inventory(s2_env.db)["tail_files"] == 0
+    assert _current(ursadb_env.db).file_count == 3
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
 
 
-def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
-    s2_env.add_files(
+def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
+    ursadb_env.add_files(
         [(f"s{i}", f"PAYLOAD_{i:03d}".encode()) for i in range(18)]
     )
     hashed = []
@@ -1187,16 +1200,16 @@ def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
         return real_hash(path, *args, **kwargs)
 
     monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
-    opts = s2_env.opts(batch_size=2, min_merge=2, keep_generations=50)
+    opts = ursadb_env.opts(batch_size=2, min_merge=2, keep_generations=50)
     while True:
         before = len(hashed)
-        if not s2indexer.step(s2_env.db, "default", opts):
+        if not indexer.step(ursadb_env.db, "default", opts):
             break
         # Publishing hashes the new segment once, never the kept ones.
         assert len(hashed) == before + 1
-        report = check_inventory(s2_env.db)
+        report = check_inventory(ursadb_env.db)
         assert report["segment_files"] + report["tail_files"] == 18
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         gens = session.exec(
             select(IndexGeneration).order_by(IndexGeneration.generation)
         ).all()
@@ -1206,24 +1219,26 @@ def test_compaction_and_inventory_invariant(s2_env, monkeypatch):
     assert gens[-1].current and gens[-1].file_count == 18
 
 
-def test_compaction_keeps_segments_in_other_size_classes(s2_env):
-    ids, _ = s2_env.add_files(
+def test_compaction_keeps_segments_in_other_size_classes(ursadb_env):
+    ids, _ = ursadb_env.add_files(
         [
             ("small-a", b"abc"),
             ("large", random.Random(7).randbytes(32_768)),
             ("small-b", b"abc"),
         ]
     )
-    opts = s2_env.opts(batch_size=1, min_merge=2)
-    assert s2indexer.drain(s2_env.db, "default", opts) == 4
-    large, merged = indexbackend.parse_manifest(_current(s2_env.db).manifest)
-    s2py = conftest.s2py_or_skip()
-    assert s2py.select([large.path], '"all"') == ([ids[1]], True)
-    assert s2py.select([merged.path], '"all"') == ([ids[0], ids[2]], True)
-    assert check_inventory(s2_env.db)["tail_files"] == 0
+    opts = ursadb_env.opts(batch_size=1, min_merge=2)
+    assert indexer.drain(ursadb_env.db, "default", opts) == 4
+    large, merged = indexbackend.parse_manifest(
+        _current(ursadb_env.db).manifest
+    )
+    ursadb = conftest.ursadb_or_skip()
+    assert ursadb.select([large.path], '"all"') == ([ids[1]], True)
+    assert ursadb.select([merged.path], '"all"') == ([ids[0], ids[2]], True)
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
 
 
-def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
+def test_malpedia_live_ingest_and_isolation(ursadb_env, tmp_path):
     root = os.environ.get("MQUERY_TEST_MALPEDIA")
     if not root or not Path(root).is_dir():
         pytest.skip("Set MQUERY_TEST_MALPEDIA to a Malpedia corpus to run")
@@ -1237,17 +1252,17 @@ def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
     if shutil.disk_usage(tmp_path).free < need:
         pytest.skip(f"Needs {need >> 20} MiB free disk")
     split, batch = count * 3 // 5, max(count // 5, 1)
-    s2_env.db.register_catalog_files(
+    ursadb_env.db.register_catalog_files(
         "default", [str(p) for p in all_files[:split]]
     )
-    opts = s2_env.opts(batch_size=batch, min_merge=2)
+    opts = ursadb_env.opts(batch_size=batch, min_merge=2)
 
     # Index one batch, then pin a search before publishing the rest while
     # another process registers more files.
-    s2indexer.step(s2_env.db, "default", opts)
-    check_inventory(s2_env.db)
+    indexer.step(ursadb_env.db, "default", opts)
+    check_inventory(ursadb_env.db)
     rule = 'rule mz { strings: $a = "MZ" condition: $a }'
-    pinned_job = s2_env.submit(rule)
+    pinned_job = ursadb_env.submit(rule)
 
     ingest_script = (
         "import sys\n"
@@ -1271,27 +1286,27 @@ def test_malpedia_live_ingest_and_isolation(s2_env, tmp_path):
             _pkg,
             str(list_file),
         ],
-        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
+        env=dict(os.environ, DATABASE_URL=ursadb_env.db_url),
     )
     while (
-        s2indexer.step(s2_env.db, "default", opts) or ingestor.poll() is None
+        indexer.step(ursadb_env.db, "default", opts) or ingestor.poll() is None
     ):
-        check_inventory(s2_env.db)
+        check_inventory(ursadb_env.db)
     assert ingestor.wait() == 0
-    s2indexer.drain(s2_env.db, "default", opts)
-    report = check_inventory(s2_env.db)
+    indexer.drain(ursadb_env.db, "default", opts)
+    report = check_inventory(ursadb_env.db)
     assert report["total_files"] == count and report["tail_files"] == 0
 
     # The pinned job runs after newer generations were published and
     # still scans only the files pinned when it was submitted.
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(pinned_job).status == JobStatus.done
-    matches_before = s2_env.matched(pinned_job)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(pinned_job).status == JobStatus.done
+    matches_before = ursadb_env.matched(pinned_job)
     assert matches_before.issubset({str(p) for p in all_files[:split]})
-    after_job = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(after_job).status == JobStatus.done
-    assert matches_before.issubset(s2_env.matched(after_job))
+    after_job = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(after_job).status == JobStatus.done
+    assert matches_before.issubset(ursadb_env.matched(after_job))
 
 
 _WORKER = (
@@ -1304,13 +1319,13 @@ _WORKER = (
 )
 
 
-def _kill_worker_mid_batch(s2_env, job_id):
+def _kill_worker_mid_batch(ursadb_env, job_id):
     """Run a worker process until it holds a batch of the search, then
     kill -9 it, and let the lease run out."""
-    db = s2_env.db
+    db = ursadb_env.db
     worker = subprocess.Popen(
         [sys.executable, "-c", _WORKER, str(_src.parent), _pkg],
-        env={**os.environ, "DATABASE_URL": s2_env.db_url},
+        env={**os.environ, "DATABASE_URL": ursadb_env.db_url},
         start_new_session=True,
     )
     deadline, scanning = time.monotonic() + 120, 0
@@ -1335,7 +1350,7 @@ def _kill_worker_mid_batch(s2_env, job_id):
     db.watch_searches(db.now() + 3600)
 
 
-def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
+def test_malpedia_rerun_reuses_results(ursadb_env, tmp_path, monkeypatch):
     """A rerun after an ingest of 5% more files scans only those, finds
     per file what a full run finds, and does so after its worker is
     killed with SIGKILL in the middle of a batch. Prints the timings."""
@@ -1348,15 +1363,15 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
     files = [str(p) for p in files[: count + 2 * added]]
     if len(files) < count + 2 * added:
         pytest.skip(f"Need at least {count + 2 * added} files in {root}")
-    db, opts = s2_env.db, s2_env.opts(batch_size=count)
+    db, opts = ursadb_env.db, ursadb_env.opts(batch_size=count)
     rules = (
         'rule mz { strings: $a = "MZ" condition: $a }\n'
         'rule upx { strings: $a = "UPX!" condition: $a and filesize < 4MB }'
     )
 
     def ingest(paths):
-        s2indexer.add_files(db, "default", paths, str(tmp_path / "store"))
-        s2indexer.drain(db, "default", opts)
+        indexer.add_files(db, "default", paths, str(tmp_path / "store"))
+        indexer.drain(db, "default", opts)
 
     def run(full_run=False):
         data = QueryRequestSchema(
@@ -1367,7 +1382,7 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
         )
         start = time.monotonic()
         job_id = app.query(data, app.User(None)).query_hash
-        s2_env.drain_jobs()
+        ursadb_env.drain_jobs()
         job = db.get_job(job_id)
         assert job.status == JobStatus.done
         return job, time.monotonic() - start
@@ -1405,8 +1420,8 @@ def test_malpedia_rerun_reuses_results(s2_env, tmp_path, monkeypatch):
         method="query", raw_yara=rules, force_slow_queries=True
     )
     job_id = app.query(data, app.User(None)).query_hash
-    _kill_worker_mid_batch(s2_env, job_id)
-    s2_env.drain_jobs()
+    _kill_worker_mid_batch(ursadb_env, job_id)
+    ursadb_env.drain_jobs()
     job = db.get_job(job_id)
     assert job.status == JobStatus.done
     full, _ = run(full_run=True)
@@ -1424,7 +1439,7 @@ DIFFERENTIAL_RULES = {
 
 
 def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
-    s2_env, tmp_path, monkeypatch
+    ursadb_env, tmp_path, monkeypatch
 ):
     """Per rule and catalog file, a rerun that takes outcomes over from
     the ledger finds what a full run finds, and what YARA-X finds in the
@@ -1434,7 +1449,7 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
     the search scanned. A rule the ledger can't hold (it reads the
     clock) is scanned in full."""
     rng = random.Random(1)
-    db, store = s2_env.db, str(tmp_path / "store")
+    db, store = ursadb_env.db, str(tmp_path / "store")
     raw: list = []
 
     def ingest(start, count):
@@ -1443,12 +1458,12 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
             data = bytes(rng.choices(b"abcdefgh", k=rng.randint(20, 240)))
             at = rng.randint(0, len(data))
             mark = rng.choice([b"", b"MARK", b"MARK1", b"OTHER"])
-            path = s2_env.corpus_dir / f"f{i}"
+            path = ursadb_env.corpus_dir / f"f{i}"
             path.write_bytes(data[:at] + mark + data[at:])
             (raw if i % 3 == 0 else stored).append(str(path))
         db.register_catalog_files("default", raw[before:])
-        s2indexer.add_files(db, "default", stored, store)
-        s2indexer.drain(db, "default", s2_env.opts())
+        indexer.add_files(db, "default", stored, store)
+        indexer.drain(db, "default", ursadb_env.opts())
 
     def run(rule, full_run=False, interrupt=lambda job_id: None):
         data = QueryRequestSchema(
@@ -1459,7 +1474,7 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
         )
         job_id = app.query(data, app.User(None)).query_hash
         interrupt(job_id)
-        s2_env.drain_jobs()
+        ursadb_env.drain_jobs()
         job = db.get_job(job_id)
         assert (job.status, job.files_errored) == (JobStatus.done, 0)
         with db.session() as session:
@@ -1498,7 +1513,7 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
     Path(raw[0]).write_bytes(b"MARK1 written over" + b"x" * 200)
     db.register_catalog_files("default", raw[:1])
     db.retire_catalog_files(raw[1:2])
-    s2indexer.drain(db, "default", s2_env.opts())
+    indexer.drain(db, "default", ursadb_env.opts())
 
     def compare():
         for name, rule in DIFFERENTIAL_RULES.items():
@@ -1517,10 +1532,10 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
             text("SELECT nextval('catalogfile_id_seq')")
         ).scalar_one()
         session.commit()
-    path = s2_env.corpus_dir / "late.zst"
+    path = ursadb_env.corpus_dir / "late.zst"
     path.write_bytes(samples.encode(b"aMARK1 late"))
-    (s2_env.corpus_dir / "tail").write_bytes(b"tail")
-    db.register_catalog_files("default", [str(s2_env.corpus_dir / "tail")])
+    (ursadb_env.corpus_dir / "tail").write_bytes(b"tail")
+    db.register_catalog_files("default", [str(ursadb_env.corpus_dir / "tail")])
     certify = db._certify
 
     def late_commit(job_ids):
@@ -1539,10 +1554,10 @@ def test_incremental_hunts_find_per_file_what_a_fresh_run_finds(
     monkeypatch.setattr(db, "_certify", late_commit)
     for name, rule in DIFFERENTIAL_RULES.items():
         if name == "every":
-            run(rule, interrupt=partial(_kill_worker_mid_batch, s2_env))
+            run(rule, interrupt=partial(_kill_worker_mid_batch, ursadb_env))
         else:
             run(rule)
-    s2indexer.drain(db, "default", s2_env.opts())
+    indexer.drain(db, "default", ursadb_env.opts())
     compare()
 
 
@@ -1550,18 +1565,18 @@ _RUNNER = (
     "import os, signal, sys\n"
     "sys.path.insert(0, sys.argv[1])\n"
     "dbm = __import__(sys.argv[2] + '.db', fromlist=['Database'])\n"
-    "idx = __import__(sys.argv[2] + '.s2indexer', fromlist=['drain'])\n"
+    "idx = __import__(sys.argv[2] + '.indexer', fromlist=['drain'])\n"
     "def checkpoint(stage):\n"
     "    if stage == sys.argv[5]:\n"
     "        os.killpg(0, signal.SIGKILL)\n"
     "idx.checkpoint = checkpoint\n"
     "idx.drain(dbm.Database(), 'default', idx.Options(\n"
-    "    data_dir=sys.argv[3], s2_bin=sys.argv[4], batch_size=4,\n"
+    "    data_dir=sys.argv[3], ursadb_bin=sys.argv[4], batch_size=4,\n"
     "    min_merge=2, keep_generations=1, run_mib=1, workers=1))\n"
 )
 
 
-def _start_indexer(s2_env, s2_bin, kill_at=""):
+def _start_indexer(ursadb_env, ursadb_bin, kill_at=""):
     """Run the indexer in its own process group, killing the whole group
     at checkpoint `kill_at`."""
     return subprocess.Popen(
@@ -1571,11 +1586,11 @@ def _start_indexer(s2_env, s2_bin, kill_at=""):
             _RUNNER,
             str(_src.parent),
             _pkg,
-            str(s2_env.data_dir),
-            s2_bin,
+            str(ursadb_env.data_dir),
+            ursadb_bin,
             kill_at,
         ],
-        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
+        env=dict(os.environ, DATABASE_URL=ursadb_env.db_url),
         start_new_session=True,
     )
 
@@ -1592,17 +1607,17 @@ def _kill_when_staged(proc, staging, prefix):
     proc.wait()
 
 
-def _random_files(s2_env, count):
+def _random_files(ursadb_env, count):
     # Random data so `--run-mib 1` spills runs during shingle and merge.
     payload = os.urandom(96 * 1024)
-    return s2_env.add_files(
+    return ursadb_env.add_files(
         [(f"k{i}", payload + f"UNIQUE_{i:04d}".encode()) for i in range(count)]
     )
 
 
-def test_kill9_drill_across_all_stages(s2_env, tmp_path):
-    ids, paths = _random_files(s2_env, 12)
-    staging = s2_env.data_dir / "default" / "staging"
+def test_kill9_drill_across_all_stages(ursadb_env, tmp_path):
+    ids, paths = _random_files(ursadb_env, 12)
+    staging = ursadb_env.data_dir / "default" / "staging"
     for prefix, kill_at in [
         ("s2-build-", ""),
         ("", "before_publish"),
@@ -1611,53 +1626,58 @@ def test_kill9_drill_across_all_stages(s2_env, tmp_path):
         ("", "before_gc_commit"),
         ("", "after_gc_commit"),
     ]:
-        proc = _start_indexer(s2_env, s2_env.s2_bin, kill_at)
+        proc = _start_indexer(ursadb_env, ursadb_env.ursadb_bin, kill_at)
         if prefix:
             _kill_when_staged(proc, staging, prefix)
         else:
             assert proc.wait() == -signal.SIGKILL
-        check_inventory(s2_env.db)
+        check_inventory(ursadb_env.db)
 
-    opts = s2_env.opts(batch_size=4, min_merge=2, keep_generations=1)
-    s2indexer.drain(s2_env.db, "default", opts)
-    report = check_inventory(s2_env.db)
+    opts = ursadb_env.opts(batch_size=4, min_merge=2, keep_generations=1)
+    indexer.drain(ursadb_env.db, "default", opts)
+    report = check_inventory(ursadb_env.db)
     assert report["segment_files"] == 12 and report["tail_files"] == 0
     # After a GC only the current generation's segments remain (a kill
     # after the GC commit leaves files until the next GC), and the idle
     # step emptied staging.
-    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
-    s2indexer.gc_generations(s2_env.db, "default", segments, 1)
-    current = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    indexer.gc_generations(ursadb_env.db, "default", segments, 1)
+    current = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert {Path(s.path) for s in current} == set(segments.glob("*.s2seg"))
     assert not any(staging.iterdir())
     # Merging what the drill left equals one uninterrupted build.
     manifest = tmp_path / "all.manifest"
-    s2indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
+    indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
     whole, merged = tmp_path / "whole.s2seg", tmp_path / "merged.s2seg"
-    _build(s2_env.s2_bin, whole, manifest)
-    s2indexer._run_s2(
-        [s2_env.s2_bin, "compact", str(merged), *(s.path for s in current)]
+    _build(ursadb_env.ursadb_bin, whole, manifest)
+    indexer._run_ursadb(
+        [
+            ursadb_env.ursadb_bin,
+            "compact",
+            str(merged),
+            *(s.path for s in current),
+        ]
     )
     assert merged.read_bytes() == whole.read_bytes()
 
 
-def test_orphaned_s2_child_keeps_the_group_locked(s2_env, tmp_path):
-    _random_files(s2_env, 4)
+def test_orphaned_ursadb_child_keeps_the_group_locked(ursadb_env, tmp_path):
+    _random_files(ursadb_env, 4)
     started = tmp_path / "started"
-    slow_s2 = tmp_path / "slow-s2"
-    slow_s2.write_text(
-        f'#!/bin/sh\ntouch "{started}"\nsleep 3\nexec "{s2_env.s2_bin}" "$@"\n'
+    slow_ursadb = tmp_path / "slow-ursadb"
+    slow_ursadb.write_text(
+        f'#!/bin/sh\ntouch "{started}"\nsleep 3\nexec "{ursadb_env.ursadb_bin}" "$@"\n'
     )
-    slow_s2.chmod(0o755)
-    proc = _start_indexer(s2_env, str(slow_s2))
+    slow_ursadb.chmod(0o755)
+    proc = _start_indexer(ursadb_env, str(slow_ursadb))
     deadline = time.monotonic() + 15
     while not started.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert started.exists()
-    # Kill only the indexer: its s2 child lives on, holding the lock.
+    # Kill only the indexer: its ursadb child lives on, holding the lock.
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait()
-    lock = s2_env.data_dir.resolve() / "default" / "lock"
+    lock = ursadb_env.data_dir.resolve() / "default" / "lock"
     fd = os.open(lock, os.O_RDWR)
     try:
         with pytest.raises(BlockingIOError):
@@ -1665,55 +1685,55 @@ def test_orphaned_s2_child_keeps_the_group_locked(s2_env, tmp_path):
     finally:
         os.close(fd)
     # A new run waits for the orphan, then reuses or redoes its output.
-    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=4))
-    assert check_inventory(s2_env.db)["tail_files"] == 0
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_size=4))
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
 
 
-def test_staging_leftovers_and_finished_output_are_reused(s2_env, tmp_path):
-    ids, paths = s2_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
-    segments, staging = s2indexer.group_dirs(s2_env.data_dir, "default")
+def test_staging_leftovers_and_finished_output_are_reused(
+    ursadb_env, tmp_path
+):
+    ids, paths = ursadb_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
+    segments, staging = indexer.group_dirs(ursadb_env.data_dir, "default")
     key = f"delta-0-{ids[-1]}"
     manifest = staging / f"{key}.manifest"
-    s2indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
-    _build(s2_env.s2_bin, staging / f"{key}.s2seg", manifest)
-    # s2 was killed while removing its scratch dir after finishing.
+    indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
+    _build(ursadb_env.ursadb_bin, staging / f"{key}.s2seg", manifest)
+    # ursadb was killed while removing its scratch dir after finishing.
     (staging / f"s2-build-{key}.s2seg").mkdir()
     (staging / f"s2-build-{key}.s2seg" / "run-0").write_bytes(b"x")
     # And older runs left these.
     (staging / "s2-build-delta-9-99.s2seg").mkdir()
     (staging / "compact-0-abc.s2seg").write_bytes(b"x")
     (staging / "delta-1-2.s2seg.tmp").write_bytes(b"x")
-    # s2 must not run: the staged output is complete.
-    opts = Options(data_dir=s2_env.data_dir, s2_bin="/bin/false")
-    assert s2indexer.step(s2_env.db, "default", opts)
+    # ursadb must not run: the staged output is complete.
+    opts = Options(data_dir=ursadb_env.data_dir, ursadb_bin="/bin/false")
+    assert indexer.step(ursadb_env.db, "default", opts)
     assert {p.name for p in staging.iterdir()} == {f"{key}.manifest"}
-    assert check_inventory(s2_env.db)["tail_files"] == 0
-    assert not s2indexer.step(s2_env.db, "default", opts)
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+    assert not indexer.step(ursadb_env.db, "default", opts)
     assert not any(staging.iterdir())
 
     # A segment placed but not published before a kill is reused.
-    more, more_paths = s2_env.add_files([("c", b"GAMMA")])
+    more, more_paths = ursadb_env.add_files([("c", b"GAMMA")])
     key = f"delta-{ids[-1]}-{more[0]}"
     manifest = staging / f"{key}.manifest"
-    s2indexer._write_manifest(
-        manifest, list(zip(more, more_paths, strict=True))
-    )
+    indexer._write_manifest(manifest, list(zip(more, more_paths, strict=True)))
     placed = segments / f"{key}-0123456789ab.s2seg"
-    _build(s2_env.s2_bin, placed, manifest)
-    assert s2indexer.step(s2_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    _build(ursadb_env.ursadb_bin, placed, manifest)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert specs[-1].path == str(placed)
 
 
 def test_the_indexer_reads_through_what_no_search_should_wait_for(
-    s2_env, monkeypatch
+    ursadb_env, monkeypatch
 ):
-    s2_env.add_files([(f"v{i}", f"VERIFY_{i}".encode()) for i in range(2)])
-    opts = s2_env.opts(batch_size=1, min_merge=100)
-    s2indexer.drain(s2_env.db, "default", opts)
+    ursadb_env.add_files([(f"v{i}", f"VERIFY_{i}".encode()) for i in range(2)])
+    opts = ursadb_env.opts(batch_size=1, min_merge=100)
+    indexer.drain(ursadb_env.db, "default", opts)
     # As after an upgrade: nothing remembers the files, and no process
     # has them open.
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         session.execute(delete(generation.VerifiedSegment))
         session.commit()
     indexbackend._OPEN.clear()
@@ -1725,19 +1745,19 @@ def test_the_indexer_reads_through_what_no_search_should_wait_for(
         return real_hash(path, *args, **kwargs)
 
     monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
-    assert not s2indexer.step(s2_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    assert not indexer.step(ursadb_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert hashed == [spec.path for spec in specs]
     indexbackend._OPEN.clear()
-    indexbackend.open_segments(specs, s2_env.db.engine, read=False)
+    indexbackend.open_segments(specs, ursadb_env.db.engine, read=False)
 
 
 def test_a_compaction_whose_input_changed_is_not_published(
-    s2_env, monkeypatch
+    ursadb_env, monkeypatch
 ):
-    s2_env.add_files([(f"m{i}", f"MERGE_{i}".encode()) for i in range(2)])
-    opts = s2_env.opts(batch_size=1, min_merge=2)
-    real_make = s2indexer._make_segment
+    ursadb_env.add_files([(f"m{i}", f"MERGE_{i}".encode()) for i in range(2)])
+    opts = ursadb_env.opts(batch_size=1, min_merge=2)
+    real_make = indexer._make_segment
     placed = []
 
     def swap_an_input(exe, args, *rest):
@@ -1750,36 +1770,36 @@ def test_a_compaction_whose_input_changed_is_not_published(
             os.replace(copy, args[1])
         return output, built
 
-    monkeypatch.setattr(s2indexer, "_make_segment", swap_an_input)
-    assert s2indexer.step(s2_env.db, "default", opts)
-    assert s2indexer.step(s2_env.db, "default", opts)
+    monkeypatch.setattr(indexer, "_make_segment", swap_an_input)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    assert indexer.step(ursadb_env.db, "default", opts)
     with pytest.raises(BackendError, match="changed while it was merged"):
-        s2indexer.step(s2_env.db, "default", opts)
+        indexer.step(ursadb_env.db, "default", opts)
     assert not placed[-1].exists()
-    assert _current(s2_env.db).generation == 2
+    assert _current(ursadb_env.db).generation == 2
 
 
-def test_live_segments_keep_their_identity(s2_env):
-    s2_env.add_files([(f"i{i}", f"IDENT_{i}".encode()) for i in range(3)])
-    opts = s2_env.opts(batch_size=1, min_merge=100, keep_generations=1)
-    assert s2indexer.step(s2_env.db, "default", opts)
-    (first,) = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+def test_live_segments_keep_their_identity(ursadb_env):
+    ursadb_env.add_files([(f"i{i}", f"IDENT_{i}".encode()) for i in range(3)])
+    opts = ursadb_env.opts(batch_size=1, min_merge=100, keep_generations=1)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    (first,) = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     identity = indexbackend._identity(first.path)
-    s2indexer.drain(s2_env.db, "default", opts)
+    indexer.drain(ursadb_env.db, "default", opts)
     assert indexbackend._identity(first.path) == identity
 
 
-def test_rollback_drill(s2_env):
-    _, p1 = s2_env.add_files([("a", b"HIT_OLD"), ("b", b"MISS")])
-    opts = s2_env.opts(batch_size=2)
-    s2indexer.drain(s2_env.db, "default", opts)
-    _, p2 = s2_env.add_files([("c", b"HIT_NEW")])
-    s2indexer.drain(s2_env.db, "default", opts)
+def test_rollback_drill(ursadb_env):
+    _, p1 = ursadb_env.add_files([("a", b"HIT_OLD"), ("b", b"MISS")])
+    opts = ursadb_env.opts(batch_size=2)
+    indexer.drain(ursadb_env.db, "default", opts)
+    _, p2 = ursadb_env.add_files([("c", b"HIT_NEW")])
+    indexer.drain(ursadb_env.db, "default", opts)
 
-    pinned_on_n1 = s2_env.submit(
+    pinned_on_n1 = ursadb_env.submit(
         'rule r1 { strings: $a = "HIT_" condition: $a }'
     )
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         gen_pin = session.exec(
             select(JobAgent.generation_id)
             .join(Job, Job.internal_id == JobAgent.job_id)
@@ -1791,13 +1811,15 @@ def test_rollback_drill(s2_env):
         assert gen_pin == gens[2]
 
     t0 = time.monotonic()
-    rolled = s2indexer.rollback_generation(s2_env.db, "default")
+    rolled = indexer.rollback_generation(ursadb_env.db, "default")
     assert time.monotonic() - t0 < 15.0
     assert rolled.generation == 1 and rolled.current
 
     # Search submitted while rolled back pins gen 1 (+ tail c).
-    on_n = s2_env.submit('rule r2 { strings: $a = "HIT_OLD" condition: $a }')
-    with s2_env.db.session() as session:
+    on_n = ursadb_env.submit(
+        'rule r2 { strings: $a = "HIT_OLD" condition: $a }'
+    )
+    with ursadb_env.db.session() as session:
         assert (
             session.exec(
                 select(JobAgent.generation_id)
@@ -1808,51 +1830,53 @@ def test_rollback_drill(s2_env):
         )
 
     # Pinned job on N+1 and new search on N both finish cleanly.
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(pinned_on_n1).status == JobStatus.done
-    assert s2_env.matched(pinned_on_n1) == {p1[0], p2[0]}
-    assert s2_env.db.get_job(on_n).status == JobStatus.done
-    assert s2_env.matched(on_n) == {p1[0]}
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(pinned_on_n1).status == JobStatus.done
+    assert ursadb_env.matched(pinned_on_n1) == {p1[0], p2[0]}
+    assert ursadb_env.db.get_job(on_n).status == JobStatus.done
+    assert ursadb_env.matched(on_n) == {p1[0]}
 
     # Roll forward back to N+1.
-    forward = s2indexer.rollback_generation(s2_env.db, "default", 2)
+    forward = indexer.rollback_generation(ursadb_env.db, "default", 2)
     assert forward.generation == 2 and forward.current
-    check_inventory(s2_env.db)
+    check_inventory(ursadb_env.db)
 
 
-def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
-    opts = s2_env.opts(batch_size=1, min_merge=100)
-    s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
-    s2indexer.drain(s2_env.db, "default", opts)
-    gen2 = _current(s2_env.db)
+def test_rollback_during_a_step_is_not_undone(ursadb_env, monkeypatch):
+    opts = ursadb_env.opts(batch_size=1, min_merge=100)
+    ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    indexer.drain(ursadb_env.db, "default", opts)
+    gen2 = _current(ursadb_env.db)
     bad = indexbackend.parse_manifest(gen2.manifest)[-1].path
-    s2_env.add_files([("c", b"THREE")])
+    ursadb_env.add_files([("c", b"THREE")])
 
     rolled = []
 
     def checkpoint(stage):
         if stage == "before_publish" and not rolled:
             # Takes effect at once, without waiting for the step.
-            rolled.append(s2indexer.rollback_generation(s2_env.db, "default"))
-            assert _current(s2_env.db).generation == 1
+            rolled.append(
+                indexer.rollback_generation(ursadb_env.db, "default")
+            )
+            assert _current(ursadb_env.db).generation == 1
 
-    monkeypatch.setattr(s2indexer, "checkpoint", checkpoint)
+    monkeypatch.setattr(indexer, "checkpoint", checkpoint)
     with pytest.raises(BackendError, match="changed"):
-        s2indexer.step(s2_env.db, "default", opts)
+        indexer.step(ursadb_env.db, "default", opts)
     assert rolled[0].generation == 1
-    assert _current(s2_env.db).generation == 1
-    monkeypatch.setattr(s2indexer, "checkpoint", lambda stage: None)
+    assert _current(ursadb_env.db).generation == 1
+    monkeypatch.setattr(indexer, "checkpoint", lambda stage: None)
 
     # The next step starts over on generation 1 and does not adopt the
     # rolled-back generation's segment for the same files.
-    assert s2indexer.step(s2_env.db, "default", opts)
-    gen3 = _current(s2_env.db)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    gen3 = _current(ursadb_env.db)
     assert gen3.generation == 3 and gen3.previous == 1
     assert bad not in {
         s.path for s in indexbackend.parse_manifest(gen3.manifest)
     }
     with pytest.raises(BackendError, match="changed"):
-        s2_env.db.publish_generation(
+        ursadb_env.db.publish_generation(
             "default",
             gen3.watermark,
             indexbackend.parse_manifest(gen3.manifest),
@@ -1861,14 +1885,16 @@ def test_rollback_during_a_step_is_not_undone(s2_env, monkeypatch):
 
     # The default target is the generation current before the latest
     # publish, not the one numbered just below it.
-    back = s2indexer.rollback_generation(s2_env.db, "default")
+    back = indexer.rollback_generation(ursadb_env.db, "default")
     assert back.generation == 1
 
 
-def test_rollback_while_a_publish_lands_during_its_check(s2_env, monkeypatch):
-    opts = s2_env.opts(batch_size=1, min_merge=100)
-    s2_env.add_files([("a", b"ONE"), ("b", b"TWO")])
-    s2indexer.drain(s2_env.db, "default", opts)
+def test_rollback_while_a_publish_lands_during_its_check(
+    ursadb_env, monkeypatch
+):
+    opts = ursadb_env.opts(batch_size=1, min_merge=100)
+    ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO")])
+    indexer.drain(ursadb_env.db, "default", opts)
     real_open = indexbackend.open_segments
     armed = []
 
@@ -1876,36 +1902,38 @@ def test_rollback_while_a_publish_lands_during_its_check(s2_env, monkeypatch):
         opened = real_open(specs, *args, **kwargs)
         if armed:
             # The indexer publishes the next generation during the check.
-            s2_env.add_files([(f"n{len(armed)}", b"NEW")])
-            assert s2indexer.step(s2_env.db, "default", armed.pop())
+            ursadb_env.add_files([(f"n{len(armed)}", b"NEW")])
+            assert indexer.step(ursadb_env.db, "default", armed.pop())
         return opened
 
     monkeypatch.setattr(indexbackend, "open_segments", open_while_publishing)
     armed.append(opts)
-    back = s2indexer.rollback_generation(s2_env.db, "default", 1)
+    back = indexer.rollback_generation(ursadb_env.db, "default", 1)
     assert not armed
-    assert back.generation == 1 and _current(s2_env.db).generation == 1
-    check_inventory(s2_env.db)
+    assert back.generation == 1 and _current(ursadb_env.db).generation == 1
+    check_inventory(ursadb_env.db)
 
     # If that step's GC deleted the target, rollback says so.
-    armed.append(s2_env.opts(batch_size=1, min_merge=100, keep_generations=1))
+    armed.append(
+        ursadb_env.opts(batch_size=1, min_merge=100, keep_generations=1)
+    )
     with pytest.raises(BackendError, match="deleted meanwhile"):
-        s2indexer.rollback_generation(s2_env.db, "default", 2)
+        indexer.rollback_generation(ursadb_env.db, "default", 2)
     assert not armed
 
 
-def test_gc_without_generations_sweeps_nothing(s2_env):
-    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
+def test_gc_without_generations_sweeps_nothing(ursadb_env):
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
     (segments / "delta-0-1-abc.s2seg").write_bytes(b"x")
-    assert s2indexer.gc_generations(s2_env.db, "default", segments, 1) == []
+    assert indexer.gc_generations(ursadb_env.db, "default", segments, 1) == []
     assert (segments / "delta-0-1-abc.s2seg").exists()
 
 
-def test_pin_does_not_wait_for_a_publish(s2_env):
-    s2_env.add_files([("a", b"PIN")])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    gen1 = _current(s2_env.db)
-    with s2_env.db.engine.connect() as publisher:
+def test_pin_does_not_wait_for_a_publish(ursadb_env):
+    ursadb_env.add_files([("a", b"PIN")])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    gen1 = _current(ursadb_env.db)
+    with ursadb_env.db.engine.connect() as publisher:
         trans = publisher.begin()
         publisher.execute(
             text("UPDATE indexgeneration SET current = false WHERE current")
@@ -1918,25 +1946,25 @@ def test_pin_does_not_wait_for_a_publish(s2_env):
             ),
             {"w": gen1.watermark, "m": '{"version": 1}'},
         )
-        with s2_env.db.session() as session:
+        with ursadb_env.db.session() as session:
             session.execute(text("SET LOCAL lock_timeout = '2s'"))
             scope = indexbackend.pin(session, "default")
         assert scope.generation_id == gen1.id
         trans.commit()
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         scope = indexbackend.pin(session, "default")
     assert scope.generation_id not in (None, gen1.id)
 
 
-def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(s2_env):
-    s2_env.add_files([(f"g{i}", f"VAL_{i}".encode()) for i in range(5)])
-    opts = s2_env.opts(batch_size=1, min_merge=2, keep_generations=2)
-    s2indexer.step(s2_env.db, "default", opts)
-    pinned_job = s2_env.submit(
+def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(ursadb_env):
+    ursadb_env.add_files([(f"g{i}", f"VAL_{i}".encode()) for i in range(5)])
+    opts = ursadb_env.opts(batch_size=1, min_merge=2, keep_generations=2)
+    indexer.step(ursadb_env.db, "default", opts)
+    pinned_job = ursadb_env.submit(
         'rule r { strings: $a = "VAL_0" condition: $a }'
     )
-    s2indexer.drain(s2_env.db, "default", opts)
-    with s2_env.db.session() as session:
+    indexer.drain(ursadb_env.db, "default", opts)
+    with ursadb_env.db.session() as session:
         gens = {
             g.generation: g
             for g in session.exec(
@@ -1952,105 +1980,110 @@ def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(s2_env):
     ]
     assert all(p.is_file() for p in gen1_paths)
     # Compaction replaced gen 1's segment in the current generation.
-    current = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    current = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert not set(gen1_paths) & {Path(s.path) for s in current}
 
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(pinned_job).status == JobStatus.done
-    segments, _ = s2indexer.group_dirs(s2_env.data_dir, "default")
-    deleted = s2indexer.gc_generations(s2_env.db, "default", segments, 2)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(pinned_job).status == JobStatus.done
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    deleted = indexer.gc_generations(ursadb_env.db, "default", segments, 2)
     assert 1 in deleted
     assert all(not p.exists() for p in gen1_paths)
     # Only the segment files that are left are remembered as verified.
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         remembered = session.exec(select(generation.VerifiedSegment.path))
         assert {Path(p) for p in remembered} == set(segments.iterdir())
 
 
-def test_gc_with_the_data_dir_spelled_differently(s2_env, tmp_path):
-    real = s2_env.data_dir
+def test_gc_with_the_data_dir_spelled_differently(ursadb_env, tmp_path):
+    real = ursadb_env.data_dir
     real.mkdir()
     link = tmp_path / "link"
     link.symlink_to(real)
-    s2_env.add_files([(f"l{i}", f"LINK_{i}".encode()) for i in range(3)])
+    ursadb_env.add_files([(f"l{i}", f"LINK_{i}".encode()) for i in range(3)])
     opts = Options(
-        data_dir=link, s2_bin=s2_env.s2_bin, batch_size=1, min_merge=100
+        data_dir=link,
+        ursadb_bin=ursadb_env.ursadb_bin,
+        batch_size=1,
+        min_merge=100,
     )
-    s2indexer.drain(s2_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+    indexer.drain(ursadb_env.db, "default", opts)
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert len(specs) == 3
     assert all(s.path.startswith(str(real.resolve())) for s in specs)
 
     # GC through either spelling keeps every live segment.
     for spelling in (real, link, Path(os.path.relpath(real))):
-        with s2indexer.group_lock(spelling, "default") as (segs, _, _):
-            s2indexer.gc_generations(s2_env.db, "default", segs, 1)
+        with indexer.group_lock(spelling, "default") as (segs, _, _):
+            indexer.gc_generations(ursadb_env.db, "default", segs, 1)
         assert all(Path(s.path).is_file() for s in specs)
-        check_inventory(s2_env.db)
+        check_inventory(ursadb_env.db)
 
     # A directory that lacks the live segments is not swept at all.
     stray_dir = tmp_path / "elsewhere"
     stray_dir.mkdir()
     (stray_dir / "x.s2seg").write_bytes(b"x")
-    s2indexer.gc_generations(s2_env.db, "default", stray_dir, 1)
+    indexer.gc_generations(ursadb_env.db, "default", stray_dir, 1)
     assert (stray_dir / "x.s2seg").exists()
 
 
-def test_smoke_web_queue_daemon_on_s2(s2_env):
-    _, indexed_paths = s2_env.add_files(
+def test_smoke_web_queue_daemon_on_ursadb(ursadb_env):
+    _, indexed_paths = ursadb_env.add_files(
         [("idx1", b"MATCH_ME one"), ("idx2", b"decoy")]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=2))
-    _, tail_paths = s2_env.add_files([("tail1", b"MATCH_ME tail")])
-    job_id = s2_env.submit(
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_size=2))
+    _, tail_paths = ursadb_env.add_files([("tail1", b"MATCH_ME tail")])
+    job_id = ursadb_env.submit(
         'rule smoke { strings: $a = "MATCH_ME" condition: $a }'
     )
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(job_id)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(job_id)
     assert job.status == JobStatus.done
-    assert s2_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
+    assert ursadb_env.matched(job_id) == {indexed_paths[0], tail_paths[0]}
 
 
-def test_near_on_chunked_segments(s2_env, monkeypatch):
+def test_near_on_chunked_segments(ursadb_env, monkeypatch):
     """A near node selects only the file whose string is in one piece,
     before and after compaction."""
     pytest.importorskip("yx2ursa")
     fill = random.Random(1).randbytes
-    _, paths = s2_env.add_files(
+    _, paths = ursadb_env.add_files(
         [
             ("hit", fill(50_000) + b"NEAR_STRING_42" + fill(50_000)),
             ("decoy", b"NEAR_STRI" + fill(100_000) + b"TRING_42"),
         ]
     )
-    opts = s2_env.opts(batch_size=1, min_merge=3, chunk_bytes=1024)
-    assert s2indexer.drain(s2_env.db, "default", opts) == 2
+    opts = ursadb_env.opts(batch_size=1, min_merge=3, chunk_bytes=1024)
+    assert indexer.drain(ursadb_env.db, "default", opts) == 2
     rule = 'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
     monkeypatch.setenv("YARAX_TRANSLATOR_NEAR", "true")
     config.app_config.yarax.clear_cache()
     try:
         for count in (2, 1):
-            specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
-            segments = indexbackend.open_segments(specs, s2_env.db.engine)
+            specs = indexbackend.parse_manifest(
+                _current(ursadb_env.db).manifest
+            )
+            segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
             assert len(segments) == count
             assert all(
                 s.capabilities & indexbackend.CAP_UNITS for s in segments
             )
-            job_id = s2_env.submit(rule)
-            s2_env.drain_jobs()
-            job = s2_env.db.get_job(job_id)
+            job_id = ursadb_env.submit(rule)
+            ursadb_env.drain_jobs()
+            job = ursadb_env.db.get_job(job_id)
             assert (job.status, job.total_files) == (JobStatus.done, 1)
-            assert s2_env.matched(job_id) == {paths[0]}
-            s2_env.db.remove_query(job_id)
+            assert ursadb_env.matched(job_id) == {paths[0]}
+            ursadb_env.db.remove_query(job_id)
             if count == 2:
-                assert s2indexer.step(
-                    s2_env.db, "default", replace(opts, min_merge=2)
+                assert indexer.step(
+                    ursadb_env.db, "default", replace(opts, min_merge=2)
                 )
-        check_inventory(s2_env.db)
+        check_inventory(ursadb_env.db)
     finally:
         config.app_config.yarax.clear_cache()
 
 
-def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
+def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
     """Unchunked, chunked, unchunked (merged into the tail), chunked,
     unchunked: every hit is found, decoys in chunked segments are left
     out, and nothing is dropped or indexed twice."""
@@ -2071,16 +2104,16 @@ def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
                 f"{name}-decoy",
                 b"NEAR_STRI" + fill(20_000) + b"TRING_42",
             )
-        _, paths = s2_env.add_files(files)
+        _, paths = ursadb_env.add_files(files)
         hits.update(p for n, p in enumerate(paths) if not chunked or n != 1)
-        opts = s2_env.opts(
+        opts = ursadb_env.opts(
             batch_size=1, min_merge=2, chunk_bytes=1024 if chunked else None
         )
-        assert s2indexer.drain(s2_env.db, "default", opts) >= 3
+        assert indexer.drain(ursadb_env.db, "default", opts) >= 3
 
     def kinds():
-        specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
-        segments = indexbackend.open_segments(specs, s2_env.db.engine)
+        specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
+        segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
         return [
             bool(s.capabilities & indexbackend.CAP_UNITS) for s in segments
         ]
@@ -2093,40 +2126,42 @@ def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
     # Each unchunked phase fits one size class, while the chunked
     # segments within each phase are all different sizes.
     assert kinds() == [False] + [True] * 3 + [False] + [True] * 3 + [False]
-    check_inventory(s2_env.db)
+    check_inventory(ursadb_env.db)
 
     monkeypatch.setenv("YARAX_TRANSLATOR_NEAR", "true")
     config.app_config.yarax.clear_cache()
-    job_id = s2_env.submit(
+    job_id = ursadb_env.submit(
         'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
     )
-    s2_env.drain_jobs()
+    ursadb_env.drain_jobs()
     config.app_config.yarax.clear_cache()
-    job = s2_env.db.get_job(job_id)
+    job = ursadb_env.db.get_job(job_id)
     assert job.status == JobStatus.done
-    assert s2_env.matched(job_id) == hits
+    assert ursadb_env.matched(job_id) == hits
     # The decoys in the chunked segments are not even candidates.
     assert job.total_files == len(hits)
 
 
-def test_chunk_bytes_below_what_s2_accepts_is_refused(capsys):
+def test_chunk_bytes_below_what_ursadb_accepts_is_refused(capsys):
     with pytest.raises(SystemExit):
-        s2indexer.main(["run", "--chunk-bytes", "500"])
+        indexer.main(["run", "--chunk-bytes", "500"])
     assert "at least 1020" in capsys.readouterr().err
 
 
-def test_an_unpacking_filter_finds_what_the_index_cannot(s2_env, monkeypatch):
-    """s2 indexes a .gz file as it is on disk, the gzip filter makes the
+def test_an_unpacking_filter_finds_what_the_index_cannot(
+    ursadb_env, monkeypatch
+):
+    """ursadb indexes a .gz file as it is on disk, the gzip filter makes the
     scanner see it unpacked: a search with that filter selects every
     file, or it would miss this match."""
-    _, paths = s2_env.add_files(
+    _, paths = ursadb_env.add_files(
         [("packed.gz", gzip.compress(b"MATCH_ME " * 64)), ("decoy", b"no")]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts(batch_size=2))
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_size=2))
     rule = 'rule packed { strings: $a = "MATCH_ME" condition: $a }'
-    narrowed = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(narrowed).total_files == 0
+    narrowed = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(narrowed).total_files == 0
 
     archive = importlib.import_module(f"{_pkg}.plugins.archive")
 
@@ -2135,29 +2170,29 @@ def test_an_unpacking_filter_finds_what_the_index_cannot(s2_env, monkeypatch):
         manager.active_plugins = [archive.GzipPlugin(MagicMock(), {})]
 
     monkeypatch.setattr(tasks.PluginManager, "__init__", gzip_only)
-    job_id = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(job_id)
+    job_id = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(job_id)
     assert (job.status, job.total_files) == (JobStatus.done, 2)
-    assert s2_env.matched(job_id) == {paths[0]}
+    assert ursadb_env.matched(job_id) == {paths[0]}
 
 
 def test_store_sample_is_written_once(tmp_path):
     raw = tmp_path / "raw"
     raw.write_bytes(b"MATCH_ME " * 1000)
     store = tmp_path / "store"
-    path = s2indexer.store_sample(str(raw), str(store))
+    path = indexer.store_sample(str(raw), str(store))
     digest = hashlib.sha256(raw.read_bytes()).hexdigest()
     assert Path(path).parent == store / digest[:2]
     assert Path(path).name.startswith(digest) and path.endswith(".zst")
     assert samples.decode(Path(path).read_bytes()) == raw.read_bytes()
     before = os.stat(path)
-    assert s2indexer.store_sample(str(raw), str(store)) == path
+    assert indexer.store_sample(str(raw), str(store)) == path
     assert os.stat(path).st_ctime_ns == before.st_ctime_ns
     # The same content under another name is a sample of its own.
     other = tmp_path / "other"
     other.write_bytes(raw.read_bytes())
-    second = s2indexer.store_sample(str(other), str(store))
+    second = indexer.store_sample(str(other), str(store))
     assert second != path
     assert sorted(os.listdir(store / digest[:2])) == sorted(
         [Path(path).name, Path(second).name]
@@ -2173,7 +2208,7 @@ def test_add_command_skips_a_registered_raw_file(
     session = MagicMock()
     session.exec.return_value = []
     monkeypatch.setattr(db, "session", lambda: nullcontext(session))
-    monkeypatch.setattr(s2indexer, "Database", lambda: db)
+    monkeypatch.setattr(indexer, "Database", lambda: db)
     monkeypatch.setattr(db, "stored_sources", lambda paths: {})
 
     def assign_id():
@@ -2182,28 +2217,28 @@ def test_add_command_skips_a_registered_raw_file(
 
     session.flush.side_effect = assign_id
     args = ["add", "default", str(raw)]
-    s2indexer.main(args)
+    indexer.main(args)
     assert capsys.readouterr().out == "group=default added=1\n"
     (row,) = session.add_all.call_args.args[0]
     session.exec.return_value = [(row.path, getattr(row, "raw_stamp", None))]
     session.add_all.reset_mock()
-    s2indexer.main(args)
+    indexer.main(args)
     assert capsys.readouterr().out == "group=default added=0\n"
     session.add_all.assert_not_called()
 
-    s2indexer.main([*args, "--force"])
+    indexer.main([*args, "--force"])
     assert capsys.readouterr().out == "group=default added=1\n"
 
 
-def test_raw_add_registers_changes_per_group(s2_env, tmp_path):
-    db = s2_env.db
+def test_raw_add_registers_changes_per_group(ursadb_env, tmp_path):
+    db = ursadb_env.db
     raw = tmp_path / "raw"
     raw.write_bytes(b"first")
     path = str(raw)
-    first = s2indexer.add_files(db, "default", [path, path])
+    first = indexer.add_files(db, "default", [path, path])
     assert len(first) == 1
-    assert s2indexer.add_files(db, "default", [path]) == []
-    assert len(s2indexer.add_files(db, "other", [path])) == 1
+    assert indexer.add_files(db, "default", [path]) == []
+    assert len(indexer.add_files(db, "other", [path])) == 1
 
     # A replacement can have the same size and mtime.
     info = raw.stat()
@@ -2211,16 +2246,16 @@ def test_raw_add_registers_changes_per_group(s2_env, tmp_path):
     replacement.write_bytes(b"other")
     os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
     replacement.replace(raw)
-    second = s2indexer.add_files(db, "default", [path])
+    second = indexer.add_files(db, "default", [path])
     assert len(second) == 1 and second > first
-    assert s2indexer.add_files(db, "default", [path]) == []
+    assert indexer.add_files(db, "default", [path]) == []
 
     os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
-    assert len(s2indexer.add_files(db, "default", [path])) == 1
-    assert len(s2indexer.add_files(db, "default", [path], force=True)) == 1
+    assert len(indexer.add_files(db, "default", [path])) == 1
+    assert len(indexer.add_files(db, "default", [path], force=True)) == 1
 
     raw.write_bytes(b"changed size")
-    assert len(s2indexer.add_files(db, "default", [path])) == 1
+    assert len(indexer.add_files(db, "default", [path])) == 1
 
 
 def test_sample_placement_uses_available_bytes(monkeypatch):
@@ -2235,35 +2270,37 @@ def test_sample_placement_uses_available_bytes(monkeypatch):
             f_bavail=available, f_frsize=fragment_size, f_bfree=free
         )
 
-    monkeypatch.setattr(s2indexer.os, "statvfs", statvfs)
+    monkeypatch.setattr(indexer.os, "statvfs", statvfs)
     assert (
-        s2indexer.pick_sample_group(
+        indexer.pick_sample_group(
             {"first": "/many-blocks", "second": "/more-bytes"}
         )
         == "second"
     )
 
 
-def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
-    db, store = s2_env.db, str(tmp_path / "store")
+def test_samples_from_the_store_index_and_scan_as_raw_files(
+    ursadb_env, tmp_path
+):
+    db, store = ursadb_env.db, str(tmp_path / "store")
     raw = []
     for name, content in [("a", b"MATCH_ME 1"), ("b", b"no"), ("c", b"x")]:
-        raw.append(str(s2_env.corpus_dir / name))
+        raw.append(str(ursadb_env.corpus_dir / name))
         Path(raw[-1]).write_bytes(content)
-    ids = s2indexer.add_files(db, "default", raw[:2], store)
+    ids = indexer.add_files(db, "default", raw[:2], store)
     # The same file again in the group gets no second row.
-    assert s2indexer.add_files(db, "default", raw[:1], store) == []
+    assert indexer.add_files(db, "default", raw[:1], store) == []
     stored = _catalog_paths(db, ids)
     assert db.stored_sources(stored) == dict(zip(stored, raw, strict=False))
     assert db.stored_sources(stored, "other") == {}
     # A stored sample can't be added as a raw file too.
     with pytest.raises(BackendError, match="stored sample"):
-        s2indexer.add_files(db, "other", stored[:1])
+        indexer.add_files(db, "other", stored[:1])
     # A raw zstd archive stays a raw file.
-    archive = str(s2_env.corpus_dir / "archive.zst")
+    archive = str(ursadb_env.corpus_dir / "archive.zst")
     Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
-    ids += s2indexer.add_files(db, "default", [archive])
-    s2indexer.drain(db, "default", s2_env.opts(batch_size=10))
+    ids += indexer.add_files(db, "default", [archive])
+    indexer.drain(db, "default", ursadb_env.opts(batch_size=10))
     # The segment is the one the raw files make under the same ids.
     manifest = tmp_path / "raw.manifest"
     manifest.write_text(
@@ -2272,30 +2309,30 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(s2_env, tmp_path):
             for i, p in zip(ids, [*raw[:2], archive], strict=True)
         )
     )
-    _build(s2_env.s2_bin, tmp_path / "raw.s2seg", manifest)
+    _build(ursadb_env.ursadb_bin, tmp_path / "raw.s2seg", manifest)
     (segment,) = indexbackend.parse_manifest(_current(db).manifest)
     expected = (tmp_path / "raw.s2seg").read_bytes()
     assert Path(segment.path).read_bytes() == expected
     # The same content under another name, in the tail: a sample of its
     # own, under its own name.
-    twin = str(s2_env.corpus_dir / "twin")
+    twin = str(ursadb_env.corpus_dir / "twin")
     Path(twin).write_bytes(Path(raw[0]).read_bytes())
     (twin_path,) = _catalog_paths(
-        db, s2indexer.add_files(db, "default", [twin], store)
+        db, indexer.add_files(db, "default", [twin], store)
     )
     assert db.stored_sources([twin_path], "default") == {twin_path: twin}
     # A damaged sample in the tail is an error, never "no match".
     (bad,) = _catalog_paths(
-        db, s2indexer.add_files(db, "default", raw[2:], store)
+        db, indexer.add_files(db, "default", raw[2:], store)
     )
     Path(bad).write_bytes(Path(bad).read_bytes()[:-3])
-    job_id = s2_env.submit(
+    job_id = ursadb_env.submit(
         'rule m { strings: $a = "MATCH_ME" condition: $a }\n'
         "rule zstd { condition: uint32(0) == 0xFD2FB528 }"
     )
-    s2_env.drain_jobs()
+    ursadb_env.drain_jobs()
     job = db.get_job(job_id)
-    assert s2_env.matched(job_id) == {stored[0], twin_path, archive}
+    assert ursadb_env.matched(job_id) == {stored[0], twin_path, archive}
     assert (job.status, job.files_errored) == (JobStatus.incomplete, 1)
     # Downloads give the bytes it holds, under its name, or say why not.
     plugins = SimpleNamespace(filter=lambda path: path)
@@ -2314,23 +2351,25 @@ def _catalog_paths(db, ids):
     return [row.path for row in rows]
 
 
-def test_place_keeps_a_source_in_its_original_shard(s2_env, monkeypatch):
-    roots = {g: str(s2_env.data_dir / g) for g in ("default", "other")}
+def test_place_keeps_a_source_in_its_original_shard(ursadb_env, monkeypatch):
+    roots = {g: str(ursadb_env.data_dir / g) for g in ("default", "other")}
     free = {"default": 1, "other": 2}
     monkeypatch.setattr(
-        s2indexer.os,
+        indexer.os,
         "statvfs",
         lambda root: SimpleNamespace(
             f_bavail=free[Path(root).name], f_frsize=1
         ),
     )
-    db = s2_env.db
-    first, second = (s2_env.corpus_dir / name for name in ("first", "second"))
+    db = ursadb_env.db
+    first, second = (
+        ursadb_env.corpus_dir / name for name in ("first", "second")
+    )
     for path in (first, second):
         path.write_bytes(b"ALPHA")
-    s2indexer.place_files(db, roots, [str(first)])
+    indexer.place_files(db, roots, [str(first)])
     free["default"] = 3
-    s2indexer.place_files(db, roots, [str(first), str(second)])
+    indexer.place_files(db, roots, [str(first), str(second)])
     with db.session() as session:
         rows = session.exec(select(generation.CatalogFile)).all()
     assert sorted((row.source, row.agent_group) for row in rows) == [
@@ -2343,20 +2382,20 @@ def test_place_keeps_a_source_in_its_original_shard(s2_env, monkeypatch):
 
 
 @pytest.fixture
-def shards(s2_env):
+def shards(ursadb_env):
     files = {}
     for i, group in enumerate(("default", "east", "west", "south")):
-        (s2_env.corpus_dir / group).mkdir()
-        s2_env.db.register_active_agent(group, {}, [])
-        ids, paths = s2_env.add_files(
+        (ursadb_env.corpus_dir / group).mkdir()
+        ursadb_env.db.register_active_agent(group, {}, [])
+        ids, paths = ursadb_env.add_files(
             [
                 (f"{group}/a", b"ALPHA BETA" if i % 2 else b"ALPHA"),
                 (f"{group}/b", b"clean"),
             ],
             group,
         )
-        s2indexer.drain(s2_env.db, group, s2_env.opts())
-        tail_ids, tail_paths = s2_env.add_files(
+        indexer.drain(ursadb_env.db, group, ursadb_env.opts())
+        tail_ids, tail_paths = ursadb_env.add_files(
             [(f"{group}/tail", b"ALPHA TAIL")], group
         )
         files[group] = dict(
@@ -2370,8 +2409,8 @@ def _drain_group(db, group):
         tasks.run_claim(db, group, claim)
 
 
-def test_four_shards_match_one_by_catalog_id(s2_env, shards):
-    db = s2_env.db
+def test_four_shards_match_one_by_catalog_id(ursadb_env, shards):
+    db = ursadb_env.db
     files = {
         path: cid for shard in shards.values() for path, cid in shard.items()
     }
@@ -2383,13 +2422,13 @@ def test_four_shards_match_one_by_catalog_id(s2_env, shards):
     ]
 
     def run(rule, groups):
-        job_id = s2_env.submit(rule)
+        job_id = ursadb_env.submit(rule)
         for group in groups:
             _drain_group(db, group)
         job = db.get_job(job_id)
         assert job.status == JobStatus.done
         assert job.total_datasets == len(groups)
-        matches = {files[path] for path in s2_env.matched(job_id)}
+        matches = {files[path] for path in ursadb_env.matched(job_id)}
         db.remove_query(job_id)
         return matches
 
@@ -2402,7 +2441,7 @@ def test_four_shards_match_one_by_catalog_id(s2_env, shards):
         )
         session.commit()
     db.register_active_agent("single", {}, [])
-    s2indexer.drain(db, "single", s2_env.opts())
+    indexer.drain(db, "single", ursadb_env.opts())
     for rule, matches in zip(rules, sharded, strict=True):
         scanner = yara_x.compile(rule)
         expected = {
@@ -2414,11 +2453,13 @@ def test_four_shards_match_one_by_catalog_id(s2_env, shards):
 
 
 def test_search_waits_for_a_shard_worker_to_return(
-    s2_env, shards, monkeypatch
+    ursadb_env, shards, monkeypatch
 ):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
-    db = s2_env.db
-    job_id = s2_env.submit('rule a { strings: $a = "ALPHA" condition: $a }')
+    db = ursadb_env.db
+    job_id = ursadb_env.submit(
+        'rule a { strings: $a = "ALPHA" condition: $a }'
+    )
     group = "south"
     assert tasks.work_once(db, group)  # select
     assert tasks.work_once(db, group)  # commit the first match
@@ -2431,7 +2472,7 @@ def test_search_waits_for_a_shard_worker_to_return(
             "print(claim.token, flush=True); os.kill(os.getpid(), signal.SIGKILL)",
         ],
         cwd=_src.parent,
-        env=dict(os.environ, DATABASE_URL=s2_env.db_url),
+        env=dict(os.environ, DATABASE_URL=ursadb_env.db_url),
         capture_output=True,
         text=True,
         timeout=20,
@@ -2460,12 +2501,12 @@ def test_search_waits_for_a_shard_worker_to_return(
 
 
 def test_shared_sweep_only_scans_each_workers_shard(
-    s2_env, shards, monkeypatch
+    ursadb_env, shards, monkeypatch
 ):
     monkeypatch.setenv("LANES_ENABLED", "true")
     monkeypatch.setenv("LANES_SWEEP_INTERVAL", "0")
     config.app_config.lanes.clear_cache()
-    db = s2_env.db
+    db = ursadb_env.db
     engine = sweep.Engine()
     monkeypatch.setattr(sweep, "_engine", engine)
     scans = Counter()
@@ -2479,7 +2520,7 @@ def test_shared_sweep_only_scans_each_workers_shard(
     monkeypatch.setattr(sweep, "scan_files", record)
     try:
         jobs = [
-            s2_env.submit(f"rule {name} {{ condition: true }}")
+            ursadb_env.submit(f"rule {name} {{ condition: true }}")
             for name in ("a", "b")
         ]
         db.watch_searches(db.now())
@@ -2492,92 +2533,96 @@ def test_shared_sweep_only_scans_each_workers_shard(
         assert first.sweep_id == second.sweep_id and first.sweep_id is not None
         for job in (first, second):
             assert job.status == JobStatus.done
-            assert s2_env.matched(job.id) == {path for _, path in scans}
+            assert ursadb_env.matched(job.id) == {path for _, path in scans}
     finally:
         engine.stop()
         config.app_config.lanes.clear_cache()
 
 
-def test_raw_file_changed_after_indexing_is_not_missed(s2_env):
+def test_raw_file_changed_after_indexing_is_not_missed(ursadb_env):
     rule = 'rule r { strings: $a = "NEEDLE_RAW_REFRESH_0001" condition: $a }'
-    ids, paths = s2_env.add_files(
+    ids, paths = ursadb_env.add_files(
         [("a.bin", b"A" * 4096 + b"plain old content"), ("b.bin", b"B" * 4096)]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    assert _current(s2_env.db).watermark == ids[-1]
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    assert _current(ursadb_env.db).watermark == ids[-1]
 
     Path(paths[0]).write_bytes(b"A" * 4096 + b"NEEDLE_RAW_REFRESH_0001")
     # The indexer's next step finds the change and registers the path again;
     # until then the old index row decides.
-    assert s2indexer.drain(s2_env.db, "default", s2_env.opts()) >= 1
-    assert _current(s2_env.db).watermark > ids[-1]
-    job_id = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(job_id)
-    assert job.status == JobStatus.done and s2_env.matched(job_id) == {
+    assert indexer.drain(ursadb_env.db, "default", ursadb_env.opts()) >= 1
+    assert _current(ursadb_env.db).watermark > ids[-1]
+    job_id = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(job_id)
+    assert job.status == JobStatus.done and ursadb_env.matched(job_id) == {
         paths[0]
     }
 
 
-def test_indexer_recheck_raw_is_bounded_per_step(s2_env):
-    ids, paths = s2_env.add_files(
+def test_indexer_recheck_raw_is_bounded_per_step(ursadb_env):
+    ids, paths = ursadb_env.add_files(
         [(f"raw-{i}.bin", b"X" * 100) for i in range(5)]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts(recheck_limit=10))
-    watermark = _current(s2_env.db).watermark
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(recheck_limit=10))
+    watermark = _current(ursadb_env.db).watermark
     assert watermark == ids[-1]
 
     # Modify the last file; with recheck_limit=2, it takes 3 steps to reach it.
     Path(paths[-1]).write_bytes(b"Y" * 100)
-    opts = s2_env.opts(recheck_limit=2)
-    assert not s2indexer.step(s2_env.db, "default", opts)
+    opts = ursadb_env.opts(recheck_limit=2)
+    assert not indexer.step(ursadb_env.db, "default", opts)
     # The cursor is kept in the database, so a restart goes on from it.
-    assert _current(s2_env.db).recheck_cursor == ids[1]
-    assert not s2indexer.step(s2_env.db, "default", opts)
-    assert s2indexer.step(s2_env.db, "default", opts)
-    assert _current(s2_env.db).watermark > watermark
+    assert _current(ursadb_env.db).recheck_cursor == ids[1]
+    assert not indexer.step(ursadb_env.db, "default", opts)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    assert _current(ursadb_env.db).watermark > watermark
 
 
-def test_recheck_supersedes_old_row_and_skips_unreadable(s2_env):
-    ids, paths = s2_env.add_files(
+def test_recheck_supersedes_old_row_and_skips_unreadable(ursadb_env):
+    ids, paths = ursadb_env.add_files(
         [("a.bin", b"A" * 100), ("b.bin", b"B" * 100)]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    watermark = _current(s2_env.db).watermark
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    watermark = _current(ursadb_env.db).watermark
     Path(paths[0]).write_bytes(b"C" * 200)
     Path(paths[1]).unlink()  # missing files are not this check's job
-    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 1
-    assert _catalog_rows(s2_env.db) == [
+    assert indexer.recheck_raw(ursadb_env.db, "default", watermark, 1000) == 1
+    assert _catalog_rows(ursadb_env.db) == [
         (ids[0], True, ids[1] + 1),
         (ids[1], False, None),
         (ids[1] + 1, False, None),
     ]
     # Nothing moved since: the next pass registers nothing.
-    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 0
+    assert indexer.recheck_raw(ursadb_env.db, "default", watermark, 1000) == 0
 
 
-def test_raw_file_added_right_before_search_finishes_done(s2_env, monkeypatch):
+def test_raw_file_added_right_before_search_finishes_done(
+    ursadb_env, monkeypatch
+):
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
     rule = 'rule r { strings: $a = "NEEDLE_FRESH_RAW" condition: $a }'
-    _, paths = s2_env.add_files([("r.bin", b"A" * 2048 + b"NEEDLE_FRESH_RAW")])
-    job_id = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(job_id)
+    _, paths = ursadb_env.add_files(
+        [("r.bin", b"A" * 2048 + b"NEEDLE_FRESH_RAW")]
+    )
+    job_id = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(job_id)
     assert (job.status, job.files_errored) == (JobStatus.done, 0)
-    assert s2_env.matched(job_id) == {paths[0]}
+    assert ursadb_env.matched(job_id) == {paths[0]}
 
 
-def test_search_during_ingest_finishes_done(s2_env, monkeypatch, tmp_path):
+def test_search_during_ingest_finishes_done(ursadb_env, monkeypatch, tmp_path):
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
     store = tmp_path / "store"
     rule = 'rule r { strings: $a = "NEEDLE_INGEST_SEARCH" condition: $a }'
-    src0 = s2_env.corpus_dir / "s0"
+    src0 = ursadb_env.corpus_dir / "s0"
     src0.write_bytes(b"s" * 3000 + b"NEEDLE_INGEST_SEARCH")
-    s2indexer.add_files(s2_env.db, "default", [str(src0)], str(store))
+    indexer.add_files(ursadb_env.db, "default", [str(src0)], str(store))
     time.sleep(0.1)
-    warm = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    assert s2_env.db.get_job(warm).status == JobStatus.done
+    warm = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.db.get_job(warm).status == JobStatus.done
 
     stop = threading.Event()
     errors: list[BaseException] = []
@@ -2587,10 +2632,10 @@ def test_search_during_ingest_finishes_done(s2_env, monkeypatch, tmp_path):
         try:
             while not stop.is_set():
                 n += 1
-                src = s2_env.corpus_dir / f"in{n}"
+                src = ursadb_env.corpus_dir / f"in{n}"
                 src.write_bytes(os.urandom(2000) + b"NEEDLE_INGEST_SEARCH")
-                s2indexer.add_files(
-                    s2_env.db, "default", [str(src)], str(store)
+                indexer.add_files(
+                    ursadb_env.db, "default", [str(src)], str(store)
                 )
                 time.sleep(0.004)
         except BaseException as exc:
@@ -2614,9 +2659,9 @@ def test_search_during_ingest_finishes_done(s2_env, monkeypatch, tmp_path):
         stop.set()
         thread.join()
     assert not errors
-    s2_env.drain_jobs()
+    ursadb_env.drain_jobs()
     for job_id in results:
-        job = s2_env.db.get_job(job_id)
+        job = ursadb_env.db.get_job(job_id)
         assert (job.status, job.files_errored, job.error) == (
             JobStatus.done,
             0,
@@ -2625,7 +2670,7 @@ def test_search_during_ingest_finishes_done(s2_env, monkeypatch, tmp_path):
 
 
 def test_sweep_during_ingest_finishes_done_for_every_member(
-    s2_env, monkeypatch, tmp_path
+    ursadb_env, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
     monkeypatch.setenv("LANES_ENABLED", "true")
@@ -2640,10 +2685,10 @@ def test_sweep_during_ingest_finishes_done_for_every_member(
         try:
             while not stop.is_set():
                 n += 1
-                src = s2_env.corpus_dir / f"in{n}"
+                src = ursadb_env.corpus_dir / f"in{n}"
                 src.write_bytes(os.urandom(2000) + b"NEEDLE_SWEEP_INGEST")
-                s2indexer.add_files(
-                    s2_env.db, "default", [str(src)], str(store)
+                indexer.add_files(
+                    ursadb_env.db, "default", [str(src)], str(store)
                 )
                 time.sleep(0.004)
         except BaseException as exc:
@@ -2651,9 +2696,9 @@ def test_sweep_during_ingest_finishes_done_for_every_member(
 
     try:
         for n in range(5):
-            src = s2_env.corpus_dir / f"old{n}"
+            src = ursadb_env.corpus_dir / f"old{n}"
             src.write_bytes(os.urandom(3000) + b"NEEDLE_SWEEP_INGEST")
-            s2indexer.add_files(s2_env.db, "default", [str(src)], str(store))
+            indexer.add_files(ursadb_env.db, "default", [str(src)], str(store))
         thread = threading.Thread(target=ingest)
         thread.start()
         try:
@@ -2662,17 +2707,17 @@ def test_sweep_during_ingest_finishes_done_for_every_member(
                 "rule a { condition: uint8(0) >= 0 }",
                 "rule b { condition: uint8(1) >= 0 }",
             ]
-            jobs = [s2_env.submit(rule) for rule in rules]
-            s2_env.db.watch_searches(s2_env.db.now())
+            jobs = [ursadb_env.submit(rule) for rule in rules]
+            ursadb_env.db.watch_searches(ursadb_env.db.now())
         finally:
             stop.set()
             thread.join()
         assert not errors
-        sweeps = {s2_env.db.get_job(j).sweep_id for j in jobs}
+        sweeps = {ursadb_env.db.get_job(j).sweep_id for j in jobs}
         assert len(sweeps) == 1 and None not in sweeps
-        s2_env.drain_jobs()
+        ursadb_env.drain_jobs()
         for j in jobs:
-            job = s2_env.db.get_job(j)
+            job = ursadb_env.db.get_job(j)
             assert (job.status, job.files_errored, job.error) == (
                 JobStatus.done,
                 0,
@@ -2682,44 +2727,44 @@ def test_sweep_during_ingest_finishes_done_for_every_member(
         config.app_config.lanes.clear_cache()
 
 
-def test_reuse_skips_time_dependent_rules(s2_env, tmp_path):
+def test_reuse_skips_time_dependent_rules(ursadb_env, tmp_path):
     store = tmp_path / "store"
-    src = s2_env.corpus_dir / "t0"
+    src = ursadb_env.corpus_dir / "t0"
     src.write_bytes(b"x" * 3000 + b"NEEDLE_TIME_DEPENDENCY")
-    s2indexer.add_files(s2_env.db, "default", [str(src)], str(store))
+    indexer.add_files(ursadb_env.db, "default", [str(src)], str(store))
     when = int(time.time()) + 3
     rule = (
         'import "time"\nrule r { strings: $a = "NEEDLE_TIME_DEPENDENCY" '
         f"condition: $a and time.now() > {when} }}"
     )
-    first = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    j1 = s2_env.db.get_job(first)
-    assert j1.status == JobStatus.done and s2_env.matched(first) == set()
+    first = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    j1 = ursadb_env.db.get_job(first)
+    assert j1.status == JobStatus.done and ursadb_env.matched(first) == set()
     assert j1.reuse_key is None
 
     time.sleep(max(0.0, when + 1.5 - time.time()))
-    second = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    j2 = s2_env.db.get_job(second)
+    second = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    j2 = ursadb_env.db.get_job(second)
     assert j2.status == JobStatus.done
-    assert len(s2_env.matched(second)) == 1
+    assert len(ursadb_env.matched(second)) == 1
 
 
-def test_reuse_key_follows_compiled_imports(s2_env):
-    s2_env.add_files([("k.bin", b"K" * 100)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+def test_reuse_key_follows_compiled_imports(ursadb_env):
+    ursadb_env.add_files([("k.bin", b"K" * 100)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
 
     def reuse_key(source):
-        job_id = s2_env.submit(source)
-        s2_env.drain_jobs()
-        return s2_env.db.get_job(job_id).reuse_key
+        job_id = ursadb_env.submit(source)
+        ursadb_env.drain_jobs()
+        return ursadb_env.db.get_job(job_id).reuse_key
 
     assert reuse_key("rule plain { condition: true }") is not None
     assert reuse_key('import "time"\nrule t { condition: true }') is None
     console = 'import "console"\nrule c { condition: true }'
     assert reuse_key(console) is None
-    with s2_env.db.session() as session:
+    with ursadb_env.db.session() as session:
         rows = session.exec(select(YaraxRuleset.imports)).all()
     assert sorted(map(tuple, rows)) == [(), ("console",), ("time",)]
 
@@ -2738,22 +2783,22 @@ def _catalog_rows(db):
         ]
 
 
-def test_recheck_stamps_a_raw_row_registered_without_one(s2_env):
-    path = s2_env.corpus_dir / "late.bin"
-    (first,) = s2_env.db.register_catalog_files("default", [str(path)])
-    s2_env.add_files([("other.bin", b"O" * 100)])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    watermark = _current(s2_env.db).watermark
+def test_recheck_stamps_a_raw_row_registered_without_one(ursadb_env):
+    path = ursadb_env.corpus_dir / "late.bin"
+    (first,) = ursadb_env.db.register_catalog_files("default", [str(path)])
+    ursadb_env.add_files([("other.bin", b"O" * 100)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    watermark = _current(ursadb_env.db).watermark
     path.write_bytes(b"L" * 100)
-    assert s2indexer.recheck_raw(s2_env.db, "default", watermark, 1000) == 1
-    assert _catalog_rows(s2_env.db)[0] == (first, True, watermark + 1)
-    assert s2_env.db.raw_stamps([str(path)], "default")
+    assert indexer.recheck_raw(ursadb_env.db, "default", watermark, 1000) == 1
+    assert _catalog_rows(ursadb_env.db)[0] == (first, True, watermark + 1)
+    assert ursadb_env.db.raw_stamps([str(path)], "default")
 
 
-def test_superseding_a_raw_row_is_one_commit(s2_env, monkeypatch):
+def test_superseding_a_raw_row_is_one_commit(ursadb_env, monkeypatch):
     """A crash where the old row used to be retired after the new one
     committed leaves neither change: never two live rows for one path."""
-    ids, paths = s2_env.add_files([("a.bin", b"A" * 100)])
+    ids, paths = ursadb_env.add_files([("a.bin", b"A" * 100)])
     Path(paths[0]).write_bytes(b"B" * 100)
 
     def crash():
@@ -2761,24 +2806,26 @@ def test_superseding_a_raw_row_is_one_commit(s2_env, monkeypatch):
 
     monkeypatch.setattr(dbmodule, "time_ns", crash)
     with pytest.raises(SystemExit):
-        s2_env.db.register_catalog_files("default", paths, skip_unchanged=True)
-    assert _catalog_rows(s2_env.db) == [(ids[0], False, None)]
+        ursadb_env.db.register_catalog_files(
+            "default", paths, skip_unchanged=True
+        )
+    assert _catalog_rows(ursadb_env.db) == [(ids[0], False, None)]
     monkeypatch.undo()
-    (new,) = s2_env.db.register_catalog_files(
+    (new,) = ursadb_env.db.register_catalog_files(
         "default", paths, skip_unchanged=True
     )
-    assert _catalog_rows(s2_env.db) == [
+    assert _catalog_rows(ursadb_env.db) == [
         (ids[0], True, new),
         (new, False, None),
     ]
 
 
-def test_concurrent_registrations_of_a_path_keep_the_newest(s2_env):
+def test_concurrent_registrations_of_a_path_keep_the_newest(ursadb_env):
     rule = 'rule r { strings: $a = "NEEDLE_CONCURRENT_ADD" condition: $a }'
-    ids, paths = s2_env.add_files(
+    ids, paths = ursadb_env.add_files(
         [("c.bin", b"C" * 4096), ("d.bin", b"D" * 4096)]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
     Path(paths[0]).write_bytes(b"C" * 4096 + b"NEEDLE_CONCURRENT_ADD")
     start = threading.Barrier(4)
     errors: list[BaseException] = []
@@ -2786,7 +2833,7 @@ def test_concurrent_registrations_of_a_path_keep_the_newest(s2_env):
     def register(force):
         try:
             start.wait()
-            s2_env.db.register_catalog_files(
+            ursadb_env.db.register_catalog_files(
                 "default", [paths[0]], skip_unchanged=not force
             )
         except BaseException as exc:
@@ -2800,56 +2847,56 @@ def test_concurrent_registrations_of_a_path_keep_the_newest(s2_env):
     for thread in threads:
         thread.join()
     assert not errors
-    rows = [row for row in _catalog_rows(s2_env.db) if row[0] != ids[1]]
+    rows = [row for row in _catalog_rows(ursadb_env.db) if row[0] != ids[1]]
     live = [row[0] for row in rows if not row[1]]
     assert live == [rows[-1][0]] and len(rows) >= 3
     # Every older row names a newer one in its place.
     assert all(row[2] is not None and row[2] > row[0] for row in rows[:-1])
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    job_id = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(job_id)
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    job_id = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(job_id)
     # The path is a candidate once, under its newest row.
     assert (job.status, job.total_files, job.files_retired) == (
         JobStatus.done,
         1,
         0,
     )
-    assert s2_env.matched(job_id) == {paths[0]}
+    assert ursadb_env.matched(job_id) == {paths[0]}
 
 
-def test_a_superseded_raw_row_is_no_retirement(s2_env):
+def test_a_superseded_raw_row_is_no_retirement(ursadb_env):
     rule = 'rule r { strings: $a = "NEEDLE_SUPERSEDE_REUSE" condition: $a }'
-    _, paths = s2_env.add_files(
+    _, paths = ursadb_env.add_files(
         [
             ("e.bin", b"E" * 4096),
             ("f.bin", b"F" * 4096 + b"NEEDLE_SUPERSEDE_REUSE"),
         ]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    first = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    assert s2_env.matched(first) == {paths[1]}
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    first = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    assert ursadb_env.matched(first) == {paths[1]}
     Path(paths[0]).write_bytes(b"E" * 4096 + b"NEEDLE_SUPERSEDE_REUSE")
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
-    second = s2_env.submit(rule)
-    s2_env.drain_jobs()
-    job = s2_env.db.get_job(second)
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    second = ursadb_env.submit(rule)
+    ursadb_env.drain_jobs()
+    job = ursadb_env.db.get_job(second)
     assert (job.status, job.files_retired) == (JobStatus.done, 0)
-    assert s2_env.matched(second) == set(paths)
+    assert ursadb_env.matched(second) == set(paths)
 
 
-def test_searches_while_a_raw_path_is_superseded(s2_env, monkeypatch):
+def test_searches_while_a_raw_path_is_superseded(ursadb_env, monkeypatch):
     """Supersedes take the retire lock while searches pin: neither waits
     for ever, every search counts the path once (and finds it, or ends
     incomplete because it changed under it), and a search after the
     churn finds it."""
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 20 * 10**6)
     rule = 'rule r { strings: $a = "NEEDLE_SUPERSEDE_RACE" condition: $a }'
-    _, paths = s2_env.add_files(
+    _, paths = ursadb_env.add_files(
         [("h.bin", b"H" * 2048 + b"NEEDLE_SUPERSEDE_RACE")]
     )
-    s2indexer.drain(s2_env.db, "default", s2_env.opts())
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
     stop = threading.Event()
     errors: list[BaseException] = []
 
@@ -2859,7 +2906,7 @@ def test_searches_while_a_raw_path_is_superseded(s2_env, monkeypatch):
                 Path(paths[0]).write_bytes(
                     os.urandom(64) + b"NEEDLE_SUPERSEDE_RACE"
                 )
-                s2_env.db.register_catalog_files(
+                ursadb_env.db.register_catalog_files(
                     "default", paths, skip_unchanged=True
                 )
         except BaseException as exc:
@@ -2868,17 +2915,28 @@ def test_searches_while_a_raw_path_is_superseded(s2_env, monkeypatch):
     thread = threading.Thread(target=churn)
     thread.start()
     try:
-        jobs = [s2_env.submit(rule) for _ in range(5)]
+        jobs = [ursadb_env.submit(rule) for _ in range(5)]
     finally:
         stop.set()
         thread.join()
     assert not errors
-    jobs.append(s2_env.submit(rule))
-    s2_env.drain_jobs()
+    jobs.append(ursadb_env.submit(rule))
+    ursadb_env.drain_jobs()
     for job_id in jobs:
-        job = s2_env.db.get_job(job_id)
+        job = ursadb_env.db.get_job(job_id)
         assert (job.total_files, job.files_retired) == (1, 0)
         assert job.status in (JobStatus.done, JobStatus.incomplete)
-    assert job.status == JobStatus.done and s2_env.matched(job_id) == {
+    assert job.status == JobStatus.done and ursadb_env.matched(job_id) == {
         paths[0]
     }
+
+
+def test_the_old_ursadb_bin_flag_still_works(monkeypatch, caplog):
+    seen = []
+    monkeypatch.setattr(
+        indexer, "indexer_main", lambda group, opts, *rest: seen.append(opts)
+    )
+    indexer.main(["run", "--s2-bin", "/old/s2"])
+    indexer.main(["run", "--ursadb-bin", "/new/ursadb"])
+    assert [o.ursadb_bin for o in seen] == ["/old/s2", "/new/ursadb"]
+    assert caplog.text.count("--s2-bin is deprecated") == 1

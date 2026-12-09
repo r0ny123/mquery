@@ -149,8 +149,8 @@ class Job(JobView, table=True):
     """When the datasets were pinned, in nanoseconds: a candidate file
     changed after that is not the file that was indexed."""
     index_backend: Optional[str] = None
-    """The index the search was pinned on: "s2". Anything else (None
-    included) is a search from the removed ursadb v6 index."""
+    """The index the search was pinned on: "s2", the stored name of the
+    ursadb index. Anything else (None included) is a search from the removed ursadb v6 index."""
     required_plugins: List[str] = Field(
         default_factory=list, sa_column=Column(ARRAY(String), nullable=False)
     )

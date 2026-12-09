@@ -7,7 +7,7 @@ scans only those. The result is the same as scanning every file.
 
 ![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](docs/img/interface.gif)
 
-![mquery components: web UI and API, daemon workers, indexer, Postgres, the s2 index and the samples](docs/img/architecture.svg)
+![mquery components: web UI and API, daemon workers, indexer, Postgres, the ursadb index and the samples](docs/img/architecture.svg)
 
 It is built to run on one ordinary machine: a few cores, 16 to 64 GB of
 memory, the index on an SSD and the samples on large disks.
@@ -23,7 +23,7 @@ openssl rand -hex 24 > secrets/postgres_password && chmod 644 secrets/postgres_p
 cp .env.example .env            # set SAMPLES_DIR to your files
 docker compose up -d --wait     # the first build takes a while
 docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-s2-indexer add default {} +'
+  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
 ```
 
 Open <http://localhost>, paste a rule and search. The UI listens on
@@ -41,7 +41,7 @@ Open <http://localhost>, paste a rule and search. The UI listens on
 ## Background
 
 This is a fork of [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery).
-It replaces libyara with YARA-X and the original UrsaDB daemon with `s2`, a
+It replaces libyara with YARA-X and the original UrsaDB daemon with `ursadb`, a
 new index from [r0ny123/ursadb](https://github.com/r0ny123/ursadb), and
 uses Postgres as its only service besides mquery itself. An UrsaDB 1.x
 index cannot be reused: register and index the samples again. See

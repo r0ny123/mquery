@@ -13,7 +13,7 @@ import yara_x
 import zstandard
 from sqlmodel import Session, create_engine
 
-from .. import admission, reuse, s2indexer, scanworker, sweep
+from .. import admission, reuse, indexer, scanworker, sweep
 from ..config import app_config
 from ..lib import filerecord, samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
@@ -384,7 +384,7 @@ def test_corpus_scans_the_same_from_the_store(tmp_path):
         ]
 
     for path in paths:
-        stored = s2indexer.store_sample(path, str(tmp_path))
+        stored = indexer.store_sample(path, str(tmp_path))
         decoded = yarax.read_file(stored, stored=True)
         assert matches(decoded) == matches(yarax.read_file(path)), path
         os.unlink(stored)
@@ -901,7 +901,7 @@ def test_stored_sample_scans_under_its_source_name(tmp_path, monkeypatch):
     payload = b"marker_external_payload"
     raw = tmp_path / "sample.exe"
     raw.write_bytes(payload)
-    stored = s2indexer.store_sample(str(raw), str(tmp_path / "store"))
+    stored = indexer.store_sample(str(raw), str(tmp_path / "store"))
     monkeypatch.setenv("YARAX_EXTERNALS", "filename")
     app_config.yarax.clear_cache()
     try:

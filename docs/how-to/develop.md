@@ -22,7 +22,7 @@ You still need the `secrets/postgres_password` file and `.env` from
 
 There is no separate native setup guide. `deploy/docker/Dockerfile` is the
 reference: it builds the patched YARA-X wheel, the rule translator
-(`yx2ursa/py`), the `s2` binary and `s2py` binding from ursadb at the
+(`yx2ursa/py`), the `ursadb` binary and `ursadb` binding from ursadb at the
 commit in `URSADB_REF`, and the UI, then installs them into one
 environment with `uv sync --inexact`. Follow the same steps by hand if you
 need to.

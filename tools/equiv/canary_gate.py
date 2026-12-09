@@ -16,7 +16,7 @@ from collections import defaultdict
 from itertools import batched, cycle, islice
 from pathlib import Path
 
-import s2_coverage as coverage
+import ursadb_coverage as coverage
 from check import compile_yx, scanner, yx2ursa_backend
 
 # The benchmark also runs directly from a checkout without installing mquery.
@@ -102,7 +102,7 @@ def mutate(node, kind, rng):
 
 
 def index_ir(query):
-    """Lower a mutated literal to the two requirements s2 can read. The
+    """Lower a mutated literal to the two requirements ursadb can read. The
     auditor relaxes this faulty plan, as it would a faulty translation."""
     for key, value in query.items() if isinstance(query, dict) else ():
         if key in ("and", "or", "of"):
@@ -193,7 +193,7 @@ def answer_queries(files, sizes, args, queries):
         batches(sizes, args.batch_mib * 2**20, range(len(files)))
     ):
         name = f"part{i}"
-        index = coverage.S2Index(args.s2, str(args.work), CHUNK_BYTES)
+        index = coverage.UrsadbIndex(args.ursadb, str(args.work), CHUNK_BYTES)
         index.next_id = batch[0] + 1  # catalog ids stay global
         index.index([files[cid][1] for cid in batch], name)
         listed += index.files_of(name)
@@ -465,7 +465,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--rules", type=Path, required=True)
-    parser.add_argument("--s2", required=True)
+    parser.add_argument("--ursadb", required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)

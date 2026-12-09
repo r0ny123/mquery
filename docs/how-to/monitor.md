@@ -36,7 +36,7 @@ makes searches of its group fail and the health check answer `503`. To see
 which segment failed and why:
 
 ```sh
-docker compose exec indexer mquery-s2-indexer scrub --status
+docker compose exec indexer mquery-indexer scrub --status
 ```
 
 Then [roll the index back](add-samples.md#roll-back-the-index) to a

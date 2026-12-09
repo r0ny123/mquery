@@ -1,4 +1,4 @@
-"""Add stage-2 catalog, generation table, job generation pins and the
+"""Add catalog, generation table, job generation pins and the
 index a job was pinned on
 
 Revision ID: 8a3c9e1f4d20

@@ -1,4 +1,4 @@
-"""Livehunt: a standing search over the stage-2 catalog.
+"""Livehunt: a standing search over the catalog.
 
 All enabled rule sets compile into one ruleset version. Each group's
 standing job follows the catalog like a search of every file without an
