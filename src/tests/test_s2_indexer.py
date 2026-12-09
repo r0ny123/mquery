@@ -16,6 +16,7 @@ import hashlib
 import fcntl
 import gzip
 import importlib
+import json
 import os
 from dataclasses import replace
 import random
@@ -456,6 +457,99 @@ def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
             written += merged // full
             sizes.append(spec(merged))
     assert written <= 2 * batches
+
+
+@pytest.mark.parametrize(
+    ("chunk_sizes", "picked"),
+    [
+        pytest.param((1024, 1024), (0, 1), id="chunked"),
+        pytest.param((None, None, 1024, None), (0, 1), id="before-chunked"),
+        pytest.param((None, 1024, None, None), (2, 3), id="after-chunked"),
+        pytest.param((1024, 2048, 1024, 1024), (2, 3), id="different-chunks"),
+    ],
+)
+def test_compacts_compatible_segment_runs(
+    chunk_sizes, picked, tmp_path, monkeypatch
+):
+    s2_bin = _find_s2()
+    s2py = conftest.s2py_or_skip()
+    yx2ursa = pytest.importorskip("yx2ursa")
+    fill = random.Random(1).randbytes
+    left, right = fill(8192), fill(8192)
+    specs, files = [], {}
+    for n, chunk_size in enumerate(chunk_sizes):
+        cid = n + 1
+        path = tmp_path / f"sample-{cid}"
+        data = (
+            b"NEAR_STRI" + left + right + b"TRING_42"
+            if n == 1
+            else left + b"NEAR_STRING_42" + right
+        )
+        path.write_bytes(data)
+        files[cid] = path
+        manifest_path = tmp_path / f"sample-{cid}.manifest"
+        s2indexer._write_manifest(manifest_path, [(cid, str(path))])
+        segment = tmp_path / f"sample-{cid}.s2seg"
+        extra = ("--chunk-bytes", str(chunk_size)) if chunk_size else ()
+        _build(s2_bin, segment, manifest_path, "--workers", "1", *extra)
+        spec, _, _ = indexbackend.verify_segment(segment)
+        specs.append(spec)
+
+    manifest = {
+        "version": indexbackend.MANIFEST_VERSION,
+        "base_segments": [spec._asdict() for spec in specs],
+        "delta_segments": [],
+    }
+    db = MagicMock()
+    session = db.session.return_value.__enter__.return_value
+    current = SimpleNamespace(id=1, watermark=len(files), manifest=manifest)
+    session.exec.side_effect = [
+        SimpleNamespace(one_or_none=lambda: current),
+        [manifest],
+    ]
+    session.execute.return_value.all.return_value = []
+    monkeypatch.setattr(indexbackend, "check_segment", lambda *a, **kw: None)
+    monkeypatch.setattr(s2indexer, "gc_generations", MagicMock())
+    compact = MagicMock(wraps=s2indexer._run_s2)
+    monkeypatch.setattr(s2indexer, "_run_s2", compact)
+
+    rule = 'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
+    scanner = yara_x.compile(rule)
+    expected = {
+        cid
+        for cid, path in files.items()
+        if scanner.scan(path.read_bytes()).matching_rules
+    }
+    ir = json.dumps(
+        yx2ursa.translate(rule, False, filesize=False, near=yx2ursa.NEAR_SPAN)[
+            "combined_ir"
+        ]
+    )
+    assert '"near"' in ir
+    before, complete = s2py.select([spec.path for spec in specs], ir)
+    assert complete
+    assert expected <= set(before)
+
+    opts = Options(
+        data_dir=tmp_path, s2_bin=s2_bin, min_merge=2, recheck_limit=0
+    )
+    assert s2indexer.step(db, "default", opts)
+    cmd, _ = compact.call_args.args
+    assert cmd[1] == "compact"
+    assert cmd[3:-2] == [specs[n].path for n in picked]
+    (group, watermark, published), kwargs = db.publish_generation.call_args
+    assert (group, watermark, kwargs["expected"]) == ("default", len(files), 1)
+    assert published[:-1] == [
+        spec for n, spec in enumerate(specs) if n not in picked
+    ]
+    merged = str(published[-1])
+    assert s2py.select([merged], indexbackend.ALL) == (
+        [n + 1 for n in picked],
+        True,
+    )
+    paths = [spec.path for spec in published[:-1]] + [merged]
+    assert s2py.select(paths, indexbackend.ALL) == (list(files), True)
+    assert s2py.select(paths, ir) == (before, True)
 
 
 def test_small_size_classes_merge_early_and_a_trickle_stays_small(
@@ -1780,8 +1874,8 @@ def test_smoke_web_queue_daemon_on_s2(s2_env):
 
 
 def test_near_on_chunked_segments(s2_env, monkeypatch):
-    """Chunked segments are never compacted, and a near node selects
-    only the file whose string is in one piece."""
+    """A near node selects only the file whose string is in one piece,
+    before and after compaction."""
     pytest.importorskip("yx2ursa")
     fill = random.Random(1).randbytes
     _, paths = s2_env.add_files(
@@ -1790,24 +1884,32 @@ def test_near_on_chunked_segments(s2_env, monkeypatch):
             ("decoy", b"NEAR_STRI" + fill(100_000) + b"TRING_42"),
         ]
     )
-    opts = s2_env.opts(batch_size=1, min_merge=2, chunk_bytes=1024)
+    opts = s2_env.opts(batch_size=1, min_merge=3, chunk_bytes=1024)
     assert s2indexer.drain(s2_env.db, "default", opts) == 2
-    specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
-    segments = indexbackend.open_segments(specs, s2_env.db.engine)
-    assert [s.capabilities & indexbackend.CAP_UNITS for s in segments] == [
-        indexbackend.CAP_UNITS
-    ] * 2
-
+    rule = 'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
     monkeypatch.setenv("YARAX_TRANSLATOR_NEAR", "true")
     config.app_config.yarax.clear_cache()
-    job_id = s2_env.submit(
-        'rule near { strings: $a = "NEAR_STRING_42" condition: $a }'
-    )
-    s2_env.drain_jobs()
-    config.app_config.yarax.clear_cache()
-    job = s2_env.db.get_job(job_id)
-    assert (job.status, job.total_files) == (JobStatus.done, 1)
-    assert s2_env.matched(job_id) == {paths[0]}
+    try:
+        for count in (2, 1):
+            specs = indexbackend.parse_manifest(_current(s2_env.db).manifest)
+            segments = indexbackend.open_segments(specs, s2_env.db.engine)
+            assert len(segments) == count
+            assert all(
+                s.capabilities & indexbackend.CAP_UNITS for s in segments
+            )
+            job_id = s2_env.submit(rule)
+            s2_env.drain_jobs()
+            job = s2_env.db.get_job(job_id)
+            assert (job.status, job.total_files) == (JobStatus.done, 1)
+            assert s2_env.matched(job_id) == {paths[0]}
+            s2_env.db.remove_query(job_id)
+            if count == 2:
+                assert s2indexer.step(
+                    s2_env.db, "default", replace(opts, min_merge=2)
+                )
+        check_inventory(s2_env.db)
+    finally:
+        config.app_config.yarax.clear_cache()
 
 
 def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
@@ -1821,7 +1923,7 @@ def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
     def phase(name, chunked):
         # Two same-size unchunked segments merge. The middle file of a
         # three-segment chunked phase is a decoy.
-        sizes = (5_000, 10_000, 20_000) if chunked else (10_000, 10_000)
+        sizes = (2_000, 10_000, 20_000) if chunked else (10_000, 10_000)
         files = [
             (f"{name}-{i}", fill(n) + b"NEAR_STRING_42" + fill(n))
             for i, n in enumerate(sizes)
@@ -1850,8 +1952,8 @@ def test_near_over_mixed_chunked_history(s2_env, monkeypatch):
     phase("u2", False)
     phase("c2", True)
     phase("u3", False)
-    # Each unchunked phase was merged into one segment, behind the last
-    # chunked one; chunked segments stay as they were built.
+    # Each unchunked phase fits one size class, while the chunked
+    # segments within each phase are all different sizes.
     assert kinds() == [False] + [True] * 3 + [False] + [True] * 3 + [False]
     check_inventory(s2_env.db)
 
