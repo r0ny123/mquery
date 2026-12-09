@@ -95,6 +95,7 @@ include = [
     "src/tests/test_huntcanary.py",
     "src/tests/test_scanworker.py",
     "src/tests/test_rule_check.py",
+    "src/tests/test_rulespeed.py",
 ]
 [tool.ty.overrides.rules]
 import-not-found = "ignore"

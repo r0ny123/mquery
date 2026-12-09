@@ -665,7 +665,8 @@ def query(
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return QueryResponseSchema(
-        query_hash=job, warnings=admission.unused_imports(data.raw_yara)
+        query_hash=job,
+        warnings=[*admission.unused_imports(data.raw_yara), *admitted.slow],
     )
 
 
@@ -676,7 +677,10 @@ def query(
 )
 def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
     """YARA-X's errors for a rule, the ones a search or a livehunt save
-    of it is refused with. Nothing is stored."""
+    of it is refused with, and its warnings about slow loops. Each slow
+    pattern or loop says why it is slow, with a faster rewrite where
+    one keeps the same files matching. It may refresh the stored
+    explanation of an existing verdict; the verdict itself never changes."""
     try:
         return admission.check(db, data.raw_yara)
     except yarax.CompileTimeout as exc:

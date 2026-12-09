@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -36,6 +37,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -43,9 +45,10 @@ from typing import (
 import yara_x
 
 try:
-    from . import samples
+    from . import rulespeed, samples
     from .paths import encode_path, fs_path
 except ImportError:
+    import rulespeed  # type: ignore
     import samples  # type: ignore
     from paths import encode_path, fs_path  # type: ignore
 
@@ -154,24 +157,75 @@ class RuleRejected(Exception):
         return result
 
 
+def _span(item: Dict[str, Any]) -> Dict[str, int]:
+    labels = item.get("labels") or []
+    return (labels[0].get("span") if labels else None) or {
+        "start": 0,
+        "end": 0,
+    }
+
+
+# The editor gets at most this many diagnostics, each with its reason.
+MAX_DIAGNOSTICS = 100
+# Longest reason added to a refusal's message, which shows one error.
+MAX_REASON = 1024
+
+
+def _speed(raw: bytes, item: Dict[str, Any]) -> Optional[str]:
+    """Why YARA-X found a pattern or loop slow, if that is what it says.
+    A reason only helps: when working it out fails, there is none, and
+    the compile's verdict stays what YARA-X said."""
+    try:
+        return rulespeed.explain(raw, item.get("code") or "", **_span(item))
+    except Exception:
+        logging.debug("no reason for %s", item.get("code"), exc_info=True)
+        return None
+
+
+def _explained(
+    raw: bytes, items: List[Dict[str, Any]]
+) -> List[Tuple[Dict[str, Any], Optional[str]]]:
+    """The items the editor is shown, each with its reason, worked out
+    once."""
+    return [(item, _speed(raw, item)) for item in items[:MAX_DIAGNOSTICS]]
+
+
+def _with_reason(
+    message: str, errors: List[Dict[str, Any]], first: Optional[str]
+) -> str:
+    """YARA-X's message, which shows its first error, with that error's
+    reason, and how many other slow patterns the editor explains."""
+    if first is None:
+        return message
+    if len(first) > MAX_REASON:
+        first = first[: MAX_REASON - 3] + "..."
+    message += f"\n= why: {first}"
+    others = sum(e.get("code") in rulespeed.SLOW_PATTERN for e in errors) - 1
+    if others > 0:
+        message += (
+            f"\n= and {others} more slow pattern{'s' if others > 1 else ''}"
+            ", each explained in the editor"
+        )
+    return message
+
+
 def _editor_errors(
-    source: str, message: str, errors: List[Dict[str, Any]]
+    source: str,
+    message: str,
+    explained: Sequence[Tuple[Dict[str, Any], Optional[str]]],
 ) -> List[Dict[str, Any]]:
     """Limit the reply and convert byte spans to UTF-16 offsets."""
     diagnostics: List[Dict[str, Any]] = []
-    for error in errors[:100]:
+    for error, speed in explained[:MAX_DIAGNOSTICS]:
         labels = error.get("labels") or []
-        span = (labels[0].get("span") if labels else None) or {
-            "start": 0,
-            "end": 0,
-        }
+        lines = [error["title"], *(label["text"] for label in labels)]
         diagnostics.append(
             {
                 "code": error.get("code"),
-                "message": "\n".join(
-                    [error["title"], *(label["text"] for label in labels)]
-                )[:512],
-                **span,
+                # The reason is kept whole: it is the point of the message.
+                "message": "\n".join(lines)[:512]
+                + (f"\n{speed}" if speed else ""),
+                **_span(error),
             }
         )
     if not diagnostics:
@@ -240,6 +294,9 @@ class Compiled(NamedTuple):
     translation: Optional[Translation] = None
     # The modules the rules import.
     imports: Tuple[str, ...] = ()
+    # YARA-X's warnings about slow loops, as editor diagnostics with the
+    # reason. Never a reason to refuse the rule.
+    slow: Tuple[Dict[str, Any], ...] = ()
 
 
 def source_sha256(source: str) -> str:
@@ -252,7 +309,8 @@ def compile_rules(
     """Strict compile: no includes, slow patterns are errors.
 
     The source is passed through untouched. Raises RuleRejected with
-    YARA-X's own message, which already points at the line and column.
+    YARA-X's own message, which already points at the line and column,
+    and says why each slow pattern is slow.
     """
     started = time.perf_counter()
     compiler = yara_x.Compiler(
@@ -264,14 +322,20 @@ def compile_rules(
         compiler.define_global(name, "")
     try:
         compiler.add_source(source)
+        # build() leaves the compiler empty, warnings included.
+        warnings = compiler.warnings()
         rules = compiler.build()
     except yara_x.CompileError as exc:
-        message = str(exc)
         errors = compiler.errors()
+        explained = _explained(source.encode("utf-8"), errors)
+        first = explained[0][1] if explained else None
+        message = _with_reason(str(exc), errors, first)
         raise RuleRejected(
-            message, _editor_errors(source, message, errors), len(errors)
+            message, _editor_errors(source, message, explained), len(errors)
         ) from exc
-    warnings = len(compiler.warnings())
+    speed = (rulespeed.SLOW_LOOP, *rulespeed.SLOW_PATTERN)
+    loops = [w for w in warnings if w.get("code") in speed]
+    slow = [(w, r) for w, r in _explained(source.encode("utf-8"), loops) if r]
     blob = b""
     if serialize:
         buffer = io.BytesIO()
@@ -281,10 +345,11 @@ def compile_rules(
         rules,
         blob,
         hashlib.sha256(blob).hexdigest(),
-        warnings,
+        len(warnings),
         time.perf_counter() - started,
         None,
         tuple(rules.imports()),
+        tuple(_editor_errors(source, "", slow) if slow else ()),
     )
 
 
@@ -601,6 +666,7 @@ def compile_isolated(
         reply["seconds"],
         translation,
         tuple(reply.get("imports", ())),
+        tuple(reply.get("slow", ())),
     )
 
 
@@ -743,6 +809,7 @@ def _compile_child() -> None:
             "seconds": done.seconds,
             "size": len(done.blob),
             "imports": list(done.imports),
+            "slow": list(done.slow),
         }
         out.write(json.dumps(reply).encode("utf-8") + b"\n" + done.blob)
     if request.get("measure"):

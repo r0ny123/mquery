@@ -38,9 +38,10 @@ class QueryMonaco extends Component {
         return this.monacoEditor?.getModel();
     }
 
-    // Show YARA-X's errors under the code they are about, and how many
-    // more there are past those the server sent.
-    setMarkers(errors, count = errors.length) {
+    // Show YARA-X's errors and its warnings about slow loops under the
+    // code they are about, and how many more errors there are past those
+    // the server sent.
+    setMarkers(errors, count = errors.length, warnings = []) {
         const model = this.getModel();
         if (!model) return;
         const marker = (start, end, message, severity, code) => {
@@ -56,10 +57,15 @@ class QueryMonaco extends Component {
                 endColumn: to.column,
             };
         };
-        const { Error, Info } = monaco.MarkerSeverity;
-        const markers = errors.map(({ start, end, message, code }) =>
-            marker(start, end, message, Error, code || undefined),
-        );
+        const { Error, Warning, Info } = monaco.MarkerSeverity;
+        const markers = [
+            ...errors.map(({ start, end, message, code }) =>
+                marker(start, end, message, Error, code || undefined),
+            ),
+            ...warnings.map(({ start, end, message, code }) =>
+                marker(start, end, message, Warning, code),
+            ),
+        ];
         if (count > errors.length) {
             const { end } = errors[errors.length - 1];
             const more = `${count - errors.length} more errors not shown`;
@@ -92,7 +98,8 @@ class QueryMonaco extends Component {
                 { raw_yara: model.getValue() },
                 request.signal,
             );
-            if (current()) this.setMarkers(data.errors, data.error_count);
+            if (current())
+                this.setMarkers(data.errors, data.error_count, data.warnings);
         } catch (error) {
             if (!current()) return;
             const status = error.response?.status;
