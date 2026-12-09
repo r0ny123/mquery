@@ -12,6 +12,7 @@ nav = [
   ] },
   { "How-to guides" = [
     "how-to/add-samples.md",
+    "how-to/fast-disk.md",
     "how-to/deploy.md",
     "how-to/enable-auth.md",
     "how-to/backup-and-restore.md",
