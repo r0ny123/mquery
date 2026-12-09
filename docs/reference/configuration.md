@@ -82,7 +82,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `batch` | `LANES_BATCH` | number from 0 to 1 | `0.025` | Below this share a search is batch, from here on it goes to the sweep. Also the batch lane's byte budget. |
 | `sweep_interval` | `LANES_SWEEP_INTERVAL` | integer, 0 or more | `3600` | Longest time, in seconds, a search waits for a shared sweep. A sweep starts sooner once the searches waiting for it would together read as much as the whole index. |
 | `sweep_samples` | `LANES_SWEEP_SAMPLES` | string | empty | Comma-separated paths of indexed files that a search's rules are timed on before its sweep. Empty turns timing off. |
-| `sweep_rule_budget` | `LANES_SWEEP_RULE_BUDGET` | number, 0 or more | `0.1` | CPU seconds per GB per rule. A search timed above it waits for a sweep of such slow searches. |
+| `sweep_rule_budget` | `LANES_SWEEP_RULE_BUDGET` | number, 0 or more | `0.5` | CPU seconds per GB per rule, over a fixed pack of rules that match nothing (the cost it adds to a shared sweep). A search timed above it waits for a sweep of such slow searches. |
 | `sweep_max_rules` | `LANES_SWEEP_MAX_RULES` | integer, more than 0 | `1000` | A search with more rules than this is treated as slow, and a sweep of slow searches holds at most this many rules. |
 | `reserved_workers` | `LANES_RESERVED_WORKERS` | integer | `-1` | Workers of each `mquery-daemon` process (out of its `--scale`) that take interactive steps only. `-1` means half, rounded down. One worker of each process always takes every lane. Only used when `enabled` is `true`. |
 

@@ -335,11 +335,11 @@ def test_slow_searches_share_a_sweep_of_their_own(lane_hunt, monkeypatch):
     monkeypatch.setenv("LANES_SWEEP_MAX_RULES", "2")
     app_config.lanes.clear_cache()
     lane_hunt.files("a", 5)
-    # Rules, CPU s/GB per rule (budget 0.1) and files matched. "big" has
+    # Rules, CPU s/GB per rule (budget 0.5) and files matched. "big" has
     # more rules than the cap and "untimed" could not be timed.
     cases = {
         "fast": ("rule fast { condition: true }", 0.05, 5),
-        "slow": ("rule slow { condition: not false }", 0.3, 5),
+        "slow": ("rule slow { condition: not false }", 0.9, 5),
         "slow2": ("rule slow2 { condition: false }", float("inf"), 0),
         "big": (
             "rule a { condition: false } rule b { condition: false }\n"
