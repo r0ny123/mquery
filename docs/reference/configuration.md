@@ -70,6 +70,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `compile_retry_after` | `YARAX_COMPILE_RETRY_AFTER` | integer, seconds | `600` | How long to remember that the translator gave no answer for a rule, so the same rule doesn't keep taking compile slots. |
 | `worker_memory` | `YARAX_WORKER_MEMORY` | integer, bytes | `0` | Address space limit of each worker's scan process. `0` means no limit. |
 | `translator_max_query` | `YARAX_TRANSLATOR_MAX_QUERY` | integer, bytes | `1048576` (1 MiB) | Longest index query the translator may produce. A rule whose query is longer gets no index plan, so it counts as a slow rule (see `query_allow_slow`). |
+| `translator_near` | `YARAX_TRANSLATOR_NEAR` | boolean or integer, bytes | `0` (off) | Ask the index for strings whose grams lie close together, so that chunked segments narrow searches further. `true` means 256 bytes, the window chunked segments are built with. A number sets the span; 2 to 7 are refused. Keep it at or below 256, or those strings fall back to whole-file matching. Only helps on segments built with `--chunk-bytes`. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
 | `file_records` | `YARAX_FILE_RECORDS` | boolean | `false` | Keep a record of every file indexed from now on (YARA-X's `pe`, `elf`, `dotnet` and `macho` output, the first 4 KiB and the size), and answer a search from those records instead of reading files when its rules need nothing else. Records assume samples are never changed in place. Needs the yx2ursa package. |
 
 ## lanes

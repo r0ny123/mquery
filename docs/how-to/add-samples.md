@@ -110,6 +110,25 @@ A retired file is no longer a candidate, swept or reused from an earlier
 search, in any group. Files that disappear from disk are never retired on
 their own: retire them by hand.
 
+## Index chunks for closer matches
+
+By default the index records which files hold each 4-byte gram. A chunked
+index also records which part of a file, a chunk of a few KiB, holds it,
+so a search can skip files whose grams are present but far apart. Both
+settings are off by default; turn on both:
+
+- start the indexer with `--chunk-bytes 4096` (at least 1020), so that new
+  segments are chunked, and
+- set `translator_near = true` in the `yarax` section (or
+  `YARAX_TRANSLATOR_NEAR=true`), so that searches ask for grams within
+  256 bytes of each other.
+
+In our tests on held-out malware samples this cut the bytes scanned per
+search 4 to 5 times, for an index 1.1 to 1.25 times larger. On a corpus of
+unpacked malware families it was about 2 times. It never dropped a file
+YARA-X matches. Chunked segments are not compacted yet, so keep batches
+large: the indexer warns once a group has 64 segments.
+
 ## Roll back the index
 
 If a segment turns out to be damaged, make the previous generation current
