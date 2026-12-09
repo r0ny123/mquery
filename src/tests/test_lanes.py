@@ -290,6 +290,8 @@ def test_a_sweep_waits_until_it_is_worth_a_full_read(lane_hunt, monkeypatch):
 
 
 def test_one_sweep_scans_for_all_waiting_searches(tmp):
+    from ..huntcertificate import verify
+
     lane_hunt = tmp
     lane_hunt.files("a", 30)
     big_files(lane_hunt, "b", 30, 100)
@@ -317,6 +319,12 @@ def test_one_sweep_scans_for_all_waiting_searches(tmp):
         assert accounting.candidates == accounting.files_scanned == 60
         assert accounting.bytes_scanned == 30 * (len(b"candidate") + 100)
         assert accounting.scan_cpu_seconds > 0
+        certificate = lane_hunt.db.get_job_detail(ids[key]).certificate
+        assert certificate is not None
+        assert certificate["candidate_count"] == 60
+        assert certificate["outcome_counts"]["match"] == expected
+        with lane_hunt.db.session() as session:
+            assert verify(session, ids[key])
     # The sweep itself is not listed as a search.
     listed = {job.id for job in lane_hunt.db.get_valid_jobs(None)}
     assert listed == set(ids.values())

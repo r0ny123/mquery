@@ -7,6 +7,7 @@ Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 
 import base64
 import gzip
+import hashlib
 import importlib
 import json
 import os
@@ -33,12 +34,15 @@ _pkg = _src.name
 app = importlib.import_module(f"{_pkg}.app")
 config = importlib.import_module(f"{_pkg}.config")
 dbmodule = importlib.import_module(f"{_pkg}.db")
+huntcertificate = importlib.import_module(f"{_pkg}.huntcertificate")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
+s2indexer = importlib.import_module(f"{_pkg}.s2indexer")
+yarax = importlib.import_module(f"{_pkg}.lib.yarax")
 conftest = importlib.import_module(f"{_pkg}.tests.conftest")
 s2py_or_skip = conftest.s2py_or_skip
 
@@ -89,6 +93,36 @@ GOLDEN_FILES = {
     1003: b"",
 }
 RULE = 'rule r { strings: $a = "HIT" condition: $a }'
+
+
+def test_candidate_digest_encodes_sorted_distinct_ids():
+    expected = hashlib.sha256(struct.pack(">QQQ", 1, 3, 2**40)).hexdigest()
+    assert huntcertificate.candidate_digest([1, 3, 3, 2**40]) == expected
+    assert huntcertificate.candidate_digest([1, 3, 2**40]) == expected
+
+
+def test_verify_rejects_a_changed_certificate_count(monkeypatch):
+    evidence = {"catalog_files": 3}
+    record = {
+        **evidence,
+        "coverage_ok": True,
+        "candidate_count": 2,
+        "outcome_counts": {
+            **dict.fromkeys((*yarax.OUTCOMES, "filtered"), 0),
+            "match": 2,
+            "reused": 1,
+            "index_excluded": 0,
+        },
+    }
+    session = MagicMock()
+    job = Job(status=JobStatus.done, certificate=record)
+    session.exec.return_value.one_or_none.return_value = job
+    monkeypatch.setattr(
+        huntcertificate, "catalog_evidence", lambda *args: (evidence, 0, 0)
+    )
+    assert huntcertificate.verify(session, "job")
+    job.certificate = {**record, "candidate_count": 3}
+    assert not huntcertificate.verify(session, "job")
 
 
 def price(session, pin, ir, floor=0):
@@ -539,6 +573,119 @@ def s2_hunt(database_url, monkeypatch, tmp_path):
     )
     config.app_config.mquery.clear_cache()
     db.engine.dispose()
+
+
+def test_finished_hunt_certificate_replays_its_pinned_coverage(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    ids, paths = s2_hunt.add_files(
+        [
+            ("match", b"HIT"),
+            ("excluded", b"no"),
+            ("omitted", b"no"),
+            ("old", b"HIT"),
+        ]
+    )
+    db = s2_hunt.db
+    generation = db.publish_generation(
+        "default",
+        ids[-1],
+        [s2_hunt.segment("seg", [ids[0], ids[1], ids[3]])],
+        not_indexed=[ids[2]],
+    )
+    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    assert db.retire_catalog_files([paths[-1]]) == 1
+    monkeypatch.setattr(
+        indexbackend, "resolve_s2_ir", lambda *args: '{"lit":"484954"}'
+    )
+    fake_s2py.select = lambda *args: ([ids[0]], True)
+    job_id = s2_hunt.submit(full_run=True)
+    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    s2_hunt.drain()
+    detail = app.job_info(job_id)
+    assert detail.status == JobStatus.done
+    cert = detail.certificate
+    assert cert is not None
+    assert cert["coverage_ok"]
+    assert cert["engine_build_hash"] == yarax.engine_build_hash()
+    assert (
+        cert["manifest_hash"]
+        == hashlib.sha256(
+            json.dumps(
+                {"default": generation.manifest}, sort_keys=True
+            ).encode()
+        ).hexdigest()
+    )
+    assert cert["candidate_count"] == 2
+    assert cert["candidate_digest"] == huntcertificate.candidate_digest(
+        [ids[0], ids[2]]
+    )
+    assert cert["outcome_counts"]["match"] == 1
+    assert cert["outcome_counts"]["no_match"] == 1
+    assert cert["outcome_counts"]["index_excluded"] == 1
+    assert cert["raw_rows"] == cert["catalog_files"] == 3
+    assert 0 < cert["raw_rechecked_ns"]["default"] <= cert["pinned_ns"]
+    assert cert["retired_rows"] == cert["not_indexed_count"] == 1
+    assert "not_indexed_ids" not in cert
+    assert cert["not_indexed_sha256"] == huntcertificate.candidate_digest(
+        [ids[2]]
+    )
+    assert db.get_job_matches(job_id).job.certificate == cert
+
+    with db.session() as session:
+        job = session.exec(select(Job).where(Job.id == job_id)).one()
+        assert job.internal_id is not None
+        assert (
+            cert["rule_plan_hash"]
+            == session.get(YaraxJob, job.internal_id).plan_hash
+        )
+        assert huntcertificate.verify(session, job_id)
+        job.certificate = {**cert, "candidate_count": 3}
+        session.flush()
+        assert not huntcertificate.verify(session, job_id)
+        job.certificate = cert
+        session.flush()
+        batch = session.exec(
+            select(JobDelivery)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(JobDelivery.part >= 0)
+        ).one()
+        # The digest is kept in the certificate, so the IDs are dropped.
+        assert batch.candidate_ids is None
+
+
+def test_finished_hunt_certificate_digest_survives_rebatching(
+    s2_hunt, monkeypatch
+):
+    ids, _ = s2_hunt.add_files([(str(i), b"HIT") for i in range(3)])
+    job_ids = []
+    for size in (1, 2):
+        monkeypatch.setattr(dbmodule, "BATCH_SIZE", size)
+        job_ids.append(s2_hunt.submit(full_run=True))
+        s2_hunt.drain()
+    left, right = [app.job_info(job_id).certificate for job_id in job_ids]
+    assert left is not None and right is not None
+    assert left["coverage_ok"] and right["coverage_ok"]
+    assert left["candidate_count"] == right["candidate_count"] == len(ids)
+    assert left["candidate_digest"] == right["candidate_digest"]
+
+
+def test_unsuccessful_hunts_have_no_certificate(s2_hunt):
+    _, (path,) = s2_hunt.add_files([("missing", b"HIT")])
+    os.unlink(path)
+    cancelled = s2_hunt.submit()
+    s2_hunt.db.cancel_job(cancelled)
+    incomplete = s2_hunt.submit()
+    s2_hunt.drain()
+    with s2_hunt.db.session() as session:
+        for job_id, status in (
+            (cancelled, JobStatus.cancelled),
+            (incomplete, JobStatus.incomplete),
+        ):
+            detail = app.job_info(job_id)
+            assert detail.status == status
+            assert detail.certificate is None
+            assert not huntcertificate.verify(session, job_id)
 
 
 def test_pinned_generation_survives_publish_and_retry(s2_hunt, fake_s2py):
@@ -1335,8 +1482,8 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
         events.append(("look up", ids))
         return result
 
-    def stage(*args):
-        events.append(("stage", args[-2], args[-1]))
+    def stage(*args, candidate_ids):
+        events.append(("stage", args[-2], args[-1], candidate_ids))
         return True
 
     session.exec.side_effect = lookup
@@ -1344,11 +1491,11 @@ def test_narrow_select_stages_before_the_next_id_chunk(fake_s2py, monkeypatch):
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [
         ("look up", [1, 2, 3]),
-        ("stage", 0, ["raw below reuse floor", "unindexed"]),
+        ("stage", 0, ["raw below reuse floor", "unindexed"], [1, 2]),
         ("look up", [4, 5, 6]),
-        ("stage", 2, ["active", "active again"]),
+        ("stage", 2, ["active", "active again"], [4, 6]),
         ("look up", [7]),
-        ("stage", 4, ["tail"]),
+        ("stage", 4, ["tail"], [7]),
     ]
     agent.db.record_select.assert_called_once_with(job.id, "t", 5, ANY, 0, 2)
 
@@ -1703,9 +1850,9 @@ def test_s2_routing_keeps_admission_candidates_and_matches(
     batches = []
     stage = db.stage_batches
 
-    def record_batch(job_id, token, position, files):
+    def record_batch(job_id, token, position, files, **kwargs):
         batches.append(list(files))
-        return stage(job_id, token, position, files)
+        return stage(job_id, token, position, files, **kwargs)
 
     monkeypatch.setattr(db, "stage_batches", record_batch)
     monkeypatch.setenv("LANES_ENABLED", "false")
@@ -1871,6 +2018,8 @@ def test_a_rescanned_raw_path_is_not_counted_as_reused(s2_hunt, fake_s2py):
     assert (job.reused_from, job.total_files) == (first, 1)
     assert job.candidates_reused == 2
     assert s2_hunt.matched(again) == {kept[0], raw_paths[0]}
+    assert job.certificate["outcome_counts"]["reused"] == 2
+    assert job.certificate["coverage_ok"]
 
 
 def test_a_rerun_does_not_reuse_a_retired_match(s2_hunt, fake_s2py):

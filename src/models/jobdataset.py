@@ -1,6 +1,7 @@
 from typing import Any, List, Optional
 
 from sqlalchemy import (
+    ARRAY,
     JSON,
     BigInteger,
     CheckConstraint,
@@ -182,6 +183,13 @@ class JobDelivery(SQLModel, table=True):
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
     """The batch's candidate names, until the batch is recorded."""
+    candidate_ids: Optional[List[int]] = Field(
+        default=None, sa_column=Column(ARRAY(BigInteger))
+    )
+    outcome_counts: Optional[dict[str, dict[str, int]]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    """Observed outcomes by member job ID, recorded with the acknowledgement."""
     filtered: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False)
     )

@@ -29,6 +29,10 @@ class JobAgent(SQLModel, table=True):
         default=None,
         sa_column=Column(BigInteger, nullable=True),
     )
+    raw_rechecked_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """The generation's latest rolling raw check when this scope was pinned."""
     reuse_floor: Optional[int] = Field(
         default=None,
         sa_column=Column(BigInteger, nullable=True),

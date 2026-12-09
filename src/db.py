@@ -9,6 +9,7 @@ from itertools import zip_longest
 from typing import (
     Any,
     Callable,
+    Iterable,
     Dict,
     List,
     NamedTuple,
@@ -66,6 +67,7 @@ from .models.yarax import (
 from .schema import (
     HuntAccounting,
     JobDetail,
+    JobResult,
     MatchesSchema,
     ConfigSchema,
 )
@@ -78,7 +80,7 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
-from . import jobqueue, lanes, reuse
+from . import huntcertificate, jobqueue, lanes, reuse
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
@@ -416,6 +418,41 @@ class Database:
     def session(self):
         with Session(self.engine) as session:
             yield session
+        # Certificates of the searches this session finished, after its commit.
+        if finished := session.info.get("certify"):
+            self._certify(finished)
+
+    def _certify(self, job_ids: Iterable[int]) -> None:
+        """Store the certificates of finished searches, a sweep's members
+        together, in one short transaction of their own. It is not part of
+        finishing: on a failure the certificate stays NULL. Then the batches'
+        candidate IDs go, as the certificate keeps their digest."""
+        try:
+            with Session(self.engine) as session:
+                jobs = session.exec(
+                    select(Job)
+                    .where(col(Job.internal_id).in_(set(job_ids)))
+                    .where(Job.status == JobStatus.done)
+                    .where(col(Job.certificate).is_(None))
+                    .with_for_update()
+                ).all()
+                for work_id in {j.sweep_id or j.internal_id for j in jobs}:
+                    work = session.get(Job, work_id)
+                    assert work is not None
+                    scope = huntcertificate.scope_evidence(session, work)
+                    for job in jobs:
+                        if (job.sweep_id or job.internal_id) == work_id:
+                            job.certificate = huntcertificate.build(
+                                session, job, work, scope
+                            )
+                    session.execute(
+                        update(JobDelivery)
+                        .where(col(JobDelivery.job_id) == work_id)
+                        .values(candidate_ids=None)
+                    )
+                session.commit()
+        except Exception:
+            logging.exception("could not store a hunt certificate")
 
     def cancel_job(self, job_id: JobId) -> None:
         """Cancel an active search or a pending retry. Its steps are
@@ -684,6 +721,8 @@ class Database:
             job.finished = int(time())
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
+            elif job.index_backend == indexbackend.S2:
+                session.info.setdefault("certify", set()).add(job.internal_id)
 
     def _no_verdict(self, session: Session, job: Job) -> str:
         """A file of the search without a verdict, and why."""
@@ -1040,6 +1079,8 @@ class Database:
         token: str,
         start: int,
         files: List[str],
+        *,
+        candidate_ids: Optional[List[int]] = None,
     ) -> bool:
         """Write candidates a select has read from its iterator, from
         position `start` on, as batch rows. They are not work yet: the
@@ -1088,6 +1129,11 @@ class Database:
                         end_offset=start + offset + len(names),
                         manifest_sha256=manifest_digest(names),
                         files=names,
+                        candidate_ids=(
+                            candidate_ids[offset : offset + BATCH_SIZE]
+                            if candidate_ids is not None
+                            else None
+                        ),
                         filtered=0,
                         matched=0,
                     )
@@ -1303,6 +1349,7 @@ class Database:
                     end_offset=position + len(names),
                     manifest_sha256=manifest_digest(names),
                     files=names,
+                    candidate_ids=[id for id, _, _ in group_rows],
                     filtered=0,
                     matched=0,
                 )
@@ -1351,6 +1398,7 @@ class Database:
                 files = NULL, filtered = :filtered,
                 matched = (SELECT count(*) FROM added),
                 exceptions = CAST(:exceptions AS json),
+                outcome_counts = CAST(:outcome_counts AS json),
                 scanned_bytes = :bytes, scan_cpu_ns = :scan_cpu_ns
             WHERE id = :step
         ), promoted AS (
@@ -1400,6 +1448,7 @@ class Database:
         scan_cpu_ns: int = 0,
         scan_ns: int = 0,
         read_bytes: int = 0,
+        outcome_counts: Optional[dict[str, dict[str, int]]] = None,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
@@ -1461,6 +1510,9 @@ class Database:
                     scanned=scanned,
                     matches=match_rows(matches),
                     exceptions=json.dumps(exceptions) if exceptions else None,
+                    outcome_counts=json.dumps(outcome_counts)
+                    if outcome_counts is not None
+                    else None,
                     bytes=scanned_bytes,
                     read_bytes=read_bytes,
                     errored=errored,
@@ -1707,6 +1759,9 @@ class Database:
             else:
                 member.status = JobStatus.done
                 member.finished = now
+                session.info.setdefault("certify", set()).add(
+                    member.internal_id
+                )
 
     # Held while a watchdog decides on and starts a sweep, so that two
     # watchdogs never start two.
@@ -2323,6 +2378,13 @@ class Database:
                     agent_id=agent.id,
                     generation_id=pinned[group].generation_id,
                     tail_watermark=pinned[group].tail_watermark,
+                    raw_rechecked_ns=session.exec(
+                        select(IndexGeneration.raw_rechecked_ns).where(
+                            IndexGeneration.id == pinned[group].generation_id
+                        )
+                    ).one_or_none()
+                    if pinned[group].generation_id is not None
+                    else None,
                 )
                 bindings.append(binding)
                 session.add(binding)
@@ -2376,7 +2438,7 @@ class Database:
                     }
                 )
             return MatchesSchema(
-                job=job,
+                job=JobResult.model_validate(job, from_attributes=True),
                 matches=serialized,
                 next_cursor=next_cursor,
             )
@@ -2970,6 +3032,7 @@ class Database:
                 previous=current.generation if current is not None else None,
                 current=True,
                 recheck_cursor=current.recheck_cursor if current else 0,
+                raw_rechecked_ns=current.raw_rechecked_ns if current else None,
             )
             session.add(gen)
             for spec, stamp in verified:

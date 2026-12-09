@@ -5,7 +5,7 @@ import QueryTranslation from "./QueryTranslation";
 
 const QueryResultsStatus = (props) => {
     const { job, matches, qhash, pagination, onCancel } = props;
-    const { status, files_matched } = job;
+    const { status, files_matched, certificate } = job;
     let results = null;
 
     if (files_matched > 0) {
@@ -25,6 +25,17 @@ const QueryResultsStatus = (props) => {
             <QueryProgressBar job={job} onCancel={onCancel} compact={false} />
             {job.id === qhash && (
                 <QueryTranslation key={qhash} qhash={qhash} job={job} />
+            )}
+            {certificate && (
+                <details className="mb-3">
+                    <summary>
+                        Hunt certificate ·{" "}
+                        {certificate.coverage_ok
+                            ? "Catalog coverage verified"
+                            : "Catalog coverage could not be verified"}
+                    </summary>
+                    <pre>{JSON.stringify(certificate, null, 2)}</pre>
+                </details>
             )}
             {job.error && (
                 <div className="alert alert-danger">
