@@ -3,11 +3,12 @@ import argparse
 from multiprocessing import Process
 import logging
 import uuid
-from threading import Thread
+from threading import Event, Thread
 from time import sleep
 
 from .util import setup_logging
-from . import lanes, scanworker, tasks
+from . import huntcanary, lanes, scanworker, tasks
+from .config import app_config
 from .db import Database, lease_seconds
 
 
@@ -59,8 +60,15 @@ def main() -> None:
     for child in children:
         child.start()
     presence_id = uuid.uuid4().hex
+    stop_canary = Event()
     try:
         db = Database()
+        if app_config.canary.enabled:
+            Thread(
+                target=huntcanary.serve,
+                args=(db, args.group_id, stop_canary),
+                daemon=True,
+            ).start()
         # The reaper: leases of dead workers go back to the queue.
         interval = min(5.0, lease_seconds() / 3)
         timing = None
@@ -81,6 +89,7 @@ def main() -> None:
         # Let the service supervisor restart the daemon and workers together.
         raise SystemExit("An mquery worker exited")
     finally:
+        stop_canary.set()
         for child in children:
             if child.is_alive():
                 child.terminate()

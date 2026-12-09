@@ -2,7 +2,10 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     ForeignKey,
+    Index,
     Integer,
+    SmallInteger,
+    text,
 )
 from sqlmodel import SQLModel, Field, Relationship, Column
 from typing import Optional, Union, TYPE_CHECKING
@@ -14,6 +17,14 @@ if TYPE_CHECKING:
 
 class JobAgent(SQLModel, table=True):
     """Information about job relating to a specific agent group."""
+
+    __table_args__ = (
+        Index(
+            "ix_jobagent_canary_pending",
+            "agent_id",
+            postgresql_where=text("canary_attempts IS NOT NULL"),
+        ),
+    )
 
     id: Union[int, None] = Field(default=None, primary_key=True)
     generation_id: Optional[int] = Field(
@@ -39,6 +50,12 @@ class JobAgent(SQLModel, table=True):
     )
     """Catalog ids up to this one have their outcome from the job's
     reused_from search, and are not selected again."""
+
+    canary_attempts: Optional[int] = Field(
+        default=None, sa_column=Column(SmallInteger)
+    )
+    """Attempts at the pending canary audit of this scope; NULL when none
+    is pending."""
 
     start_id: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     high_water: Optional[int] = Field(

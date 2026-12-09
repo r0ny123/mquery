@@ -947,9 +947,8 @@ def store_sample(source: str, store_dir: str) -> str:
     except OSError as exc:
         raise BackendError(f"Cannot read {source!r}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
-    tag = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
     folder = Path(os.path.realpath(store_dir)) / digest[:2]
-    path = folder / f"{digest}-{tag}{samples.SUFFIX}"
+    path = folder / samples.store_filename(digest, source)
     _check_manifest_path(str(path))
     if path.exists():
         return str(path)

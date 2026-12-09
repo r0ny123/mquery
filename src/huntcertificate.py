@@ -4,14 +4,17 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import groupby
 import json
+import logging
 from struct import Struct
 from typing import Any, Iterable, NamedTuple
 
-from sqlalchemy import text
-from sqlmodel import Session, select
+from sqlalchemy import text, update
+from sqlmodel import Session, col, select
 
-from .lib import yarax
+from .config import app_config
+from .lib import indexbackend, yarax
 from .models.job import Job, JobStatus
+from .models.jobagent import JobAgent
 from .models.yarax import YaraxJob, YaraxRuleset
 
 
@@ -31,7 +34,8 @@ def candidate_digest(ids: Iterable[int]) -> str:
 SCOPE = """
 WITH pins AS (
     SELECT b.id, b.agent_id, a.name, b.tail_watermark, b.reuse_floor,
-           b.raw_rechecked_ns, g.watermark, g.manifest, g.not_indexed,
+           b.raw_rechecked_ns, b.generation_id, g.watermark, g.manifest,
+           g.not_indexed,
            (SELECT min(d.stream_floor) FROM jobdataset d
             WHERE d.job_agent_id = b.id) AS stream_floor
     FROM jobagent b JOIN agentgroup a ON a.id = b.agent_id
@@ -226,7 +230,7 @@ def build(
         and scope.inherited >= 0
         and scope.excluded >= 0
     )
-    return dict(
+    certificate = dict(
         version=1,
         **scope.fields,
         rule_plan_hash=plan_hash,
@@ -236,6 +240,47 @@ def build(
         ),
         coverage_ok=covered,
     )
+    if app_config.canary.enabled and covered and scope.excluded > 0:
+        try:
+            # An audit that cannot be set up only goes without a canary.
+            with session.begin_nested():
+                if canary := _pending_canary(session, job, work, admitted):
+                    certificate["canary"] = canary
+        except Exception:
+            logging.exception("could not queue the canary of a hunt")
+    return certificate
+
+
+def _pending_canary(
+    session: Session, job: Job, work: Job, admitted: YaraxJob | None
+) -> dict[str, Any]:
+    if (
+        job.sweep_id is not None
+        or job.index_backend != indexbackend.S2
+        or indexbackend.resolve_s2_ir(job, admitted) == indexbackend.ALL
+    ):
+        return {}
+    pins = (
+        session.connection()
+        .execute(
+            text(
+                SCOPE + "SELECT id, name, generation_id FROM pins "
+                "WHERE generation_id IS NOT NULL AND stream_floor IS NULL"
+            ),
+            {"work": work.internal_id, "pin": work.pinned_ns},
+        )
+        .all()
+    )
+    if pins:
+        session.execute(
+            update(JobAgent)
+            .where(col(JobAgent.id).in_([pin.id for pin in pins]))
+            .values(canary_attempts=0)
+        )
+    return {
+        pin.name: {"status": "pending", "generation_id": pin.generation_id}
+        for pin in pins
+    }
 
 
 def verify(session: Session, job_id: str) -> bool:

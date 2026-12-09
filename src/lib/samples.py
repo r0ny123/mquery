@@ -10,6 +10,7 @@ indexes the decoded bytes too.
 """
 
 import os
+from hashlib import sha256
 from typing import List, Optional
 
 import zstandard
@@ -27,6 +28,11 @@ class Damaged(Exception):
 
 class TooLarge(Exception):
     """The sample holds more bytes than it may."""
+
+
+def store_filename(digest: str, source: str) -> str:
+    tag = sha256(os.fsencode(source)).hexdigest()[:16]
+    return f"{digest}-{tag}{SUFFIX}"
 
 
 def encode(data: bytes) -> bytes:

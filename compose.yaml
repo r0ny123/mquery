@@ -29,6 +29,7 @@ x-mquery: &mquery
     DATABASE_URL: postgresql://postgres@postgres:5432/mquery
     DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
     MQUERY_PLUGINS: ${MQUERY_PLUGINS:-}
+    CANARY_ENABLED: ${CANARY_ENABLED:-false}
   depends_on: &mquery-deps
     postgres:
       condition: service_healthy
