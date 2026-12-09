@@ -200,8 +200,12 @@ class PackWriter:
             old = self.unsynced.pop(str(self.dir / f"{number:08d}.pack"), None)
             if old is not None:
                 os.close(old)
+            if not number:  # Nothing was there before.
+                self.fd, self.number, self.size = None, 0, 0
+                return
             self._open(number)
-        assert self.fd is not None
+        if self.fd is None:  # Nothing was appended.
+            return
         os.ftruncate(self.fd, size)
         os.fsync(self.fd)
         self.size = size

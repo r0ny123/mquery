@@ -2412,6 +2412,48 @@ def test_migrate_store_resumes_and_scans_the_same(
     assert ursadb_env.matched(after) == ursadb_env.matched(before)
 
 
+def test_refused_migration_batches_leave_no_unnamed_pack(
+    ursadb_env, tmp_path, monkeypatch
+):
+    db, store = ursadb_env.db, tmp_path / "store"
+    data_dir = str(ursadb_env.data_dir)
+    indexer.group_dirs(data_dir, "default")
+    monkeypatch.setattr(samples, "PACK_BYTES", 300)
+    raw = []
+    for i in range(6):
+        raw.append(str(ursadb_env.corpus_dir / f"s{i}"))
+        Path(raw[-1]).write_bytes(os.urandom(200))
+    legacy = {_legacy_sample(str(store), source): source for source in raw}
+    db.register_catalog_files("default", list(legacy), legacy)
+    real_commit, calls = samplestore._commit_moves, []
+
+    def commit(*args):
+        calls.append(1)
+        if len(calls) != 1:
+            raise RuntimeError("stopped")
+        real_commit(*args)
+
+    monkeypatch.setattr(samplestore, "_commit_moves", commit)
+    calls.append(1)  # Refused at the first commit: no pack is left.
+    with pytest.raises(RuntimeError):
+        samplestore.migrate_store(db, str(store), data_dir, batch=2)
+    assert list(samples.pack_numbers(store / "packs")) == []
+    # Refused in the second batch: its packs are dropped too, and a rerun
+    # moves the rest.
+    calls.clear()
+    with pytest.raises(RuntimeError):
+        samplestore.migrate_store(db, str(store), data_dir, batch=2)
+    assert samplestore.verify_store(db, str(store)) == []
+    monkeypatch.setattr(samplestore, "_commit_moves", real_commit)
+    assert samplestore.migrate_store(db, str(store), data_dir, batch=2) == 4
+    assert samplestore.verify_store(db, str(store)) == []
+
+
+def test_rewind_on_a_store_without_a_pack_is_a_noop(tmp_path):
+    with samples.PackWriter(str(tmp_path / "store")) as writer:
+        writer.rewind(writer.number, writer.size)
+
+
 def test_compact_store_drops_retired_samples(
     ursadb_env, tmp_path, monkeypatch, capsys
 ):
@@ -2507,7 +2549,7 @@ def test_store_commands_keep_packs_the_catalog_does_not_name(
     assert os.path.exists(first)
     missing = [p for p, pack in zip(paths, packs, strict=True) if pack == last]
     assert sorted(samplestore.verify_store(db, str(store))) == sorted(
-        [(first, "no catalog row names this pack")]
+        [(first, samplestore.UNNAMED)]
         + [(path, "pack missing") for path in missing]
     )
 
