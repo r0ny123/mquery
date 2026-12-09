@@ -20,12 +20,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+from itertools import groupby
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
 import stat
+from struct import Struct, error as StructError
 import subprocess
 import sys
 import tempfile
@@ -55,9 +57,6 @@ from .models.job import Job
 from .models.jobagent import JobAgent
 from .util import setup_logging
 
-# Segment count above which chunking gets a warning (once per group).
-MANY_SEGMENTS = 64
-_warned_many: Set[str] = set()
 PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 # Exit code of the scrub child when the segment is corrupt. Any other
 # exit or signal means the check did not run to the end.
@@ -78,7 +77,6 @@ class Options:
     run_mib: Optional[int] = None
     workers: Optional[int] = None
     # Build chunked segments, chunks of about this many bytes (None: off).
-    # s2 can't compact them, so they stay as built.
     chunk_bytes: Optional[int] = None
     # Every segment is scrubbed (verified in full) this often, one at a
     # time, at least scrub_interval seconds apart.
@@ -266,6 +264,33 @@ def compaction_inputs(
         ):
             return group
     return []
+
+
+def _compaction_kind(
+    entry: Tuple[SegmentSpec, Any],
+) -> Optional[Tuple[int, int, int, int]]:
+    spec, segment = entry
+    if not segment.capabilities & indexbackend.CAP_UNITS:
+        return None
+    # The s2 v1 header gives the section count and table. The units
+    # section (9) starts with the window, min, average and max chunk sizes.
+    header = Struct("<8sHH20x")
+    section = Struct("<I4xQQ")
+    params = Struct("<4I")
+    try:
+        with open(fs_path(spec.path), "rb") as handle:
+            magic, version, count = header.unpack(handle.read(header.size))
+            if (magic, version) == (b"URS2SEG\0", 1):
+                table = handle.read(section.size * count)
+                for section_id, offset, size in section.iter_unpack(table):
+                    if section_id == 9 and size >= params.size:
+                        handle.seek(offset)
+                        return params.unpack(handle.read(params.size))
+    except (OSError, StructError, OverflowError) as exc:
+        raise BackendError(
+            f"Cannot read chunk parameters for {spec.path!r}"
+        ) from exc
+    raise BackendError(f"Cannot read chunk parameters for {spec.path!r}")
 
 
 def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
@@ -471,25 +496,15 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
         # A segment whose file changed is read through here, where no
         # search waits for it.
         opened = indexbackend.open_segments(specs, db.engine)
-        # Only segments newer than the last chunked one can be merged.
-        chunked = [
-            n + 1
-            for n, segment in enumerate(opened)
-            if segment.capabilities & indexbackend.CAP_UNITS
-        ]
-        merge = compaction_inputs(
-            specs[max(chunked, default=0) :], opts.min_merge
-        )
-        if opts.chunk_bytes is not None and len(specs) >= MANY_SEGMENTS:
-            if agent_group not in _warned_many:
-                _warned_many.add(agent_group)
-                logging.warning(
-                    "%s has %d segments and chunked segments are never "
-                    "compacted: use larger batches (--batch-size, "
-                    "--batch-mib)",
-                    agent_group,
-                    len(specs),
-                )
+        merge = []
+        for _, run in groupby(
+            zip(specs, opened, strict=True), key=_compaction_kind
+        ):
+            merge = compaction_inputs(
+                [spec for spec, _ in run], opts.min_merge
+            )
+            if merge:
+                break
         batch: Sequence[Any] = []
         if not merge:
             recheck_raw(db, agent_group, prev, opts.recheck_limit)
@@ -1152,7 +1167,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         default=None,
         help="build chunked segments, chunks of about this many bytes "
         f"(at least {MIN_CHUNK_BYTES}), "
-        "for the translator's near nodes (they are never compacted)",
+        "for the translator's near nodes",
     )
     run_p.add_argument("--poll-interval", type=float, default=5.0)
     run_p.add_argument(
