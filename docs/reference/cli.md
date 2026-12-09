@@ -119,10 +119,10 @@ usage: mquery-s2-indexer run [-h] [--data-dir DATA_DIR]
 | `--s2-bin S2_BIN` | `$MQUERY_S2_BIN`, else `s2` on `PATH` | Path of the `s2` program. |
 | `--batch-size N` | `100000` | Most files in one batch. |
 | `--batch-mib N` | `32768` (32 GiB) | End a batch once its files hold this many MiB. At least 1. |
-| `--min-merge N` | `32` | Merge this many segments of one size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
+| `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
 | `--run-mib N` | not passed | Passed to `s2 build --run-mib`. |
 | `--workers N` | not passed | Passed to `s2 build --workers`. |
-| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments are not compacted yet, so use large batches; the indexer warns once a group has 64 segments. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
+| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
 | `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
 | `--scrub-days N` | `scrub_days` setting, `30` | Days between full verifications of each segment. |
 | `--scrub-interval SECONDS` | `600` | Least time between two scrubs. Each scrub verifies one segment. |
