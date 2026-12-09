@@ -32,6 +32,7 @@ import logging
 import multiprocessing
 import threading
 import time
+from collections import Counter
 from contextlib import closing
 from typing import (
     AbstractSet,
@@ -726,6 +727,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     found: Dict[int, List[Match]] = {m.internal_id: [] for m in searches}
     errored = dict.fromkeys(found, 0)
     timeouts = dict.fromkeys(found, 0)
+    counts: dict[int, Counter[str]] = {id: Counter() for id in found}
     filtered = scanned_bytes = read_bytes = timed_out = 0
     by_id = {m.internal_id: m for m in searches}
     # Files that were not plainly scanned: [name, outcome] for a filtered
@@ -769,6 +771,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                     read_bytes += disk
                     before = sum(timeouts.values())
                     for member_id, outcome in outcomes.items():
+                        counts[member_id][outcome.kind] += 1
                         if outcome.kind == yarax.MATCH:
                             assert digest is not None
                             found[member_id].append(
@@ -826,6 +829,10 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         scan_cpu_ns=scanner.cpu_ns - cpu_ns,
         scan_ns=time.monotonic_ns() - started,
         read_bytes=read_bytes,
+        outcome_counts={
+            str(id): dict(tally, filtered=filtered)
+            for id, tally in counts.items()
+        },
         fan_out={
             member_id: (
                 found[member_id],

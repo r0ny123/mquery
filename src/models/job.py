@@ -125,6 +125,9 @@ class Job(JobView, table=True):
     """Time the submission spent translating the rules, and the rest of
     its time before the search was queued."""
     scan_timeouts: int = _counter()
+    certificate: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     bytes_read: int = _counter()
     index_bytes: int = _counter()
     scan_cpu_ns: int = _counter()

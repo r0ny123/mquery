@@ -119,6 +119,10 @@ class IndexGeneration(SQLModel, table=True):
         default=0,
         sa_column=Column(BigInteger, nullable=False, server_default="0"),
     )
+    raw_rechecked_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """When the indexer's latest successful rolling raw check finished."""
 
 
 class VerifiedSegment(SQLModel, table=True):

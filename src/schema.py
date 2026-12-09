@@ -93,8 +93,12 @@ class ParseResponseSchema(BaseModel):
     parsed: str
 
 
+class JobResult(JobView):
+    certificate: Optional[Dict[str, Any]] = None
+
+
 class MatchesSchema(BaseModel):
-    job: JobView
+    job: JobResult
     matches: List[Dict]
     next_cursor: Optional[int] = None
     """Pass as `after` to get the next page (only set on a full page)."""
@@ -170,5 +174,5 @@ class HuntAccounting(BaseModel):
     admission_seconds: Optional[float] = None
 
 
-class JobDetail(JobView):
+class JobDetail(JobResult):
     accounting: HuntAccounting

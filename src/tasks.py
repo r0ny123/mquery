@@ -1,4 +1,5 @@
 import os
+from collections import Counter
 from typing import Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
@@ -327,8 +328,10 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     scan_ns = monotonic_ns() - started
     matches = []
     exceptions: List[List[str]] = []
+    outcomes: Counter[str] = Counter()
     filtered = errored = timeouts = scanned_bytes = read_bytes = 0
     for name, outcome, meta in results:
+        outcomes[outcome.kind if outcome else FILTERED] += 1
         read_bytes += outcome.disk if outcome else 0
         if outcome is None:
             filtered += 1
@@ -360,6 +363,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         scan_cpu_ns=results.cpu_ns,
         scan_ns=scan_ns,
         read_bytes=read_bytes,
+        outcome_counts={str(job.internal_id): dict(outcomes)}
+        if [name for name, _, _ in results] == files
+        else None,
     )
 
 

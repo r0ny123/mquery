@@ -31,7 +31,7 @@ from struct import Struct, error as StructError
 import subprocess
 import sys
 import tempfile
-from time import sleep, time
+from time import sleep, time, time_ns
 from typing import (
     Any,
     Collection,
@@ -462,11 +462,19 @@ def recheck_raw(
             and filerecord.stamp(info) != raw_stamp
         ):
             changed.append(path)
-    if not changed:
-        return 0
-    return len(
+    registered = (
         db.register_catalog_files(agent_group, changed, skip_unchanged=True)
+        if changed
+        else []
     )
+    with db.session() as session:
+        session.execute(
+            update(IndexGeneration)
+            .where(*current)
+            .values(raw_rechecked_ns=time_ns())
+        )
+        session.commit()
+    return len(registered)
 
 
 def step(db: Database, agent_group: str, opts: Options) -> bool:

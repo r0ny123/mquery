@@ -1,0 +1,262 @@
+"""Finish and replay the coverage record of a catalog-backed search."""
+
+from collections import Counter, defaultdict
+from hashlib import sha256
+from itertools import groupby
+import json
+from struct import Struct
+from typing import Any, Iterable, NamedTuple
+
+from sqlalchemy import text
+from sqlmodel import Session, select
+
+from .lib import yarax
+from .models.job import Job, JobStatus
+from .models.yarax import YaraxJob, YaraxRuleset
+
+
+def _json_hash(value: Any) -> str:
+    return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def candidate_digest(ids: Iterable[int]) -> str:
+    """SHA-256 of distinct, ascending catalog IDs as big-endian uint64s."""
+    digest = sha256()
+    pack = Struct(">Q").pack
+    for file_id, _ in groupby(ids):
+        digest.update(pack(file_id))
+    return digest.hexdigest()
+
+
+SCOPE = """
+WITH pins AS (
+    SELECT b.id, b.agent_id, a.name, b.tail_watermark, b.reuse_floor,
+           b.raw_rechecked_ns, g.watermark, g.manifest, g.not_indexed,
+           (SELECT min(d.stream_floor) FROM jobdataset d
+            WHERE d.job_agent_id = b.id) AS stream_floor
+    FROM jobagent b JOIN agentgroup a ON a.id = b.agent_id
+    LEFT JOIN indexgeneration g ON g.id = b.generation_id
+    WHERE b.job_id = :work AND b.tail_watermark IS NOT NULL
+), omitted AS (
+    SELECT p.id AS pin_id, n.id
+    FROM pins p CROSS JOIN LATERAL unnest(p.not_indexed) AS n(id)
+), scope AS (
+    SELECT c.id, p.agent_id, c.source IS NULL AS raw,
+           coalesce(c.retired_ns <= :pin, c.retired_ns IS NOT NULL) AS retired,
+           c.source IS NOT NULL AND c.id <= coalesce(p.reuse_floor, 0)
+               AS inherited,
+           c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL
+               OR p.stream_floor IS NOT NULL AS mandatory,
+           coalesce(p.stream_floor = 0, false) AS scans_inherited
+    FROM pins p JOIN catalogfile c
+      ON c.agent_group = p.name AND c.id <= p.tail_watermark
+    LEFT JOIN omitted o ON o.pin_id = p.id AND o.id = c.id
+)
+"""
+
+
+class ScopeEvidence(NamedTuple):
+    fields: dict[str, Any]
+    counts: dict[str, Counter[str]]
+    covered_batches: Counter[str]
+    batches: int
+    exact_candidates: bool
+    inherited: int
+    excluded: int
+
+
+def catalog_evidence(
+    session: Session, work: Job
+) -> tuple[dict[str, Any], int, int]:
+    """The catalog side of the certificate, read as of the scope pin:
+    its fields, the inherited and the required file counts."""
+    params = dict(work=work.internal_id, pin=work.pinned_ns)
+    connection = session.connection()
+    pins = connection.execute(
+        text(
+            SCOPE
+            + "SELECT name, manifest, not_indexed, raw_rechecked_ns FROM pins"
+        ),
+        params,
+    ).all()
+    catalog, raw, retired, inherited, required = connection.execute(
+        text(
+            SCOPE
+            + """
+            SELECT count(*) FILTER (WHERE NOT retired),
+                   count(*) FILTER (WHERE raw AND NOT retired),
+                   count(*) FILTER (WHERE retired),
+                   count(*) FILTER (WHERE inherited AND NOT retired),
+                   count(*) FILTER (WHERE mandatory AND NOT retired
+                                    AND (NOT inherited OR scans_inherited))
+            FROM scope
+            """
+        ),
+        params,
+    ).one()
+    omitted_ids = sorted(
+        id for _, _, omitted, _ in pins for id in omitted or []
+    )
+    fields = dict(
+        pinned_ns=work.pinned_ns,
+        manifest_hash=_json_hash(
+            {name: manifest for name, manifest, _, _ in pins}
+        ),
+        catalog_files=catalog,
+        raw_rows=raw,
+        raw_rechecked_ns={name: checked for name, _, _, checked in pins},
+        retired_rows=retired,
+        not_indexed_count=len(omitted_ids),
+        not_indexed_sha256=candidate_digest(omitted_ids),
+    )
+    return fields, inherited, required
+
+
+def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
+    """Check the actual queued IDs against the catalog as of the scope pin."""
+    params = dict(work=work.internal_id, pin=work.pinned_ns)
+    connection = session.connection()
+    fields, inherited, required = catalog_evidence(session, work)
+    catalog = fields["catalog_files"]
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    covered_batches: Counter[str] = Counter()
+    batches = 0
+    with connection.execute(
+        text(
+            "SELECT count, cardinality(candidate_ids), outcome_counts "
+            "FROM jobdelivery WHERE job_id = :work AND part >= 0 AND state = 'done'"
+        ).execution_options(yield_per=1024),
+        params,
+    ) as rows:
+        for count, id_count, outcomes in rows:
+            batches += 1
+            for member, tally in (outcomes or {}).items():
+                counts[member].update(tally)
+                if count == id_count == sum(tally.values()):
+                    covered_batches[member] += 1
+
+    selected = valid = required_seen = inherited_seen = 0
+    with connection.execute(
+        text(
+            SCOPE
+            + """
+            SELECT n.id, s.id IS NOT NULL,
+                   s.mandatory AND (NOT s.inherited OR s.scans_inherited),
+                   s.inherited
+            FROM jobdelivery d CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
+            LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
+                              AND NOT s.retired
+            WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
+              AND n.id IS NOT NULL
+            ORDER BY n.id
+            """
+        ).execution_options(yield_per=4096),
+        params,
+    ) as rows:
+
+        def ids():
+            nonlocal selected, valid, required_seen, inherited_seen
+            previous = None
+            for file_id, in_scope, mandatory, reused in rows:
+                if file_id == previous:
+                    continue
+                previous = file_id
+                selected += 1
+                valid += in_scope
+                required_seen += bool(mandatory)
+                inherited_seen += bool(reused)
+                yield file_id
+
+        digest = candidate_digest(ids())
+    # The streamed IDs count once even if a batch repeats one of them.
+    inherited -= inherited_seen
+    return ScopeEvidence(
+        dict(
+            fields,
+            candidate_count=selected,
+            candidate_digest=digest,
+        ),
+        counts,
+        covered_batches,
+        batches,
+        bool(fields["raw_rechecked_ns"])
+        and selected == valid == work.total_files
+        and required_seen == required,
+        inherited,
+        catalog - valid - inherited,
+    )
+
+
+def build(
+    session: Session, job: Job, work: Job, scope: ScopeEvidence | None = None
+) -> dict[str, Any]:
+    scope = scope if scope is not None else scope_evidence(session, work)
+    assert job.internal_id is not None
+    admitted = session.get(YaraxJob, job.internal_id)
+    plan_hash = admitted.plan_hash if admitted else None
+    if plan_hash is None:
+        # A run-local search (e.g. with a file limit) has no reusable plan.
+        # Identify its admitted rule and query without making it reusable.
+        compiled = (
+            session.get(YaraxRuleset, admitted.ruleset_id)
+            if admitted and admitted.ruleset_id is not None
+            else None
+        )
+        plan_hash = _json_hash(
+            dict(
+                source=yarax.source_sha256(job.raw_yara),
+                compiled=compiled.compiled_sha256 if compiled else None,
+                options=compiled.options if compiled else None,
+                translator=admitted.translator_key if admitted else None,
+                translation=admitted.translation if admitted else None,
+                query=job.ursadb_query,
+                files_limit=job.files_limit,
+                required_plugins=sorted(job.required_plugins),
+            )
+        )
+    member = str(job.internal_id)
+    counts = {
+        kind: scope.counts.get(member, {}).get(kind, 0)
+        for kind in (*yarax.OUTCOMES, "filtered")
+    }
+    covered = (
+        scope.exact_candidates
+        and scope.covered_batches[member] == scope.batches
+        and sum(counts.values()) == scope.fields["candidate_count"]
+        and scope.inherited >= 0
+        and scope.excluded >= 0
+    )
+    return dict(
+        version=1,
+        **scope.fields,
+        rule_plan_hash=plan_hash,
+        engine_build_hash=admitted.engine_build_hash if admitted else None,
+        outcome_counts=dict(
+            counts, reused=scope.inherited, index_excluded=scope.excluded
+        ),
+        coverage_ok=covered,
+    )
+
+
+def verify(session: Session, job_id: str) -> bool:
+    """Replay the catalog scope of a finished job and check the stored
+    counts against it. The candidate IDs are not kept once the certificate
+    is stored (only their digest), so those are not replayed."""
+    job = session.exec(select(Job).where(Job.id == job_id)).one_or_none()
+    if job is None or job.status != JobStatus.done or job.certificate is None:
+        return False
+    work = session.get(Job, job.sweep_id) if job.sweep_id else job
+    if work is None:
+        return False
+    cert = job.certificate
+    fields, _, _ = catalog_evidence(session, work)
+    counts = cert["outcome_counts"]
+    reused, excluded = counts["reused"], counts["index_excluded"]
+    return (
+        cert["coverage_ok"]
+        and all(cert.get(key) == value for key, value in fields.items())
+        and sum(counts[kind] for kind in (*yarax.OUTCOMES, "filtered"))
+        == cert["candidate_count"]
+        and cert["candidate_count"] + reused + excluded
+        == cert["catalog_files"]
+    )

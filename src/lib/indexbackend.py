@@ -655,12 +655,15 @@ def candidate_rows(
     floor: int = 0,
     index_read: Callable[[int], None] = lambda size: None,
     rescanned: Callable[[int], None] = lambda count: None,
+    *,
+    with_ids: bool = False,
 ) -> Iterator[Any]:
     """Yield one catalog column for each candidate in the pinned scope
     that the search it reuses, up to catalog id `floor`, left open. The
     bytes of index the select read go to `index_read`, and the number of
     candidates at or below `floor` (raw paths, scanned again) to
-    `rescanned`."""
+    `rescanned`. With `with_ids`, yield the catalog ID alongside the value.
+    """
     watermark, ids, omitted = _selected(
         session, group, generation_id, ir, remaining_ms, index_read=index_read
     )
@@ -708,7 +711,7 @@ def candidate_rows(
     for id, value, scan in catalog_rows():
         if scan:
             raw += id <= floor
-            yield value
+            yield (id, value) if with_ids else value
     rescanned(raw)
 
 
@@ -885,12 +888,15 @@ def select_dataset(
                 floor,
                 index_bytes.append,
                 rescanned.append,
+                with_ids=True,
             )
             expected = 0
             while chunk := list(islice(candidates, pop_size)):
+                ids = [id for id, _ in chunk]
+                names = [name for _, name in chunk]
                 staging_started = monotonic_ns()
                 if not agent.db.stage_batches(
-                    job.id, claim.token, expected, chunk
+                    job.id, claim.token, expected, names, candidate_ids=ids
                 ):
                     return
                 expected += len(chunk)
