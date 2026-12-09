@@ -51,7 +51,7 @@ usage: mquery-s2-indexer add [-h] [--store STORE | --force]
 | `--store STORE` | none | Copy the files into this directory, zstd-compressed, and index the copies. |
 | `--force` | off | Register raw files again even if they are unchanged. Not with `--store`. |
 
-Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. If you change a file without adding it again, searches can miss it.
+Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. `run` also rechecks these stamps itself, up to 1000 files per step in a rolling pass, and registers changed files again, so a file changed in place is indexed again once the pass reaches it.
 
 Every path is checked before any is registered. A path that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, stops the command with an error, and nothing from that call is added.
 
