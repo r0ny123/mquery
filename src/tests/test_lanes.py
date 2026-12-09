@@ -5,6 +5,7 @@ import os
 import signal
 import threading
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,7 +62,7 @@ def lane_hunt(hunt, monkeypatch):  # noqa: F811
     def candidate_rows(session, group, generation, tail, ir, *args, **kw):
         rows = real_rows(session, group, generation, tail, ir, *args, **kw)
         count = named(hunt.candidates, ir)
-        return rows if count is None else rows[:count]
+        return rows if count is None else islice(rows, count)
 
     monkeypatch.setattr(indexbackend, "candidate_rows", candidate_rows)
 
