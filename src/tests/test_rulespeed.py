@@ -433,3 +433,75 @@ def test_a_newer_marker_is_fresh_and_is_not_compiled_again(db, monkeypatch):
     assert app.yara_check(RuleCheckSchema(raw_yara=LOOP)) == {"errors": []}
     assert not admission.admit(db, LOOP).slow
     assert _marker(db) == rulespeed.VERSION + 1
+
+
+# Trimmed from signature-base: the four rules whose scan cost was
+# measured. Alone, three of them cost a little more than one rule does
+# (their search leaves YARA-X's fast path for few atoms) and add nothing
+# to a pack; only the one with a wide xor range does.
+XORED_URL = (
+    'rule SUSP_XORed_URL_In_EXE { strings: $s1 = "http://" xor '
+    '$s2 = "https://" xor $f1 = "http://" ascii condition: '
+    "uint16(0) == 0x5a4d and ($s1 and #s1 > #f1) or $s2 }"
+)
+OTHER_THREE = [
+    "rule IronTiger_Gh0stRAT_variant { strings: "
+    '$str1 = "Game Over Good Luck By Wind" nocase wide ascii '
+    '$str2 = "ReleiceName" nocase wide ascii '
+    '$str3 = "jingtisanmenxiachuanxiao.vbs" nocase wide ascii '
+    '$str4 = "Winds Update" nocase wide ascii fullword '
+    "condition: uint16(0) == 0x5a4d and any of ($str*) }",
+    "rule IMPLANT_2_v3 { strings: $STR1 = {C1 EB 07 8D ?? 01 32 1C ?? 33 D2} "
+    "$STR3 = {89 ?? ?? 89 ?? ?? 89 55 ?? 89 45 ?? 3B ?? 0F 83 ?? 00 00 00 8D"
+    " ?? ?? 8D ?? ?? FE} condition: uint16(0) == 0x5A4D and any of them }",
+    "rule IMPLANT_2_v1 { strings: $STR1 = { 8d ?? fa [2] e8 [2] FF FF C7 "
+    "[2-5] 00 00 00 00 8D [2-5] 5? 6a 00 6a 01} "
+    "condition: uint16(0) == 0x5A4D and all of them }",
+]
+
+
+def costly(source):
+    return yarax.compile_rules(source, serialize=False).slow
+
+
+def test_a_wide_xor_range_is_a_warning_that_says_why():
+    first, second = costly(XORED_URL)
+    assert first["code"] == "costly_xor" == second["code"]
+    start, end = first["start"], first["end"]
+    assert XORED_URL[start:end] == '$s1 = "http://" xor'
+    assert XORED_URL[second["start"] : second["end"]] == '$s2 = "https://" xor'
+    assert "256 variants" in first["message"]
+    assert "not changed for you" in first["message"]
+
+
+@pytest.mark.parametrize("source", OTHER_THREE)
+def test_the_other_slow_looking_rules_are_not_xor_warnings(source):
+    assert costly(source) == ()
+
+
+@pytest.mark.parametrize(
+    "declaration, flagged",
+    [
+        ('$a = "abcdef" xor', True),
+        ('$a = "abcdef" xor(0x01-0xff) ascii wide', True),
+        ('$a = "abcdef" wide xor(1-200)', True),
+        ('$a = "abcdef" xor(0x01-0x20)', False),
+        ('$a = "abcdef" xor(0x41)', False),
+        ('$a = "abcdef" ascii', False),
+        ('$a = "a xor b"', False),
+        ('$a = "abcdef" // xor', False),
+        ('$a = "abcdef" /* xor */ ascii', False),
+        ("$a = /ab+cdef/", False),
+        ('$b = "x" /* $a = "abcdef" xor */', False),
+    ],
+)
+def test_xor_is_flagged_only_for_a_wide_key_range(declaration, flagged):
+    source = f"rule r {{ strings: {declaration}\n condition: $a }}"
+    assert bool(rulespeed.costly_xor(source)) is flagged
+
+
+def test_the_xor_warning_reaches_the_editor_and_never_refuses(db):
+    result = app.yara_check(RuleCheckSchema(raw_yara=XORED_URL))
+    assert result["errors"] == []
+    assert [w["code"] for w in result["warnings"]] == ["costly_xor"] * 2
+    assert "256 variants" in result["warnings"][0]["message"]

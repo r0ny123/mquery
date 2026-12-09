@@ -15,10 +15,14 @@ import yara_x
 
 # Bump when the reasons or the rewrites change: verdicts stored with an
 # older one get their explanations again, once.
-VERSION = 1
+VERSION = 2
 
 SLOW_PATTERN = ("E018", "slow_pattern")
 SLOW_LOOP = "potentially_slow_loop"
+# Not a YARA-X diagnostic: the code of the xor warning made by costly_xor.
+COSTLY_XOR = "costly_xor"
+# An xor range of at least this many keys is a costly search.
+XOR_KEYS = 64
 
 # Bytes most files are full of: zero and FF fill, NOP and INT3 padding,
 # spaces.
@@ -438,4 +442,109 @@ def _presence_only(rest: str) -> bool:
     return not any(
         t in ("at", "in") or t[0] in "#@" or (t[0] == "!" and t != "!=")
         for t in tokens
+    )
+
+
+_XOR = re.compile(r"\bxor\b(?:\s*\(\s*(\w+)\s*(?:-\s*(\w+)\s*)?\))?")
+_DECLARATION = re.compile(r"\$\w*\s*=\s*")
+
+
+_MODIFIER = re.compile(
+    r"(nocase|wide|ascii|fullword|private|xor(?:\s*\([^)]*\))?"
+    r"|base64(?:wide)?(?:\s*\([^)]*\))?)(?!\w)"
+)
+
+
+def _modifier_run(text: str, i: int) -> Tuple[str, int]:
+    """The modifiers that follow a text pattern's string, ending at
+    text[i], and the index where the last of them ends."""
+    words, last, n = [], i, len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        after = _comment_end(text, i)
+        if after != i:
+            if after < 0:
+                break
+            i = after
+            continue
+        found = _MODIFIER.match(text, i)
+        if not found:
+            break
+        words.append(found.group(1))
+        i = last = found.end()
+    return " ".join(words), last
+
+
+def _xor_keys(tail: str) -> int:
+    """How many keys the xor modifier in `tail` tries, 0 if there is
+    none or it can't be read."""
+    found = _XOR.search(tail)
+    if not found:
+        return 0
+    low, high = found.groups()
+    if low is None:
+        return 256
+    try:
+        first = int(low, 0)
+        return int(high, 0) - first + 1 if high else 1
+    except ValueError:
+        return 0
+
+
+def costly_xor(source: Union[str, bytes]) -> List[Tuple[int, int, str]]:
+    """The text patterns that use xor with XOR_KEYS keys or more: the
+    byte span of each declaration, and why it is slow. Each key is a
+    separate pattern, 255 of them for a bare xor, so the search for it
+    costs 0.3-1.1 CPU seconds per GB however short or long the text,
+    where the same text without xor costs nothing. It is a warning only:
+    a narrower range is faster but matches fewer files, so no rewrite is
+    offered."""
+    raw = source if isinstance(source, bytes) else source.encode("utf-8")
+    # One character per byte, so the offsets are byte offsets.
+    text = raw.decode("latin-1")
+    found: List[Tuple[int, int, str]] = []
+    i, n = 0, len(text)
+    while i < n:
+        after = _comment_end(text, i)
+        if after < 0:
+            break
+        if after != i:
+            i = after
+            continue
+        c = text[i]
+        if c == '"':
+            i = _quoted_end(text, i, c)
+            if i < 0:
+                break
+            continue
+        declared = _DECLARATION.match(text, i) if c == "$" else None
+        if not declared:
+            i += 1
+            continue
+        j = declared.end()
+        if text.startswith('"', j):
+            end = _quoted_end(text, j, '"')
+            if end < 0:
+                break
+            tail, last = _modifier_run(text, end)
+            keys = _xor_keys(tail)
+            if keys >= XOR_KEYS:
+                found.append((i, last, _xor_reason(keys)))
+            i = end
+        else:
+            i = j
+    return found
+
+
+def _xor_reason(keys: int) -> str:
+    return (
+        f"The xor modifier makes YARA-X search for {keys} variants of "
+        "this text, one for each key, and each is a separate pattern in "
+        "its pre-search. That costs about 0.3-1 CPU seconds for every GB "
+        "scanned, however short or long the text is; the same text "
+        "without xor costs nothing. Narrowing the key range, for "
+        "example xor(0x01-0x20), is faster, but then files XORed with "
+        "other keys no longer match, so this is not changed for you."
     )

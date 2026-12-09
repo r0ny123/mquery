@@ -181,7 +181,7 @@ class LanesConfig(Config):
     # searches (see lanes.sweep_members).
     sweep_samples = key(cast=str, required=False, default="")
     sweep_rule_budget = key(
-        cast=non_negative_float, required=False, default=0.1
+        cast=non_negative_float, required=False, default=0.5
     )
     sweep_max_rules = key(cast=positive_int, required=False, default=1000)
     # Workers of each mquery-daemon process (out of its --scale) that

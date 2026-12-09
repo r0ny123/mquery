@@ -190,6 +190,33 @@ def _explained(
     return [(item, _speed(raw, item)) for item in items[:MAX_DIAGNOSTICS]]
 
 
+def _costly_xor(source: str) -> List[Tuple[Dict[str, Any], str]]:
+    """Warnings, in the form of YARA-X's, for the patterns that search
+    for many xor keys. Like the other reasons, they only help: when
+    finding them fails there are none."""
+    try:
+        found = rulespeed.costly_xor(source)
+    except Exception:
+        logging.debug("no xor warnings", exc_info=True)
+        return []
+    return [
+        (
+            {
+                "code": rulespeed.COSTLY_XOR,
+                "title": "pattern with a wide xor range",
+                "labels": [
+                    {
+                        "span": {"start": start, "end": end},
+                        "text": "xor with many keys",
+                    }
+                ],
+            },
+            reason,
+        )
+        for start, end, reason in found[:MAX_DIAGNOSTICS]
+    ]
+
+
 def _with_reason(
     message: str, errors: List[Dict[str, Any]], first: Optional[str]
 ) -> str:
@@ -336,6 +363,7 @@ def compile_rules(
     speed = (rulespeed.SLOW_LOOP, *rulespeed.SLOW_PATTERN)
     loops = [w for w in warnings if w.get("code") in speed]
     slow = [(w, r) for w, r in _explained(source.encode("utf-8"), loops) if r]
+    slow += _costly_xor(source)
     blob = b""
     if serialize:
         buffer = io.BytesIO()
@@ -702,7 +730,8 @@ def measure_isolated(
 ) -> Tuple[Optional[str], Optional[float]]:
     """A fingerprint of the files of `sample` ((path, name, stored) each)
     that the bounded child read ("" for none), and the CPU seconds per GB
-    the rules of `source` add to a scan of them over an empty ruleset.
+    the rules of `source` add to a scan of them over a fixed pack of 40
+    rules that match nothing, the way they add to a shared sweep.
     Running out of time is infinitely slow; a failure costs None."""
     request = _child_request(source, options, timeout, memory, None, False)
     request["cpu"] += 5  # The deadline comes first: out of time is slow.
@@ -722,6 +751,24 @@ def measure_isolated(
         return fingerprint, float(json.loads(tail))
     except (TypeError, ValueError):
         return fingerprint, math.inf if code is None else None
+
+
+def _ballast() -> str:
+    """Fixed rules that match nothing: enough atoms (80) that the search
+    is the automaton a shared sweep uses and not the faster one YARA-X
+    keeps for 64 atoms or fewer. A rule timed over one rule would pay
+    for that step, which it does not cost in a sweep."""
+    names = (
+        hashlib.sha256(str(n).encode()).hexdigest()[:10] for n in range(40)
+    )
+    return "".join(
+        f'rule _mquery_ballast{n} {{ strings: $a = "{name}" ascii wide '
+        "condition: $a }\n"
+        for n, name in enumerate(names)
+    )
+
+
+BALLAST = _ballast()
 
 
 def _measure_child(source: str, options: Options, raw: Dict[str, Any]) -> None:
@@ -747,11 +794,10 @@ def _measure_child(source: str, options: Options, raw: Dict[str, Any]) -> None:
                 return math.inf
         return time.process_time_ns() - started
 
-    rules = compile_rules(source, options, False).rules
-    # What any ruleset costs, shared in a sweep: one pass of the pattern
-    # search, and the modules it imports.
-    floor = 'rule floor { strings: $a = "mquery floor" condition: $a }\n'
-    floor += "".join(f'import "{name}"\n' for name in rules.imports())
+    rules = compile_rules(BALLAST + source, options, False).rules
+    # What a sweep costs without these rules: the pattern search over the
+    # atoms of a pack, and the modules the rules import.
+    floor = BALLAST + "".join(f'import "{name}"\n' for name in rules.imports())
     baseline = cpu_ns(compile_rules(floor, options, False).rules)
     out = sys.stdout.buffer
     out.write(json.dumps(digest.hexdigest() if size else "").encode() + b"\n")
