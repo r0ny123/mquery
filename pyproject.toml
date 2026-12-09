@@ -55,6 +55,7 @@ packages = [
 # process that runs its script again.
 script-files = [
     "src/scripts/mquery-daemon",
+    "src/scripts/mquery-indexer",
     "src/scripts/mquery-s2-indexer",
 ]
 

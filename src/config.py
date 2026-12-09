@@ -36,7 +36,7 @@ def non_negative_int(value: str) -> int:
 
 
 def near_span(value: str) -> int:
-    """Parse a near setting: a span in bytes, true for 256 (s2's default
+    """Parse a near setting: a span in bytes, true for 256 (ursadb's default
     window) or false for off (0)."""
     try:
         return 256 if strict_bool(value) else 0
@@ -140,8 +140,8 @@ class YaraxConfig(Config):
     translator_max_query = key(cast=int, required=False, default=1 << 20)
     # Ask the translator for near nodes: a string whose matches are at
     # most this many bytes long must have its grams within one chunk of a
-    # chunked s2 segment (see mquery-s2-indexer --chunk-bytes). true means
-    # 256, s2's window; keep it at or below the window segments are built
+    # chunked ursadb segment (see mquery-indexer --chunk-bytes). true means
+    # 256, ursadb's window; keep it at or below the window segments are built
     # with, or near nodes fall back to file level. 0 or false: off.
     translator_near = key(cast=near_span, required=False, default=0)
     # Keep a record of every file indexed from now on (YARA-X's pe, elf,
@@ -163,7 +163,7 @@ class LanesConfig(Config):
     # False keeps every search in the batch lane, first come first served.
     enabled = key(cast=strict_bool, required=False, default=False)
     # Lane boundaries, as the share of the indexed bytes a search's
-    # candidates take, measured on the pinned s2 index. Below
+    # candidates take, measured on the pinned ursadb index. Below
     # `interactive` a search is interactive, below
     # `batch` it is batch, and from there on it goes to the sweep. The
     # same shares of the indexed bytes are the lanes' byte budgets: a

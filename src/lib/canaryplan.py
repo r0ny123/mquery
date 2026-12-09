@@ -1,4 +1,4 @@
-"""Widen an s2 plan for audit sampling only."""
+"""Widen an ursadb plan for audit sampling only."""
 
 from typing import Any
 

@@ -37,7 +37,7 @@ services:
 
   indexer:
     <<: *dev
-    command: ["sh", "-c", "uv pip install -q --no-config --no-deps -e . && exec mquery-s2-indexer run"]
+    command: ["sh", "-c", "uv pip install -q --no-config --no-deps -e . && exec mquery-indexer run"]
 
   volume-init:
     image: mquery:dev

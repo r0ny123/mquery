@@ -1,7 +1,7 @@
 """Exact evaluators for yx2ursa output. Both raise on anything they do not know; they never guess.
 ev_ir(ir, data)     : the JSON IR (combined_ir / rules[].ir). `near` needs a Chunker: the subtree
                       must hold inside one unit of the file (a chunk, or a seam across a cut).
-                      With a Chunker, literals are taken as the s2 index takes them (`has`).
+                      With a Chunker, literals are taken as the ursadb index takes them (`has`).
 ev_text(query, data): the ursadb query text, parsed the way ursadb parses it: `&` and `|` have equal
                       precedence and group to the right; `{hex}` literal, `{}` = every file,
                       filesize bounds, `(min K of (a, b, ...))`, brackets.
@@ -76,7 +76,7 @@ def _wide4(w):
 
 
 def has(lit, data, grams=True):
-    """Whether an index would take `data` to hold `lit`. With `grams`, as s2
+    """Whether an index would take `data` to hold `lit`. With `grams`, as ursadb
     does: a 3-byte literal is its g3 gram, a longer one every g4 gram of it
     and every 8-byte window that is 4 printable UTF-16LE characters (w4)."""
     if not grams or len(lit) == 3:
@@ -89,7 +89,7 @@ def has(lit, data, grams=True):
 
 def _local(q, unit, data):
     """A `near` subtree on one unit of data: literals, and, or, nothing else.
-    3-byte literals are asked of the whole file, whose g3 grams s2 lists."""
+    3-byte literals are asked of the whole file, whose g3 grams ursadb lists."""
     if not isinstance(q, dict) or len(q) != 1:
         raise ValueError(f"unknown IR node in near {q!r}")
     if "lit" in q:

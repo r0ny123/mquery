@@ -13,7 +13,7 @@ class AgentGroupView(SQLModel):
 
 class AgentGroup(AgentGroupView, table=True):
     """Agent group is a group of processes working on a single
-    file group, with a shared storage, and a single s2 index.
+    file group, with a shared storage, and a single ursadb index.
     """
 
     id: Union[int, None] = Field(default=None, primary_key=True)

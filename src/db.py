@@ -843,7 +843,7 @@ class Database:
             job.finished = int(time())
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
-            elif job.index_backend == indexbackend.S2:
+            elif job.index_backend == indexbackend.URSADB:
                 session.info.setdefault("certify", set()).add(job.internal_id)
 
     def _no_verdict(self, session: Session, job: Job) -> str:
@@ -2237,7 +2237,7 @@ class Database:
     def _retry(self, job_id: JobId, now: int) -> None:
         with self.session() as session:
             job = session.exec(select(Job).where(Job.id == job_id)).one()
-        if not job.livehunt and job.index_backend != indexbackend.S2:
+        if not job.livehunt and job.index_backend != indexbackend.URSADB:
             self._give_up(
                 job_id,
                 now,
@@ -2451,11 +2451,11 @@ class Database:
                     build,
                     (yarax_translator or {}).get("translator_key"),
                 )
-            s2_pins = {}
+            ursadb_pins = {}
             if lane != lanes.SWEEP or shared_sweep:
                 for group in sorted(agents):
                     try:
-                        s2_pins[group] = indexbackend.pin(
+                        ursadb_pins[group] = indexbackend.pin(
                             session, group, retain=True
                         )
                     except Exception as exc:
@@ -2470,9 +2470,9 @@ class Database:
                     agents,
                     ursadb_query,
                     files_limit,
-                    s2=lanes.S2Scope(
+                    ursadb=lanes.UrsadbScope(
                         session,
-                        s2_pins,
+                        ursadb_pins,
                         ir,
                         ledger,
                         pinned_ns,
@@ -2480,7 +2480,9 @@ class Database:
                 )
             waits = lane == lanes.SWEEP and not shared_sweep
             for group in agents:
-                pinned[group] = PinnedScope([]) if waits else s2_pins[group]
+                pinned[group] = (
+                    PinnedScope([]) if waits else ursadb_pins[group]
+                )
 
             job = "".join(
                 secrets.choice(string.ascii_uppercase + string.digits)
@@ -2489,7 +2491,9 @@ class Database:
             now = pinned_ns // 10**9
             total = sum(len(scope.datasets) for scope in pinned.values())
             if not waits and not total:
-                raise SearchTopologyError("The worker groups have no s2 index")
+                raise SearchTopologyError(
+                    "The worker groups have no ursadb index"
+                )
             files_retired = sum(
                 indexbackend.retired_count(
                     session, group, scope.tail_watermark, pinned_ns
@@ -2532,7 +2536,7 @@ class Database:
                 byte_budget=byte_budget,
                 estimate=estimate,
                 shared_sweep=shared_sweep,
-                index_backend=indexbackend.S2,
+                index_backend=indexbackend.URSADB,
                 reuse_key=None if waits or ledger is None else plan_hash,
             )
             session.add(obj)
@@ -2681,7 +2685,7 @@ class Database:
             if not entry:
                 entry = AgentGroup(name=group_id)  # type: ignore
             # The column dates from ursadb v6 and is still required.
-            entry.ursadb_url = indexbackend.S2
+            entry.ursadb_url = indexbackend.URSADB
             entry.plugins_spec = plugins_spec
             entry.active_plugins = active_plugins
             session.add(entry)
@@ -2833,7 +2837,7 @@ class Database:
             return {row.path: row for row in rows}
 
     def generation_files(self) -> Dict[str, int]:
-        """The files in the current s2 generation of each worker group
+        """The files in the current ursadb generation of each worker group
         that has one, by "group:gen:N"."""
         with self.session() as session:
             rows = session.execute(
@@ -2852,7 +2856,7 @@ class Database:
         *,
         skip_unchanged: bool = False,
     ) -> List[int]:
-        """Add paths to the group's s2 catalog; `sources`
+        """Add paths to the group's ursadb catalog; `sources`
         maps the paths that are stored samples to the paths they were
         added from. Gives their catalog ids, which commit in the order
         they are handed out. With `skip_unchanged`, leave out raw files
@@ -3145,7 +3149,7 @@ class Database:
             opened = [
                 indexbackend.open_segment(spec, self.engine) for spec in gone
             ]
-            replaced, complete = indexbackend.s2py(
+            replaced, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(opened, '"all"')
             )
             if not complete:
@@ -3155,7 +3159,7 @@ class Database:
         # Segments are immutable, so select ids before taking the global
         # catalog lock to avoid stalling catalog inserts.
         checked = segments if replaced is None else fresh
-        ids, complete = indexbackend.s2py(
+        ids, complete = indexbackend.call_ursadb(
             "select", lambda m: m.select(checked, '"all"')
         )
         repeated = sum(s.file_count for s in checked) - len(ids)

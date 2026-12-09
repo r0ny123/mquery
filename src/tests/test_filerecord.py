@@ -14,7 +14,7 @@ import yara_x
 from sqlalchemy import create_engine, event
 from sqlmodel import SQLModel, select
 
-from .. import s2indexer, scanworker, tasks
+from .. import indexer, scanworker, tasks
 from ..db import Database
 from ..lib import filerecord, yarax
 from ..models.yarax import YaraxFilePath, YaraxFileRecord
@@ -333,7 +333,7 @@ def test_added_files_get_their_records_once(records):
         records.sample("small", FILES["kernel32_small"]),
     ]
     for _ in range(2):  # Adding the files again changes no record.
-        s2indexer.add_files(records.db, "default", paths)
+        indexer.add_files(records.db, "default", paths)
         with records.db.session() as session:
             assert len(session.exec(select(YaraxFilePath)).all()) == 2
             assert len(session.exec(select(YaraxFileRecord)).all()) == 2

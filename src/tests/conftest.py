@@ -14,16 +14,19 @@ import pytest
 from sqlalchemy import create_engine, text
 
 URL_VARIABLE = "MQUERY_TEST_DATABASE_URL"
-# The test image builds the s2 engine in, so there a missing engine is a
+# The test image builds the ursadb engine in, so there a missing engine is a
 # failure, not a reason to skip.
-REQUIRE_S2 = bool(os.environ.get("MQUERY_REQUIRE_S2"))
+REQUIRE_URSADB = bool(
+    os.environ.get("MQUERY_REQUIRE_URSADB")
+    or os.environ.get("MQUERY_REQUIRE_S2")  # deprecated name
+)
 
 
-def s2py_or_skip():
-    """The s2py binding, or a skip when it isn't installed."""
-    if REQUIRE_S2:
-        return importlib.import_module("s2py")
-    return pytest.importorskip("s2py")
+def ursadb_or_skip():
+    """The ursadb binding, or a skip when it isn't installed."""
+    if REQUIRE_URSADB:
+        return importlib.import_module("ursadb")
+    return pytest.importorskip("ursadb")
 
 
 def _postgres_tool(name):

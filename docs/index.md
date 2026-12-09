@@ -7,7 +7,7 @@ not every file.
 
 ![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](img/interface.gif)
 
-![mquery components: web UI and API, daemon workers, indexer, Postgres, the s2 index and the sample storage](img/architecture.svg)
+![mquery components: web UI and API, daemon workers, indexer, Postgres, the ursadb index and the sample storage](img/architecture.svg)
 
 You write a rule in the web UI, or send it to the HTTP API (interactive
 API docs are served at `/docs`). mquery compiles it
@@ -27,7 +27,7 @@ openssl rand -hex 24 > secrets/postgres_password && chmod 644 secrets/postgres_p
 cp .env.example .env            # set SAMPLES_DIR to your files
 docker compose up -d --wait
 docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-s2-indexer add default {} +'
+  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
 ```
 
 Then open <http://localhost>. [Install](getting-started/install.md) explains
@@ -41,4 +41,4 @@ each step.
 - [Architecture](explanation/architecture.md): what each part does and how a search runs.
 
 mquery is a fork of [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery).
-Its index, `s2`, lives in [r0ny123/ursadb](https://github.com/r0ny123/ursadb).
+Its index, `ursadb`, lives in [r0ny123/ursadb](https://github.com/r0ny123/ursadb).

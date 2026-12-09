@@ -1,4 +1,4 @@
-"""Lanes, the cost guard and the shared sweep, on the same s2 catalog and
+"""Lanes, the cost guard and the shared sweep, on the same ursadb catalog and
 real queue as test_completion."""
 
 import os
@@ -1220,6 +1220,6 @@ def test_a_search_in_a_sweep_shows_its_progress(tmp):
 
 def test_estimate_on_an_empty_catalog_is_zero():
     pin = indexbackend.PinnedScope(datasets=[])
-    scope = lanes.S2Scope(None, {"default": pin}, "{}")
+    scope = lanes.UrsadbScope(None, {"default": pin}, "{}")
     agents = {"default": SimpleNamespace(id=None)}
     assert lanes.estimate(agents, scope) == (0, lanes.Estimate(0.0, 0, 0))

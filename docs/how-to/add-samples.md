@@ -1,14 +1,14 @@
 # Add and index samples
 
 Files become searchable in two steps: you register them in the catalog
-with `mquery-s2-indexer add`, and the indexer service (`mquery-s2-indexer
+with `mquery-indexer add`, and the indexer service (`mquery-indexer
 run`) indexes everything new in the background. Commands on this page run
 inside the `indexer` container; see the [CLI reference](../reference/cli.md)
 for every flag.
 
 ```mermaid
 flowchart TD
-    F[files on disk] -->|mquery-s2-indexer add| C[(catalog in Postgres)]
+    F[files on disk] -->|mquery-indexer add| C[(catalog in Postgres)]
     C -->|indexer run picks up new ids| B[build a segment]
     B --> P[publish generation N]
     P --> S[searchable]
@@ -19,7 +19,7 @@ flowchart TD
 ## Register files where they are
 
 ```sh
-docker compose exec indexer mquery-s2-indexer add default /mnt/samples/a.exe /mnt/samples/b.dll
+docker compose exec indexer mquery-indexer add default /mnt/samples/a.exe /mnt/samples/b.dll
 ```
 
 `default` is the worker group. `add` takes files, not folders, so use
@@ -27,7 +27,7 @@ docker compose exec indexer mquery-s2-indexer add default /mnt/samples/a.exe /mn
 
 ```sh
 docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-s2-indexer add default {} +'
+  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
 ```
 
 Files are indexed in place. `add` skips a file it already registered if
@@ -77,7 +77,7 @@ folder must be writable by uid 10001. Then:
 
 ```sh
 docker compose exec indexer sh -c \
-  'mquery-s2-indexer add default --store /mnt/store /mnt/incoming/*.exe'
+  'mquery-indexer add default --store /mnt/store /mnt/incoming/*.exe'
 ```
 
 ## Watch the indexer
@@ -103,7 +103,7 @@ To stop searching a file, retire it by the path it was added under (or,
 for a stored sample, the path it was copied from):
 
 ```sh
-docker compose exec indexer mquery-s2-indexer retire /mnt/samples/a.exe
+docker compose exec indexer mquery-indexer retire /mnt/samples/a.exe
 ```
 
 A retired file is no longer a candidate, swept or reused from an earlier
@@ -135,7 +135,7 @@ If a segment turns out to be damaged, make the previous generation current
 again:
 
 ```sh
-docker compose exec indexer mquery-s2-indexer rollback default
+docker compose exec indexer mquery-indexer rollback default
 ```
 
 Use `--generation N` for an older one. The running indexer then indexes

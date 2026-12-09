@@ -19,12 +19,12 @@ text{font-family:Excalifont,"Comic Neue",sans-serif;fill:#4c1d95;text-anchor:mid
 <text x="470.0" y="276.0" class="s">N YARA-X workers</text>
 <rect x="700" y="220" width="260" height="80" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="2"/>
 <text x="830.0" y="252.0" class="t">Indexer</text>
-<text x="830.0" y="276.0" class="s">mquery-s2-indexer run</text>
+<text x="830.0" y="276.0" class="s">mquery-indexer run</text>
 <rect x="340" y="420" width="260" height="90" rx="12" fill="url(#hatch)" stroke="#6d28d9" stroke-width="2"/>
 <text x="470.0" y="457.0" class="t">Samples</text>
 <text x="470.0" y="481.0" class="s">files, or zstd store</text>
 <rect x="700" y="420" width="260" height="90" rx="12" fill="url(#hatch)" stroke="#6d28d9" stroke-width="2"/>
-<text x="830.0" y="457.0" class="t">s2 index</text>
+<text x="830.0" y="457.0" class="t">ursadb index</text>
 <text x="830.0" y="481.0" class="s">segment files</text>
 <line x1="240" y1="80" x2="338" y2="80" stroke="#6d28d9" stroke-width="2" marker-end="url(#ah)"/>
 <text x="289.0" y="72.0" class="l" text-anchor="middle">HTTP</text>

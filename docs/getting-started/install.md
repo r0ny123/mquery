@@ -25,7 +25,7 @@ Edit `.env`. The settings you most likely want to change:
 | Variable | Default | Set it to |
 |---|---|---|
 | `SAMPLES_DIR` | `./samples` | The folder with the files you want to search. |
-| `S2_DIR` | `./s2` | Where the index goes. Use your fastest disk. |
+| `URSADB_DIR` | `./s2` | Where the index goes. Use your fastest disk. |
 | `POSTGRES_DIR` | `./postgres` | Where the database goes. Also a fast disk. |
 | `MQUERY_PORT` | `80` | The port the web UI listens on. |
 | `MQUERY_WORKERS` | `4` | Scan processes. About one per spare core. |
@@ -56,7 +56,7 @@ indexes them in the background:
 
 ```sh
 docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-s2-indexer add default {} +'
+  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
 ```
 
 `/mnt/samples` is where `SAMPLES_DIR` is mounted inside the containers. The

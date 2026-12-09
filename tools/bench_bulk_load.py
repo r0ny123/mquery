@@ -1,4 +1,4 @@
-"""Compare the shipped indexer loop with one s2 build on the same files."""
+"""Compare the shipped indexer loop with one ursadb build on the same files."""
 
 import argparse
 from collections import Counter
@@ -53,7 +53,7 @@ def main():
     parser.add_argument(
         "work_dir", type=Path, help="a directory to create for this run"
     )
-    parser.add_argument("--s2-bin", required=True)
+    parser.add_argument("--ursadb-bin", required=True)
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument(
         "--batch-mib",
@@ -82,14 +82,14 @@ def main():
             parser.error("Set DATABASE_URL to a migrated, disposable database")
         from sqlmodel import select
 
-        from src import s2indexer
+        from src import indexer
         from src.db import Database
         from src.lib.indexbackend import parse_manifest
         from src.models.generation import IndexGeneration
 
         db = Database()
         group = f"bulk-bench-{uuid4().hex}"
-        ids = s2indexer.add_files(db, group, paths)
+        ids = indexer.add_files(db, group, paths)
 
     manifest, segment = work / "files.manifest", work / "reference.s2seg"
     manifest.write_text(
@@ -99,10 +99,10 @@ def main():
         encoding="utf-8",
     )
     _, build_wall = measure(
-        "s2 build",
+        "ursadb build",
         total,
         lambda: subprocess.run(
-            [args.s2_bin, "build", segment, manifest], check=True
+            [args.ursadb_bin, "build", segment, manifest], check=True
         ),
     )
     segment.unlink()
@@ -110,25 +110,25 @@ def main():
         return
 
     written = Counter()
-    run_s2 = s2indexer._run_s2
+    run_ursadb = indexer._run_ursadb
 
     def record_output(cmd, lock_fd=None):
-        run_s2(cmd, lock_fd)
+        run_ursadb(cmd, lock_fd)
         written[cmd[1]] += Path(cmd[2]).stat().st_size
 
     given = {
         "batch_mib": args.batch_mib,
         "min_merge": args.min_merge,
     }
-    opts = s2indexer.Options(
+    opts = indexer.Options(
         data_dir=work / "index",
-        s2_bin=args.s2_bin,
+        ursadb_bin=args.ursadb_bin,
         scrub_days=0,
         **{k: v for k, v in given.items() if v is not None},
     )
-    with patch.object(s2indexer, "_run_s2", record_output):
+    with patch.object(indexer, "_run_ursadb", record_output):
         steps, drain_wall = measure(
-            "s2indexer.drain", total, lambda: s2indexer.drain(db, group, opts)
+            "indexer.drain", total, lambda: indexer.drain(db, group, opts)
         )
     with db.session() as session:
         current = session.exec(
@@ -150,7 +150,7 @@ def main():
         measure(
             f"scrub of {len(specs)} segments",
             final,
-            lambda: s2indexer.scrub_all(db, group, opts, force=True),
+            lambda: indexer.scrub_all(db, group, opts, force=True),
         )
     if drain_wall > 1.5 * build_wall or ratio > 2:
         raise SystemExit(1)

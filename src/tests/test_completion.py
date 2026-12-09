@@ -53,7 +53,7 @@ def hunt(database_url, monkeypatch, tmp_path):
     db.register_active_agent(WORKER, {}, [])
     db.set_config_key("Mquery", "query_allow_slow", "true")
 
-    # Sample paths by name. They go into the worker group's s2 catalog,
+    # Sample paths by name. They go into the worker group's ursadb catalog,
     # in this order, when a search is submitted; with no generation built
     # a search scans every catalog file (the tail of the index).
     datasets = {"a": [], "b": []}
@@ -565,7 +565,7 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
         1,
         101,
     )
-    assert hunt.select_calls == ["s2:tail", "s2:tail"]
+    assert hunt.select_calls == ["ursadb:tail", "ursadb:tail"]
     assert hunt.scanned == hunt.datasets["a"]
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert [(step.start_offset, step.end_offset) for step in batches] == [
@@ -650,7 +650,7 @@ def test_select_is_leased_once(hunt):
     hunt.on_select = another_worker
     hunt.run_one()
     assert in_flight == [None]
-    assert hunt.select_calls == ["s2:tail"]
+    assert hunt.select_calls == ["ursadb:tail"]
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.attempt_no, job.total_files) == (

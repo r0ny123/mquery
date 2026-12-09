@@ -4,7 +4,7 @@ This page lists every mquery setting: the ones read from environment variables o
 
 ## Where settings come from
 
-The web server, `mquery-daemon` and `mquery-s2-indexer` read the same settings. Each setting belongs to a section and has a key. mquery looks for it in these places, in this order, and uses the first value it finds:
+The web server, `mquery-daemon` and `mquery-indexer` read the same settings. Each setting belongs to a section and has a key. mquery looks for it in these places, in this order, and uses the first value it finds:
 
 1. The environment variable `SECTION_KEY`, in upper case. For example, `yarax.scan_timeout` is `YARAX_SCAN_TIMEOUT`.
 2. `mquery.ini` in the current working directory.
@@ -96,7 +96,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `MQUERY_S2_BIN` | `mquery-s2-indexer run` | Path of the `s2` program, when `--s2-bin` is not given. Without either, `s2` is looked up on `PATH`. |
+| `MQUERY_URSADB_BIN` | `mquery-indexer run` | Path of the `ursadb` program, when `--ursadb-bin` is not given. Without either, `ursadb` is looked up on `PATH`. The old name `MQUERY_S2_BIN` still works, with a warning. |
 
 For the variables that `compose.yaml` reads, see [Compose](compose.md).
 

@@ -1,5 +1,5 @@
 """Coverage harness: for every rule, the files YARA-X matches must be among
-the files a real s2 index returns for the query mquery builds for that rule.
+the files a real ursadb index returns for the query mquery builds for that rule.
 
 equiv.py checks the queries by evaluating them in Python. This goes through
 the index instead, by rule and by file:
@@ -12,22 +12,22 @@ the index instead, by rule and by file:
      list, so each (rule, file) pair has one outcome on record.
   3. A rule that matched nothing gets planted positives (plant.py), which
      are scanned and indexed like any other file.
-  4. Everything is indexed into scratch s2 segments (the `s2` CLI), in a
+  4. Everything is indexed into scratch ursadb segments (the `ursadb` CLI), in a
      fixed number of datasets. Each dataset holds a canary file with a
      canary rule of its own.
-  5. Each rule's query is run per dataset through s2py, for the yx2ursa
+  5. Each rule's query is run per dataset through ursadb, for the yx2ursa
      translation: the rule's own query, and the combined query of its
      file, which is the one mquery sends.
 
 The run fails on a match that is not among the candidates, and also on
 anything that would let one hide: a file without a scan outcome, with two,
 or one nobody asked for; a file missing from the index or returned twice;
-a rule the translator has no query for; a query s2 rejects or does not
+a rule the translator has no query for; a query ursadb rejects or does not
 complete; a dataset without a canary, or a canary that does not come
 back.
 
-  python tools/equiv/s2_coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
-      --s2 ~/ursadb/target/release/s2 --work /tmp/cov \\
+  python tools/equiv/ursadb_coverage.py run --yx2ursa yx2ursa/target/release/yx2ursa \\
+      --ursadb ~/ursadb/target/release/ursadb --work /tmp/cov \\
       --rules signator=~/signator-rules/rules --corpus malpedia=~/malpedia
 
 With --near-span N --chunk-bytes M the queries carry `near` nodes and the
@@ -459,7 +459,7 @@ def canary(i):
     return data, rule
 
 
-# ---- s2 index -------------------------------------------------------------
+# ---- ursadb index -------------------------------------------------------------
 
 
 def free_port():
@@ -508,18 +508,18 @@ def check_index(listing, expected_paths, canary_paths, report):
             report.problem("file missing from the index", path=p)
 
 
-class S2Index:
-    """In-process stage-2 index built with the `s2` CLI and queried with s2py."""
+class UrsadbIndex:
+    """In-process index built with the `ursadb` CLI and queried with ursadb."""
 
-    def __init__(self, s2_bin, work, chunk_bytes=None):
-        import s2py
+    def __init__(self, ursadb_bin, work, chunk_bytes=None):
+        import ursadb
 
-        self.s2_bin = s2_bin
+        self.ursadb_bin = ursadb_bin
         self.chunking = (
             [] if chunk_bytes is None else ["--chunk-bytes", str(chunk_bytes)]
         )
-        self.s2py = s2py
-        self.dir = os.path.join(work, "s2db")
+        self.ursadb = ursadb
+        self.dir = os.path.join(work, "ursadb-index")
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         self.next_id = 1
@@ -544,16 +544,16 @@ class S2Index:
                 self.catalog[cid] = path
                 fh.write(f"{cid}\t{path}\n")
         subprocess.run(
-            [self.s2_bin, "build", seg_path, manifest, *self.chunking],
+            [self.ursadb_bin, "build", seg_path, manifest, *self.chunking],
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        seg = self.s2py.open(seg_path)
+        seg = self.ursadb.open(seg_path)
         seg.verify()
         self.segments[taint] = seg
 
     def files_of(self, dataset):
-        ids, complete = self.s2py.select([self.segments[dataset]], '"all"')
+        ids, complete = self.ursadb.select([self.segments[dataset]], '"all"')
         if not complete:
             raise RuntimeError(f"listing {dataset} did not complete")
         return [self.catalog[cid] for cid in ids]
@@ -561,15 +561,15 @@ class S2Index:
     def candidates(self, query, datasets):
         try:
             segs = [self.segments[d] for d in datasets]
-            ids, complete = self.s2py.select(segs, query)
+            ids, complete = self.ursadb.select(segs, query)
         except Exception as exc:
-            return [], f"s2 select failed: {exc}"
+            return [], f"ursadb select failed: {exc}"
         if not complete:
-            return [], "s2 select did not complete"
+            return [], "ursadb select did not complete"
         out = []
         for cid in ids:
             if cid not in self.catalog:
-                return out, f"s2 returned unknown catalog id {cid}"
+                return out, f"ursadb returned unknown catalog id {cid}"
             out.append(self.catalog[cid])
         return out, None
 
@@ -617,7 +617,7 @@ def check_rule(
 def cmd_faults(a):
     import faults
 
-    results = faults.run(a.s2, a.work, a.database_url)
+    results = faults.run(a.ursadb, a.work, a.database_url)
     failed = [r["case"] for r in results if not r["ok"]]
     print(f"{len(results) - len(failed)} fault cases passed, failed: {failed}")
     return 1 if failed else 0
@@ -856,7 +856,7 @@ def cmd_run(a):
     per = -(-len(corpus) // a.datasets) or 1
     batches = [corpus[i * per : (i + 1) * per] for i in range(a.datasets)]
     batches.append(planted)
-    ursa = S2Index(a.s2, work, a.chunk_bytes)
+    ursa = UrsadbIndex(a.ursadb, work, a.chunk_bytes)
     try:
         for i, batch in enumerate(batches):
             ursa.index(
@@ -865,11 +865,11 @@ def cmd_run(a):
         datasets = ursa.datasets()
         listing = {d: ursa.files_of(d) for d in datasets}
         for fid, row in outcomes.items():
-            # s2 must have indexed the bytes YARA-X scanned
+            # ursadb must have indexed the bytes YARA-X scanned
             if not unchanged(expected[fid], row):
                 report.problem("file changed since it was scanned", file=fid)
         t = phase("index", t)
-        print(f"s2: {len(datasets)} datasets", flush=True)
+        print(f"ursadb: {len(datasets)} datasets", flush=True)
         canary_paths = {p for _, p in canary_files}
         check_index(listing, set(number), canary_paths, report)
         if len(datasets) != n_batches:
@@ -970,7 +970,7 @@ def cmd_run(a):
     )
     summary.update(
         yara_x=yara_version(),
-        index="s2"
+        index="ursadb"
         + (f" --chunk-bytes {a.chunk_bytes}" if a.chunk_bytes else ""),
         translator=" ".join([backend.name, *args])
         + (f" --near-span {a.near_span}" if a.near_span else ""),
@@ -1011,7 +1011,7 @@ def cmd_run(a):
             print(f"::error title=coverage::{msg}")
         print(msg)
         return 1
-    print("OK: every YARA-X match is among the s2 candidates")
+    print("OK: every YARA-X match is among the ursadb candidates")
     return 0
 
 
@@ -1142,7 +1142,7 @@ def cmd_slice(a):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    sp = sub.add_parser("run", help="rule sets against a corpus, on s2")
+    sp = sub.add_parser("run", help="rule sets against a corpus, on ursadb")
     sp.add_argument(
         "--rules", action="append", required=True, metavar="NAME=DIR"
     )
@@ -1151,7 +1151,7 @@ def main(argv=None):
     )
     sp.add_argument("--yx2ursa", required=True, help="binary path or 'module'")
     sp.add_argument(
-        "--s2", required=True, help="path to the stage-2 s2 CLI binary"
+        "--ursadb", required=True, help="path to the ursadb CLI binary"
     )
     sp.add_argument(
         "--work", required=True, help="scratch and output directory"
@@ -1190,7 +1190,7 @@ def main(argv=None):
     sp.set_defaults(func=cmd_run)
     sp = sub.add_parser("faults", help="only the fault cases")
     sp.add_argument(
-        "--s2", required=True, help="path to the stage-2 s2 CLI binary"
+        "--ursadb", required=True, help="path to the ursadb CLI binary"
     )
     sp.add_argument("--work", required=True)
     sp.add_argument("--database-url", required=True, help="wiped")

@@ -361,7 +361,7 @@ def health() -> Response:
     """For container healthchecks and load balancers, without a login:
     200 while the database answers, 503 when it doesn't or when a segment
     of a current index generation failed its scrub. Counts only: which
-    segments and why is for `s2indexer scrub --status`."""
+    segments and why is for `indexer scrub --status`."""
     try:
         db.ping()
     except Exception as exc:
@@ -410,7 +410,7 @@ def backend_status() -> BackendStatusSchema:
         agents=agents,
         components={
             "mquery": mquery_version(),
-            "index_backend": indexbackend.S2,
+            "index_backend": indexbackend.URSADB,
         },
     )
 
@@ -422,7 +422,7 @@ def backend_status() -> BackendStatusSchema:
     dependencies=[Depends(can_view_queries)],
 )
 def backend_status_datasets() -> BackendStatusDatasetsSchema:
-    """The files of each group's current s2 generation.
+    """The files of each group's current ursadb generation.
 
     This endpoint is not stable and may be subject to change in the future.
     """

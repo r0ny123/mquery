@@ -6,15 +6,15 @@
 #   frontend  the React UI (also the dev server in compose.dev.yaml)
 #   yara_x    the YARA-X Python binding with our buffer-scan patch
 #   yx2ursa   the rule-to-index-query translator
-#   s2        the stage-2 index: `s2` CLI and the s2py binding, built from
-#             the ursadb repository at URSADB_REF
+#   engine    the ursadb index: `ursadb` CLI and the Python binding, built
+#             from the ursadb repository at URSADB_REF
 #   deps      Python and the locked dependencies (the dev image stops here)
 #   build     the mquery package on top
 #   runtime   the slim image that runs, as an unprivileged user
 
-# ursadb commit the s2 tools come from. Build against a local checkout with
+# ursadb commit the index tools come from. Build against a local checkout with
 #   --build-context ursadb=../ursadb
-ARG URSADB_REF=eec3ca305d06f7b308178eb138269b7d2325d47e
+ARG URSADB_REF=c3586cb07ce821ca7da0c1ed190bf4bd7c1bf154
 
 FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
 WORKDIR /app
@@ -24,7 +24,7 @@ COPY src/mqueryfront ./
 RUN npm run build
 CMD ["npm", "start"]
 
-# manylinux image: the wheels and the s2 binary run on any glibc distro.
+# manylinux image: the wheels and the ursadb binary run on any glibc distro.
 # The three Rust stages build in parallel, so each keeps its own caches:
 # cargo can't share one registry directory between concurrent builds.
 FROM ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c AS rust
@@ -49,14 +49,15 @@ FROM scratch AS ursadb
 ARG URSADB_REF
 ADD --keep-git-dir=false https://github.com/r0ny123/ursadb.git#${URSADB_REF} /
 
-FROM rust AS s2
-COPY --from=ursadb /stage2 /stage2
-WORKDIR /stage2
-RUN --mount=type=cache,target=/root/.cargo/registry,id=registry-s2,sharing=locked \
-    --mount=type=cache,target=/target,id=target-s2,sharing=locked \
-    cargo build --release --locked -p s2 \
-    && install -D -s /target/release/s2 /out/s2 \
-    && maturin build --release --locked -i python3.12 -m s2py/Cargo.toml --out /wheels
+FROM rust AS engine
+COPY --from=ursadb /Cargo.toml /Cargo.lock /rust-toolchain.toml /ursadb/
+COPY --from=ursadb /crates /ursadb/crates
+WORKDIR /ursadb
+RUN --mount=type=cache,target=/root/.cargo/registry,id=registry-ursadb,sharing=locked \
+    --mount=type=cache,target=/target,id=target-ursadb,sharing=locked \
+    cargo build --release --locked -p ursadb \
+    && install -D -s /target/release/ursadb /out/ursadb \
+    && maturin build --release --locked -i python3.12 -m crates/ursadb-py/Cargo.toml --out /wheels
 
 FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS deps
 COPY --from=ghcr.io/astral-sh/uv:0.11.32@sha256:df4cae8f3a96d175e2e5f992e597550000edbe78fdc2594d5cd8de1a217f504c /uv /bin/uv
@@ -69,10 +70,10 @@ COPY --from=yara_x /wheels/ third_party/yara-x/dist/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --all-extras --no-install-project
 RUN --mount=type=bind,from=yx2ursa,source=/wheels,target=/wheels/yx2ursa \
-    --mount=type=bind,from=s2,source=/wheels,target=/wheels/s2 \
+    --mount=type=bind,from=engine,source=/wheels,target=/wheels/ursadb \
     --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python /opt/venv /wheels/yx2ursa/*.whl /wheels/s2/*.whl
-COPY --from=s2 /out/s2 /usr/local/bin/s2
+    uv pip install --python /opt/venv /wheels/yx2ursa/*.whl /wheels/ursadb/*.whl
+COPY --from=engine /out/ursadb /usr/local/bin/ursadb
 
 FROM deps AS build
 COPY LICENSE ./
@@ -85,7 +86,7 @@ FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6
 RUN useradd --system --uid 10001 --gid 0 --no-create-home --shell /usr/sbin/nologin mquery \
     && install -d -o 10001 -g 0 /var/lib/mquery /mnt/samples
 COPY --from=build /opt/venv /opt/venv
-COPY --from=deps /usr/local/bin/s2 /usr/local/bin/
+COPY --from=deps /usr/local/bin/ursadb /usr/local/bin/
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 HOME=/tmp
 WORKDIR /var/lib/mquery
 USER 10001

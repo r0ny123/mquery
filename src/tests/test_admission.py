@@ -74,7 +74,7 @@ def submit(env, monkeypatch, raw_yara, method="query", **kwargs):
         indexbackend,
         "pin",
         lambda session, group, retain=False: indexbackend.PinnedScope(
-            ["s2:tail"], None, 1
+            ["ursadb:tail"], None, 1
         ),
     )
     env.db.register_active_agent("default", {}, [])

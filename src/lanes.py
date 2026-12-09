@@ -12,7 +12,7 @@ A search goes to one of three lanes when it is submitted:
   whose rules are slow to scan wait for a sweep of their own kind (see
   sweep_members), so they don't slow the shared one down.
 
-The cost guard measures the candidates' bytes on the pinned s2 index as
+The cost guard measures the candidates' bytes on the pinned ursadb index as
 a share of the active corpus bytes. Lane boundaries and byte budgets use
 those shares. A search that exceeds its budget moves to the next lane.
 
@@ -64,8 +64,8 @@ SWEEP_TIMEOUTS = 3
 LANE_AGE = 60
 # Where a search goes when it overruns its lane's budget.
 NEXT_LANE = {INTERACTIVE: BATCH, BATCH: SWEEP}
-# How long a stage-2 estimate may take before the search goes to batch.
-S2_ESTIMATE_SECONDS = 2
+# How long a estimate may take before the search goes to batch.
+URSADB_ESTIMATE_SECONDS = 2
 
 EVERY_FILE = "{}"
 RULE = re.compile(r"\brule\s+\w+\s*(?::[\w\s]*)?\{")
@@ -185,7 +185,7 @@ class Route(NamedTuple):
     estimate: Optional[Dict[str, Any]]
 
 
-class S2Scope(NamedTuple):
+class UrsadbScope(NamedTuple):
     session: Session
     pins: Dict[str, indexbackend.PinnedScope]
     ir: str
@@ -290,29 +290,33 @@ def _bounded(
             attempt.rollback()
         return result
     except Exception:
-        logging.exception("Cost guard: no estimate from s2")
+        logging.exception("Cost guard: no estimate from ursadb")
         return None
 
 
 def estimate(
-    agents: Dict[str, "AgentGroup"], s2: S2Scope
+    agents: Dict[str, "AgentGroup"], ursadb: UrsadbScope
 ) -> Tuple[Optional[int], Optional[Estimate]]:
     """The eligible bytes across every worker group with coverage, and
     the estimate of the query on them, all within one window of
-    S2_ESTIMATE_SECONDS. The bytes are None when a file has no recorded
+    URSADB_ESTIMATE_SECONDS. The bytes are None when a file has no recorded
     size or they can't be counted, the estimate when the candidates
     can't be priced. Pricing stops once the search is past the batch
     boundary, as more candidates can't change its lane."""
-    left = _time_left(S2_ESTIMATE_SECONDS)
+    left = _time_left(URSADB_ESTIMATE_SECONDS)
     total = 0
     for group in agents:
-        if s2.pins[group].tail_watermark is None:
+        if ursadb.pins[group].tail_watermark is None:
             continue
         size = _bounded(
-            s2.session,
+            ursadb.session,
             left,
             partial(
-                eligible_bytes, s2.session, group, s2.pins[group], s2.pinned_ns
+                eligible_bytes,
+                ursadb.session,
+                group,
+                ursadb.pins[group],
+                ursadb.pinned_ns,
             ),
         )
         if size is None:
@@ -324,24 +328,24 @@ def estimate(
         return bool(total) and lane_for((candidates + more) / total) == SWEEP
 
     for group in agents:
-        pin = s2.pins[group]
+        pin = ursadb.pins[group]
         if pin.tail_watermark is None:
             continue
         if settled(0):
             break
         found = _bounded(
-            s2.session,
+            ursadb.session,
             left,
             partial(
                 indexbackend.candidate_bytes,
-                s2.session,
+                ursadb.session,
                 group,
                 pin.generation_id,
                 pin.tail_watermark,
-                s2.ir,
-                s2.pinned_ns,
+                ursadb.ir,
+                ursadb.pinned_ns,
                 left,
-                s2.ledger,
+                ursadb.ledger,
                 settled,
             ),
         )
@@ -358,7 +362,7 @@ def route(
     query: str,
     files_limit: int = 0,
     *,
-    s2: S2Scope,
+    ursadb: UrsadbScope,
 ) -> Route:
     """Pick the lane of a new search and its byte budget there. A search
     with a file limit (or under a YARA scan limit) is never sweepable:
@@ -375,11 +379,11 @@ def route(
         load_plugins(parse_plugin_list(app_config.mquery.plugins))
     )
     reusable = (
-        s2.ledger is not None
-        and s2.session.exec(
+        ursadb.ledger is not None
+        and ursadb.session.exec(
             select(HuntRange.id)
-            .where(col(HuntRange.plan_hash) == s2.ledger[0])
-            .where(col(HuntRange.engine_build_hash) == s2.ledger[1])
+            .where(col(HuntRange.plan_hash) == ursadb.ledger[0])
+            .where(col(HuntRange.engine_build_hash) == ursadb.ledger[1])
             .where(col(HuntRange.closed))
             .limit(1)
         ).first()
@@ -391,7 +395,7 @@ def route(
         )
         corpus = None
     else:
-        corpus, found = estimate(agents, s2)
+        corpus, found = estimate(agents, ursadb)
         if found is None:
             # Unpriced, a search still gets the batch lane's budget when
             # the corpus is known, so a broad one moves on to the sweep.
