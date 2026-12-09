@@ -67,9 +67,12 @@ sequenceDiagram
    ends as incomplete instead, so a missing result is never shown as "no
    match".
 
-With lanes on, broad rules wait in the sweep lane. A sweep reads every file
-once and scans it for all the waiting rules together, instead of reading
-the collection once per rule.
+With lanes on, broad rules wait in the sweep lane. A sweep scans the
+collection once for all the waiting rules together, instead of once per
+rule. It reads a file only if at least one rule's index query selects it,
+so several selective rules cost little more than one. A rule with no index
+plan makes the sweep read every file. Each search still counts its own
+candidates and the files its index query left out.
 
 Each search page shows its plan under **How this search runs**: the lane,
 and the index query each rule was turned into.
