@@ -34,7 +34,8 @@ The program was called `mquery-s2-indexer` before. The old name still works, wit
 Manages the catalog of samples and the ursadb index generations built from it. Each command works on one agent group.
 
 ```text
-usage: mquery-indexer [-h] {add,retire,place,run,rollback,gc,scrub} ...
+usage: mquery-indexer [-h]
+                      {add,retire,place,run,rollback,gc,scrub,migrate-store,compact-store,verify-store} ...
 ```
 
 ### add
@@ -50,7 +51,7 @@ usage: mquery-indexer add [-h] [--store STORE | --force]
 | --- | --- | --- |
 | `group_id` | required | Agent group to add the files to. |
 | `paths` | required | Files to add. Directories are not walked. |
-| `--store STORE` | none | Copy the files into this directory, zstd-compressed, and index the copies. |
+| `--store STORE` | none | Append the files, zstd-compressed, to the pack files of this sample store, and index the stored copies. |
 | `--force` | off | Register raw files again even if they are unchanged. Not with `--store`. |
 
 Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. `run` also rechecks these stamps itself, up to 1000 files per step in a rolling pass, and registers changed files again, so a file changed in place is indexed again once the pass reaches it.
@@ -192,3 +193,24 @@ usage: mquery-indexer scrub [-h] [--data-dir DATA_DIR]
 ```sh
 mquery-indexer scrub default --status
 ```
+
+### migrate-store, compact-store, verify-store
+
+Look after a sample store written with `add --store`. See
+[Look after the store](../how-to/add-samples.md#look-after-the-store).
+
+```text
+usage: mquery-indexer migrate-store [-h] [--data-dir DATA_DIR] store
+usage: mquery-indexer compact-store [-h] [--data-dir DATA_DIR] store
+usage: mquery-indexer verify-store [-h] store
+```
+
+| Command | What it does |
+| --- | --- |
+| `migrate-store` | Moves the samples of a store kept a file each into packs. Stopped, it carries on when run again. |
+| `compact-store` | Rewrites the packs that are mostly retired samples, and deletes the old packs. |
+| `verify-store` | Checks every packed sample against its name and catalog size; exits with status 1 on a failure. |
+
+`--data-dir` (default `/var/lib/mquery/s2`) is the indexer's data directory:
+builds in progress there are waited for. Both commands that move samples
+refuse to start while a search other than a livehunt is running.

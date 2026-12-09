@@ -48,10 +48,12 @@ call. Fix or leave out that file and run it again.
 
 ## Keep samples compressed
 
-With `--store DIR`, `add` copies each file into a sample store as
-`DIR/<sha256[:2]>/<sha256>-<tag>.zst`, compressed with zstd, and
-registers the stored copy. Stored samples are written once and never
-change, and adding the same file again does nothing.
+With `--store DIR`, `add` compresses each file with zstd and appends it to
+a pack file in `DIR` (`00000001.pack`, about 1 GiB each), and registers the
+stored copy. Samples go into the packs in the order they are added, which
+is the order searches read them in, so a search over a hard disk reads
+mostly in sequence. Stored samples are written once and never change, and
+adding the same file again does nothing.
 
 The store must be writable by the indexer and mounted at the same path in
 the `web`, `daemon` and `indexer` services, because the catalog records
@@ -78,6 +80,29 @@ folder must be writable by uid 10001. Then:
 ```sh
 docker compose exec indexer sh -c \
   'mquery-indexer add default --store /mnt/store /mnt/incoming/*.exe'
+```
+
+Pack files are created with mode 0600, owned by uid 10001.
+
+### Look after the store
+
+- `migrate-store DIR` moves a store from an older mquery, which kept one
+  `<sha256>-<tag>.zst` file per sample, into packs. If it is stopped, run
+  it again and it carries on.
+- `compact-store DIR` rewrites packs that hold mostly
+  [retired](#remove-a-sample) samples, and deletes the old packs.
+- `verify-store DIR` checks every packed sample against its name and the
+  size the catalog has for it, and exits with status 1 on a failure.
+
+`migrate-store` and `compact-store` wait for index builds in progress, so
+they need the indexer's data directory (`--data-dir`, by default the one
+`run` uses); with a wrong one they fail with `No index group`. They refuse
+to start while a search is running (livehunts can keep going), so stop the
+workers or let searches finish first. Run them between backups: they change
+the store layout that a [backup](backup-and-restore.md) expects.
+
+```sh
+docker compose exec indexer mquery-indexer verify-store /mnt/store
 ```
 
 ## Watch the indexer

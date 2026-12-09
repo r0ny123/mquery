@@ -3,7 +3,10 @@
 `deploy/backup.sh` copies the two things mquery cannot recreate on its
 own: the Postgres database (searches, matches, settings, the catalog of
 indexed files) and the index. It does not copy the samples; back those up
-your own way.
+your own way. If you keep them in a sample store (`add --store`), back up
+the store together with the database: the catalog names each sample's place
+in its pack, and `migrate-store` and `compact-store` move samples, so run
+those between backups, not during one.
 
 ## Back up
 
