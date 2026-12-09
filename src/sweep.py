@@ -1,13 +1,17 @@
-"""The shared sweep: one pass over every indexed file, scanning for the
+"""The shared sweep: one pass over the indexed files, scanning for the
 rules of all the searches in the sweep lane at once.
 
 A shared sweep is a job of its own (Job.shared_sweep) whose query selects
 every file, so it is pinned, selected, batched, leased and retried like
 any search. Its member searches point at it (Job.sweep_id). A worker that
-leases one of its batches compiles each member's rules in a YARA-X
-namespace of its own, reads each file once and scans it once, and splits
-the matching rules back out by namespace. Each member gets exactly what
-a scan with its own rules alone would have given it:
+leases one of its batches asks the index which of its files each
+member's own query selects, and reads only the files that at least one
+member selects: the union of their candidates, once each, in catalog id
+order. It compiles each member's rules in a YARA-X namespace of its own,
+scans each file once, and splits the matching rules back out by
+namespace. A file counts only for the members that select it. Each
+member gets exactly what a search with its own rules alone would have
+given it:
 
 - global rules only apply within their namespace, and private rules are
   never reported, so they behave as they do alone;
@@ -57,11 +61,13 @@ from sqlmodel import col, select
 from . import admission, lanes
 from .config import app_config
 from .db import FILTERED, Claim
+from .huntcertificate import INDEX_EXCLUDED
 from .jobqueue import StepTimeout
-from .lib import yarax
+from .lib import indexbackend, yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
 from .models.match import Match
+from .models.yarax import YaraxJob
 
 
 class Member(NamedTuple):
@@ -82,6 +88,7 @@ class ScanPath(NamedTuple):
     max_size: int
     stored: bool
     raw_stamp: Optional[str] = None
+    skip: AbstractSet[int] = frozenset()  # members not to scan it for
 
 
 class ScanResult(NamedTuple):
@@ -269,9 +276,14 @@ class Patched:
             m for m in base.searches if m.internal_id not in drop
         ] + self.delta.searches
 
-    def scan(self, data: bytes | memoryview, externals: Externals) -> Outcomes:
-        outcomes = self.base.scan(data, externals, self.drop)
-        outcomes.update(self.delta.scan(data, externals))
+    def scan(
+        self,
+        data: bytes | memoryview,
+        externals: Externals,
+        skip: AbstractSet[int] = frozenset(),
+    ) -> Outcomes:
+        outcomes = self.base.scan(data, externals, self.drop | skip)
+        outcomes.update(self.delta.scan(data, externals, skip))
         return outcomes
 
 
@@ -311,7 +323,7 @@ def scan_path(
     search."""
     from .tasks import open_candidate
 
-    path, name, pin, max_size, stored, raw_stamp = request
+    path, name, pin, max_size, stored, raw_stamp, skip = request
     try:
         with open_candidate(0 if stored else pin, name, path, raw_stamp) as (
             _,
@@ -319,7 +331,7 @@ def scan_path(
             info,
         ):
             with yarax.scan_open(fd, info, max_size, stored) as data:
-                outcomes = scanner.scan(data, externals)
+                outcomes = scanner.scan(data, externals, skip)
                 digest = _digest(fd, info, data, outcomes)
                 return ScanResult(outcomes, len(data), info.st_size, digest)
     except yarax.ReadFailed as exc:
@@ -330,7 +342,13 @@ def scan_path(
         outcome = yarax.Outcome(yarax.ERROR, f"open_failed:{exc.errno}")
     except ValueError as exc:  # a path the OS can't take, e.g. a NUL
         outcome = yarax.Outcome(yarax.ERROR, f"fetch_failed:{exc}"[:200])
-    return ScanResult({m.internal_id: outcome for m in scanner.searches})
+    return ScanResult(
+        {
+            m.internal_id: outcome
+            for m in scanner.searches
+            if m.internal_id not in skip
+        }
+    )
 
 
 def _engine_main(conn) -> None:
@@ -353,12 +371,12 @@ def _engine_main(conn) -> None:
                 base = scanner = SharedScanner(*load)
             conn.send(scanner is not base)
             continue
-        for request, externals in message:
+        for request, externals, *skip in message:
             started = time.process_time_ns()
             result = (
                 scan_path(scanner, request, externals)
                 if isinstance(request, ScanPath)
-                else scanner.scan(request, externals)
+                else scanner.scan(request, externals, *skip)
             )
             conn.send((result, time.process_time_ns() - started))
 
@@ -527,16 +545,25 @@ class Engine:
     def scan(self, data: ScanPath, externals: Externals) -> ScanResult: ...
 
     @overload
-    def scan(self, data: bytes, externals: Externals) -> Outcomes: ...
+    def scan(
+        self,
+        data: bytes,
+        externals: Externals,
+        skip: AbstractSet[int] = frozenset(),
+    ) -> Outcomes: ...
 
     def scan(
-        self, data: ScanPath | bytes, externals: Externals
+        self,
+        data: ScanPath | bytes,
+        externals: Externals,
+        skip: AbstractSet[int] = frozenset(),
     ) -> ScanResult | Outcomes:
         """The outcome per member."""
-        return next(self.scan_many([(data, externals)]))
+        request = (data, externals, skip) if skip else (data, externals)
+        return next(self.scan_many([request]))
 
     def scan_many(
-        self, requests: Sequence[Tuple[ScanPath | bytes, Externals]]
+        self, requests: Sequence[tuple]
     ) -> Generator[ScanResult | Outcomes, None, None]:
         """The outcome per member for each request, in order. The child
         gets them all at once and answers each as it is done, so it never
@@ -635,9 +662,11 @@ def scan_files(
     stored: Mapping[str, str],
     progress: Callable[[], None] = lambda: None,
     raw_stamps: Optional[Mapping[str, str]] = None,
+    skips: Sequence[AbstractSet[int]] = (),
 ) -> Generator[Tuple[str, Scanned], None, None]:
     """(name, what scan_file gives) for each of `names`, in order;
-    `stored` has the sources of those that are stored samples. Local files
+    `stored` has the sources of those that are stored samples, `skips`
+    (when given) the members not to scan each one for. Local files
     go to the engine CHUNK at a time, so it reads and scans the next one
     while the worker records the last. `progress` is called before each
     file is fetched. The filter plugins' files of a chunk are cleaned up
@@ -654,7 +683,8 @@ def scan_files(
         # which the engine reads.
         entries: List[Optional[Scanned]] = []
         requests: List[Tuple[ScanPath, Externals]] = []
-        for name in chunk:
+        for offset, name in enumerate(chunk, start):
+            skip = skips[offset] if skips else frozenset()
             source = stored.get(name)
             path = None
             progress()
@@ -668,7 +698,7 @@ def scan_files(
                 file_pin = 0 if is_stored else pin
                 stamp = None if is_stored else stamps.get(name)
                 request = ScanPath(
-                    path, name, file_pin, max_size, is_stored, stamp
+                    path, name, file_pin, max_size, is_stored, stamp, skip
                 )
                 if not name.startswith("s3://"):
                     entries.append(None)
@@ -682,7 +712,7 @@ def scan_files(
                     data, _ = yarax.read_open(
                         fd, info, max_size, stored=request.stored
                     )
-                    outcomes = scanner.scan(data, externals)
+                    outcomes = scanner.scan(data, externals, skip)
                     digest = _digest(fd, info, data, outcomes)
                 entries.append(
                     (outcomes, len(data), info.st_size, path, digest)
@@ -708,12 +738,78 @@ def scan_files(
         agent.plugins.cleanup()
 
 
+# What admissions read, by worker group, generation and member (its
+# random id, never reused), with the bytes it holds: a member's query
+# and a generation never change.
+_admits: Dict[Tuple[str, int, str], Tuple[Callable[[int], bool], int]] = {}
+# Bytes of ids kept per process, and the share of a step's time the
+# selects of one batch may take. A member past either takes every file.
+ADMITS_BYTES = 256 << 20
+ADMITS_TIME = 0.5
+
+
+def admissions(
+    agent, claim: Claim, searches: List[Member]
+) -> Dict[int, Callable[[int], bool]]:
+    """For each member, whether its own search would select a catalog
+    id: the index's answer to its query on the sweep's pin, read once
+    per process. A member left out takes every file, as all do on a
+    worker whose filters change bytes, where its own select would take
+    every file too. So does a member whose select fails, or does not fit
+    in the bytes kept; one there was no time for this batch is tried in
+    the next."""
+    generation = claim.generation_id
+    if agent.plugins.changes_bytes or generation is None:
+        return {}
+    group = agent.group_id
+    keys = {m.internal_id: (group, generation, m.id) for m in searches}
+    for key in set(_admits) - set(keys.values()):
+        del _admits[key]
+    missing = [
+        m.internal_id for m in searches if keys[m.internal_id] not in _admits
+    ]
+    # A step without a timeout gives the selects none either.
+    share = claim.timeout * ADMITS_TIME if claim.timeout > 0 else 1e9
+    deadline = time.monotonic() + share
+
+    def remaining_ms() -> int:
+        ms = int((deadline - time.monotonic()) * 1000)
+        if ms <= 0:
+            raise indexbackend.BackendError("No time left for the select")
+        return ms
+
+    if missing:
+        with agent.db.session() as session:
+            for job, admitted in session.exec(
+                select(Job, YaraxJob)
+                .outerjoin(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
+                .where(col(Job.internal_id).in_(missing))
+            ).all():
+                if deadline <= time.monotonic():
+                    break
+                ir = indexbackend.resolve_ursadb_ir(job, admitted)
+                try:
+                    found, size = indexbackend.admits(
+                        session, group, generation, ir, remaining_ms
+                    )
+                except indexbackend.BackendError:
+                    logging.exception("Search %s scans every file", job.id)
+                    found, size = (lambda id: True), 0
+                if size + sum(n for _, n in _admits.values()) > ADMITS_BYTES:
+                    found, size = (lambda id: True), 0
+                _admits[keys[job.internal_id]] = (found, size)
+    return {id: _admits[key][0] for id, key in keys.items() if key in _admits}
+
+
 def scan_batch(agent, claim: Claim, renew) -> None:
     """Scan one batch of a shared sweep for all its members, and record
-    each member's matches and files without a verdict. Each file gets
-    the time it can take (Engine.limit), on the step's timer and its
-    deadline. A member that has timed out on lanes.SWEEP_TIMEOUTS files
-    of the sweep is not scanned for any more."""
+    each member's matches and files without a verdict. A file counts
+    only for the members whose own search would have selected it (see
+    admissions): the others count it as excluded by the index, and a
+    file no member selects is not read at all. Each file gets the time
+    it can take (Engine.limit), on the step's timer and its deadline. A
+    member that has timed out on lanes.SWEEP_TIMEOUTS files of the sweep
+    is not scanned for any more."""
     started = time.monotonic_ns()
     sweep = claim.job
     files = claim.files or []
@@ -722,57 +818,80 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         logging.info("Shared sweep %s has no searches left", sweep.id)
         agent.db.cancel_job(sweep.id)
         return
-    scanner = engine(sweep, searches)
-    cpu_ns = scanner.cpu_ns
+    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
+    keep(claim.timeout)
+    ids = claim.ids or [None] * len(files)
+    admit = admissions(agent, claim, searches) if claim.ids else {}
     found: Dict[int, List[Match]] = {m.internal_id: [] for m in searches}
     errored = dict.fromkeys(found, 0)
     timeouts = dict.fromkeys(found, 0)
     counts: dict[int, Counter[str]] = {id: Counter() for id in found}
+    # The members each file is not for, and the files to read.
+    skips = [
+        frozenset(
+            m
+            for m, wanted in admit.items()
+            if cid is not None and not wanted(cid)
+        )
+        for cid in ids
+    ]
+    for skip in skips:
+        for member_id in skip:
+            counts[member_id][INDEX_EXCLUDED] += 1
+    todo = [i for i, skip in enumerate(skips) if len(skip) < len(found)]
+    scanner = engine(sweep, searches)
+    cpu_ns = scanner.cpu_ns
     filtered = scanned_bytes = read_bytes = timed_out = 0
     by_id = {m.internal_id: m for m in searches}
     # Files that were not plainly scanned: [name, outcome] for a filtered
     # file, [name, outcome, search] for a file without a verdict for one
     # search.
     exceptions: List[List[str]] = []
-    stored = agent.db.stored_sources(files, agent.group_id)
+    names = [files[i] for i in todo]
+    stored = agent.db.stored_sources(names, agent.group_id)
     raw_stamps = agent.db.raw_stamps(
-        files, agent.group_id, tail_watermark=claim.tail_watermark
+        names, agent.group_id, tail_watermark=claim.tail_watermark
     )
-    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     def next_file() -> None:
         # The engine gives up on a file first, so the step never does.
         keep(scanner.limit() + claim.timeout)
 
-    ids = claim.ids or [None] * len(files)
     position = 0
     slow: List[Member] = []
     try:
-        while searches and position < len(files):
+        while searches and position < len(todo):
             next_file()
             with closing(
                 scan_files(
                     agent,
                     sweep,
                     scanner,
-                    files[position:],
+                    names[position:],
                     stored,
                     next_file,
                     raw_stamps,
+                    [skips[i] for i in todo[position:]],
                 )
             ) as results:
                 for name, (outcomes, size, disk, path, digest) in results:
-                    cid = ids[position]
+                    index = todo[position]
+                    cid, skip = ids[index], skips[index]
                     position += 1
                     if outcomes is None:
                         filtered += 1
                         exceptions.append([name, FILTERED])
+                        for member in searches:
+                            if member.internal_id not in skip:
+                                counts[member.internal_id][FILTERED] += 1
                         next_file()
                         continue
                     scanned_bytes += size
                     read_bytes += disk
                     before = sum(timeouts.values())
                     for member_id, outcome in outcomes.items():
+                        if member_id in skip:
+                            continue
                         counts[member_id][outcome.kind] += 1
                         if outcome.kind == yarax.MATCH:
                             assert digest is not None
@@ -832,10 +951,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
         scan_cpu_ns=scanner.cpu_ns - cpu_ns,
         scan_ns=time.monotonic_ns() - started,
         read_bytes=read_bytes,
-        outcome_counts={
-            str(id): dict(tally, filtered=filtered)
-            for id, tally in counts.items()
-        },
+        outcome_counts={str(id): dict(tally) for id, tally in counts.items()},
         fan_out={
             member_id: (
                 found[member_id],
