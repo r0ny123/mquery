@@ -34,6 +34,7 @@ _pkg = _src.name
 app = importlib.import_module(f"{_pkg}.app")
 config = importlib.import_module(f"{_pkg}.config")
 dbmodule = importlib.import_module(f"{_pkg}.db")
+huntcanary = importlib.import_module(f"{_pkg}.huntcanary")
 huntcertificate = importlib.import_module(f"{_pkg}.huntcertificate")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
@@ -668,6 +669,116 @@ def test_finished_hunt_certificate_digest_survives_rebatching(
     assert left["coverage_ok"] and right["coverage_ok"]
     assert left["candidate_count"] == right["candidate_count"] == len(ids)
     assert left["candidate_digest"] == right["candidate_digest"]
+
+
+def test_completed_catalog_hunt_records_a_canary_miss(
+    s2_hunt, fake_s2py, monkeypatch
+):
+    ids, _ = s2_hunt.add_files([("lost", b"needle"), ("real", b"needlex")])
+    db = s2_hunt.db
+    gen = db.publish_generation(
+        "default", ids[-1], [s2_hunt.segment("seg", ids)]
+    )
+    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    real = {"lit": b"needlex".hex()}
+
+    def select_ids(segments, ir, deadline):
+        if json.loads(ir) == real:
+            return ids[1:], True
+        return ids, True
+
+    fake_s2py.select = select_ids
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
+    )
+    job_id = s2_hunt.submit(
+        'rule r { strings: $a = "needle" condition: $a }', full_run=True
+    )
+    with db.session() as session:
+        job = session.exec(select(Job).where(Job.id == job_id)).one()
+        internal_id = job.internal_id
+        admitted = session.get(YaraxJob, internal_id)
+        admitted.translation = {"combined_ir": real}
+        job.ursadb_query = "{6e6565646c6578}"
+        session.commit()
+    s2_hunt.drain()
+    certificate = db.get_job_detail(job_id).certificate
+    assert certificate["canary"] == {
+        "default": {"status": "pending", "generation_id": gen.id}
+    }
+    assert certificate["outcome_counts"]["index_excluded"] == 1
+    monkeypatch.setattr(
+        huntcanary,
+        "_bounded",
+        lambda audit: huntcanary._run(db, audit),
+    )
+    huntcanary._tick(db, "default")
+    detail = db.get_job_detail(job_id)
+    assert detail.status == JobStatus.done and detail.files_matched == 1
+    report = detail.certificate["canary"]["default"]
+    assert (
+        report["status"] == "miss"
+        and report["miss"]["catalog_file_id"] == ids[0]
+    )
+    assert huntcanary._claim(db, "default") is None
+
+
+def test_a_canary_that_keeps_failing_is_given_up(
+    s2_hunt, fake_s2py, monkeypatch, caplog
+):
+    ids, _ = s2_hunt.add_files([("one", b"needle"), ("two", b"other")])
+    db = s2_hunt.db
+    db.publish_generation("default", ids[-1], [s2_hunt.segment("seg", ids)])
+    assert s2indexer.recheck_raw(db, "default", ids[-1], 10) == 0
+    fake_s2py.select = lambda segments, ir, deadline: (ids[:1], True)
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
+    )
+    first = s2_hunt.submit(
+        'rule r { strings: $a = "needle" condition: $a }', full_run=True
+    )
+    second = s2_hunt.submit(
+        'rule s { strings: $a = "needle" condition: $a }', full_run=True
+    )
+    internal = {}
+    with db.session() as session:
+        for job in session.exec(
+            select(Job).where(col(Job.id).in_([first, second]))
+        ):
+            internal[job.id] = job.internal_id
+            admitted = session.get(YaraxJob, job.internal_id)
+            admitted.translation = {"combined_ir": {"lit": b"needle".hex()}}
+            job.ursadb_query = "{6e6565646c65}"
+        session.commit()
+    s2_hunt.drain()
+
+    def poison(audit):
+        if audit.job_id == internal[first]:
+            raise RuntimeError("poison")
+        return {"status": "complete"}
+
+    monkeypatch.setattr(huntcanary, "_bounded", poison)
+    with pytest.raises(RuntimeError):
+        huntcanary._tick(db, "default")
+    # The next tick moves on to the other hunt.
+    huntcanary._tick(db, "default")
+    assert (
+        db.get_job_detail(second).certificate["canary"]["default"]["status"]
+        == "complete"
+    )
+    for _ in range(huntcanary.MAX_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError):
+            huntcanary._tick(db, "default")
+    huntcanary._tick(db, "default")
+    report = db.get_job_detail(first).certificate["canary"]["default"]
+    assert report["status"] == "unavailable"
+    assert "failed 3 times" in report["reason"]
+    assert any("Canary audit unavailable" in r.message for r in caplog.records)
+    assert huntcanary._claim(db, "default") is None
 
 
 def test_unsuccessful_hunts_have_no_certificate(s2_hunt):

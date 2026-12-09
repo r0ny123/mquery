@@ -1,0 +1,406 @@
+from collections import Counter
+from hashlib import sha256
+import json
+from random import Random
+import shutil
+import subprocess
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import inspect
+from sqlalchemy.orm.attributes import set_committed_value
+from sqlmodel import Session
+
+from .. import huntcanary, huntcertificate, s2indexer
+from ..lib import canaryplan, filerecord, samples, yarax
+from ..models.generation import CatalogFile, IndexGeneration
+from ..models.job import Job, JobStatus
+from ..models.jobagent import JobAgent
+from ..models.yarax import YaraxJob, YaraxRuleset
+from .conftest import s2py_or_skip
+
+
+RULE = 'rule r { strings: $a = "needle" condition: $a }'
+
+
+def job_row(**changes: Any) -> Job:
+    fields: dict[str, Any] = {
+        "id": "job",
+        "status": JobStatus.done,
+        "rule_name": "r",
+        "rule_author": "owner",
+        "raw_yara": RULE,
+        "reference": "",
+        "datasets_left": 0,
+        "total_datasets": 1,
+        "agents_left": 0,
+    }
+    return Job(**{**fields, **changes})
+
+
+def lit(data):
+    return {"lit": data.hex()}
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        (
+            lit(b"abcdef"),
+            {"min": 2, "of": [lit(b"abcd"), lit(b"bcde"), lit(b"cdef")]},
+        ),
+        (lit(b"abc"), "all"),
+        (
+            lit(b"A\0B\0C\0D\0"),
+            {
+                "min": 5,
+                "of": [
+                    lit(b"A\0B\0"),
+                    lit(b"\0B\0C"),
+                    lit(b"B\0C\0"),
+                    lit(b"\0C\0D"),
+                    lit(b"C\0D\0"),
+                    lit(b"A\0B\0C\0D\0"),
+                ],
+            },
+        ),
+        (
+            {
+                "min": 3,
+                "of": [
+                    {"filesize_lt": 10},
+                    {"filesize_le": 20},
+                    {"size": [[100_000, 200_000]]},
+                ],
+            },
+            {
+                "min": 2,
+                "of": [
+                    {"filesize_lt": 65_546},
+                    {"filesize_le": 65_556},
+                    {"size": [[34_464, 265_536]]},
+                ],
+            },
+        ),
+        (
+            {"near": {"or": [lit(b"abcde"), lit(b"fghij")]}, "span": 256},
+            {
+                "or": [
+                    {"min": 1, "of": [lit(b"abcd"), lit(b"bcde")]},
+                    {"min": 1, "of": [lit(b"fghi"), lit(b"ghij")]},
+                ]
+            },
+        ),
+        ({"size": [[0, 2**64 - 1]]}, {"size": [[0, 2**64 - 1]]}),
+        ({"unknown": "constraint"}, "all"),
+    ],
+)
+def test_relaxed_plan_widens_each_constraint(query, expected):
+    before = json.dumps(query)
+    assert canaryplan.relax(query) == expected
+    assert json.dumps(query) == before
+
+
+def packed(ids):
+    return b"".join(huntcanary.ID.pack(file_id) for file_id in ids)
+
+
+@pytest.mark.parametrize("real_end", [100, 2099])
+def test_samples_the_relaxed_difference(real_end):
+    drawn = huntcanary._sample(
+        huntcanary._difference(
+            packed(range(1, 2101)), packed(range(1, real_end))
+        ),
+        Random(1),
+    )
+    assert len(set(drawn)) == len(drawn) == min(32, 2101 - real_end)
+    assert all(real_end <= file_id <= 2100 for file_id in drawn)
+
+
+def test_unsound_draws_are_reported():
+    real, rng = packed([2, 4, 6]), Random(1)
+    assert huntcanary._faults(real, packed(range(1, 9)), [1, 3], rng) == []
+    assert huntcanary._faults(real, None, [4], rng) == [
+        "a drawn file is a candidate of the real plan"
+    ]
+    assert huntcanary._faults(real, packed([2, 4]), [1], rng) == [
+        "the relaxed plan drops a real candidate"
+    ]
+
+
+def test_a_wide_relaxed_plan_draws_catalog_ids_without_listing_them(
+    monkeypatch,
+):
+    listed = []
+
+    def selection(segments, ir):
+        listed.append(json.loads(ir))
+        return packed(range(10, 20))
+
+    monkeypatch.setattr(huntcanary, "_selection", selection)
+    monkeypatch.setattr(
+        huntcanary, "_count", lambda segments, ir: huntcanary.MAX_IDS + 1
+    )
+    session = MagicMock(spec=Session)
+    with pytest.raises(ValueError, match="too wide"):
+        huntcanary._draw(
+            session, [], json.dumps(lit(b"abcdef")), "g", 99, set(), Random(1)
+        )
+
+    monkeypatch.setattr(huntcanary, "_count", lambda segments, ir: 10)
+    session.exec.return_value.one.return_value = 5
+    population, drawn = huntcanary._draw(
+        session, [], json.dumps(lit(b"abc")), "g", 99, {7}, Random(1)
+    )
+    assert listed == [lit(b"abc")] and population == "catalog"
+    assert drawn and set(drawn) <= set(range(5, 100)) - set(range(10, 20)) - {
+        7
+    }
+
+
+@pytest.fixture
+def indexed(tmp_path, monkeypatch):
+    s2 = shutil.which("s2")
+    if s2 is None:
+        raise pytest.skip.Exception("s2 CLI is required")
+    s2py = s2py_or_skip()
+    sample_bytes = [b"needle", b"needlex", b"none"]
+    files = []
+    for file_id, data in enumerate(sample_bytes, 1):
+        path = tmp_path / str(file_id)
+        path.write_bytes(data)
+        files.append(
+            CatalogFile(
+                id=file_id,
+                agent_group="g",
+                path=str(path),
+                size=len(data),
+                raw_stamp=filerecord.stamp(path.stat()),
+            )
+        )
+    manifest = tmp_path / "manifest"
+    manifest.write_text("".join(f"{f.id}\t{f.path}\n" for f in files))
+    segment = tmp_path / "segment.s2seg"
+    subprocess.run(
+        [s2, "build", str(segment), str(manifest), "--workers", "1"],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setattr(
+        huntcanary, "_segments", lambda *args: [s2py.open(segment)]
+    )
+    return files, IndexGeneration(
+        id=3, generation=1, manifest={}, watermark=3, agent_group="g"
+    )
+
+
+def test_hunt_audit_scans_relaxed_minus_real_and_reproduces_the_miss(
+    indexed, monkeypatch
+):
+    files, generation = indexed
+    job = job_row(
+        internal_id=9,
+        id="job",
+        raw_yara=RULE,
+        ursadb_query="{6e6565646c6578}",
+        certificate={
+            "canary": {"g": {"generation_id": 3}},
+            "rule_plan_hash": "plan",
+        },
+    )
+    admitted = YaraxJob(
+        job_id=9, ruleset_id=1, translation={"combined_ir": lit(b"needlex")}
+    )
+    compiled = YaraxRuleset(
+        status="compiled",
+        engine_version=yarax.engine_version(),
+        options=yarax.Options().key(),
+        source_sha256=yarax.source_sha256(RULE),
+        engine_build_hash=yarax.engine_build_hash(),
+    )
+    session = MagicMock(spec=Session)
+    session.get.side_effect = lambda model, key: {
+        IndexGeneration: generation,
+        YaraxJob: admitted,
+        YaraxRuleset: compiled,
+    }[model]
+    session.exec.side_effect = [
+        SimpleNamespace(
+            one_or_none=lambda: JobAgent(
+                job_id=9, agent_id=1, generation_id=3, tail_watermark=3
+            )
+        ),
+        [files[0]],
+    ]
+    seen = []
+    read = huntcanary._read
+
+    def record(file):
+        seen.append(file.id)
+        return read(file)
+
+    monkeypatch.setattr(huntcanary, "_read", record)
+    report = huntcanary._hunt(session, job, "g")
+    assert seen == [1]
+    assert report["sampled"] == report["scanned"] == 1
+    assert report["population"] == "relaxed"
+    assert report["status"] == "miss"
+    assert report["miss"] == dict(
+        catalog_file_id=1,
+        sha256=sha256(b"needle").hexdigest(),
+        rule="r",
+        rule_plan_hash="plan",
+    )
+
+
+def test_read_requires_the_registered_file_identity(tmp_path):
+    raw = tmp_path / "raw"
+    raw.write_bytes(b"old")
+    file = CatalogFile(
+        agent_group="g", path=str(raw), raw_stamp=filerecord.stamp(raw.stat())
+    )
+    assert huntcanary._read(file) == (b"old", None)
+    raw.write_bytes(b"new content")
+    assert huntcanary._read(file) is None
+
+    stored_path = s2indexer.store_sample(str(raw), str(tmp_path / "store"))
+    stored_file = CatalogFile(
+        agent_group="g", path=stored_path, source=str(raw)
+    )
+    assert huntcanary._read(stored_file) == (
+        b"new content",
+        sha256(b"new content").hexdigest(),
+    )
+
+    digest = sha256(b"stored bytes").hexdigest()
+    stored = tmp_path / f"{digest}.zst"
+    stored.write_bytes(samples.encode(b"stored bytes"))
+    file = CatalogFile(agent_group="g", path=str(stored), source="original")
+    assert huntcanary._read(file) == (b"stored bytes", digest)
+    stored.write_bytes(samples.encode(b"other bytes"))
+    assert huntcanary._read(file) is None
+
+
+def test_canary_results_update_certificate_and_log_a_miss(caplog):
+    job = job_row(id="public", status=JobStatus.done)
+    original = {
+        "coverage_ok": True,
+        "canary": {
+            "g": {"status": "pending", "generation_id": 1},
+            "other": {"status": "complete", "generation_id": 2},
+        },
+    }
+    set_committed_value(job, "certificate", original)
+    db = MagicMock()
+    session = db.session.return_value.__enter__.return_value
+    session.get.return_value = job
+    report = {"status": "miss", "miss": {"catalog_file_id": 1, "rule": "r"}}
+    huntcanary._store(db, huntcanary.Audit(1, "g"), report)
+    state = inspect(job)
+    assert state is not None and state.attrs.certificate.history.has_changes()
+    assert job.certificate == {
+        "coverage_ok": True,
+        "canary": {
+            "g": {"generation_id": 1, **report},
+            "other": {"status": "complete", "generation_id": 2},
+        },
+    }
+    huntcanary._store(db, huntcanary.Audit(1, "g"), {"status": "complete"})
+    assert job.certificate["canary"]["g"]["status"] == "miss"
+    assert any(
+        r.levelname == "CRITICAL" and "job=public" in r.message
+        for r in caplog.records
+    )
+    huntcanary._store(
+        db,
+        huntcanary.Audit(1, "other"),
+        {"status": "unavailable", "reason": "wall budget exhausted"},
+    )
+    assert any(
+        r.levelname == "WARNING" and "wall budget exhausted" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_switch_controls_pending_audits_on_finished_certificates(
+    monkeypatch, enabled
+):
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=enabled)),
+    )
+    job = job_row(
+        internal_id=9, index_backend="s2", ursadb_query="{6e6565646c6578}"
+    )
+    session = MagicMock(spec=Session)
+    session.get.return_value = YaraxJob(
+        job_id=9,
+        plan_hash="plan",
+        translation={"combined_ir": lit(b"needlex")},
+    )
+    scope = huntcertificate.ScopeEvidence(
+        {"candidate_count": 0},
+        {},
+        Counter(),
+        0,
+        True,
+        0,
+        1,
+    )
+    session.connection.return_value.execute.return_value.all.return_value = [
+        SimpleNamespace(id=1, name="g", generation_id=3)
+    ]
+    result = huntcertificate.build(session, job, job, scope)
+    assert result["coverage_ok"]
+    if enabled:
+        assert result["canary"] == {
+            "g": {"status": "pending", "generation_id": 3}
+        }
+    else:
+        assert "canary" not in result
+        session.connection.assert_not_called()
+
+
+def test_a_canary_that_cannot_be_queued_keeps_the_certificate(monkeypatch):
+    monkeypatch.setattr(
+        huntcertificate,
+        "app_config",
+        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
+    )
+    job = job_row(internal_id=9, index_backend="s2")
+    session = MagicMock(spec=Session)
+    session.get.return_value = YaraxJob(job_id=9, plan_hash="plan")
+    session.connection.side_effect = RuntimeError("lost connection")
+    scope = huntcertificate.ScopeEvidence(
+        {"candidate_count": 0}, {}, Counter(), 0, True, 0, 1
+    )
+    monkeypatch.setattr(
+        huntcertificate.indexbackend, "resolve_s2_ir", lambda *args: "{}"
+    )
+    result = huntcertificate.build(session, job, job, scope)
+    assert result["coverage_ok"] and "canary" not in result
+
+
+def test_audit_child_lowers_priority_and_sets_hard_cpu_limit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        huntcanary.os, "nice", lambda delta: calls.append(delta)
+    )
+    monkeypatch.setattr(
+        huntcanary.resource,
+        "setrlimit",
+        lambda kind, values: calls.append((kind, values)),
+    )
+    monkeypatch.setattr(
+        huntcanary, "_run", lambda *args: {"status": "complete"}
+    )
+    connection = MagicMock()
+    huntcanary._child(connection, huntcanary.Audit(1, "g"))
+    cpu = huntcanary.CPU_SECONDS
+    assert calls[:2] == [10, (huntcanary.resource.RLIMIT_CPU, (cpu, cpu))]
+    assert connection.send.call_args.args[0]["status"] == "complete"
+    connection.close.assert_called_once()

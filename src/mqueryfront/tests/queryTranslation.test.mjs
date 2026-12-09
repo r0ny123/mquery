@@ -180,3 +180,27 @@ test("the job page shows the panel only for the current job", () => {
     assert.match(render("first"), /first: batch/);
     assert.doesNotMatch(render("second"), /<output>/);
 });
+
+test("a canary miss is visible outside the collapsed hunt certificate", () => {
+    const empty = () => null;
+    const { default: Status } = load(React, {}, "QueryResultsStatus", {
+        "../components/QueryProgressBar": empty,
+        "./QueryMatches": empty,
+        "./QueryTranslation": empty,
+    });
+    const render = (status) =>
+        renderToStaticMarkup(
+            React.createElement(Status, {
+                job: {
+                    status: "done",
+                    certificate: {
+                        coverage_ok: true,
+                        canary: { default: { status } },
+                    },
+                },
+            }),
+        );
+    assert.match(render("miss"), /role="alert">The canary found a match/);
+    assert.doesNotMatch(render("pending"), /role="alert"/);
+    assert.doesNotMatch(render("complete"), /role="alert"/);
+});

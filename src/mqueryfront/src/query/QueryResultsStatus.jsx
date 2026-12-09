@@ -6,6 +6,9 @@ import QueryTranslation from "./QueryTranslation";
 const QueryResultsStatus = (props) => {
     const { job, matches, qhash, pagination, onCancel } = props;
     const { status, files_matched, certificate } = job;
+    const canaryMiss = Object.values(certificate?.canary ?? {}).some(
+        (audit) => audit.status === "miss",
+    );
     let results = null;
 
     if (files_matched > 0) {
@@ -25,6 +28,12 @@ const QueryResultsStatus = (props) => {
             <QueryProgressBar job={job} onCancel={onCancel} compact={false} />
             {job.id === qhash && (
                 <QueryTranslation key={qhash} qhash={qhash} job={job} />
+            )}
+            {canaryMiss && (
+                <div className="alert alert-danger" role="alert">
+                    The canary found a match excluded by the index. See the hunt
+                    certificate for the file and rule.
+                </div>
             )}
             {certificate && (
                 <details className="mb-3">

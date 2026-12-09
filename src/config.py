@@ -192,12 +192,18 @@ class LanesConfig(Config):
     reserved_workers = key(cast=int, required=False, default=-1)
 
 
+@section("canary")
+class CanaryConfig(Config):
+    enabled = key(cast=strict_bool, required=False, default=False)
+
+
 class AppConfig(Config):
     database = group_key(DatabaseConfig)
     queue = group_key(QueueConfig)
     mquery = group_key(MqueryConfig)
     yarax = group_key(YaraxConfig)
     lanes = group_key(LanesConfig)
+    canary = group_key(CanaryConfig)
 
 
 def _config_sources():
@@ -228,5 +234,6 @@ def database_connect_args() -> dict:
 app_config.mquery.read()
 app_config.yarax.read()
 app_config.lanes.read()
+app_config.canary.read()
 if app_config.lanes.interactive > app_config.lanes.batch:
     raise ValueError("lanes.interactive must not be above lanes.batch")

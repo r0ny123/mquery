@@ -119,13 +119,25 @@ class QueryPageInner extends Component {
         );
     }
 
-    async trackJob() {
-        // Periodically reloads job status until job is finished
+    async trackJob(checkCertificate = true) {
+        // The canary can report after the hunt finishes.
         const { job, matches } = await this.loadMatches();
 
         this.setState({ job, matches });
         if (!isStatusFinished(job.status, job.retry_at)) {
             this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
+        } else if (
+            Object.values(job.certificate?.canary ?? {}).some(
+                (audit) => audit.status === "pending",
+            )
+        ) {
+            this.trackJobTimeout = setTimeout(() => this.trackJob(), 5000);
+        } else if (
+            checkCertificate &&
+            job.status === "done" &&
+            !job.certificate
+        ) {
+            this.trackJobTimeout = setTimeout(() => this.trackJob(false), 5000);
         } else {
             this.trackJobTimeout = null;
         }
