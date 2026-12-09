@@ -1149,6 +1149,28 @@ def test_a_rerun_reuses_final_outcomes_of_stored_samples(
     }
 
 
+def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):
+    """Metadata changes no verdict, so a search whose rule differs only
+    in its meta section takes over every outcome, scanning nothing. A
+    renamed rule names its matches differently: it scans again."""
+    ids, _ = ursadb_hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+    )
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g1", ids)]
+    )
+    rule = 'rule r {{ meta: v = "{}" strings: $a = "HIT" condition: $a }}'
+    first = ursadb_hunt.submit(rule.format(1))
+    ursadb_hunt.drain()
+    edited = ursadb_hunt.submit(rule.format(2))
+    renamed = ursadb_hunt.submit(rule.format(1).replace("r {", "q {"))
+    ursadb_hunt.drain()
+    job = ursadb_hunt.db.get_job_detail(edited)
+    assert (job.candidates_reused, job.accounting.files_scanned) == (2, 0)
+    assert ursadb_hunt.matched(edited) == ursadb_hunt.matched(first)
+    assert ursadb_hunt.db.get_job(renamed).candidates_reused == 0
+
+
 def test_a_range_pinned_later_answers_in_the_certificate(
     ursadb_hunt, fake_ursadb
 ):

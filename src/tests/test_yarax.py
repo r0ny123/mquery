@@ -129,6 +129,37 @@ def test_externals_have_to_be_declared():
     )
 
 
+def test_the_compiled_identity_ignores_metadata_only():
+    """Words in comments and literals are not section headers, and
+    anything besides the meta sections changes the identity."""
+    source = (
+        'rule a : t { meta: k = "s\\"trings: x" n = -1 // condition:\n'
+        "  strings: $r = /meta: a/ $h = { 41 /* strings: */ 42 }"
+        " condition: $r and $h }"
+        ' rule b { meta: d = "/*" condition: a }'
+    )
+    assert yarax.without_meta(source) == (
+        "rule a : t { strings: $r = /meta: a/ $h = { 41 /* strings: */ 42 }"
+        " condition: $r and $h } rule b { condition: a }"
+    )
+    assert yarax.without_meta('rule a { condition: "meta" }') is None
+
+    def identity(text):
+        return yarax.compile_rules(text).sha256
+
+    plain = identity(source)
+    assert identity(source.replace("n = -1", 'n = 2 m = "x"')) == plain
+    assert identity(source.replace('"/*"', "true")) == plain
+    for edit in (
+        ("meta: a/", "meta: b/"),
+        (": t {", ": u {"),
+        ("41 /*", "40 /*"),
+        ("condition: a", "condition: not a"),
+        ("rule b", "rule c"),
+    ):
+        assert identity(source.replace(*edit)) != plain
+
+
 def test_isolated_compile_gives_the_same_artifact_or_the_same_error():
     here = yarax.compile_rules(RULES)
     there = yarax.compile_isolated(RULES)

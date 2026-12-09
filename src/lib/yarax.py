@@ -314,6 +314,8 @@ class Translation(NamedTuple):
 class Compiled(NamedTuple):
     rules: Any  # None from compile_isolated
     blob: bytes
+    # Of the blob, compiled without the rules' meta sections: what the
+    # verdicts depend on, so a metadata-only edit keeps it (see without_meta).
     sha256: str
     warnings: int
     seconds: float
@@ -328,6 +330,40 @@ class Compiled(NamedTuple):
 
 def source_sha256(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+# Comments, text strings and regular expressions: no keyword is in them.
+# YARA divides with a backslash, so a slash outside these starts one.
+_OPAQUE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|/(?:\\.|[^/\\\n])+/'
+    r"|[$#@!]?[A-Za-z0-9_.]+",
+    re.S,
+)
+
+
+def without_meta(source: str) -> Optional[str]:
+    """The source without its meta sections, or None when it has none.
+
+    Metadata never changes which rules match a file, and mquery's results
+    carry rule names but no metadata. `meta`, `strings` and `condition`
+    are reserved words, so outside comments and literals a `meta` is a
+    section header, and the section runs to the next header. Tags stay:
+    nothing was measured to gain from dropping them."""
+    cut, start = [], None
+    for found in _OPAQUE.finditer(source):
+        word = found.group()
+        if word == "meta":
+            start = found.start()
+        elif word in ("strings", "condition") and start is not None:
+            cut.append((start, found.start()))
+            start = None
+    if not cut or start is not None:
+        return None
+    kept, last = [], 0
+    for begin, end in cut:
+        kept.append(source[last:begin])
+        last = end
+    return "".join(kept) + source[last:]
 
 
 def compile_rules(
@@ -366,8 +402,14 @@ def compile_rules(
     slow += _costly_xor(source)
     blob = b""
     if serialize:
+        # Identity only: nothing loads the blob.
+        stripped = without_meta(source)
+        try:
+            plain = rules if stripped is None else _plain(stripped, options)
+        except yara_x.CompileError:
+            plain = rules
         buffer = io.BytesIO()
-        rules.serialize_into(buffer)
+        plain.serialize_into(buffer)
         blob = buffer.getvalue()
     return Compiled(
         rules,
@@ -379,6 +421,16 @@ def compile_rules(
         tuple(rules.imports()),
         tuple(_editor_errors(source, "", slow) if slow else ()),
     )
+
+
+def _plain(source: str, options: Options) -> Any:
+    compiler = yara_x.Compiler(
+        relaxed_re_syntax=options.legacy_regex, includes_enabled=False
+    )
+    for name in options.externals:
+        compiler.define_global(name, "")
+    compiler.add_source(source)
+    return compiler.build()
 
 
 # What the yx2ursa binding raises, as far as it is known. A panic comes
