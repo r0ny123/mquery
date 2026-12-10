@@ -79,7 +79,10 @@ const QueryProgressBar = (props) => {
     const reused = candidates_reused
         ? `, ${candidates_reused} more answered by earlier searches`
         : "";
-    const matches_long = `${matches} (out of ${total_files} candidates${reused})`;
+    // A pass of a search kept live counts only the files it took.
+    const matches_long = job.live
+        ? matches
+        : `${matches} (out of ${total_files} candidates${reused})`;
     if (agents_left > 0) {
         statusInfo += `Backends working: ${agents_left}. `;
     }

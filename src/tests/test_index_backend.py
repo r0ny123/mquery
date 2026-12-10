@@ -2597,6 +2597,8 @@ def test_a_search_kept_live_finds_what_a_fresh_run_finds(
     assert fake_ursadb.seen[-1][0] == [seg]  # Not the segment of before.
     job = db.get_job_detail(job_id)
     assert (job.status, job.live, job.total_files) == (JobStatus.done, True, 3)
+    listed = db.get_job_matches(job_id).job
+    assert (listed.live, listed.new_matches) == (True, job.new_matches)
     fresh = hunt.submit(full_run=True)
     hunt.drain()
     assert hunt.matched(job_id) == hunt.matched(fresh)
@@ -2611,6 +2613,7 @@ def test_a_search_kept_live_finds_what_a_fresh_run_finds(
     )
     hunt.drain()
     assert not db.get_job_detail(job_id).live
+    assert not db.get_job_matches(job_id).job.live
     assert len(hunt.matched(job_id)) == 2
 
 

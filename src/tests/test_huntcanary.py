@@ -446,6 +446,18 @@ def test_canary_results_update_certificate_and_log_a_miss(caplog):
     )
 
 
+def test_an_audit_of_a_rebuilt_certificate_is_dropped():
+    job = job_row(certificate={"coverage_ok": True, "canary": {"other": {}}})
+    for certificate in (None, job.certificate):
+        job.certificate = certificate
+        report = huntcanary._hunt(MagicMock(), job, "g")
+        assert report["status"] == "unavailable"
+        db = MagicMock()
+        db.session.return_value.__enter__.return_value.get.return_value = job
+        huntcanary._store(db, huntcanary.Audit(1, "g"), report)
+        assert job.certificate == certificate  # Nothing stored for it.
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_switch_controls_pending_audits_on_finished_certificates(
     monkeypatch, enabled

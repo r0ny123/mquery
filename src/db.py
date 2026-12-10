@@ -2997,7 +2997,14 @@ class Database:
                     }
                 )
             return MatchesSchema(
-                job=JobResult.model_validate(job, from_attributes=True),
+                job=JobResult.model_validate(
+                    job, from_attributes=True
+                ).model_copy(
+                    update=dict(
+                        live=self._kept_live(session, job),
+                        new_matches=self._new_matches(session, job),
+                    )
+                ),
                 matches=serialized,
                 next_cursor=next_cursor,
             )
