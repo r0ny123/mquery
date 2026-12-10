@@ -13,7 +13,7 @@ Run it from the repository root, on Linux, with Docker, `git`, `openssl` and Pyt
 3. builds the image `mquery:bench-<commit>` if it is missing, starts its own compose stack (project `mquerybench`, bound to 127.0.0.1:8123, canary audits on, settings from `bench.env` in the results folder and not from your `.env`) and indexes the samples,
 4. runs the hunts, writes the results to `bench-results/<time>/` and stops the stack.
 
-`--count N` takes the first N of the 2,000 listed samples and `--out DIR` sets the results folder. The data stays in that folder: about 1.7 GB of samples and 3 GB of index and database for the default slice. Delete it when you are done. Expect about 10 minutes for the default slice on a 4-core cloud machine; the rule check (1,687 sequential compiles) is most of it, and on a GitHub runner it alone takes about 10 minutes, so the 50-sample CI run takes about 11.
+`--count N` takes the first N of the 2,000 listed samples and `--out DIR` sets the results folder. The data stays in that folder: about 1.7 GB of samples and 3 GB of index and database for the default slice. Delete it when you are done. Expect about 9 minutes for the default 1,000-sample slice on a 4-core cloud machine (8 min 39 s measured, after the corpus download and image build); the rule check (1,687 sequential compiles) is most of it. The 50-sample CI run takes about 15 minutes on a GitHub runner.
 
 ## What it measures
 

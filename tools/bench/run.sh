@@ -67,6 +67,10 @@ fi
 stack="existing stack at $url"
 if [ "$docker" = 1 ]; then
   tag=${MQUERY_TAG:-bench-$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo local)}
+  # Uncommitted changes get their own image.
+  if [ -z "${MQUERY_TAG:-}" ] && [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
+    tag=$tag-dirty-$(git -C "$repo" diff HEAD 2>/dev/null | sha256sum | cut -c1-8)
+  fi
   mkdir -p -m 700 "$out/secrets"
   [ -f "$out/secrets/postgres_password" ] || openssl rand -hex 24 > "$out/secrets/postgres_password"
   chmod 644 "$out/secrets/postgres_password"
@@ -84,13 +88,18 @@ MQUERY_BIND=127.0.0.1
 MQUERY_TAG=$tag
 CANARY_ENABLED=true
 ENV
-  compose="env -i PATH=$PATH HOME=$HOME ${DOCKER_HOST:+DOCKER_HOST=$DOCKER_HOST} docker compose -p mquerybench --env-file $out/bench.env -f $repo/compose.yaml"
-  indexer="$compose exec -T indexer mquery-indexer"
-  trap 'rc=$?; [ $rc = 0 ] || $compose logs --tail 100; $compose down; exit $rc' EXIT
+  # Run docker with only what it needs from the caller's environment.
+  denv=(env -i PATH="$PATH" HOME="$HOME")
+  for v in $(compgen -e | grep -E '^(DOCKER_(HOST|CONTEXT|CONFIG|TLS_.*|CERT_PATH)|XDG_RUNTIME_DIR|(HTTP|HTTPS|NO|http|https|no)_(PROXY|proxy))$'); do
+    denv+=("$v=${!v}")
+  done
+  compose=("${denv[@]}" docker compose -p mquerybench --env-file "$out/bench.env" -f "$repo/compose.yaml")
+  indexer="$(printf '%q ' "${compose[@]}") exec -T indexer mquery-indexer"
+  trap 'rc=$?; [ $rc = 0 ] || "${compose[@]}" logs --tail 100; "${compose[@]}" down; exit $rc' EXIT
   # CI builds the image beforehand (it needs the YARA-X wheel as a context).
-  docker image inspect "mquery:$tag" >/dev/null 2>&1 || $compose build
-  stack="compose image mquery:$tag $(docker image inspect -f '{{.Id}}' "mquery:$tag")"
-  $compose up -d --wait
+  "${denv[@]}" docker image inspect "mquery:$tag" >/dev/null 2>&1 || "${compose[@]}" build
+  stack="compose image mquery:$tag $("${denv[@]}" docker image inspect -f '{{.Id}}' "mquery:$tag")"
+  "${compose[@]}" up -d --wait
 fi
 
 "$py" "$here/bench.py" run --url "$url" --samples "$samples" --rules "$out/rules" \
