@@ -170,6 +170,11 @@ def _live_remove(rule_id: int) -> _Op:
     return "DELETE", f"{_LIVE_RULES}/{rule_id}", {}, _ok
 
 
+def _quick(kind: str, value: str, flags: dict[str, bool]) -> _Op:
+    body = {"kind": kind, "value": value, **flags}
+    return "POST", "api/quick", {"json": body}, _json
+
+
 def _health() -> _Op:
     return "GET", "api/health", {}, _healthy
 
@@ -285,6 +290,11 @@ class Client:
     def live_remove(self, rule_id: int) -> None:
         self._run(_live_remove(rule_id))
 
+    def quick(self, kind: str, value: str, **flags: bool) -> dict[str, Any]:
+        """The rule a quick search runs: `kind` is hex, text or hash, and
+        `flags` the text modifiers ascii, wide and nocase."""
+        return self._run(_quick(kind, value, flags))
+
     def health(self) -> bool:
         """Return whether the health endpoint reports a reachable database."""
         return self._run(_health())
@@ -388,6 +398,11 @@ class AsyncClient:
 
     async def live_remove(self, rule_id: int) -> None:
         await self._run(_live_remove(rule_id))
+
+    async def quick(
+        self, kind: str, value: str, **flags: bool
+    ) -> dict[str, Any]:
+        return await self._run(_quick(kind, value, flags))
 
     async def health(self) -> bool:
         return await self._run(_health())

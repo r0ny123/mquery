@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import QueryNavigation from "./QueryNavigation";
 import QueryMonaco from "./QueryMonaco";
+import QuickSearch from "./QuickSearch";
 
 const QueryField = (props) => {
     const [cost, setCost] = useState(null);
@@ -13,6 +14,7 @@ const QueryField = (props) => {
                 onParseQuery={props.onParseQuery}
                 forceSlowQueries={props.forceSlowQueries}
             />
+            {!props.readOnly && <QuickSearch onRule={props.onYaraUpdate} />}
             <div className="mt-2 monaco-container">
                 <QueryMonaco
                     ref={props.editorRef}

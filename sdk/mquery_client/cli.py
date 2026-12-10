@@ -29,9 +29,9 @@ def _seconds(value: str) -> float:
     return seconds
 
 
-def _hunt(client: Client, args: argparse.Namespace) -> int:
+def _hunt(client: Client, args: argparse.Namespace, rule: str) -> int:
     job_id = client.submit(
-        args.rule.read_text(encoding="utf-8"),
+        rule,
         options={
             "force_slow_queries": args.force_slow_queries,
             "full_run": args.full_run,
@@ -46,6 +46,13 @@ def _hunt(client: Client, args: argparse.Namespace) -> int:
             print(exc, file=sys.stderr)
     print(json.dumps(result) if args.json else job_id)
     return 2 if args.wait and result["status"] != "done" else 0
+
+
+def _quick(client: Client, args: argparse.Namespace) -> int:
+    flags = {f: getattr(args, f) for f in ("ascii", "wide", "nocase")}
+    rule = client.quick(args.kind, args.value, **flags)["rule"]
+    print(rule, file=sys.stderr)
+    return _hunt(client, args, rule)
 
 
 def _matches(client: Client, job_id: str) -> int:
@@ -65,13 +72,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     hunt = commands.add_parser("hunt", help="submit a YARA hunt")
     hunt.add_argument("rule", type=Path)
-    hunt.add_argument("--wait", action="store_true")
-    hunt.add_argument(
-        "--timeout", type=_seconds, help="polling limit in seconds"
+    quick = commands.add_parser(
+        "quick",
+        help="hunt for a hex string, a text or a file hash",
+        description="Hunt with the rule the server makes for the value "
+        "(printed to stderr). A hash rule scans every file, which needs "
+        "--force-slow-queries.",
     )
-    hunt.add_argument("--json", action="store_true")
-    hunt.add_argument("--force-slow-queries", action="store_true")
-    hunt.add_argument("--full-run", action="store_true")
+    quick.add_argument("kind", choices=["hex", "text", "hash"])
+    quick.add_argument("value")
+    for flag in ("ascii", "wide", "nocase"):
+        quick.add_argument(f"--{flag}", action="store_true", help="for text")
+    for command in (hunt, quick):
+        command.add_argument("--wait", action="store_true")
+        command.add_argument(
+            "--timeout", type=_seconds, help="polling limit in seconds"
+        )
+        command.add_argument("--json", action="store_true")
+        command.add_argument("--force-slow-queries", action="store_true")
+        command.add_argument("--full-run", action="store_true")
 
     matches = commands.add_parser("matches", help="list matches as JSON lines")
     matches.add_argument("job_id")
@@ -88,13 +107,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     keep.add_argument("job_id")
     keep.add_argument("--off", action="store_true", help="stop keeping it")
     args = parser.parse_args(argv)
-    if args.command == "hunt" and args.timeout is not None and not args.wait:
+    hunting = args.command in ("hunt", "quick")
+    if hunting and args.timeout is not None and not args.wait:
         parser.error("--timeout requires --wait")
 
     try:
         with Client(args.url, token=os.environ.get("MQUERY_TOKEN")) as client:
             if args.command == "hunt":
-                return _hunt(client, args)
+                return _hunt(
+                    client, args, args.rule.read_text(encoding="utf-8")
+                )
+            if args.command == "quick":
+                return _quick(client, args)
             if args.command == "matches":
                 return _matches(client, args.job_id)
             if args.action == "keep":

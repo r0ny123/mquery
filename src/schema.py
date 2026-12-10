@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, List, Dict, Optional, Sequence
+from typing import Any, List, Dict, Literal, Optional, Sequence
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from .models.job import JobView
@@ -82,6 +82,18 @@ class QueryRequestSchema(BaseModel):
 class QueryResponseSchema(BaseModel):
     query_hash: str
     warnings: List[str] = []
+
+
+class QuickRequestSchema(BaseModel):
+    kind: Literal["hex", "text", "hash"]
+    value: str = Field(max_length=16384)
+    ascii: bool = False
+    wide: bool = False
+    nocase: bool = False
+
+
+class QuickResponseSchema(BaseModel):
+    rule: str
 
 
 class ParseResponseSchema(BaseModel):

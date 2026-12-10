@@ -217,6 +217,28 @@ def test_cli_hunt(tmp_path, monkeypatch, capsys, status, args, code):
     assert json.loads(capsys.readouterr().out)["id"] == "hunt"
 
 
+def test_cli_quick(monkeypatch, capsys):
+    def handle(request):
+        body = json.loads(request.content)
+        if request.url.path == "/api/quick":
+            assert body == {
+                "kind": "text",
+                "value": "needle",
+                "ascii": False,
+                "wide": True,
+                "nocase": False,
+            }
+            return httpx.Response(200, json={"rule": RULE})
+        assert body["raw_yara"] == RULE
+        return httpx.Response(200, json={"query_hash": "hunt"})
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    assert cli.main(["quick", "text", "needle", "--wide"]) == 0
+    assert capsys.readouterr().out == "hunt\n"
+
+
 def test_cli_hunt_timeout_keeps_the_job_error(tmp_path, monkeypatch, capsys):
     rule_path = tmp_path / "rule.yar"
     rule_path.write_text(RULE, encoding="utf-8")
