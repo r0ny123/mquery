@@ -280,7 +280,10 @@ def _probe(
 
 def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
     certificate = job.certificate or {}
-    generation_id = certificate["canary"][group]["generation_id"]
+    audit = (certificate.get("canary") or {}).get(group)
+    if audit is None:  # A pass restarted and rebuilt the certificate.
+        return dict(status="unavailable", reason="certificate was rebuilt")
+    generation_id = audit["generation_id"]
     gen = session.get(IndexGeneration, generation_id)
     binding = session.exec(
         select(JobAgent)
