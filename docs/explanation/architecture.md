@@ -77,7 +77,7 @@ candidates and the files its index query left out.
 Each search page shows its plan under **How this search runs**: the lane,
 and the index query each rule was turned into.
 
-![A search page: the rule on the left; on the right the lane, the index query for the rule and the matches](../img/search-plan.png)
+![A finished hunt with the rule, its progress, the collapsed How this search runs section and the matches](../img/search-rule-results.png)
 
 ## Why the index never hides a match
 

@@ -36,6 +36,7 @@ All metrics are gauges. "Retained" means searches still stored in the database: 
 | `mquery_live_workers` | `group` | Worker processes of the daemons that are running now. |
 | `mquery_retained_hunts_within_seconds` | `phase`, `le` | Retained searches that ended done, whose time is at most `le` seconds. `phase="total"` is the time from submission to finish, `phase="lookup"` the time spent in the index lookup. `le` is one of `0.1`, `1`, `5`, `30`, `60`, `300`, `1800`, `3600`, `21600` and `+Inf`. |
 | `mquery_queue_depth` | `lane` | Queued and waiting steps of running searches, per lane: `interactive`, `batch` or `sweep`. |
+| `mquery_webhook_posts` | `state` | Webhook POSTs in the outbox: `sent`, `pending` or `failed`. |
 
 The `group` label is the agent group name. A shared sweep scans a file once for all its searches, and that file counts once. `mquery_retained_hunts_within_seconds` leaves out shared sweeps and livehunt jobs.
 

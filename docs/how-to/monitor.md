@@ -23,10 +23,28 @@ daemon exits and Docker restarts it. To see how often that happened:
 docker inspect -f '{{.RestartCount}}' $(docker compose ps -q daemon)
 ```
 
-The Status page (`/status`, for admins) shows the version, each worker group and the
-current index generation with its file count:
+The Status page (`/status`, for admins) shows the version, each worker
+group and the current index generation with its file count:
 
-![The Status page: mquery version, index backend, worker groups and the current index generation with 601 files](../img/status-page.png)
+![The Status page with the mquery version, index backend, worker groups and the current index generation](../img/status-workers.png)
+
+## Corpus page
+
+The Corpus page (`/corpus`, for admins) reads the same report as
+`GET /api/corpus`. For each group it shows its index generations, their
+health and size, the unindexed tail, retired files and the files added in
+the last 24 hours with a per-hour rate. The table at the bottom gives the
+bytes used by the index, fast copies, the sample store and Postgres, and
+the number of segments overdue for a scrub.
+
+![The Corpus page with generations, health, ingest rates and disk use by group](../img/corpus-page.png)
+
+The report is cached for 30 seconds. **Not indexed** counts the files the
+indexer left out of a generation when it built it: files it could not
+read, and files already retired. Searches scan the readable ones directly,
+without the index. **Unindexed tail** counts the files added since the
+current generation; searches also read them directly until the next
+generation includes them.
 
 ## Index scrubs
 
@@ -45,9 +63,9 @@ generation without that segment.
 ## Metrics
 
 `GET /metrics` serves Prometheus metrics: candidate and scanned files and
-bytes, scan CPU time, live workers per group, search latency buckets and
-queue depth per lane. With authentication on, `/metrics` needs an admin
-token, which Prometheus does not have. Make it public in a
+bytes, scan CPU time, live workers per group, search latency buckets,
+queue depth per lane and webhook POSTs in the outbox by state. With
+authentication on, `/metrics` needs an admin token, which Prometheus does not have. Make it public in a
 `compose.override.yaml` next to `compose.yaml`:
 
 ```yaml
@@ -81,6 +99,7 @@ Useful alerts:
 | No workers | `sum(mquery_live_workers) == 0` |
 | Searches pile up | `sum(mquery_queue_depth) > 100` |
 | Slow searches | share of `mquery_retained_hunts_within_seconds{phase="total",le="30"}` below what you expect |
+| Webhook POSTs piling up | `sum by (state) (mquery_webhook_posts)` with `state="pending"` growing |
 
 ## Logs
 

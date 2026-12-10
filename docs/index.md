@@ -35,10 +35,12 @@ each step.
 
 ## Where to go next
 
-- [Install](getting-started/install.md) mquery with Docker Compose.
-- [Index your files](getting-started/install.md#index-your-files) and run a first search.
+- [Run your first search](getting-started/first-search.md): from an empty stack to results.
+- [Install](getting-started/install.md) mquery with Docker Compose and index your files.
+- [Search with rules](how-to/search.md), [read results](how-to/read-results.md) and [run live hunts](how-to/livehunt.md).
 - [Deploy for production](how-to/deploy.md): disks, memory, TLS and authentication.
-- [Architecture](explanation/architecture.md): what each part does and how a search runs.
+- [Architecture](explanation/architecture.md) and [how a search runs](explanation/how-a-search-runs.md).
+- [Deep dive](deep-dive/index.md): the translator, lanes, workers and certificates for contributors.
 
 mquery is a fork of [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery).
 Its index, `ursadb`, lives in [r0ny123/ursadb](https://github.com/r0ny123/ursadb).
