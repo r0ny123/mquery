@@ -18,6 +18,7 @@ nav = [
     "how-to/backup-and-restore.md",
     "how-to/upgrade.md",
     "how-to/monitor.md",
+    "how-to/benchmark.md",
     "how-to/develop.md",
   ] },
   { "Reference" = [
