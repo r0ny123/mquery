@@ -46,7 +46,7 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import display_path, fs_path
-from . import admission, costestimate, livehunt, metrics, translator
+from . import admission, costestimate, livehunt, metrics, quick, translator
 from .schema import (
     JobDetail,
     JobsSchema,
@@ -64,6 +64,8 @@ from .schema import (
     ServerSchema,
     LivehuntRuleSchema,
     RuleCheckSchema,
+    QuickRequestSchema,
+    QuickResponseSchema,
 )
 
 
@@ -713,6 +715,25 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
         if cost is not None:
             answer["cost"] = cost
     return answer
+
+
+@app.post(
+    "/api/quick",
+    response_model=QuickResponseSchema,
+    tags=["yara"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def quick_rule(data: QuickRequestSchema = Body(...)) -> QuickResponseSchema:
+    """The rule a quick search for a hex string, a text or a file hash
+    runs, to edit and submit as any other. A hash rule scans every file:
+    it needs the slow-query approval."""
+    try:
+        rule = quick.rule(
+            data.kind, data.value, data.ascii, data.wide, data.nocase
+        )
+    except quick.QuickError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return QuickResponseSchema(rule=rule)
 
 
 @app.get(
