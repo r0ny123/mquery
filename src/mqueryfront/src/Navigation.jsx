@@ -78,6 +78,11 @@ function Navigation(props) {
                                 Recent jobs
                             </Link>
                         </li>
+                        <li className="nav-item">
+                            <Link className="nav-link" to={"/library"}>
+                                Library
+                            </Link>
+                        </li>
                         {isAdmin ? (
                             <li className="nav-item">
                                 <Link className="nav-link" to={"/config"}>

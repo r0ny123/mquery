@@ -1,4 +1,5 @@
-"""Command-line interface for mquery hunts and livehunt rules."""
+"""Command-line interface for mquery hunts, livehunt rules and the rule
+library."""
 
 import argparse
 from collections.abc import Sequence
@@ -7,7 +8,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import sys
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import httpx
 
@@ -53,6 +54,44 @@ def _quick(client: Client, args: argparse.Namespace) -> int:
     rule = client.quick(args.kind, args.value, **flags)["rule"]
     print(rule, file=sys.stderr)
     return _hunt(client, args, rule)
+
+
+RULE_FILES = (".yar", ".yara")
+
+
+def _rule_files(path: Path) -> dict[str, str]:
+    """Rule sources by name from a rule file, or the rule files of a
+    directory (not through links) by their paths in it."""
+    if not path.is_dir():
+        return {path.stem: path.read_text(encoding="utf-8")}
+    found = {}
+    for top, _, names in os.walk(path):
+        for name in sorted(names):
+            file = Path(top, name)
+            if file.suffix in RULE_FILES and not file.is_symlink():
+                key = file.relative_to(path).as_posix()
+                found[key] = file.read_text(encoding="utf-8")
+    return found
+
+
+def _library(client: Client, args: argparse.Namespace) -> Any:
+    if args.action == "ls":
+        return client.library()
+    if args.action == "log":
+        return client.library_log(args.rule_id)
+    if args.action == "import":
+        return client.library_import(_rule_files(args.path), args.tag)
+    if args.action == "source":
+        return client.library_add_source(
+            name=args.name,
+            url=args.url,
+            branch=args.branch,
+            glob=args.glob,
+            interval=args.interval,
+        )
+    if args.action == "rm-source":
+        return client.library_remove_source(args.source_id)
+    return client.library_sync(args.source_id)
 
 
 def _matches(client: Client, job_id: str) -> int:
@@ -132,6 +171,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         "diff", help="what the last pass of a hunt kept live found, as JSON"
     )
     diff.add_argument("job_id")
+    library = commands.add_parser("library", help="manage the rule library")
+    lib = library.add_subparsers(dest="action", required=True)
+    lib.add_parser("ls", help="list rule sets and git sources as JSON")
+    lib.add_parser("log", help="a rule set's history").add_argument(
+        "rule_id", type=int
+    )
+    lib.add_parser("sync", help="sync a git source soon (admin)").add_argument(
+        "source_id", type=int
+    )
+    lib.add_parser(
+        "rm-source", help="delete a git source and its rule sets (admin)"
+    ).add_argument("source_id", type=int)
+    imp = lib.add_parser(
+        "import", help="add or update rule sets from a rule file or directory"
+    )
+    imp.add_argument("path", type=Path)
+    imp.add_argument("--tag", action="append", help="tag them (repeatable)")
+    source = lib.add_parser("source", help="add a git source (admin)")
+    source.add_argument("name")
+    source.add_argument("url", help="https URL of the repository")
+    source.add_argument("--branch", default="main", help="or a commit")
+    source.add_argument("--glob", default="*.yar", help="of file paths")
+    source.add_argument(
+        "--interval", type=int, default=86400, help="seconds between syncs"
+    )
     args = parser.parse_args(argv)
     hunting = args.command in ("hunt", "quick")
     if hunting and args.timeout is not None and not args.wait:
@@ -155,7 +219,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for chunk in client.export(args.job_id, args.format, keep):
                     sys.stdout.buffer.write(chunk)
                 return 0
-            if args.action == "keep":
+            if args.command == "library":
+                result = _library(client, args)
+                if result is not None:
+                    print(json.dumps(result))
+            elif args.action == "keep":
                 client.keep_live(args.job_id, not args.off, args.webhook)
             elif args.action == "diff":
                 print(json.dumps(client.diff(args.job_id)))

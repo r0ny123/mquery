@@ -3041,7 +3041,7 @@ class Database:
                 ],
                 "next_cursor": new[-1].id if len(new) == limit else None,
                 "gone": [display_path(p) for p in gone],
-                "webhooks": webhooks.deliveries(session, job.id),
+                "webhooks": webhooks.deliveries(session, [job.id])[job.id],
             }
 
     def get_job_download_targets(self, job_id: JobId) -> List[Tuple[str, str]]:

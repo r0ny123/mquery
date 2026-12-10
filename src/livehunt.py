@@ -145,17 +145,21 @@ def _edit(
     rules: Dict[str, Dict[str, Any]],
     base: int,
     now: int,
-    rule_id: Optional[int],
-    name: Optional[str],
-    raw_yara: Optional[str],
-    enabled: Optional[bool],
-    webhook: Optional[str],
     actor: str,
-    delete: bool,
+    rule_id: Optional[int] = None,
+    name: Optional[str] = None,
+    raw_yara: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    delete: bool = False,
+    webhook: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    source: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Apply one change to `rules`, in place. Gives the rule set."""
     clean = (name or "").strip()
     taken = {r["name"] for r in rules.values()}
+    if tags is not None:
+        tags = sorted({t.strip() for t in tags if t.strip()})
     if rule_id is not None:
         entry = (
             rules.pop(str(rule_id), None)
@@ -173,6 +177,8 @@ def _edit(
             raw_yara=raw_yara,
             enabled=enabled,
             webhook=webhook,
+            tags=tags,
+            source=source,
         )
         new = {k: v for k, v in new.items() if v is not None}
         if any(entry.get(k, "") != v for k, v in new.items()):
@@ -184,8 +190,10 @@ def _edit(
         raise yarax.RuleRejected("Empty YARA rule source", [])
     if clean in taken:
         raise DuplicateRuleError(f"Rule set {clean!r} already exists")
-    # The id is the version the rule set first appears in. So it is never
-    # reused, and neither is its namespace, which says whose a match is.
+    # The id is above the last version's number, and the version that
+    # adds it is numbered at least as high (see save_rules). So it is
+    # never reused, and neither is its namespace, which says whose a
+    # match is.
     nid = base + 1
     entry = {
         "id": nid,
@@ -195,9 +203,12 @@ def _edit(
         "raw_yara": raw_yara,
         "enabled": True if enabled is None else enabled,
         "webhook": webhook or "",
+        "tags": tags or [],
         "created": now,
         "updated": now,
     }
+    if source:
+        entry["source"] = source
     rules[str(nid)] = entry
     return entry
 
@@ -206,100 +217,155 @@ def save_rule(
     db: Any,
     rule_id: Optional[int] = None,
     *,
-    name: Optional[str] = None,
-    raw_yara: Optional[str] = None,
-    enabled: Optional[bool] = None,
-    webhook: Optional[str] = None,
     actor: str = "anonymous",
-    delete: bool = False,
+    **change,
 ) -> Tuple[Dict[str, Any], int]:
-    """Create, change or delete a rule set and publish the ruleset
-    version that results, unless nothing changed. Gives the rule set
-    and the version. The new matches of a rule set are POSTed to its
-    `webhook` ("" for the default, see webhooks.py)."""
-    if raw_yara is not None and not raw_yara.strip():
-        raise yarax.RuleRejected("Empty YARA rule source", [])
-    change = (rule_id, name, raw_yara, enabled, webhook, actor, delete)
+    """Create, change or delete (`delete=True`) a rule set and publish
+    the ruleset version that results, unless nothing changed. Gives the
+    rule set and the version. The new matches of a rule set are POSTed to
+    its `webhook` ("" for the default, see webhooks.py)."""
+    entries, number = save_rules(db, [dict(change, rule_id=rule_id)], actor)
+    return entries[0], number
+
+
+def _why(exc: Exception) -> str:
+    """Why a change of a batch failed, for its caller to show: a fixed
+    reason, never the exception itself (that is logged)."""
+    logging.info("Rule set change left out: %s", exc)
+    if isinstance(exc, yarax.RuleRejected):
+        return "YARA-X rejects it: check the rule for its errors"
+    if isinstance(exc, yarax.CompileTimeout):
+        return "It compiles too slowly"
+    if isinstance(exc, KeyError):
+        return "The rule set was deleted meanwhile"
+    if isinstance(exc, DuplicateRuleError):
+        return "A rule set has this name"
+    return "The rule set needs a name"
+
+
+def save_rules(
+    db: Any,
+    changes: Sequence[Dict[str, Any]],
+    actor: str = "anonymous",
+    failed: Optional[Dict[int, str]] = None,
+) -> Tuple[Dict[int, Dict[str, Any]], int]:
+    """Apply `changes` (keyword arguments of _edit) in order and publish
+    one ruleset version, unless nothing changed. Gives each change's rule
+    set, by index, and the version. With `failed`, a change whose rule
+    set YARA-X rejects is left out and its error kept there by index."""
+    for change in changes:
+        raw = change.get("raw_yara")
+        if raw is not None and not raw.strip():
+            raise yarax.RuleRejected("Empty YARA rule source", [])
+    skip: Dict[int, str] = {} if failed is None else failed
 
     def edit(session: Session):
         latest = _latest(session)
         rules = {
             k: dict(v) for k, v in (latest.rules if latest else {}).items()
         }
-        entry = _edit(rules, _number(latest), db._clock(session), *change)
-        return latest, rules, entry
+        base, now, entries = _number(latest), db._clock(session), {}
+        for i, change in enumerate(changes):
+            if i in skip:
+                continue
+            try:
+                entries[i] = _edit(rules, base, now, actor, **change)
+            except (KeyError, ValueError, DuplicateRuleError) as exc:
+                if failed is None:
+                    raise
+                skip[i] = _why(exc)
+                continue
+            base += entries[i]["id"] > base
+        return latest, rules, entries, base
 
-    def unchecked(entry: Dict[str, Any], checked: Optional[str]) -> bool:
+    def unchecked(i: int, entry: Dict[str, Any], checked) -> bool:
+        change = changes[i]
         return (
-            not delete
+            not change.get("delete")
             and entry["enabled"]
-            and bool(raw_yara or enabled)
-            and entry["raw_yara"] != checked
+            and bool(change.get("raw_yara") or change.get("enabled"))
+            and entry["raw_yara"] != checked.get(i)
         )
 
-    # Check the change and compile its rule set first; apply it under
-    # the lock to the newest version, again if the source moved meanwhile.
-    checked: Optional[str] = None
-    compiled: Optional[yarax.Compiled] = None
-    compile_options = None
+    # Check the changes and compile their rule sets first; apply them
+    # under the lock to the newest version, again if a source moved
+    # meanwhile.
+    checked: Dict[int, str] = {}
+    compiled: Dict[int, yarax.Compiled] = {}
+    compile_options = admission.options()
     while True:
         with db.session() as session:
-            _, _, entry = edit(session)
-        if unchecked(entry, checked):
+            entries = edit(session)[2]
+        for i, entry in entries.items():
+            if not unchecked(i, entry, checked):
+                continue
             # In its own namespace it compiles alone just as it does
             # with others.
-            compile_options = admission.options()
-            compiled = admission.compile_bounded(
-                entry["raw_yara"], opts=compile_options
-            )
-            checked = entry["raw_yara"]
+            try:
+                compiled[i] = admission.compile_bounded(
+                    entry["raw_yara"], opts=compile_options
+                )
+            except (yarax.RuleRejected, yarax.CompileTimeout) as exc:
+                if failed is None:
+                    raise
+                failed[i] = _why(exc)
+            checked[i] = entry["raw_yara"]
         with db.session() as session:
             db._synchronous(session)
             _lock(session)
-            latest, rules, entry = edit(session)
-            if unchecked(entry, checked):
+            latest, rules, entries, top = edit(session)
+            if any(unchecked(i, e, checked) for i, e in entries.items()):
                 continue
             if latest is not None and rules == latest.rules:
-                return entry, _number(latest)
+                return entries, _number(latest)
             member_plans = dict(
                 (latest.member_plans if latest else None) or {}
             )
-            member = str(entry["id"])
-            if (
-                compiled is not None
-                and compile_options is not None
-                and unchecked(entry, None)
-            ):
-                member_plans[member] = dict(
-                    plan_hash=reuse.plan_hash(
-                        session,
-                        compiled.sha256,
-                        compiled.imports,
-                        compile_options.key(),
-                        entry["owner"],
-                    ),
-                    engine_build_hash=yarax.engine_build_hash(),
-                )
-            elif delete or raw_yara is not None:
-                member_plans.pop(member, None)
+            for i, entry in entries.items():
+                member = str(entry["id"])
+                if i in compiled and unchecked(i, entry, {}):
+                    member_plans[member] = dict(
+                        plan_hash=reuse.plan_hash(
+                            session,
+                            compiled[i].sha256,
+                            compiled[i].imports,
+                            compile_options.key(),
+                            entry["owner"],
+                        ),
+                        engine_build_hash=yarax.engine_build_hash(),
+                    )
+                elif (
+                    changes[i].get("delete")
+                    or changes[i].get("raw_yara") is not None
+                ):
+                    member_plans.pop(member, None)
             job = _new_job(session, "livehunt-version", actor, JobStatus.done)
             assert job.internal_id is not None
-            version = _add(
+            number = max(top, _number(latest) + 1)
+            _add(
                 session,
                 LivehuntVersion(
+                    version=number,
                     rules=rules,
                     member_plans=member_plans,
                     job_id=job.internal_id,
                     created=db._clock(session),
                 ),
             )
-            number = _number(version)
+            # Numbers are set here: keep the sequence past them too.
+            session.execute(
+                text(
+                    "SELECT setval(pg_get_serial_sequence("
+                    "'livehuntversion', 'version'), :n)"
+                ),
+                {"n": number},
+            )
             job.rule_name = job.reference = f"livehunt:v{number}"
             for agent in session.exec(select(AgentGroup)).all():
                 _ensure_group(session, agent, number).ruleset_version = number
             db._notify(session)
             session.commit()
-            return entry, number
+            return entries, number
 
 
 def _cursor(session: Session, lh: Livehunt) -> Tuple[int, int, int]:
@@ -334,19 +400,20 @@ def list_rules(db: Any, owner: Optional[str] = None) -> Dict[str, Any]:
     webhook POSTs, the version and each group's progress."""
     with db.session() as session:
         latest = _latest(session)
-        rules = (latest.rules if latest else {}).values()
+        rules = [
+            r
+            for r in (latest.rules if latest else {}).values()
+            if owner in (None, r["owner"])
+        ]
         groups = session.exec(select(Livehunt).order_by(col(Livehunt.id)))
+        posts = webhooks.deliveries(
+            session, [f"livehunt:{r['id']}" for r in rules], 5
+        )
         return {
             "rules": sorted(
                 (
-                    public(r)
-                    | {
-                        "webhooks": webhooks.deliveries(
-                            session, f"livehunt:{r['id']}", 5
-                        )
-                    }
+                    public(r) | {"webhooks": posts[f"livehunt:{r['id']}"]}
                     for r in rules
-                    if owner in (None, r["owner"])
                 ),
                 key=lambda r: r["id"],
             ),

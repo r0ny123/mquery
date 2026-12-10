@@ -185,17 +185,28 @@ def enqueue_pass(
     enqueue(session, job.webhook, job.id, title, found, gone_paths)
 
 
-def deliveries(session: Session, source: str, limit: int = 20) -> List[Any]:
-    """The newest POSTs of `source` and how far they got: next_try is
-    None for one given up."""
-    rows = session.exec(
-        select(WebhookOutbox)
-        .where(WebhookOutbox.source == source)
-        .order_by(col(WebhookOutbox.id).desc())
-        .limit(limit)
-    )
-    keep = {"key", "created", "attempts", "sent", "next_try", "error"}
-    return [r.model_dump(include=keep) for r in rows]
+def deliveries(
+    session: Session, sources: Sequence[str], limit: int = 20
+) -> Dict[str, List[Any]]:
+    """The newest POSTs of each of `sources` and how far they got:
+    next_try is None for one given up."""
+    rows = session.execute(
+        text(
+            "SELECT source, key, created, attempts, sent, next_try, error"
+            " FROM (SELECT *, row_number() OVER"
+            " (PARTITION BY source ORDER BY id DESC) AS n"
+            " FROM webhookoutbox WHERE source = ANY(:sources)) AS w"
+            " WHERE n <= :limit ORDER BY id DESC"
+        ),
+        {"sources": list(sources), "limit": limit},
+    ).all()
+    found: Dict[str, List[Any]] = {source: [] for source in sources}
+    for source, *row in rows:
+        found[source].append(dict(zip(DELIVERY, row, strict=True)))
+    return found
+
+
+DELIVERY = ("key", "created", "attempts", "sent", "next_try", "error")
 
 
 def post(url: str, body: bytes, headers: Dict[str, str]) -> int:

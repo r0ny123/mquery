@@ -83,7 +83,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --all-extras --no-editable --inexact
 
 FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
-RUN useradd --system --uid 10001 --gid 0 --no-create-home --shell /usr/sbin/nologin mquery \
+# git fetches the library's rule sources.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --gid 0 --no-create-home --shell /usr/sbin/nologin mquery \
     && install -d -o 10001 -g 0 /var/lib/mquery /mnt/samples
 COPY --from=build /opt/venv /opt/venv
 COPY --from=deps /usr/local/bin/ursadb /usr/local/bin/

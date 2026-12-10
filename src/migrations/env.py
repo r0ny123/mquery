@@ -15,6 +15,7 @@ from mquery.models import yarax as _yarax  # type: ignore # noqa
 from mquery.models import livehunt as _livehunt  # type: ignore # noqa
 from mquery.models import huntrange as _huntrange  # type: ignore # noqa
 from mquery.models import webhook as _webhook  # type: ignore # noqa
+from mquery.models import library as _library  # type: ignore # noqa
 
 
 target_metadata = SQLModel.metadata

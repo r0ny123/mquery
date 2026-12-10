@@ -5,6 +5,7 @@
                 "http://localhost/",
                 "http://localhost/recent",
                 "http://localhost/status",
+                "http://localhost/library",
                 "http://localhost/about"
             ],
             "numberOfRuns": 1,

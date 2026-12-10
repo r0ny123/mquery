@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +26,7 @@ conftest = importlib.import_module(f"{_pkg}.tests.conftest")
 dbmodule = importlib.import_module(f"{_pkg}.db")
 jobqueue = importlib.import_module(f"{_pkg}.jobqueue")
 lanes = importlib.import_module(f"{_pkg}.lanes")
+library = importlib.import_module(f"{_pkg}.library")
 livehunt = importlib.import_module(f"{_pkg}.livehunt")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
@@ -1131,3 +1134,241 @@ def test_livehunt_newest_row_of_a_path_in_one_step_wins(lh_env, monkeypatch):
         tasks.Agent("default", lh_env.db), claim, lambda *a: None
     )
     assert app.livehunt_matches(None, 10, None, ANON)["matches"] == []
+
+
+def test_a_batch_takes_ids_no_later_version_reuses(lh_env):
+    assert create("one")["rule"]["id"] == 1
+    failed = {}
+    entries, version = livehunt.save_rules(
+        lh_env.db,
+        [
+            dict(name="a", raw_yara=V.format(1)),
+            dict(rule_id=99, raw_yara=V.format(9)),  # Deleted meanwhile.
+            dict(name="b", raw_yara=V.format(2)),
+        ],
+        failed=failed,
+    )
+    assert [e["id"] for e in entries.values()] == [2, 3] and version == 3
+    assert failed == {1: "The rule set was deleted meanwhile"}
+    with lh_env.db.session() as session:
+        assert (
+            session.execute(
+                text("SELECT last_value FROM livehuntversion_version_seq")
+            ).scalar_one()
+            == 3
+        )
+    livehunt.save_rule(lh_env.db, 3, delete=True)
+    assert create("c", V.format(3))["rule"]["id"] == 5
+
+
+def _commit(repo, files):
+    """Write `files` (path: text, None to delete, or ("link", target))
+    into the git work tree `repo` and commit them."""
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    # Not the machine's git config, which may set up LFS filters.
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    if not repo.exists():
+        subprocess.run(
+            ["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env
+        )
+    for name, content in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content is None:
+            path.unlink()
+        elif isinstance(content, tuple):
+            path.symlink_to(content[1])
+        else:
+            path.write_text(content)
+    subprocess.run([*git, "add", "-A"], check=True, env=env)
+    subprocess.run([*git, "commit", "-qm", "edit"], check=True, env=env)
+
+
+@pytest.fixture
+def upstream(lh_env, tmp_path, monkeypatch):
+    """A git source "up" of rules/*.yar, over file:// for the test."""
+    monkeypatch.setattr(library, "PROTOCOLS", "file")
+    monkeypatch.setattr(library, "check_url", lambda url: [])
+    repo = tmp_path / "upstream"
+    _commit(repo, {"rules/a.yar": V.format(1)})
+    source = library.add_source(
+        lh_env.db,
+        "admin",
+        name="up",
+        url=f"file://{repo}",
+        branch="main",
+        glob="rules/*.yar",
+        interval=0,
+    )
+    return SimpleNamespace(
+        repo=repo, id=source, sync=lambda: library.sync(lh_env.db, source)
+    )
+
+
+def test_a_sync_saves_what_changed_upstream_as_one_version(
+    lh_env, upstream, monkeypatch
+):
+    db = lh_env.db
+    monkeypatch.setattr(library, "MAX_FILE", 200)
+    _commit(
+        upstream.repo,
+        {
+            "rules/bad.yar": "rule bad { condition: nope }",
+            "rules/empty.yar": "\n",
+            "rules/big.yar": "// " + "x" * 300,
+            "rules/out.yar": ("link", "/etc/passwd"),
+            "README.md": "not a rule",
+        },
+    )
+    assert library.due(db) == [1]
+    report = upstream.sync()
+    assert report["changed"] == ["up/rules/a.yar"]
+    assert list(report["failed"]) == ["up/rules/empty.yar", "up/rules/bad.yar"]
+    assert report["failed"]["up/rules/bad.yar"].startswith("YARA-X rejects")
+    assert report["skipped"] == {
+        "rules/big.yar": "over 200 bytes",
+        "rules/out.yar": "not a regular file",
+    }
+    assert library.due(db) == [] and report["version"] == 1
+
+    assert upstream.sync()["version"] == 1  # Nothing changed.
+    edited = V.format(1).replace("{", '{ meta: v = "2"', 1)
+    _commit(upstream.repo, {"rules/a.yar": edited, "rules/c.yar": V.format(3)})
+    report = upstream.sync()
+    assert (report["version"], report["changed"]) == (
+        2,
+        ["up/rules/a.yar", "up/rules/c.yar"],
+    )
+    _commit(upstream.repo, {"rules/a.yar": None})
+    assert upstream.sync()["removed"] == ["up/rules/a.yar"]
+
+    listed = app.library_list(ANON)
+    assert [r["name"] for r in listed["rules"]] == ["up/rules/c.yar"]
+    assert "raw_yara" not in listed["rules"][0]
+    assert listed["sources"][0]["report"]["removed"] == ["up/rules/a.yar"]
+    assert "sources" not in library.listing(db, "bob", admin=False)
+    events = app.library_log(1, ANON)
+    assert [(e["version"], e["actor"]) for e in events] == [
+        (1, "admin"),
+        (2, "admin"),
+        (3, "admin"),
+    ]
+    assert '+rule v1 { meta: v = "2"' in events[1]["diff"]
+    assert events[2]["rule"] is None
+
+    # Other saves may not take the source's names.
+    report = library.save(db, {"up/rules/d.yar": V.format(4)}, "bob")
+    assert report["failed"] == {
+        "up/rules/d.yar": "Names under up/ are the source up's"
+    }
+    with pytest.raises(HTTPException, match="Names under up/"):
+        create("up/rules/d.yar")
+    library.edit_source(db, upstream.id, delete=True)
+    assert livehunt.list_rules(db)["rules"] == []
+
+
+def test_a_sync_runs_nothing_from_the_repository(
+    lh_env, upstream, tmp_path, monkeypatch
+):
+    """No hook runs, from a git template or anywhere else, git config
+    from the user or the environment is not read, and LFS pointers and
+    submodules stay as they are."""
+    pointer = "version https://git-lfs.github.com/spec/v1\n"
+    _commit(
+        upstream.repo,
+        {
+            ".gitattributes": "*.yar filter=lfs\n",
+            ".gitmodules": '[submodule "s"]\n\tpath = s\n\turl = file:///x\n',
+            "rules/lfs.yar": pointer,
+        },
+    )
+    marker = tmp_path / "ran"
+    hooks = tmp_path / "template" / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("reference-transaction", "post-checkout", "post-merge"):
+        (hooks / name).write_text(f"#!/bin/sh\ntouch {marker}\n")
+        (hooks / name).chmod(0o755)
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(hooks.parent))
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text(f"[core]\n\thooksPath = {hooks}\n")
+    monkeypatch.setenv("HOME", str(home))
+    nowhere = {"url.file:///nowhere/.insteadOf": "file://"}
+    for i, (key, value) in enumerate(nowhere.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(nowhere)))
+    report = upstream.sync()
+    assert report["changed"] == ["up/rules/a.yar"]
+    assert list(report["failed"]) == ["up/rules/lfs.yar"]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "files, error",
+    [
+        # Compressed, it is still over the cap.
+        ({"rules/big.bin": os.urandom(400_000).hex()}, "The fetch went"),
+        # Small to fetch, but many paths of one blob.
+        (
+            {f"rules/{i}.yar": "// " + "x" * 2000 for i in range(150)},
+            "The files that match go",
+        ),
+    ],
+)
+def test_a_sync_gives_up_a_repository_over_the_size_cap(
+    lh_env, upstream, monkeypatch, files, error
+):
+    monkeypatch.setenv("LIBRARY_MAX_BYTES", "200000")
+    config.app_config.library.clear_cache()
+    _commit(upstream.repo, files)
+    try:
+        report = upstream.sync()
+    finally:
+        monkeypatch.delenv("LIBRARY_MAX_BYTES")
+        config.app_config.library.clear_cache()
+    assert report == {
+        "error": f"The sync failed: {error} over library.max_bytes"
+    }
+    assert livehunt.list_rules(lh_env.db)["rules"] == []
+
+
+@pytest.mark.parametrize(
+    "url, addresses, error",
+    [
+        ("http://example.test/r.git", ["93.184.216.34"], "https://"),
+        ("https://u@example.test/r.git", ["93.184.216.34"], "https://"),
+        ("https://example.test/r.git", ["10.0.0.1"], "not a public"),
+        ("https://example.test/r.git", ["::ffff:127.0.0.1"], "not a public"),
+        ("https://example.test/r.git", ["93.184.216.34"], None),
+    ],
+)
+def test_a_source_must_be_a_public_https_host(
+    url, addresses, error, monkeypatch
+):
+    found = [(None, None, None, None, (a, 443)) for a in addresses]
+    monkeypatch.setattr(
+        library.webhooks.socket, "getaddrinfo", lambda *a, **k: found
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            library.check_url(url)
+    else:
+        assert library.check_url(url) == [
+            "-c",
+            "http.curloptResolve=example.test:443:93.184.216.34",
+        ]
+
+
+def test_a_branch_is_never_an_option():
+    with pytest.raises(ValueError, match="pattern"):
+        schema.LibrarySourceSchema(
+            name="s", url="https://x.test/r", branch="--tags"
+        )
+
+
+def test_a_failed_sync_reports_a_fixed_reason(lh_env, upstream):
+    library.edit_source(lh_env.db, upstream.id, branch="gone")
+    error = "The sync failed: git failed, see the daemon's log"
+    assert upstream.sync() == {"error": error}

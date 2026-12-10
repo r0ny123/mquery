@@ -1627,11 +1627,14 @@ def test_webhook_outbox_up_and_down(tmp_path):
         c.execute(text("create schema public"))
     alembic(tmp_path, "upgrade", "head")
     assert {"diff_mark", "diff_gone", "webhook"} <= set(column_types(engine))
+    assert inspect(engine).has_table("librarysource")
     alembic(tmp_path, "downgrade", "c4e9a2d7f318")
     assert "webhook" not in column_types(engine)
     assert not inspect(engine).has_table("webhookoutbox")
+    assert not inspect(engine).has_table("librarysource")
     alembic(tmp_path, "upgrade", "head")
     assert inspect(engine).has_table("webhookoutbox")
+    assert inspect(engine).has_table("librarysource")
 
 
 def test_file_tags_up_and_down(tmp_path, monkeypatch):

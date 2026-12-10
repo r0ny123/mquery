@@ -172,6 +172,28 @@ class LivehuntRuleSchema(BaseModel):
     """Where its new matches are POSTed; empty for the default."""
 
 
+class LibraryImportSchema(BaseModel):
+    # Rule set sources by name, each like a livehunt rule set's.
+    rules: Dict[str, str]
+    tags: Optional[List[str]] = None
+
+    @field_validator("rules")
+    @classmethod
+    def _sources(cls, value: Dict[str, str]) -> Dict[str, str]:
+        for source in value.values():
+            rule_source(source)
+        return value
+
+
+class LibrarySourceSchema(BaseModel):
+    name: str = Field(min_length=1, pattern=r"^[\w.-]+$")
+    url: str
+    branch: str = Field("main", pattern=r"^[\w.][\w./-]*$")
+    glob: str = "*.yar"
+    # Seconds between syncs (0: only when asked).
+    interval: int = Field(86400, ge=0)
+
+
 class HuntAccounting(BaseModel):
     candidates: int
     files_scanned: int
