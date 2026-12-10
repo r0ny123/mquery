@@ -1143,9 +1143,18 @@ def _save_livehunt(
 ) -> Dict[str, Any]:
     delete, data = data is None, data or LivehuntRuleSchema()
     _check_webhook(data.webhook, user)
-    reserved = data.name and library.reserved(db, data.name.strip())
-    if reserved:
-        raise HTTPException(400, reserved)
+    name = (data.name or "").strip()
+    # A rule set may keep the name it has.
+    kept = (
+        name
+        and rule_id is not None
+        and any(
+            r["id"] == rule_id and r["name"] == name
+            for r in livehunt.list_rules(db)["rules"]
+        )
+    )
+    if name and not kept and (why := library.reserved(db, [name])):
+        raise HTTPException(400, why[name])
     admin = UserRole.can_manage_all_queries in get_user_roles(user)
     if rule_id is not None and not admin:
         owned = livehunt.list_rules(db, user.name)["rules"]
@@ -1330,22 +1339,9 @@ def _edit_source(source_id: int, **change: Any) -> StatusSchema:
         library.edit_source(db, source_id, **change)
     except KeyError as exc:
         raise HTTPException(404, "Library source not found") from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    except library.SourceError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return StatusSchema(status="ok")
-
-
-@app.put(
-    "/api/library/sources/{source_id}",
-    response_model=StatusSchema,
-    tags=["library"],
-    dependencies=[Depends(is_admin)],
-)
-def library_edit_source(
-    source_id: int, data: LibrarySourceSchema = Body(...)
-) -> StatusSchema:
-    """Change a git source (but its name); the daemon syncs it soon."""
-    return _edit_source(source_id, **data.model_dump())
 
 
 @app.delete(

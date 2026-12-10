@@ -105,7 +105,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 
 | Key | Environment variable | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `cache_dir` | `LIBRARY_CACHE_DIR` | path | empty | Directory that rule library syncs fetch git sources into, a fresh subdirectory each, deleted afterwards. Empty uses the system's temporary directory. In the Compose setup that is `/tmp`, a tmpfs, so a sync takes up to `max_bytes` of the container's memory. |
+| `cache_dir` | `LIBRARY_CACHE_DIR` | path | empty | Directory that rule library syncs fetch git sources into, a fresh subdirectory each, deleted afterwards. Empty uses the system's temporary directory. That is `/tmp` in a container, a tmpfs, so a sync takes up to `max_bytes` of memory there; the Compose setup sets it to `LIBRARY_DIR` on the host. |
 | `max_bytes` | `LIBRARY_MAX_BYTES` | integer, more than 0 | `268435456` (256 MiB) | A fetch that takes more bytes than this is given up. |
 | `fetch_timeout` | `LIBRARY_FETCH_TIMEOUT` | integer, more than 0 | `300` | A fetch that takes more seconds than this is given up. |
 

@@ -31,7 +31,16 @@ import subprocess
 import tempfile
 from fnmatch import fnmatch
 from threading import Event
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+)
 from urllib.parse import urlsplit
 
 from sqlalchemy import text
@@ -55,19 +64,12 @@ ENV = (
     " SSL_CERT_DIR CURL_CA_BUNDLE GIT_SSL_CAINFO"
 ).split()
 POLL = 10.0
-# What a failed sync's report says, by what its error says.
-REASONS = {
-    "https://host/": "A source must be an https://host/... URL",
-    "not a public address": "Its host is not a public address",
-    "Cannot resolve": "Its host does not resolve",
-    "fetch_timeout": "git went over library.fetch_timeout",
-    "The fetch went over": "The fetch went over library.max_bytes",
-    "see the daemon's log": "git failed, see the daemon's log",
-    "files match": f"Over {MAX_FILES} files match",
-    "files that match go over": "The files that match go over"
-    " library.max_bytes",
-}
 _T = TypeVar("_T")
+
+
+class SourceError(ValueError):
+    """A problem with a source. Its message is a fixed reason, safe to show
+    to the user; the details are in the log."""
 
 
 def check_url(url: str) -> List[str]:
@@ -76,9 +78,12 @@ def check_url(url: str) -> List[str]:
     parts = urlsplit(url)
     host = parts.hostname
     if parts.scheme != "https" or not host or parts.username:
-        raise ValueError("A source must be an https://host/... URL")
+        raise SourceError("A source must be an https://host/... URL")
     port = parts.port or 443
-    addresses = sorted(set(webhooks._addresses(host, port)))
+    try:
+        addresses = sorted(set(webhooks._addresses(host, port)))
+    except ValueError:
+        raise SourceError("Its host does not resolve or is not public")
     pinned = ",".join(f"[{a}]" if ":" in a else a for a in addresses)
     return ["-c", f"http.curloptResolve={host}:{port}:{pinned}"]
 
@@ -124,15 +129,15 @@ def _run(repo: str, args: List[str]) -> bytes:
             timeout=app_config.library.fetch_timeout
         )
     except subprocess.TimeoutExpired:
-        raise ValueError(f"git {args[0]} went over fetch_timeout") from None
+        raise SourceError("git went over library.fetch_timeout") from None
     finally:
         proc.kill()
         proc.wait()
     if b"File too large" in errors:
-        raise ValueError("The fetch went over library.max_bytes")
+        raise SourceError("The fetch went over library.max_bytes")
     if proc.returncode:
         logging.warning("git %s: %s", args[0], errors[-2000:])
-        raise ValueError(f"git {args[0]} failed, see the daemon's log")
+        raise SourceError("git failed, see the daemon's log")
     return out
 
 
@@ -152,7 +157,8 @@ def files(
     repo: str, commit: str, glob: str
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """The regular files of `commit` that match `glob`, by path, and the
-    ones skipped, with why. ValueError if they are too many or too big."""
+    ones skipped, with why. SourceError if they are too many or too big, or
+    git fails."""
     wanted, skipped = [], {}
     listed = _run(repo, ["ls-tree", "-r", "-z", "--long", commit])
     for line in filter(None, listed.split(b"\0")):
@@ -168,9 +174,9 @@ def files(
         else:
             wanted.append((path, sha, int(size)))
     if len(wanted) > MAX_FILES:
-        raise ValueError(f"Over {MAX_FILES} files match")
+        raise SourceError(f"Over {MAX_FILES} files match")
     if sum(size for *_, size in wanted) > app_config.library.max_bytes:
-        raise ValueError("The files that match go over library.max_bytes")
+        raise SourceError("The files that match go over library.max_bytes")
     found = {}
     with tempfile.TemporaryFile() as shas:
         shas.write(b"".join(sha + b"\n" for _, sha, _ in wanted))
@@ -178,9 +184,14 @@ def files(
         proc = _git(repo, ["cat-file", "--batch"], stdin=shas, stdout=-1)
         try:
             assert proc.stdout is not None
-            for path, _, size in wanted:
-                proc.stdout.readline()
-                body = proc.stdout.read(size + 1)[:size]
+            for path, sha, size in wanted:
+                head = proc.stdout.readline().split()
+                body = proc.stdout.read(size + 1)
+                if head != [sha, b"blob", str(size).encode()] or (
+                    len(body) != size + 1
+                ):
+                    raise SourceError("git failed, see the daemon's log")
+                body = body[:size]
                 try:
                     found[path] = body.decode()
                 except UnicodeDecodeError:
@@ -206,13 +217,16 @@ def _locked(db: Any, key: int, run: Callable[[], _T]) -> Optional[_T]:
             lock.execute(text("SELECT pg_advisory_unlock(:k, :id)"), keys)
 
 
-def reserved(db: Any, name: str) -> Optional[str]:
-    """Why `name` is kept for a git source's rule sets, if it is."""
+def reserved(db: Any, names: Iterable[str]) -> Dict[str, str]:
+    """Why each of `names` is kept for a git source's rule sets, if it is."""
     with db.session() as session:
-        for source in session.exec(select(LibrarySource.name)).all():
-            if name.startswith(f"{source}/"):
-                return f"Names under {source}/ are the source {source}'s"
-    return None
+        sources = session.exec(select(LibrarySource.name)).all()
+    return {
+        name: f"Names under {source}/ are the source {source}'s"
+        for name in names
+        for source in sources
+        if name.startswith(f"{source}/")
+    }
 
 
 def save(
@@ -231,9 +245,10 @@ def save(
     changes: List[Dict[str, Any]] = []
     names: List[str] = []
     failed: Dict[str, str] = {}
+    held = {} if origin else reserved(db, sources)
     for name, raw in sorted(sources.items()):
         old = by_name.get(name)
-        why = None if origin else reserved(db, name)
+        why = held.get(name)
         if why or not raw.strip():
             failed[name] = why or "Empty YARA rule source"
             continue
@@ -308,6 +323,8 @@ def _search(db: Any, rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
 def search_pending(db: Any) -> bool:
     """Search the corpus for each enabled library rule set whose source
     has no search yet. False if some could not be searched for now."""
+    if not db.get_active_agents():
+        return False
     with db.session() as session:
         latest = livehunt._latest(session)
         rules = (latest.rules if latest else {}).values()
@@ -340,6 +357,11 @@ def search_pending(db: Any) -> bool:
 def add_source(db: Any, owner: str, **fields: Any) -> int:
     """Add a git source; the daemon syncs it right away."""
     check_url(fields["url"])
+    prefix = f"{fields['name']}/"
+    if any(
+        r["name"].startswith(prefix) for r in livehunt.list_rules(db)["rules"]
+    ):
+        raise SourceError(f"Rule sets named {prefix}... exist already")
     with db.session() as session:
         source = LibrarySource(owner=owner, **fields)
         session.add(source)
@@ -348,25 +370,29 @@ def add_source(db: Any, owner: str, **fields: Any) -> int:
         return source.id
 
 
-def edit_source(
-    db: Any, source_id: int, delete: bool = False, **fields: Any
-) -> None:
-    """Change a git source's `fields` (not its name) and have it synced
-    soon, or delete it and its rule sets. KeyError if there is none."""
-    if "url" in fields:
-        check_url(fields["url"])
+def _delete_source(db: Any, source_id: int) -> bool:
+    with db.session() as session:
+        source = session.get(LibrarySource, source_id)
+        if source is not None:
+            save(db, {}, source.owner, origin=source)
+            session.delete(source)
+            session.commit()
+    return True
+
+
+def edit_source(db: Any, source_id: int, delete: bool = False) -> None:
+    """Have a git source synced soon, or delete it and its rule sets.
+    KeyError if there is none, SourceError if a delete finds it syncing."""
     with db.session() as session:
         source = session.get(LibrarySource, source_id)
         if source is None:
             raise KeyError(source_id)
-        if delete:
-            save(db, {}, source.owner, origin=source)
-            session.delete(source)
-        else:
-            fields.pop("name", None)
-            for key, value in dict(fields, synced=0).items():
-                setattr(source, key, value)
-        session.commit()
+        if not delete:
+            source.synced = 0
+            session.commit()
+            return
+    if not _locked(db, source_id, lambda: _delete_source(db, source_id)):
+        raise SourceError("The source is syncing, try again shortly")
 
 
 def sync(db: Any, source_id: int) -> Optional[Dict[str, Any]]:
@@ -378,6 +404,10 @@ def sync(db: Any, source_id: int) -> Optional[Dict[str, Any]]:
 def _sync(db: Any, source_id: int) -> Dict[str, Any]:
     with db.session() as session:
         source = session.get_one(LibrarySource, source_id)
+        # A sync asked for from now on is not lost to this one's end.
+        source.synced = db.now()
+        session.commit()
+        session.refresh(source)
         session.expunge(source)
     cache = app_config.library.cache_dir or None
     try:
@@ -392,14 +422,12 @@ def _sync(db: Any, source_id: int) -> Dict[str, Any]:
     except Exception as exc:
         logging.exception("Library sync of %s", source.name)
         # Only a fixed reason goes in the report; the rest is in the log.
-        said = str(exc) if isinstance(exc, ValueError) else ""
-        why = next((m for k, m in REASONS.items() if k in said), "See the log")
+        why = exc.args[0] if isinstance(exc, SourceError) else "See the log"
         commit, report = source.commit, {"error": f"The sync failed: {why}"}
     with db.session() as session:
         stored = session.get(LibrarySource, source_id)
         if stored is not None:  # Not deleted meanwhile.
             stored.commit, stored.report = commit, report
-            stored.synced = db.now()
             session.commit()
     return report
 

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from fastapi import HTTPException
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlmodel import SQLModel, select
 
 _src = Path(__file__).resolve().parents[1]
@@ -1339,8 +1339,8 @@ def test_a_sync_gives_up_a_repository_over_the_size_cap(
     [
         ("http://example.test/r.git", ["93.184.216.34"], "https://"),
         ("https://u@example.test/r.git", ["93.184.216.34"], "https://"),
-        ("https://example.test/r.git", ["10.0.0.1"], "not a public"),
-        ("https://example.test/r.git", ["::ffff:127.0.0.1"], "not a public"),
+        ("https://example.test/r.git", ["10.0.0.1"], "not public"),
+        ("https://example.test/r.git", ["::ffff:127.0.0.1"], "not public"),
         ("https://example.test/r.git", ["93.184.216.34"], None),
     ],
 )
@@ -1369,6 +1369,99 @@ def test_a_branch_is_never_an_option():
 
 
 def test_a_failed_sync_reports_a_fixed_reason(lh_env, upstream):
-    library.edit_source(lh_env.db, upstream.id, branch="gone")
+    with lh_env.db.session() as session:
+        session.get(library.LibrarySource, upstream.id).branch = "gone"
+        session.commit()
     error = "The sync failed: git failed, see the daemon's log"
     assert upstream.sync() == {"error": error}
+
+
+def _during_sync(monkeypatch, act):
+    """Run act() inside the next sync, after it read the source."""
+    real = library.files
+
+    def racing(*args):
+        act()
+        return real(*args)
+
+    monkeypatch.setattr(library, "files", racing)
+
+
+def test_a_source_cannot_be_deleted_while_it_syncs(
+    lh_env, upstream, monkeypatch
+):
+    seen = []
+
+    def delete():
+        with pytest.raises(HTTPException) as caught:
+            app.library_delete_source(upstream.id)
+        seen.append(caught.value.status_code)
+
+    _during_sync(monkeypatch, delete)
+    assert "error" not in upstream.sync() and seen == [409]
+    names = [r["name"] for r in livehunt.list_rules(lh_env.db)["rules"]]
+    assert names == ["up/rules/a.yar"]
+    library.edit_source(lh_env.db, upstream.id, delete=True)
+    assert livehunt.list_rules(lh_env.db)["rules"] == []
+
+
+def test_a_sync_asked_during_a_sync_is_kept(lh_env, upstream, monkeypatch):
+    _during_sync(
+        monkeypatch, lambda: library.edit_source(lh_env.db, upstream.id)
+    )
+    upstream.sync()
+    assert library.due(lh_env.db) == [upstream.id]
+
+
+def test_an_unchanged_name_may_be_put_back(lh_env, upstream):
+    upstream.sync()
+    rule = livehunt.list_rules(lh_env.db)["rules"][0]
+    assert update(rule["id"], name=rule["name"], enabled=False)["rule"]
+    with pytest.raises(HTTPException, match="Names under up/"):
+        update(rule["id"], name="up/other.yar")
+
+
+def test_a_source_name_is_not_one_rule_sets_already_use(lh_env, upstream):
+    library.save(lh_env.db, {"new/a.yar": V.format(7)}, "bob")
+    fields = dict(name="new", url="https://x.test/r", glob="*.yar")
+    with pytest.raises(library.SourceError, match="new/"):
+        library.add_source(lh_env.db, "admin", **fields)
+
+
+def test_an_import_reads_the_source_names_once(lh_env, upstream):
+    queries = []
+    event.listen(
+        lh_env.db.engine,
+        "before_cursor_execute",
+        lambda *args: queries.append(args[2]),
+    )
+    names = {f"d/{i}.yar": V.format(i) for i in range(20)}
+    library.save(lh_env.db, names, "bob")
+    assert sum("librarysource" in q for q in queries) == 1
+
+
+def test_a_git_that_dies_mid_stream_fails_the_sync(
+    lh_env, upstream, monkeypatch
+):
+    _commit(
+        upstream.repo, {"rules/b.yar": V.format(2), "rules/c.yar": V.format(3)}
+    )
+    real = library._git
+
+    def dying(repo, args, **run):
+        if args[0] != "cat-file":
+            return real(repo, args, **run)
+        cut = f"git --git-dir={repo} cat-file --batch | head -c 60"
+        return subprocess.Popen(["sh", "-c", cut], **run)
+
+    monkeypatch.setattr(library, "_git", dying)
+    error = "The sync failed: git failed, see the daemon's log"
+    assert upstream.sync() == {"error": error}
+    assert livehunt.list_rules(lh_env.db)["rules"] == []
+
+
+def test_no_library_search_without_an_agent(lh_env, monkeypatch):
+    library.save(lh_env.db, {"r": V.format(1)}, "bob")
+    monkeypatch.setattr(lh_env.db, "get_active_agents", lambda: {})
+    monkeypatch.setattr(library, "_search", lambda *a: 1 / 0)
+    assert library.search_pending(lh_env.db) is False
