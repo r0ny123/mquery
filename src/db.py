@@ -462,6 +462,8 @@ class Database:
                 session.commit()
         except Exception:
             logging.exception("could not store a hunt certificate")
+        # A generation published during a pass: the next one.
+        self._catch_up(job_ids)
 
     def _fill_ranges(self, session: Session, job: Job) -> List[HuntRange]:
         """Write the match rows of the ranges a done search may close: a
@@ -482,6 +484,15 @@ class Database:
                 .where(JobDelivery.part != SELECT_PART)
                 .where(AgentGroup.name == r.agent_group)
             ).all()
+            # A pass of a search kept live writes the rows above its floor:
+            # the earlier ranges of its chain (see _open_range) hold those
+            # below.
+            floor = session.exec(
+                select(JobAgent.reuse_floor)
+                .join(AgentGroup)
+                .where(JobAgent.job_id == job.internal_id)
+                .where(AgentGroup.name == r.agent_group)
+            ).first()
             matches = session.exec(
                 select(
                     Match.catalog_file_id,
@@ -496,7 +507,9 @@ class Database:
                         col(Match.catalog_file_id).is_(None),
                         and_(
                             col(CatalogFile.agent_group) == r.agent_group,
-                            col(CatalogFile.id) <= r.last_id,
+                            col(CatalogFile.id).between(
+                                (floor or 0) + 1, r.last_id
+                            ),
                         ),
                     )
                 )
@@ -589,6 +602,12 @@ class Database:
                 job.retry_at = None
                 job.error = None
                 self._end_steps(session, job, CANCELLED)
+                if not job.livehunt:  # Not kept live any more.
+                    session.execute(
+                        update(JobAgent)
+                        .where(col(JobAgent.job_id) == job.internal_id)
+                        .values(start_id=None)
+                    )
                 if job.shared_sweep:
                     self._close_sweep(session, job, job.finished)
                 session.commit()
@@ -667,6 +686,7 @@ class Database:
             assert work is not None
             return JobDetail(
                 **job.model_dump(),
+                live=self._kept_live(session, job),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
                     files_scanned=work.files_processed,
@@ -1393,7 +1413,9 @@ class Database:
             job, step, dataset = claimed
             now = self._clock(session)
             dataset.expected = expected
-            dataset.stream_next = dataset.stream_floor = 0
+            binding = session.get_one(JobAgent, dataset.job_agent_id)
+            dataset.stream_next = binding.reuse_floor or 0
+            dataset.stream_floor = 0
             if self._stream(
                 session, job, dataset, BATCH_WINDOW, step.timeout, now
             ):
@@ -1854,7 +1876,9 @@ class Database:
             f"{job.lane} lane's budget of {job.byte_budget}"
         )
         estimate = job.estimate or {}
-        if lane == lanes.SWEEP and not estimate.get("sweepable"):
+        if lane == lanes.SWEEP and (
+            not estimate.get("sweepable") or self._kept_live(session, job)
+        ):
             # The sweep reads every file, past the search's file limit.
             job.byte_budget = 0
             job.lane_reason = f"{spent}. It stays, as the sweep cannot take it"
@@ -2208,9 +2232,11 @@ class Database:
         job: Job,
         now: int,
         pins: Dict[int, List[str]],
+        catch_up: bool = False,
     ) -> None:
         """Begin the next attempt on the same datasets, with nothing kept
-        from the previous one."""
+        from the previous one; or, to `catch_up` (a search kept live), with
+        its matches and its floor."""
         bindings = session.exec(
             select(JobAgent).where(JobAgent.job_id == job.internal_id)
         ).all()
@@ -2226,11 +2252,40 @@ class Database:
             .where(col(JobDataset.job_agent_id).in_(list(pins)))
             .execution_options(synchronize_session=False)
         )
-        session.execute(
-            delete(Match)
-            .where(col(Match.job_id) == job.internal_id)
-            .execution_options(synchronize_session=False)
-        )
+        if not catch_up:
+            session.execute(
+                delete(Match)
+                .where(col(Match.job_id) == job.internal_id)
+                .execution_options(synchronize_session=False)
+            )
+            job.files_matched = 0
+            session.execute(
+                update(JobAgent)
+                .where(col(JobAgent.id).in_(list(pins)))
+                .values(reuse_floor=None)
+            )
+        for binding in [] if not catch_up else bindings:
+            # What an earlier attempt from this floor found goes: the pass
+            # finds it again, or not.
+            stale = (
+                delete(Match)
+                .where(col(Match.job_id) == job.internal_id)
+                .where(
+                    col(Match.catalog_file_id).in_(
+                        sa_select(col(CatalogFile.id))
+                        .join(
+                            AgentGroup,
+                            col(AgentGroup.name) == CatalogFile.agent_group,
+                        )
+                        .where(col(AgentGroup.id) == binding.agent_id)
+                        .where(
+                            col(CatalogFile.id) > (binding.reuse_floor or 0)
+                        )
+                    )
+                )
+            )
+            gone = session.execute(stale.returning(col(Match.id))).all()
+            job.files_matched -= len(gone)
         for binding_id, dataset_ids in pins.items():
             for dataset_id in dataset_ids:
                 session.add(
@@ -2241,7 +2296,7 @@ class Database:
         job.status = JobStatus.processing
         job.last_progress = now
         job.retry_at = job.finished = job.error = None
-        job.files_processed = job.files_filtered = job.files_matched = 0
+        job.files_processed = job.files_filtered = 0
         job.files_errored = job.total_files = 0
         job.bytes_scanned = job.bytes_read = job.scan_timeouts = 0
         job.index_bytes = job.scan_cpu_ns = job.candidates_reused = 0
@@ -2288,7 +2343,9 @@ class Database:
                 or job.retry_at > now
             ):
                 return
-            self._restart(session, job, now, pins)
+            self._restart(
+                session, job, now, pins, self._kept_live(session, job)
+            )
             session.commit()
 
     def watch_searches(self, now: int) -> None:
@@ -2633,30 +2690,217 @@ class Database:
                         )
                     )
                 self._reserve_next_select(session, obj, binding.id, now)
-                last = pinned[group].tail_watermark
-                if ledger and obj.reuse_key and last:
-                    session.add(
-                        HuntRange(
-                            plan_hash=ledger[0],
-                            engine_build_hash=ledger[1],
-                            agent_group=group,
-                            last_id=last,
-                            catalog_rows=indexbackend.covered_rows(
-                                session,
-                                group,
-                                pinned[group].generation_id,
-                                last,
-                            ),
-                            pinned_ns=pinned_ns,
-                            job_id=obj.internal_id,
-                            translator_key=ledger[2],
-                            index_salt=reuse.INDEX_SALT,
-                        )
-                    )
+                self._open_range(session, obj, group, pinned[group])
             session.flush()
             self._finalize(session, obj)
             session.commit()
         return job
+
+    @staticmethod
+    def _open_range(
+        session: Session, job: Job, group: str, scope: PinnedScope, floor=0
+    ) -> None:
+        """The range the search closes in the group when it is done. A
+        pass above a `floor` gets one only if the search's range up to the
+        floor is closed under the same plan, build and salt: it holds the
+        match rows below (see _fill_ranges)."""
+        admitted = session.get(YaraxJob, job.internal_id)
+        last = scope.tail_watermark
+        if not (job.reuse_key and admitted and admitted.engine_build_hash):
+            return
+        below = select(HuntRange.id).where(
+            HuntRange.job_id == job.internal_id,
+            HuntRange.agent_group == group,
+            HuntRange.last_id == floor,
+            col(HuntRange.closed),
+            HuntRange.plan_hash == job.reuse_key,
+            HuntRange.engine_build_hash == admitted.engine_build_hash,
+            col(HuntRange.translator_key).is_not_distinct_from(
+                admitted.translator_key
+            ),
+            HuntRange.index_salt == reuse.INDEX_SALT,
+        )
+        assert job.internal_id is not None and job.pinned_ns is not None
+        if last and (not floor or session.exec(below).first()):
+            session.add(
+                HuntRange(
+                    plan_hash=job.reuse_key,
+                    engine_build_hash=admitted.engine_build_hash,
+                    agent_group=group,
+                    last_id=last,
+                    catalog_rows=indexbackend.covered_rows(
+                        session, group, scope.generation_id, last
+                    ),
+                    pinned_ns=job.pinned_ns,
+                    job_id=job.internal_id,
+                    translator_key=admitted.translator_key,
+                    index_salt=reuse.INDEX_SALT,
+                )
+            )
+
+    @staticmethod
+    def _kept_live(session: Session, job: Job) -> bool:
+        return not job.livehunt and any(
+            session.exec(
+                select(JobAgent.start_id).where(
+                    JobAgent.job_id == job.internal_id
+                )
+            ).all()
+        )
+
+    def keep_live(self, job_id: JobId, live: bool) -> None:
+        """Keep a done search live, or stop. Live, it takes one more pass
+        now and whenever one of its groups publishes an index generation
+        (see _catch_up), and is done between passes. ValueError for a
+        search that cannot be kept live."""
+        with self.session() as session:
+            job = session.exec(
+                select(Job).where(Job.id == job_id).with_for_update()
+            ).one()
+            if live and (
+                job.livehunt
+                or job.lane == lanes.SWEEP
+                or job.index_backend != indexbackend.URSADB
+            ):
+                raise ValueError(
+                    "Only a search of the index outside the sweep lane "
+                    "can be kept live"
+                )
+            if live and not (
+                job.status == JobStatus.done
+                or job.status != JobStatus.cancelled
+                and self._kept_live(session, job)
+            ):
+                raise ValueError("Only a done search can be kept live")
+            mark = update(JobAgent).where(
+                col(JobAgent.job_id) == job.internal_id
+            )
+            session.execute(
+                mark.where(col(JobAgent.start_id).is_(None)).values(
+                    start_id=func.coalesce(col(JobAgent.tail_watermark), 0) + 1
+                )
+                if live
+                else mark.values(start_id=None)
+            )
+            internal_id = job.internal_id
+            session.commit()
+        if live:
+            self._catch_up([internal_id], force=True)
+
+    def _catch_up(
+        self,
+        job_ids: Iterable[int] = (),
+        group: Optional[str] = None,
+        force: bool = False,
+    ) -> None:
+        """Start the next pass of each search kept live, of `job_ids` or of
+        `group`, whose group published a generation since its pin (or any,
+        `force`d). A pass reruns the search over the catalog ids after
+        those it covered (JobAgent.reuse_floor), through the index like any
+        select, keeping its matches but those of files retired since. A
+        pass that ended incomplete runs again from the same floor."""
+        query = (
+            select(JobAgent.job_id)
+            .join(Job, col(Job.internal_id) == JobAgent.job_id)
+            .join(AgentGroup, col(AgentGroup.id) == JobAgent.agent_id)
+            .where(col(JobAgent.start_id).is_not(None))
+            .where(~col(Job.livehunt))
+            .where(
+                or_(
+                    col(Job.status) == JobStatus.done,
+                    and_(
+                        col(Job.status) == JobStatus.incomplete,
+                        col(Job.retry_at).is_(None),
+                    ),
+                )
+            )
+            .where(
+                AgentGroup.name == group
+                if group
+                else col(JobAgent.job_id).in_(list(job_ids))
+            )
+        )
+        with self.session() as session:
+            found = sorted(set(session.exec(query).all()))
+        for internal_id in found:
+            try:
+                self._next_pass(internal_id, force)
+            except Exception:
+                logging.exception("could not catch up a search kept live")
+
+    def _next_pass(self, internal_id: int, force: bool) -> None:
+        with self.session() as session:
+            session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(:key)"),
+                {"key": indexbackend.RETIRE_LOCK},
+            )
+            job = session.exec(
+                select(Job)
+                .where(Job.internal_id == internal_id)
+                .with_for_update()
+            ).one()
+            bindings = session.exec(
+                select(JobAgent, AgentGroup.name)
+                .join(AgentGroup)
+                .where(JobAgent.job_id == internal_id)
+            ).all()
+            again = job.status == JobStatus.incomplete and job.retry_at is None
+            if not (job.status == JobStatus.done or again) or not all(
+                b.start_id for b, _ in bindings
+            ):
+                return
+            scopes = {
+                b.id: indexbackend.pin(session, name, retain=True)
+                for b, name in bindings
+            }
+            floors = {
+                b.id: (b.reuse_floor or 0) if again else b.start_id - 1
+                for b, _ in bindings
+            }
+            retired = (
+                delete(Match)
+                .where(col(Match.job_id) == internal_id)
+                .where(
+                    col(Match.catalog_file_id).in_(
+                        select(CatalogFile.id).where(
+                            col(CatalogFile.retired_ns).is_not(None)
+                        )
+                    )
+                )
+            )
+            # Matches of retired files go now, new files or not.
+            job.files_matched -= session.execute(retired).rowcount
+            if not any(
+                (scopes[b.id].tail_watermark or 0) > floors[b.id]
+                and (force or scopes[b.id].generation_id != b.generation_id)
+                for b, _ in bindings
+            ):
+                session.commit()
+                return
+            pinned_ns = job.pinned_ns = time_ns()
+            job.reuse_seq = job.certificate = job.sweep_id = None
+            job.files_retired = job.attempt_no = 0
+            self._drop_ranges(session, job)
+            for binding, name in bindings:
+                scope = scopes[binding.id]
+                binding.reuse_floor = floors[binding.id]
+                binding.start_id = (scope.tail_watermark or 0) + 1
+                binding.generation_id = scope.generation_id
+                binding.tail_watermark = scope.tail_watermark
+                binding.raw_rechecked_ns = session.exec(
+                    select(IndexGeneration.raw_rechecked_ns).where(
+                        IndexGeneration.id == scope.generation_id
+                    )
+                ).one_or_none()
+                binding.blind = binding.canary_attempts = None
+                job.files_retired += indexbackend.retired_count(
+                    session, name, scope.tail_watermark or 0, pinned_ns
+                )
+                self._open_range(session, job, name, scope, floors[binding.id])
+            pins = {b.id: scopes[b.id].datasets for b, _ in bindings}
+            # Its budget may move it to the batch lane, never to the sweep.
+            self._restart(session, job, pinned_ns // 10**9, pins, True)
+            session.commit()
 
     def get_job_matches(
         self,
@@ -3293,4 +3537,5 @@ class Database:
                 indexbackend.remember(session, spec, stamp)
             session.commit()
             session.refresh(gen)
-            return gen
+        self._catch_up(group=agent_group)
+        return gen

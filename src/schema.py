@@ -95,6 +95,9 @@ class ParseResponseSchema(BaseModel):
 
 class JobResult(JobView):
     certificate: Optional[Dict[str, Any]] = None
+    live: bool = False
+    """Kept live: the search takes a pass over new files as they are
+    indexed."""
 
 
 class MatchesSchema(BaseModel):

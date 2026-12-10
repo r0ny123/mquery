@@ -438,6 +438,7 @@ def test_admission_and_worker_share_one_open(
     assert price(session, pin, '"all"') == 10
     session.execute.return_value.one.return_value = (1, 1)  # all active
 
+    session.exec.return_value.one.return_value = (1, None)  # no floor
     agent = MagicMock(group_id="default")
     agent.plugins.changes_bytes = False
     agent.db.session.return_value.__enter__.return_value = session
@@ -1951,7 +1952,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(
             result.first.return_value = admitted
             return result
         if "jobdataset" in str(query):  # The select's group binding.
-            result.one.return_value = 1
+            result.one.return_value = (1, None)
             return result
         ids = next((p for p in params if isinstance(p, list)), [7])
         rows = [(i, *catalog[i]) for i in ids]
@@ -2506,3 +2507,201 @@ def test_a_step_deadline_is_written_once_a_budget():
     for _ in range(100):
         keep(30)
     assert timer == [30] * 100 and written == [60]
+
+
+def keep_live(job_id, live=True):
+    return app.job_keep_live(job_id, live, app.User(None))
+
+
+def test_a_search_kept_live_finds_what_a_fresh_run_finds(
+    ursadb_hunt, fake_ursadb
+):
+    """Kept live, a done search takes a pass over the files added since
+    it ran, now and at each generation: through the new segments and the
+    tail only, dropping the matches of files retired since, and it is
+    done, with a certificate of all it covered, in between."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    old, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    first = hunt.segment("g1", old)
+    db.publish_generation("default", old[-1], [first])
+    job_id = hunt.submit()
+    with pytest.raises(app.HTTPException, match="Only a done search"):
+        keep_live(job_id)
+    hunt.drain()
+    with pytest.raises(app.HTTPException, match="Job not found"):
+        keep_live("nosuchjob")
+    tail, _ = hunt.add_files([("c", b"HIT c")], stored=True)
+    raw, _ = hunt.add_files([("e", b"HIT e")])
+    keep_live(job_id)  # The tail, at once.
+    hunt.drain()
+    assert len(hunt.matched(job_id)) == 3
+
+    assert db.retire_catalog_files([paths[0]]) == 1
+    new, _ = hunt.add_files([("f", b"HIT f"), ("g", b"no")], stored=True)
+    replaced, _ = hunt.add_files([("e", b"clean")])
+    fake_ursadb.seen.clear()
+    seg = tail + raw + new + replaced
+    db.publish_generation("default", seg[-1], [first, hunt.segment("g2", seg)])
+    hunt.drain()
+    assert fake_ursadb.seen[-1][0] == [seg]  # Not the segment of before.
+    job = db.get_job_detail(job_id)
+    assert (job.status, job.live, job.total_files) == (JobStatus.done, True, 3)
+    fresh = hunt.submit(full_run=True)
+    hunt.drain()
+    assert hunt.matched(job_id) == hunt.matched(fresh)
+    assert len(hunt.matched(job_id)) == job.files_matched == 2
+    with db.session() as session:
+        assert huntcertificate.verify(session, job_id)
+
+    keep_live(job_id, False)
+    late, _ = hunt.add_files([("h", b"HIT h")], stored=True)
+    db.publish_generation(
+        "default", late[-1], [hunt.segment("g3", old + seg + late)]
+    )
+    hunt.drain()
+    assert not db.get_job_detail(job_id).live
+    assert len(hunt.matched(job_id)) == 2
+
+
+def _kept_live_hunt(hunt):
+    old, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    segments = [hunt.segment("g1", old)]
+    hunt.db.publish_generation("default", old[-1], segments)
+    job_id = hunt.submit()
+    hunt.drain()
+    keep_live(job_id)
+
+    def publish(specs, stored=True, lost=0):
+        ids, names = (
+            hunt.add_files(specs, stored=stored) if specs else ([], [])
+        )
+        for name in names[:lost]:
+            os.unlink(name)  # No verdict for it.
+        if ids:
+            segments.append(hunt.segment(f"g{len(segments) + 1}", ids))
+        top = max(json.loads(p.read_text())[-1] for p in segments)
+        hunt.db.publish_generation("default", top, segments)
+        hunt.drain()
+        return hunt.db.get_job_detail(job_id)
+
+    return job_id, paths, publish
+
+
+def test_a_search_kept_live_outlives_failed_passes(ursadb_hunt, fake_ursadb):
+    """A pass that ends incomplete runs again from its floor at the next
+    publish, transient failures retry within each pass, and a cancel
+    stops keeping it live."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    select_all, failures = fake_ursadb.select, []
+
+    def flaky(segments, ir, deadline_ms=None):
+        if deadline_ms is not None and failures:
+            return failures.pop(), False
+        return select_all(segments, ir)
+
+    fake_ursadb.select = flaky
+    for n in range(3):  # One timeout in each pass: it retries.
+        failures.append([])
+        job = publish([(f"c{n}", b"HIT c")])
+        db.watch_searches(job.retry_at)
+        hunt.drain()
+    job = db.get_job_detail(job_id)
+    assert (job.status, job.files_matched, job.live) == (
+        JobStatus.done,
+        4,
+        True,
+    )
+
+    job = publish([("d", b"HIT d"), ("e", b"HIT e")], stored=False, lost=1)
+    assert (job.status, job.live, job.files_matched) == (
+        JobStatus.incomplete,
+        True,
+        5,
+    )
+    job = publish([("f", b"HIT f")])  # From the same floor again.
+    assert (job.status, job.files_matched) == (JobStatus.incomplete, 6)
+
+    keep_live(job_id)  # A pass now, from the floor, cancelled:
+    db.cancel_job(job_id)  # what it had above the floor is gone.
+    job = publish([("h", b"HIT h")])
+    assert (job.status, job.live, job.files_matched) == (
+        JobStatus.cancelled,
+        False,
+        4,
+    )
+    with pytest.raises(app.HTTPException, match="Only a done search"):
+        keep_live(job_id)
+
+
+def test_a_pass_drops_retired_matches_and_keeps_its_lane(
+    ursadb_hunt, fake_ursadb
+):
+    """A publish without new files still drops the matches of files
+    retired since; a pass is never moved to another lane."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    assert db.retire_catalog_files([paths[0]]) == 1
+    publish([])  # No new file.
+    assert hunt.matched(job_id) == set()
+    with db.session() as session:
+        session.execute(
+            update(Job).values(
+                byte_budget=1,
+                estimate={"sweepable": True, "corpus_bytes": 100},
+            )
+        )
+        session.commit()
+    job = publish([(f"c{i}", b"HIT c") for i in range(60)])
+    assert (job.status, job.lane, job.files_matched) == (
+        JobStatus.done,
+        lanes.BATCH,
+        60,
+    )
+
+
+def test_a_pass_closes_a_range_only_on_an_unbroken_chain(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A pass's range holds its own matches and closes only on the
+    search's closed range below it: verdicts of a pass by a worker the
+    ledger does not vouch for are never reused, through later passes
+    either."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    publish([("c", b"HIT c")])
+    with db.session() as session:
+        rows = session.execute(
+            text("SELECT count(*) FROM huntmatch GROUP BY range_id")
+        ).all()
+    assert sorted(rows) == [(1,), (1,)]  # a, then c only
+    real = reuse.vouches
+    monkeypatch.setattr(reuse, "vouches", lambda *args: False)
+    publish([("d", b"HIT d")])
+    monkeypatch.setattr(reuse, "vouches", real)
+    publish([("e", b"HIT e")])
+    again = hunt.submit()
+    hunt.drain()
+    job = db.get_job_detail(again)
+    assert (job.candidates_reused, job.accounting.files_scanned) == (3, 2)
+    assert hunt.matched(again) == hunt.matched(job_id)
+
+
+def test_a_pass_again_from_its_floor_forgets_what_it_found(
+    ursadb_hunt, fake_ursadb
+):
+    """A pass that runs again from its floor finds again what an earlier
+    attempt found, or not: a raw file rewritten in between is no match."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    assert publish([("c", b"HIT c"), ("e", b"HIT e")], False, 1).status == (
+        JobStatus.incomplete
+    )
+    rewritten = [p for p in hunt.matched(job_id) if p.endswith("/e")]
+    Path(rewritten[0]).write_bytes(b"clean now")
+    db.retire_catalog_files([rewritten[0][:-1] + "c"])
+    assert publish([("d", b"HIT d")]).status == JobStatus.done
+    fresh = hunt.submit(full_run=True)
+    hunt.drain()
+    assert hunt.matched(job_id) == hunt.matched(fresh)
+    assert len(hunt.matched(job_id)) == 2  # a and d

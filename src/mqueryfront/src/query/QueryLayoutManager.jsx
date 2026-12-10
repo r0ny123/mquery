@@ -15,6 +15,7 @@ const QueryLayoutManager = (props) => {
         matches,
         pagination,
         onCancel,
+        onKeepLive,
         qhash,
         queryPlan,
         queryError,
@@ -43,6 +44,7 @@ const QueryLayoutManager = (props) => {
                 matches={matches}
                 pagination={pagination}
                 onCancel={onCancel}
+                onKeepLive={onKeepLive}
             />
         </div>
     ) : (

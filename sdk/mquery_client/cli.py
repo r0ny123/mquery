@@ -84,6 +84,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--name", help="rule set name (defaults to the file stem)"
     )
     live_commands.add_parser("ls", help="list livehunt rules as JSON")
+    keep = live_commands.add_parser("keep", help="keep a done hunt live")
+    keep.add_argument("job_id")
+    keep.add_argument("--off", action="store_true", help="stop keeping it")
     args = parser.parse_args(argv)
     if args.command == "hunt" and args.timeout is not None and not args.wait:
         parser.error("--timeout requires --wait")
@@ -94,7 +97,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _hunt(client, args)
             if args.command == "matches":
                 return _matches(client, args.job_id)
-            if args.action == "add":
+            if args.action == "keep":
+                client.keep_live(args.job_id, not args.off)
+            elif args.action == "add":
                 rule = client.live_add(
                     args.rule.read_text(encoding="utf-8"),
                     name=args.name or args.rule.stem,

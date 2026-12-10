@@ -784,15 +784,33 @@ def job_cancel(
     job_id: str, user: User = Depends(current_user)
 ) -> StatusSchema:
     """Cancels the job with a provided `job_id`."""
-    if UserRole.can_manage_all_queries not in get_user_roles(user):
-        job = db.get_job(job_id)
-        if job.rule_author != user.name:
-            raise HTTPException(
-                status_code=400,
-                detail="You don't have enough permissions to cancel this job.",
-            )
-
+    _may_manage(job_id, user, "cancel")
     db.cancel_job(job_id)
+    return StatusSchema(status="ok")
+
+
+@app.post(
+    "/api/job/{job_id}/live",
+    response_model=StatusSchema,
+    tags=["stable"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def job_keep_live(
+    job_id: str,
+    live: bool = Body(True, embed=True),
+    user: User = Depends(current_user),
+) -> StatusSchema:
+    """Keep a done search live (`live` true), or stop (`live` false).
+    Live, it searches the files added since it ran, now and each time
+    the index publishes a generation, adds their matches and drops those
+    of files retired since. It is done between these passes."""
+    _may_manage(job_id, user, "change")
+    try:
+        db.keep_live(job_id, live)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return StatusSchema(status="ok")
 
 
@@ -821,16 +839,22 @@ def job_statuses(user: User = Depends(current_user)) -> JobsSchema:
 def query_remove(
     job_id: str, user: User = Depends(current_user)
 ) -> StatusSchema:
-    if UserRole.can_manage_all_queries not in get_user_roles(user):
-        job = db.get_job(job_id)
-        if job.rule_author != user.name:
-            raise HTTPException(
-                status_code=400,
-                detail="You don't have enough permissions to remove this job.",
-            )
-
+    _may_manage(job_id, user, "remove")
     db.remove_query(job_id)
     return StatusSchema(status="ok")
+
+
+def _may_manage(job_id: str, user: User, action: str) -> None:
+    if UserRole.can_manage_all_queries not in get_user_roles(user):
+        try:
+            author = db.get_job(job_id).rule_author
+        except NoResultFound as exc:
+            raise HTTPException(404, "Job not found") from exc
+        if author != user.name:
+            raise HTTPException(
+                status_code=400,
+                detail=f"You don't have enough permissions to {action} this job.",
+            )
 
 
 def _lh_owner(user: User) -> Optional[str]:

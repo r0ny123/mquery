@@ -4,7 +4,7 @@ import QueryMatches from "./QueryMatches";
 import QueryTranslation from "./QueryTranslation";
 
 const QueryResultsStatus = (props) => {
-    const { job, matches, qhash, pagination, onCancel } = props;
+    const { job, matches, qhash, pagination, onCancel, onKeepLive } = props;
     const { status, files_matched, certificate } = job;
     const canaryMiss = Object.values(certificate?.canary ?? {}).some(
         (audit) => audit.status === "miss",
@@ -26,6 +26,16 @@ const QueryResultsStatus = (props) => {
     return (
         <div>
             <QueryProgressBar job={job} onCancel={onCancel} compact={false} />
+            {(status === "done" || job.live) && (
+                <button
+                    type="button"
+                    className="btn btn-outline-primary btn-sm my-2"
+                    title="Search files added to the index for this search's rules"
+                    onClick={() => onKeepLive(!job.live)}
+                >
+                    {job.live ? "Stop keeping live" : "Keep live"}
+                </button>
+            )}
             {job.id === qhash && (
                 <QueryTranslation key={qhash} qhash={qhash} job={job} />
             )}

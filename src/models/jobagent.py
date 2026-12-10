@@ -48,8 +48,8 @@ class JobAgent(SQLModel, table=True):
         default=None,
         sa_column=Column(BigInteger, nullable=True),
     )
-    """Only on searches from before the coverage ledger: catalog ids up
-    to this one had their outcome from the job's reused_from search."""
+    """Catalog ids up to this one had their outcome from an earlier pass
+    of the search, kept live: its selects read only the ids above."""
 
     canary_attempts: Optional[int] = Field(
         default=None, sa_column=Column(SmallInteger)
@@ -64,6 +64,8 @@ class JobAgent(SQLModel, table=True):
     indexbackend.begin_select)."""
 
     start_id: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
+    """Where a livehunt's stream starts; on a search kept live, the first
+    catalog id its next pass reads."""
     follow: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
     job_id: int = Field(
         sa_column=Column(
