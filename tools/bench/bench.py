@@ -144,7 +144,7 @@ def load_rules(url, root):
     rules, seen = [], set()
     for path in sorted(Path(root).rglob("*.yar")):
         src = path.read_text(errors="replace")
-        delay, end = 0.5, time.monotonic() + 900
+        delay, end = 0.5, time.monotonic() + 120
         while True:
             reply = http.post("api/yara/check", json=dict(raw_yara=src))
             if reply.status_code != 503 or time.monotonic() > end:
@@ -364,6 +364,10 @@ def run(args):
         args.url, args.indexer, names, args.sample_prefix, args.store
     )
     rules, rules_hash = load_rules(args.url, args.rules)
+    if (len(rules), rules_hash) != RULES_PIN:
+        print(
+            f"warning: rule set {len(rules)} {rules_hash} differs from the pin"
+        )
     client = Client(args.url, timeout=120)
 
     # A rerun only shows reuse for rules that have candidates to reuse.
@@ -385,7 +389,7 @@ def run(args):
         len(found) - len(bounds), unit="audits"
     )
     head["canary_bound_max"] = number(
-        max(bounds, default=0.0), unit="of audited files"
+        max(bounds, default=math.nan), unit="of audited files"
     )
 
     commit = lambda d: subprocess.run(  # noqa: E731
@@ -446,6 +450,10 @@ def check(args):
             (
                 h["rerun_unchanged_files_scanned"] == 0,
                 "an unchanged rerun scanned files",
+            ),
+            (
+                not math.isnan(h["canary_bound_max"]),
+                "no canary audit finished",
             ),
             (
                 h["canary_misses"] == 0,

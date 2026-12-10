@@ -48,3 +48,33 @@ def test_compare_refuses_runs_with_different_inputs(tmp_path):
     b = summary(tmp_path, "b.json", 1.0, 1.0, 1.0, count=1000)
     with pytest.raises(SystemExit, match="different inputs"):
         bench.compare(Namespace(summaries=[a, b]))
+
+
+def check_summary(tmp_path, bound):
+    keys = dict(
+        rerun_unchanged_files_scanned=0,
+        canary_misses=0,
+        bytes_kept_vs_brute_force=0.5,
+        canary_bound_max=bound,
+    )
+    params = dict(count=50, rules_total=bench.RULES_PIN[0])
+    params["rules_hash"] = bench.RULES_PIN[1]
+    path = tmp_path / "s.json"
+    path.write_text(
+        json.dumps(
+            dict(
+                index=dict(files=50),
+                params=params,
+                headline={k: bench.number(v) for k, v in keys.items()},
+            )
+        )
+    )
+    return Namespace(summary=path, count=50)
+
+
+def test_check_needs_a_finished_canary_audit(tmp_path):
+    with pytest.raises(SystemExit) as stop:
+        bench.check(check_summary(tmp_path, 0.09))
+    assert stop.value.code == 0
+    with pytest.raises(SystemExit, match="no canary audit finished"):
+        bench.check(check_summary(tmp_path, float("nan")))
