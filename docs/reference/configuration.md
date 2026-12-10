@@ -93,6 +93,22 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | --- | --- | --- | --- | --- |
 | `enabled` | `CANARY_ENABLED` | boolean | `false` | After each search, scan a small sample of the files the index left out, against a relaxed version of the search's plan, within about 10 seconds of CPU. A match there means the index wrongly excluded a file, and it is recorded with the search. An audit that can't run is retried up to 3 times, then shown as unavailable. One that can't draw its full sample within its share of that time is shown as partial. |
 
+## webhook
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `url` | `WEBHOOK_URL` | http or https URL | empty | Where the new and gone matches of livehunt rule sets and searches kept live are POSTed, when they have no webhook of their own. Empty sends nothing. |
+| `secret_file` | `WEBHOOK_SECRET_FILE` | path | empty | File holding the secret that signs each POST with HMAC-SHA256 (`X-Mquery-Signature`). Without one, POSTs are not signed. |
+| `allow_private_networks` | `WEBHOOK_ALLOW_PRIVATE_NETWORKS` | boolean | `false` | Allow webhooks, and rule library git sources, on loopback, private, link-local and cloud metadata addresses. These are refused by default so that a URL cannot reach services inside your network. |
+
+## library
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `cache_dir` | `LIBRARY_CACHE_DIR` | path | empty | Directory that rule library syncs fetch git sources into, a fresh subdirectory each, deleted afterwards. Empty uses the system's temporary directory. In the Compose setup that is `/tmp`, a tmpfs, so a sync takes up to `max_bytes` of the container's memory. |
+| `max_bytes` | `LIBRARY_MAX_BYTES` | integer, more than 0 | `268435456` (256 MiB) | A fetch that takes more bytes than this is given up. |
+| `fetch_timeout` | `LIBRARY_FETCH_TIMEOUT` | integer, more than 0 | `300` | A fetch that takes more seconds than this is given up. |
+
 ## Other environment variables
 
 | Variable | Used by | Meaning |
