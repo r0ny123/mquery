@@ -9,8 +9,15 @@ nav = [
   { "Overview" = "index.md" },
   { "Getting started" = [
     "getting-started/install.md",
+    "getting-started/first-search.md",
   ] },
   { "How-to guides" = [
+    "how-to/search.md",
+    "how-to/read-results.md",
+    "how-to/livehunt.md",
+    "how-to/rule-library.md",
+    "how-to/check-a-rule.md",
+    "how-to/use-the-cli-and-sdk.md",
     "how-to/add-samples.md",
     "how-to/fast-disk.md",
     "how-to/deploy.md",
@@ -23,12 +30,22 @@ nav = [
   ] },
   { "Reference" = [
     "reference/configuration.md",
+    "reference/api.md",
     "reference/compose.md",
     "reference/cli.md",
     "reference/metrics.md",
   ] },
   { "Explanation" = [
     "explanation/architecture.md",
+    "explanation/how-a-search-runs.md",
+  ] },
+  { "Deep dive" = [
+    "deep-dive/index.md",
+    "deep-dive/translator.md",
+    "deep-dive/lanes.md",
+    "deep-dive/scanning.md",
+    "deep-dive/certificates.md",
+    "deep-dive/livehunt.md",
   ] },
 ]
 
