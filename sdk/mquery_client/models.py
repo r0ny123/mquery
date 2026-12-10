@@ -60,6 +60,7 @@ class Match(TypedDict):
     matches: list[str]
     job_id: int
     context: dict[str, dict[str, dict[str, str]]]
+    tags: NotRequired[list[str]]
 
 
 class MatchPage(TypedDict):

@@ -14,6 +14,7 @@ const QueryLayoutManager = (props) => {
         job,
         matches,
         pagination,
+        workbench,
         onCancel,
         onKeepLive,
         qhash,
@@ -43,6 +44,7 @@ const QueryLayoutManager = (props) => {
                 job={job}
                 matches={matches}
                 pagination={pagination}
+                workbench={workbench}
                 onCancel={onCancel}
                 onKeepLive={onKeepLive}
             />

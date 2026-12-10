@@ -1627,8 +1627,49 @@ def test_webhook_outbox_up_and_down(tmp_path):
         c.execute(text("create schema public"))
     alembic(tmp_path, "upgrade", "head")
     assert {"diff_mark", "diff_gone", "webhook"} <= set(column_types(engine))
-    alembic(tmp_path, "downgrade", "-1")
+    alembic(tmp_path, "downgrade", "c4e9a2d7f318")
     assert "webhook" not in column_types(engine)
     assert not inspect(engine).has_table("webhookoutbox")
     alembic(tmp_path, "upgrade", "head")
     assert inspect(engine).has_table("webhookoutbox")
+
+
+def test_file_tags_up_and_down(tmp_path, monkeypatch):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "b5d2e8f1a3c7")
+    valid = text(
+        "select indisvalid from pg_index"
+        " where indexrelid = to_regclass('ix_match_job_id')"
+    )
+    # A writer the index build waits for, longer than it may: the build
+    # fails, leaving the table and an invalid index. A rerun goes on.
+    with engine.connect() as writer, writer.begin():
+        writer.execute(text("lock table match in row exclusive mode"))
+        monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=500")
+        with pytest.raises(subprocess.CalledProcessError):
+            alembic(tmp_path, "upgrade", "head")
+    monkeypatch.delenv("PGOPTIONS")
+    with engine.connect() as c:
+        assert c.execute(valid).scalar() is False
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        assert c.execute(valid).scalar() is True
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into catalogfile (id, agent_group, path) "
+                "values (1, 'default', '\\x61')"
+            )
+        )
+        c.execute(text("insert into filetag values (1, 'seen', 'eve')"))
+        with pytest.raises(IntegrityError):
+            with c.begin_nested():
+                c.execute(
+                    text("insert into filetag values (2, 'seen', 'eve')")
+                )
+    alembic(tmp_path, "downgrade", "b5d2e8f1a3c7")
+    assert "filetag" not in inspect(engine).get_table_names()
+    alembic(tmp_path, "upgrade", "head")

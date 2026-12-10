@@ -225,7 +225,7 @@ class Journal:
                 name, fields, meta = json.loads(line)
                 outcome = None
                 if fields is not None:
-                    kind, reason, rules, context, size, disk = fields
+                    kind, reason, rules, context, size, disk = fields[:6]
                     outcome = yarax.Outcome(
                         kind, reason, tuple(rules), context, size, disk
                     )
@@ -366,7 +366,9 @@ def replay(
     except Exception:
         logging.exception("Could not answer %s from its record", name)
         return None
-    return None if outcome.kind == yarax.ERROR else outcome
+    if outcome.kind == yarax.ERROR:
+        return None
+    return outcome._replace(file_type=yarax.file_type(record.header))
 
 
 def scan(
@@ -396,6 +398,7 @@ def scan(
             digest = None
             if outcome.kind == yarax.MATCH:
                 digest = yarax.digest(fd, info, data)
+                outcome = outcome._replace(file_type=yarax.file_type(data))
             return outcome._replace(disk=info.st_size), digest
     except yarax.ReadFailed as failed:
         return failed.outcome, None
@@ -453,7 +456,12 @@ def verify_file(
             if outcome.kind == yarax.MATCH:
                 assert digest is not None
                 meta = match_metadata(
-                    state.plugins, job.id, name, path, digest
+                    state.plugins,
+                    job.id,
+                    name,
+                    path,
+                    digest,
+                    outcome.file_type,
                 )
         return outcome, meta
     except (CandidateChanged, StepTimeout):

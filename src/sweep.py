@@ -252,10 +252,14 @@ def _digest(
 ) -> Optional[str]:
     """The sha256 of the bytes scanned, when they matched for anyone:
     from the buffer, as the file may be gone or another by the time the
-    match is recorded."""
-    if any(o.kind == yarax.MATCH for o in outcomes.values()):
-        return yarax.digest(fd, info, data)
-    return None
+    match is recorded. The matches get the file's type."""
+    matched = [k for k, o in outcomes.items() if o.kind == yarax.MATCH]
+    if not matched:
+        return None
+    kind = yarax.file_type(data)
+    for key in matched:
+        outcomes[key] = outcomes[key]._replace(file_type=kind)
+    return yarax.digest(fd, info, data)
 
 
 class Patched:
@@ -908,6 +912,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                                     outcome.context or {},
                                     digest,
                                     cid,
+                                    outcome.file_type,
                                 )
                             )
                         elif not outcome.is_verdict:

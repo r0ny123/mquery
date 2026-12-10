@@ -14,6 +14,8 @@ const INITIAL_STATE = {
     job: null,
     activePage: 1,
     forceSlowQueries: false,
+    keep: {},
+    facets: null,
 };
 
 const PAGE_SIZE = 20;
@@ -34,6 +36,8 @@ class QueryPageInner extends Component {
         this.handleParseQuery = this.handleParseQuery.bind(this);
         this.handleCancelJob = this.handleCancelJob.bind(this);
         this.handleKeepLive = this.handleKeepLive.bind(this);
+        this.handleFilter = this.handleFilter.bind(this);
+        this.handleTag = this.handleTag.bind(this);
     }
 
     componentDidMount() {
@@ -97,6 +101,26 @@ class QueryPageInner extends Component {
         this.trackJob();
     }
 
+    handleFilter(keep) {
+        // Only the facets with a value narrow the matches.
+        keep = Object.fromEntries(Object.entries(keep).filter(([, v]) => v));
+        this.setState({ keep, activePage: 1 }, async () => {
+            this.setState(await this.loadMatches());
+            this.loadFacets();
+        });
+    }
+
+    async handleTag(name, ids, remove) {
+        await api.post(`/tags/${this.queryHash}`, {
+            ...this.state.keep,
+            name,
+            ids,
+            remove,
+        });
+        this.setState(await this.loadMatches());
+        this.loadFacets();
+    }
+
     handlePageChange(pageNumber) {
         this.setState({ activePage: pageNumber }, async () => {
             this.setState(await this.loadMatches());
@@ -113,6 +137,7 @@ class QueryPageInner extends Component {
         // Go to the job mode
         // Load initial job information and start tracking results
         const response = await api.get(`/job/${this.queryHash}`);
+        this.facetsFinal = false;
         this.setState(
             {
                 ...INITIAL_STATE,
@@ -131,7 +156,14 @@ class QueryPageInner extends Component {
         const { job, matches } = await this.loadMatches();
 
         this.setState({ job, matches });
-        if (!isStatusFinished(job.status, job.retry_at)) {
+        // Facets read all the matches: they load once the job is done
+        // (and when the filter changes).
+        const finished = isStatusFinished(job.status, job.retry_at);
+        if (finished && !this.facetsFinal) {
+            this.facetsFinal = true;
+            this.loadFacets();
+        }
+        if (!finished) {
             this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
         } else if (
             Object.values(job.certificate?.canary ?? {}).some(
@@ -156,8 +188,17 @@ class QueryPageInner extends Component {
         const response = await api.get(`/matches/${this.queryHash}`, {
             offset: OFFSET,
             limit: PAGE_SIZE,
+            ...this.state.keep,
         });
         return response ? response.data : {};
+    }
+
+    async loadFacets() {
+        const response = await api.get(
+            `/facets/${this.queryHash}`,
+            this.state.keep,
+        );
+        this.setState({ facets: response.data });
     }
 
     async submitJob(method) {
@@ -209,7 +250,8 @@ class QueryPageInner extends Component {
             ? {
                   activePage: this.state.activePage,
                   itemsCountPerPage: PAGE_SIZE,
-                  totalItemsCount: this.state.job.files_matched,
+                  totalItemsCount:
+                      this.state.facets?.total ?? this.state.job.files_matched,
                   pageRangeDisplayed: 5,
                   onChange: this.handlePageChange,
               }
@@ -226,6 +268,12 @@ class QueryPageInner extends Component {
                     job={this.state.job}
                     matches={this.state.matches}
                     pagination={pagination}
+                    workbench={{
+                        facets: this.state.facets,
+                        keep: this.state.keep,
+                        onFilter: this.handleFilter,
+                        onTag: this.handleTag,
+                    }}
                     onCancel={this.handleCancelJob}
                     onKeepLive={this.handleKeepLive}
                     onSubmitQuery={this.handleSubmitQuery}

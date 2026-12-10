@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Pagination } from "replace-js-pagination";
 import FilterIcon from "../components/FilterIcon";
 import QueryMatchesItem from "./QueryMatchesItem";
+import QueryWorkbench from "./QueryWorkbench";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import api, { api_url } from "../api";
 import {
@@ -25,6 +26,7 @@ const DownloadDropdown = (props) => {
             <button
                 type="button"
                 className="btn shadow-none text-secondary dropdown-toggle"
+                aria-label="Download"
                 data-toggle="dropdown"
                 onClick={() => setShow(!show)}
             >
@@ -64,9 +66,21 @@ const DownloadDropdown = (props) => {
 };
 
 const QueryMatches = (props) => {
-    const { matches, qhash, pagination } = props;
+    const { matches, qhash, pagination, workbench } = props;
 
     const [filters, setFilter] = useState([]);
+    // Only what is on screen can be selected: a new page or filter
+    // starts with nothing selected.
+    const view = `${pagination.activePage} ${JSON.stringify(workbench.keep)}`;
+    const [selection, setSelection] = useState({ view, ids: [] });
+    const selected = selection.view === view ? selection.ids : [];
+    const setSelected = (ids) => setSelection({ view, ids });
+    const toggle = (id) =>
+        setSelected(
+            selected.includes(id)
+                ? selected.filter((s) => s !== id)
+                : [...selected, id],
+        );
 
     const updateFilter = (name) => {
         if (!filters.includes(name)) {
@@ -106,6 +120,8 @@ const QueryMatches = (props) => {
                     download_url={downloadUrl.href}
                     filters={filters}
                     setFilter={setFilter}
+                    selected={selected.includes(match.id)}
+                    onSelect={() => toggle(match.id)}
                     changeFilter={updateFilter}
                 />
             );
@@ -124,6 +140,12 @@ const QueryMatches = (props) => {
 
     return (
         <div className="mquery-scroll-matches">
+            <QueryWorkbench
+                qhash={qhash}
+                workbench={workbench}
+                selected={selected}
+                onTagged={() => setSelected([])}
+            />
             <table
                 className="table table-striped table-bordered"
                 style={{ tableLayout: "fixed" }}

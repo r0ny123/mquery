@@ -90,6 +90,7 @@ include = [
     "src/tests/test_yarax.py",
     "src/tests/test_translator.py",
     "src/tests/test_completion.py",
+    "src/tests/test_workbench.py",
     "src/tests/test_paths.py",
     "src/tests/test_lanes.py",
     "src/tests/test_filerecord.py",

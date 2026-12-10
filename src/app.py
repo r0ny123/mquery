@@ -16,17 +16,19 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
 from starlette.concurrency import run_in_threadpool  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
-from sqlalchemy.exc import NoResultFound
+from sqlalchemy.exc import NoResultFound, TimeoutError as PoolFull
 from typing import (
+    Annotated,
     Any,
-    Callable,
     Dict,
     Iterable,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -56,7 +58,10 @@ from . import (
     quick,
     translator,
     webhooks,
+    workbench,
 )
+from .workbench import MatchFilter, TagRequest
+from .models.job import Job
 from .schema import (
     JobDetail,
     JobsSchema,
@@ -217,21 +222,35 @@ def content_security_policy() -> str:
     )
 
 
-@app.middleware("http")
-async def add_headers(request: Request, call_next: Callable) -> Response:
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "same-origin"
-    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-    # The API docs pages load their scripts from a CDN, so only the app's
-    # own pages get the policy.
-    is_page = response.headers.get("content-type", "").startswith("text/html")
-    if is_page and not request.url.path.startswith(("/docs", "/redoc")):
-        # Reading the OpenID setting is a blocking database call.
-        csp = await run_in_threadpool(content_security_policy)
-        response.headers["Content-Security-Policy"] = csp
-    return response
+class SecurityHeaders:
+    """Pure ASGI, so that a streamed response that fails ends without
+    its last chunk, and clients see it fail."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        async def with_headers(message: Dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "same-origin"
+                headers["Cross-Origin-Opener-Policy"] = "same-origin"
+                # The API docs pages load their scripts from a CDN, so
+                # only the app's own pages get the policy.
+                page = headers.get("content-type", "").startswith("text/html")
+                if page and not scope["path"].startswith(("/docs", "/redoc")):
+                    # Reading the OpenID setting is a blocking database call.
+                    csp = await run_in_threadpool(content_security_policy)
+                    headers["Content-Security-Policy"] = csp
+            await send(message)
+
+        http = scope["type"] == "http"
+        await self.app(scope, receive, with_headers if http else send)
+
+
+app.add_middleware(SecurityHeaders)
 
 
 class RoleChecker:
@@ -782,15 +801,91 @@ def matches(
     offset: int = Query(0),
     limit: int = Query(...),
     after: Optional[int] = Query(None),
+    keep: Annotated[MatchFilter, Query()] = MatchFilter(),
 ) -> MatchesSchema:
     """Returns a list of matched files, along with metadata tags and other
     useful information. Results from this query can be used to download files
     using the `/download` endpoint.
 
     Matches are ordered by id. Page with `after` (the `next_cursor` of the
-    previous page) or with the older `offset`.
+    previous page) or with the older `offset`. `size`, `type`, `rule` and
+    `tag` keep the matches with that facet value (see `/api/facets`).
     """
-    return db.get_job_matches(job_id, offset, limit, after)
+    return db.get_job_matches(job_id, offset, limit, after, keep)
+
+
+def _job_or_404(job_id: str) -> Job:
+    try:
+        return db.get_job(job_id)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
+
+
+@app.get(
+    "/api/facets/{job_id}",
+    tags=["stable"],
+    dependencies=[Depends(can_view_queries)],
+)
+def match_facets(
+    job_id: str, keep: Annotated[MatchFilter, Query()]
+) -> Dict[str, Any]:
+    """How many of the job's matches (those the filter keeps, as in
+    `/api/matches`) have each file size range, file type, rule and tag:
+    the 50 most common of each."""
+    job = _job_or_404(job_id)
+    with db.session() as session:
+        return workbench.facets(session, job, keep)
+
+
+@app.post(
+    "/api/tags/{job_id}",
+    tags=["stable"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def tag_matches(
+    job_id: str,
+    data: TagRequest = Body(...),
+    user: User = Depends(current_user),
+) -> Dict[str, int]:
+    """Tag the files of the matches `ids` names, or of all the matches
+    the filter keeps; with `remove`, take the tag off them. Tags are on
+    catalog files, so other searches' matches of them show them too; only
+    the user who set a tag takes it off. Matches with no catalog file
+    (those a live search adds) are left alone. Returns how many changed."""
+    _may_manage(job_id, user, "tag the matches of")
+    job = _job_or_404(job_id)
+    with db.session() as session:
+        return {"changed": workbench.set_tag(session, job, data, user.name)}
+
+
+@app.get(
+    "/api/export/{job_id}",
+    tags=["stable"],
+    dependencies=[Depends(can_download_files)],
+)
+def export(
+    job_id: str,
+    keep: Annotated[MatchFilter, Query()],
+    format: Literal["csv", "jsonl", "stix", "misp"] = "csv",
+) -> StreamingResponse:
+    """The matches the filter keeps (as in `/api/matches`), streamed as
+    CSV, JSON lines, a STIX 2.1 bundle or a MISP event: those there were
+    when it started. Like downloads, it leaves out what the filter
+    plugins hide. A response cut short by an error ends without its last
+    chunk, so clients see it fail. Two exports run at a time."""
+    job = _job_or_404(job_id)
+    try:
+        connection = db.exports.connect()
+    except PoolFull as exc:
+        raise HTTPException(429, "Two exports are running, try later") from exc
+    write, media_type = workbench.FORMATS[format]
+    plugins = PluginManager(app_config.mquery.plugins, db)
+    name = f"{job.id}.{'json' if format in ('stix', 'misp') else format}"
+    return StreamingResponse(
+        write(job, workbench.batches(connection, job, keep, plugins)),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
 
 
 @app.get(

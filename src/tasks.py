@@ -171,9 +171,12 @@ class Agent:
         context: Dict[str, Dict[str, Dict[str, str]]],
         sha256: str,
         catalog_file_id: Optional[int] = None,
+        file_type: str = "",
     ) -> Match:
         """Collect the match and its metadata for the batch acknowledgement."""
-        meta = match_metadata(self.plugins, job, orig_name, path, sha256)
+        meta = match_metadata(
+            self.plugins, job, orig_name, path, sha256, file_type
+        )
         return Match(  # type: ignore
             file=orig_name,
             meta=meta,
@@ -230,15 +233,18 @@ def match_metadata(
     orig_name: str,
     path: str,
     sha256: str,
+    file_type: str = "",
 ) -> Metadata:
     """The metadata of a match, from the extractor plugins. `sha256` is
-    the hash of the bytes that were scanned."""
+    the hash of the bytes that were scanned, `file_type` their type."""
     # Initialise default values in the metadata.
     metadata: Metadata = {
         "job": job,
         "path": path,
         "sha256": {"display_text": sha256, "hidden": True},
     }
+    if file_type:
+        metadata["file_type"] = {"display_text": file_type, "hidden": True}
     # Run all the plugins in configured order.
     for plugin in plugins.active_plugins:
         if not plugin.is_extractor:

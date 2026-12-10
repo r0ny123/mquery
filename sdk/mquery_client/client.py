@@ -20,6 +20,8 @@ from .models import (
 )
 
 _LIVE_RULES = "api/livehunt/rules"
+# Facet values to keep matches by: size, type, rule and tag.
+Facets = dict[str, str]
 
 
 class WaitTimeout(TimeoutError):
@@ -172,6 +174,28 @@ def _download(job_id: str, match_id: int) -> _Op:
     )
 
 
+def _facets(job_id: str, keep: Facets | None) -> _Op:
+    return "GET", _job_path(job_id, "facets"), {"params": keep or {}}, _json
+
+
+def _tag(
+    job_id: str,
+    name: str,
+    ids: list[int] | None,
+    remove: bool,
+    keep: Facets | None,
+) -> _Op:
+    body = {**(keep or {}), "name": name, "ids": ids, "remove": remove}
+    path = _job_path(job_id, "tags")
+    return "POST", path, {"json": body}, _json
+
+
+def _export(
+    job_id: str, format: str, keep: Facets | None
+) -> tuple[str, dict[str, str]]:
+    return _job_path(job_id, "export"), {**(keep or {}), "format": format}
+
+
 def _live_add(rule: str, name: str, enabled: bool, webhook: str | None) -> _Op:
     body = {"name": name, "raw_yara": rule, "enabled": enabled}
     body |= _webhook(webhook)
@@ -310,6 +334,36 @@ class Client:
     def download(self, job_id: str, match_id: int) -> bytes:
         """Download the bytes for a match by its numeric ID."""
         return self._run(_download(job_id, match_id))
+
+    def facets(
+        self, job_id: str, keep: Facets | None = None
+    ) -> dict[str, Any]:
+        """Count the matches the filter keeps by size, type, rule and tag."""
+        return self._run(_facets(job_id, keep))
+
+    def tag(
+        self,
+        job_id: str,
+        name: str,
+        *,
+        ids: list[int] | None = None,
+        remove: bool = False,
+        keep: Facets | None = None,
+    ) -> dict[str, int]:
+        """Tag the files of matches `ids` names, or of all those the filter
+        keeps (`remove` takes the tag off). Returns how many `changed`."""
+        return self._run(_tag(job_id, name, ids, remove, keep))
+
+    def export(
+        self, job_id: str, format: str = "csv", keep: Facets | None = None
+    ) -> Iterator[bytes]:
+        """Stream the matches the filter keeps as csv, jsonl, stix or misp."""
+        path, params = _export(job_id, format, keep)
+        with self._http.stream("GET", path, params=params) as response:
+            if response.is_error:
+                response.read()
+                _checked(response)
+            yield from response.iter_bytes()
 
     def live_add(
         self,

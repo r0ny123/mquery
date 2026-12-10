@@ -67,6 +67,8 @@ class Match(SQLModel, table=True):
     __table_args__ = (
         # Moving stored samples repoints their matches by path.
         Index("ix_match_file", "file", postgresql_using="hash"),
+        # A job's matches in order: pages, facets and exports read them.
+        Index("ix_match_job_id", "job_id", "id"),
         # Long paths can exceed the btree entry size.
         Index(
             "uq_match_job_file",
@@ -83,3 +85,17 @@ class Match(SQLModel, table=True):
             postgresql_where=text("catalog_file_id IS NOT NULL"),
         ),
     )
+
+
+class FileTag(SQLModel, table=True):
+    """A tag on a catalog file, so it follows the file across jobs."""
+
+    catalog_file_id: int = Field(
+        sa_column=Column(
+            BigInteger,
+            ForeignKey("catalogfile.id", ondelete="CASCADE"),
+            primary_key=True,
+        )
+    )
+    tag: str = Field(primary_key=True)
+    owner: str  # Who set it: only they take it off.

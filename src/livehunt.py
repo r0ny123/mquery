@@ -552,7 +552,12 @@ def _merge(
     if rules:
         reason = " ".join(f"{ns}:{o.kind}" for ns, o in failed)
         kind = failed[0][1].kind if failed else yarax.MATCH
-        return yarax.Outcome(kind, reason, tuple(rules), context, size)
+        kind_of_file = next(
+            (o.file_type for o in outcomes.values() if o.file_type), ""
+        )
+        return yarax.Outcome(
+            kind, reason, tuple(rules), context, size, file_type=kind_of_file
+        )
     if failed:
         return failed[0][1]
     return yarax.Outcome(yarax.NO_MATCH, size=size)
@@ -645,6 +650,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
                     list(out.rules),
                     out.context or {},
                     digest,
+                    file_type=out.file_type,
                 )
             gone = out.kind == yarax.NO_MATCH and name not in stored
             newest[name] = (cid, match, gone)
