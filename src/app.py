@@ -21,7 +21,11 @@ from starlette.requests import Request  # type: ignore
 from starlette.responses import Response, FileResponse, StreamingResponse  # type: ignore
 from starlette.concurrency import run_in_threadpool  # type: ignore
 from starlette.staticfiles import StaticFiles  # type: ignore
-from sqlalchemy.exc import NoResultFound, TimeoutError as PoolFull
+from sqlalchemy.exc import (
+    IntegrityError,
+    NoResultFound,
+    TimeoutError as PoolFull,
+)
 from typing import (
     Annotated,
     Any,
@@ -53,6 +57,7 @@ from . import (
     corpus,
     costestimate,
     explain,
+    library,
     livehunt,
     metrics,
     quick,
@@ -78,6 +83,8 @@ from .schema import (
     AgentSchema,
     ServerSchema,
     LivehuntRuleSchema,
+    LibraryImportSchema,
+    LibrarySourceSchema,
     RuleCheckSchema,
     QuickRequestSchema,
     QuickResponseSchema,
@@ -1083,6 +1090,9 @@ def _save_livehunt(
 ) -> Dict[str, Any]:
     delete, data = data is None, data or LivehuntRuleSchema()
     _check_webhook(data.webhook, user)
+    reserved = data.name and library.reserved(db, data.name.strip())
+    if reserved:
+        raise HTTPException(400, reserved)
     admin = UserRole.can_manage_all_queries in get_user_roles(user)
     if rule_id is not None and not admin:
         owned = livehunt.list_rules(db, user.name)["rules"]
@@ -1188,6 +1198,125 @@ def livehunt_matches(
     return livehunt.get_matches(db, _lh_owner(user), version, limit, after)
 
 
+def _is_admin(user: User) -> bool:
+    return not db.config.auth_enabled or UserRole.admin in get_user_roles(user)
+
+
+@app.get(
+    "/api/library",
+    tags=["library"],
+    dependencies=[Depends(can_list_queries)],
+)
+def library_list(user: User = Depends(current_user)) -> Dict[str, Any]:
+    """The library's rule sets (without their sources), and for an admin
+    the git sources with their last sync."""
+    return library.listing(db, _lh_owner(user), _is_admin(user))
+
+
+@app.get(
+    "/api/library/{rule_id}/log",
+    tags=["library"],
+    dependencies=[Depends(can_list_queries)],
+)
+def library_log(
+    rule_id: int, user: User = Depends(current_user)
+) -> List[Dict[str, Any]]:
+    """Each version that changed a rule set, with the diff of its source."""
+    events = library.log(db, rule_id)
+    owner = _lh_owner(user)
+    if not events or owner and events[0]["rule"]["owner"] != owner:
+        raise HTTPException(404, "Library rule not found")
+    return events
+
+
+@app.post(
+    "/api/library/import",
+    tags=["library"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def library_import(
+    data: LibraryImportSchema = Body(...), user: User = Depends(current_user)
+) -> Dict[str, Any]:
+    """Add or update rule sets by name, as one version. One that is empty
+    or that YARA-X rejects is listed under "failed". The daemon then
+    searches the corpus for each new or changed one."""
+    admin = UserRole.can_manage_all_queries in get_user_roles(user)
+    mine = {r["name"] for r in livehunt.list_rules(db, user.name)["rules"]}
+    others = {r["name"] for r in livehunt.list_rules(db)["rules"]} - mine
+    if not admin and others & set(data.rules):
+        raise HTTPException(409, "A rule set of another user has this name")
+    try:
+        report = library.import_rules(db, data.rules, user.name, data.tags)
+    except yarax.CompileUnavailable as exc:
+        raise HTTPException(503, f"Try again shortly: {exc}") from exc
+    if report is None:
+        raise HTTPException(409, "Another import is running")
+    return report
+
+
+@app.post(
+    "/api/library/sources",
+    tags=["library"],
+    dependencies=[Depends(is_admin)],
+)
+def library_add_source(
+    data: LibrarySourceSchema = Body(...), user: User = Depends(current_user)
+) -> Dict[str, Any]:
+    """Add a git source: an https URL of a public host. The daemon syncs
+    it now and then every `interval` seconds."""
+    try:
+        return {"id": library.add_source(db, user.name, **data.model_dump())}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except IntegrityError as exc:
+        raise HTTPException(409, "A source has this name") from exc
+
+
+def _edit_source(source_id: int, **change: Any) -> StatusSchema:
+    try:
+        library.edit_source(db, source_id, **change)
+    except KeyError as exc:
+        raise HTTPException(404, "Library source not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return StatusSchema(status="ok")
+
+
+@app.put(
+    "/api/library/sources/{source_id}",
+    response_model=StatusSchema,
+    tags=["library"],
+    dependencies=[Depends(is_admin)],
+)
+def library_edit_source(
+    source_id: int, data: LibrarySourceSchema = Body(...)
+) -> StatusSchema:
+    """Change a git source (but its name); the daemon syncs it soon."""
+    return _edit_source(source_id, **data.model_dump())
+
+
+@app.delete(
+    "/api/library/sources/{source_id}",
+    response_model=StatusSchema,
+    tags=["library"],
+    dependencies=[Depends(is_admin)],
+)
+def library_delete_source(source_id: int) -> StatusSchema:
+    """Delete a git source and its rule sets."""
+    return _edit_source(source_id, delete=True)
+
+
+@app.post(
+    "/api/library/sources/{source_id}/sync",
+    response_model=StatusSchema,
+    tags=["library"],
+    dependencies=[Depends(is_admin)],
+)
+def library_sync(source_id: int) -> StatusSchema:
+    """Have the daemon sync a source soon."""
+    return _edit_source(source_id)
+
+
 # Permissionless routes.
 # 1. Static routes are always publicly accessible without authorisation.
 # 2. /api/server is a special route always accessible for everyone.
@@ -1212,6 +1341,7 @@ def serve_index(path: str) -> FileResponse:
 @app.get("/recent", include_in_schema=False)
 @app.get("/status", include_in_schema=False)
 @app.get("/corpus", include_in_schema=False)
+@app.get("/library", include_in_schema=False)
 @app.get("/query", include_in_schema=False)
 @app.get("/config", include_in_schema=False)
 @app.get("/auth", include_in_schema=False)

@@ -22,6 +22,7 @@ from .models import (
 _LIVE_RULES = "api/livehunt/rules"
 # Facet values to keep matches by: size, type, rule and tag.
 Facets = dict[str, str]
+_LIBRARY = "api/library"
 
 
 class WaitTimeout(TimeoutError):
@@ -210,6 +211,12 @@ def _live_remove(rule_id: int) -> _Op:
     return "DELETE", f"{_LIVE_RULES}/{rule_id}", {}, _ok
 
 
+def _library(path: str = "", body: Any = None) -> _Op:
+    if body is None:
+        return "GET", _LIBRARY + path, {}, _json
+    return "POST", _LIBRARY + path, {"json": body}, _json
+
+
 def _quick(kind: str, value: str, flags: dict[str, bool]) -> _Op:
     body = {"kind": kind, "value": value, **flags}
     return "POST", "api/quick", {"json": body}, _json
@@ -380,6 +387,36 @@ class Client:
 
     def live_remove(self, rule_id: int) -> None:
         self._run(_live_remove(rule_id))
+
+    def library(self) -> dict[str, Any]:
+        """The library's rule sets (without sources), and git sources for
+        an admin."""
+        return self._run(_library())
+
+    def library_log(self, rule_id: int) -> list[dict[str, Any]]:
+        """Each version that changed a rule set, with its source's diff."""
+        return self._run(_library(f"/{rule_id}/log"))
+
+    def library_import(
+        self, rules: dict[str, str], tags: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Add or update rule sets by name (sources), as one version. It
+        takes as long as compiling them does."""
+        body = {"json": {"rules": rules, "tags": tags}, "timeout": None}
+        return self._run(("POST", f"{_LIBRARY}/import", body, _json))
+
+    def library_add_source(self, **source: Any) -> int:
+        """Add a git source (name, url, branch, glob, interval); admin."""
+        return self._run(_library("/sources", source))["id"]
+
+    def library_sync(self, source_id: int) -> None:
+        """Have the server sync a git source soon; admin."""
+        self._run(_library(f"/sources/{source_id}/sync", {}))
+
+    def library_remove_source(self, source_id: int) -> None:
+        """Delete a git source and its rule sets; admin."""
+        path = f"{_LIBRARY}/sources/{source_id}"
+        self._run(("DELETE", path, {}, _ok))
 
     def quick(self, kind: str, value: str, **flags: bool) -> dict[str, Any]:
         """The rule a quick search runs: `kind` is hex, text or hash, and

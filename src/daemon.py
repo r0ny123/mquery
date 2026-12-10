@@ -7,7 +7,7 @@ from threading import Event, Thread
 from time import sleep
 
 from .util import setup_logging
-from . import huntcanary, lanes, scanworker, tasks, webhooks
+from . import huntcanary, lanes, library, scanworker, tasks, webhooks
 from .config import app_config
 from .db import Database, lease_seconds
 
@@ -70,6 +70,7 @@ def main() -> None:
                 daemon=True,
             ).start()
         Thread(target=webhooks.serve, args=(db, stop), daemon=True).start()
+        Thread(target=library.serve, args=(db, stop), daemon=True).start()
         # The reaper: leases of dead workers go back to the queue.
         interval = min(5.0, lease_seconds() / 3)
         timing = None

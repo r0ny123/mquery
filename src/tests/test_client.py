@@ -448,3 +448,47 @@ def test_cli_export(monkeypatch, capsysbinary):
     monkeypatch.setattr(cli, "Client", partial(Client, transport=missing))
     assert cli.main(["export", "gone"]) == 1
     assert b"Job not found" in capsysbinary.readouterr().err
+
+
+def test_cli_library(monkeypatch, capsys, tmp_path):
+    """Import takes a rule file, or the rule files of a directory by their
+    paths, not through links, and waits as long as the server takes; the
+    other commands map to their routes."""
+    rules = tmp_path / "rules"
+    (rules / "win").mkdir(parents=True)
+    (rules / "win" / "a.yar").write_text(RULE)
+    (rules / "notes.txt").write_text("not a rule")
+    (tmp_path / "secret.yar").write_text("secret")
+    (rules / "leak.yar").symlink_to(tmp_path / "secret.yar")
+    seen = []
+
+    def handle(request):
+        body = json.loads(request.content) if request.content else None
+        waits = request.extensions["timeout"]["read"]
+        seen.append((request.method, request.url.path, body, waits))
+        return httpx.Response(200, json={"status": "ok"})
+
+    monkeypatch.setenv("MQUERY_URL", "https://example.test")
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    for args in (
+        ["import", str(rules), "--tag", "apt"],
+        ["import", str(rules / "win" / "a.yar")],
+        ["ls"],
+        ["log", "3"],
+        ["sync", "2"],
+        ["rm-source", "2"],
+    ):
+        assert cli.main(["library", *args]) == 0
+    imported = {"rules": {"win/a.yar": RULE}, "tags": ["apt"]}
+    assert [s[:3] for s in seen] == [
+        ("POST", "/api/library/import", imported),
+        ("POST", "/api/library/import", {"rules": {"a": RULE}, "tags": None}),
+        ("GET", "/api/library", None),
+        ("GET", "/api/library/3/log", None),
+        ("POST", "/api/library/sources/2/sync", {}),
+        ("DELETE", "/api/library/sources/2", None),
+    ]
+    assert [s[3] for s in seen[:3]] == [None, None, 30.0]
+    assert capsys.readouterr().out.count('"ok"') == 4  # Not sync, rm-source.

@@ -243,6 +243,17 @@ class CanaryConfig(Config):
     enabled = key(cast=strict_bool, required=False, default=False)
 
 
+@section("library")
+class LibraryConfig(Config):
+    # Directory that library syncs fetch git sources into, one fresh
+    # directory each (empty: the system's temporary directory, which may
+    # be a tmpfs that takes up to max_bytes of memory per sync).
+    cache_dir = key(cast=str, required=False, default="")
+    # A fetch that takes more bytes or seconds than this is given up.
+    max_bytes = key(cast=positive_int, required=False, default=256 << 20)
+    fetch_timeout = key(cast=positive_int, required=False, default=300)
+
+
 class AppConfig(Config):
     database = group_key(DatabaseConfig)
     queue = group_key(QueueConfig)
@@ -251,6 +262,7 @@ class AppConfig(Config):
     lanes = group_key(LanesConfig)
     canary = group_key(CanaryConfig)
     webhook = group_key(WebhookConfig)
+    library = group_key(LibraryConfig)
 
 
 def _config_sources():
@@ -283,5 +295,6 @@ app_config.yarax.read()
 app_config.lanes.read()
 app_config.canary.read()
 app_config.webhook.read()
+app_config.library.read()
 if app_config.lanes.interactive > app_config.lanes.batch:
     raise ValueError("lanes.interactive must not be above lanes.batch")

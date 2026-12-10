@@ -239,6 +239,15 @@ def test_editor_routes_need_a_user_who_may_search(fake_db, method, path, body):
     assert asyncio.run(call(method, path, body)) == 401
 
 
+def test_library_sources_are_for_admins():
+    routes = [
+        r for r in app.app.routes if r.path.startswith("/api/library/sources")
+    ]
+    assert len(routes) == 4
+    for route in routes:
+        assert [d.dependency for d in route.dependencies] == [app.is_admin]
+
+
 def test_livehunt_update_accepts_null_source(fake_db, monkeypatch):
     fake_db(auth_enabled="false")
     monkeypatch.setattr(

@@ -41,6 +41,7 @@ canaryplan = importlib.import_module(f"{_pkg}.lib.canaryplan")
 huntcertificate = importlib.import_module(f"{_pkg}.huntcertificate")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
+library = importlib.import_module(f"{_pkg}.library")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
 scanworker = importlib.import_module(f"{_pkg}.scanworker")
@@ -1174,6 +1175,52 @@ def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):
     assert (job.candidates_reused, job.accounting.files_scanned) == (2, 0)
     assert ursadb_hunt.matched(edited) == ursadb_hunt.matched(first)
     assert ursadb_hunt.db.get_job(renamed).candidates_reused == 0
+
+
+def test_each_library_rule_set_source_is_searched_once(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """The daemon searches the corpus for a library rule set whenever its
+    source changed, by an import or a livehunt edit, and not again. A
+    metadata-only edit scans nothing; a new condition does. A search that
+    cannot start now is tried again."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files(
+        [("a", b"HIT a"), ("b", b"nothing")], stored=True
+    )
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    rule = 'rule r {{ meta: v = "{}" strings: $a = "{}" condition: $a }}'
+
+    def search():
+        complete = library.search_pending(db)
+        hunt.drain()
+        found = library.listing(db, None, True)["rules"][0]["search"]
+        return complete, found and db.get_job_detail(found["job"])
+
+    library.save(db, {"r": rule.format(1, "HIT")}, "admin")
+    real = db.get_active_agents
+    monkeypatch.setattr(db, "get_active_agents", lambda: {})
+    assert search() == (False, None)
+    monkeypatch.setattr(db, "get_active_agents", real)
+    _, first = search()
+    assert hunt.matched(first.id) == {paths[0]}
+    assert search()[1].id == first.id
+    library.save(db, {"r": rule.format(2, "HIT")}, "admin")
+    _, edited = search()
+    assert (edited.candidates_reused, edited.accounting.files_scanned) == (
+        2,
+        0,
+    )
+    assert hunt.matched(edited.id) == hunt.matched(first.id)
+    rule_id = library.listing(db, None, True)["rules"][0]["id"]
+    app.livehunt_update_rule(
+        rule_id,
+        app.LivehuntRuleSchema(raw_yara=rule.format(2, "nothing")),
+        app.User(None),
+    )
+    _, changed = search()
+    assert changed.accounting.files_scanned == 2
+    assert hunt.matched(changed.id) == {paths[1]}
 
 
 def test_a_range_pinned_later_answers_in_the_certificate(
