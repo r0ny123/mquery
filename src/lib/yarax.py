@@ -938,6 +938,8 @@ class Outcome(NamedTuple):
     disk: int = 0
     """Bytes read from disk for the file: a stored sample's compressed
     size. 0 for a file answered from its record, which is not read."""
+    file_type: str = ""
+    """Of a matched file, by its first bytes (see `file_type`)."""
 
     @property
     def is_verdict(self) -> bool:
@@ -1092,6 +1094,38 @@ def _check_read_stat(before: os.stat_result, after: os.stat_result) -> None:
         raise ReadFailed(
             Outcome(ERROR, "changed_while_reading", size=before.st_size)
         )
+
+
+# File types by their first bytes, for sorting matches.
+MAGIC = (
+    (b"\x7fELF", "elf"),
+    (b"\xcf\xfa\xed\xfe", "macho"),
+    (b"\xce\xfa\xed\xfe", "macho"),
+    (b"\xfe\xed\xfa", "macho"),
+    (b"dex\n", "dex"),
+    (b"PK\x03\x04", "zip"),
+    (b"\xd0\xcf\x11\xe0", "ole"),
+    (b"%PDF", "pdf"),
+    (b"\x1f\x8b", "gzip"),
+    (b"Rar!", "rar"),
+    (b"7z\xbc\xaf", "7z"),
+)
+
+
+def file_type(data: bytes | memoryview) -> str:
+    head = bytes(data[:8])
+    if head[:2] == b"MZ":  # A PE file has its header where e_lfanew says,
+        at = int.from_bytes(bytes(data[0x3C:0x40]), "little")
+        if at + 4 > len(data):  # maybe past the part of it there is.
+            return "unknown"
+        return "pe" if bytes(data[at : at + 4]) == b"PE\0\0" else "other"
+    if head[:4] == b"\xca\xfe\xba\xbe":
+        # A fat Mach-O counts its few architectures where a Java class
+        # has its version, 45 or more.
+        return "macho" if int.from_bytes(head[4:8], "big") < 45 else "java"
+    return next(
+        (kind for magic, kind in MAGIC if head.startswith(magic)), "other"
+    )
 
 
 def digest(fd: int, before: os.stat_result, data: bytes | memoryview) -> str:

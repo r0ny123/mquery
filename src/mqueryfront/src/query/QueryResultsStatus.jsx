@@ -5,7 +5,8 @@ import QueryTranslation from "./QueryTranslation";
 import WhyNot from "./QueryExplain";
 
 const QueryResultsStatus = (props) => {
-    const { job, matches, qhash, pagination, onCancel, onKeepLive } = props;
+    const { job, matches, qhash, pagination, workbench, onCancel, onKeepLive } =
+        props;
     const { status, files_matched, certificate } = job;
     const canaryMiss = Object.values(certificate?.canary ?? {}).some(
         (audit) => audit.status === "miss",
@@ -18,6 +19,7 @@ const QueryResultsStatus = (props) => {
                 matches={matches}
                 qhash={qhash}
                 pagination={pagination}
+                workbench={workbench}
             />
         );
     } else if (status === "done") {

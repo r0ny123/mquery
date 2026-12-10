@@ -4,7 +4,7 @@ from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import zip_longest
 from typing import (
     Any,
@@ -29,7 +29,7 @@ from enum import Enum, auto
 from sqlalchemy import case, func, insert, not_, or_, text, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import Row
+from sqlalchemy.engine import Engine, Row
 from sqlalchemy.orm import aliased, object_session
 from sqlmodel import (
     Session,
@@ -65,6 +65,7 @@ from .models.yarax import (
     YaraxJob,
     YaraxRuleset,
 )
+from . import workbench
 from .schema import (
     HuntAccounting,
     HuntCost,
@@ -117,8 +118,11 @@ def job_matches_query(
     offset: int = 0,
     limit: Optional[int] = None,
     after: Optional[int] = None,
+    keep: Optional[workbench.MatchFilter] = None,
 ):
     query = select(Match).where(Match.job == job)
+    if keep is not None:
+        query = workbench.narrowed(query, job, keep)
     if after is not None:
         query = query.where(col(Match.id) > after)
     query = query.order_by(col(Match.id))
@@ -410,6 +414,19 @@ class Database:
         self.engine = create_engine(
             app_config.database.url,
             connect_args=database_connect_args(),
+            pool_pre_ping=True,
+        )
+
+    @cached_property
+    def exports(self) -> Engine:
+        """Exports' own two connections, apart from the app's: a third
+        export meanwhile gets TimeoutError."""
+        return create_engine(
+            self.engine.url,
+            connect_args=database_connect_args(),
+            pool_size=2,
+            max_overflow=0,
+            pool_timeout=0,
             pool_pre_ping=True,
         )
 
@@ -2945,6 +2962,7 @@ class Database:
         offset: int = 0,
         limit: Optional[int] = None,
         after: Optional[int] = None,
+        keep: Optional[workbench.MatchFilter] = None,
     ) -> MatchesSchema:
         """Returns matches of a job, ordered by match id.
 
@@ -2955,13 +2973,13 @@ class Database:
         """
         with self.session() as session:
             job = self.__get_job(session, job_id)
-            query = job_matches_query(job, offset, limit, after)
-            matches = session.exec(query).all()
+            query = job_matches_query(job, offset, limit, after, keep)
+            found = session.execute(query.add_columns(workbench.TAGS)).all()
             next_cursor = None
-            if limit and len(matches) == limit:
-                next_cursor = matches[-1].id
+            if limit and len(found) == limit:
+                next_cursor = found[-1][0].id
             serialized = []
-            for match in matches:
+            for match, tags in found:
                 serialized.append(
                     {
                         "id": match.id,
@@ -2971,6 +2989,7 @@ class Database:
                         "job_id": match.job_id,
                         "context": match.context,
                         "catalog_file_id": match.catalog_file_id,
+                        "tags": tags or [],
                     }
                 )
             return MatchesSchema(

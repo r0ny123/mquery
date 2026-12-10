@@ -215,8 +215,9 @@ def test_worker_scan_matches_buffered_read(tmp_path, data):
             settings,
             float("inf"),
         )
-    # The worker also notes what it read from disk.
-    assert actual._replace(disk=0) == expected
+    # The worker also notes what it read from disk, and a match's type.
+    file_type = "other" if expected.kind == yarax.MATCH else ""
+    assert actual._replace(disk=0) == expected._replace(file_type=file_type)
 
 
 @pytest.mark.parametrize("when", ["after_mapping", "after_scan"])

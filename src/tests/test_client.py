@@ -409,3 +409,42 @@ def test_cli_usage_error_exits_one(capsys):
         cli.main(["hunt"])
     assert exc.value.code == 1
     assert "rule" in capsys.readouterr().err
+
+
+def workbench(request: httpx.Request) -> httpx.Response:
+    params = dict(request.url.params)
+    if request.url.path == "/api/export/hunt":
+        assert params == {"format": "stix", "type": "pe"}
+        return httpx.Response(200, content=b'{"type": "bundle"}')
+    if request.url.path == "/api/facets/hunt":
+        assert params == {"tag": "seen"}
+        return httpx.Response(200, json={"total": 1})
+    assert request.url.path == "/api/tags/hunt"
+    body = {"rule": "r", "name": "seen", "ids": [4], "remove": True}
+    assert json.loads(request.content) == body
+    return httpx.Response(200, json={"changed": 1})
+
+
+def test_facets_and_tags():
+    transport = httpx.MockTransport(workbench)
+    with Client("https://example.test", transport=transport) as c:
+        assert c.facets("hunt", {"tag": "seen"}) == {"total": 1}
+        tag = c.tag("hunt", "seen", ids=[4], remove=True, keep={"rule": "r"})
+        assert tag == {"changed": 1}
+
+
+def test_cli_export(monkeypatch, capsysbinary):
+    transport = httpx.MockTransport(workbench)
+    monkeypatch.setenv("MQUERY_URL", "https://example.test")
+    monkeypatch.setattr(cli, "Client", partial(Client, transport=transport))
+    assert (
+        cli.main(["export", "hunt", "--format", "stix", "--keep", "type=pe"])
+        == 0
+    )
+    assert capsysbinary.readouterr().out == b'{"type": "bundle"}'
+    missing = httpx.MockTransport(
+        lambda _: httpx.Response(404, json={"detail": "Job not found"})
+    )
+    monkeypatch.setattr(cli, "Client", partial(Client, transport=missing))
+    assert cli.main(["export", "gone"]) == 1
+    assert b"Job not found" in capsysbinary.readouterr().err

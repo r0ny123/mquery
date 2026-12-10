@@ -6,7 +6,7 @@ import { Why } from "./QueryExplain";
 
 const QueryMatchesItem = (props) => {
     const { match, download_url, qhash } = props;
-    const { matches, meta, file, context } = match;
+    const { matches, meta, file, context, tags = [] } = match;
 
     const fileBasename = file.split("/").pop();
 
@@ -39,6 +39,13 @@ const QueryMatchesItem = (props) => {
         <tr>
             <td>
                 <div className="d-flex">
+                    <input
+                        type="checkbox"
+                        className="form-check-input me-2"
+                        aria-label={`Select ${fileBasename}`}
+                        checked={props.selected}
+                        onChange={props.onSelect}
+                    />
                     <div className="text-truncate" style={{ minWidth: 50 }}>
                         {meta.sha256.display_text}
                     </div>
@@ -78,6 +85,14 @@ const QueryMatchesItem = (props) => {
                     </small>
                     {matchBadges}
                     {metadataBadges}
+                    {tags.map((t) => (
+                        <span
+                            key={t}
+                            className="badge rounded-pill text-bg-info ms-1 mt-1"
+                        >
+                            {t}
+                        </span>
+                    ))}
                 </div>
                 <Why
                     qhash={qhash}

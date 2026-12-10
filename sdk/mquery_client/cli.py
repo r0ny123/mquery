@@ -100,6 +100,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     why.add_argument("job_id")
     why.add_argument("file", help="catalog id, sha256 or path")
+    export = commands.add_parser("export", help="export matches to stdout")
+    export.add_argument("job_id")
+    export.add_argument(
+        "--format", choices=("csv", "jsonl", "stix", "misp"), default="csv"
+    )
+    export.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="FACET=VALUE",
+        help="keep matches with this size, type, rule or tag",
+    )
 
     live = commands.add_parser("live", help="manage livehunt rules")
     live_commands = live.add_subparsers(dest="action", required=True)
@@ -137,6 +149,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _matches(client, args.job_id)
             if args.command == "why":
                 print(json.dumps(client.explain(args.job_id, args.file)))
+                return 0
+            if args.command == "export":
+                keep = dict(k.partition("=")[::2] for k in args.keep)
+                for chunk in client.export(args.job_id, args.format, keep):
+                    sys.stdout.buffer.write(chunk)
                 return 0
             if args.action == "keep":
                 client.keep_live(args.job_id, not args.off, args.webhook)
