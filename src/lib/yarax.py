@@ -913,6 +913,12 @@ def _compile_child() -> None:
     if request.get("measure"):
         options = Options.from_key(request["options"])
         _measure_child(request["source"], options, request["measure"])
+    if request.get("explain"):
+        options = Options.from_key(request["options"])
+        answer = _explain_child(
+            request["sources"], options, request["explain"]
+        )
+        out.write(json.dumps(answer).encode("utf-8"))
     if request.get("translate"):
         # The compile's answer leaves before the translator starts, so
         # that it survives a translator that takes the process down.
@@ -1301,6 +1307,88 @@ class FileScanner:
             # The verdict stands even if the nice-to-have part fails.
             context = {}
         return Outcome(MATCH, rules=names, context=context, size=size)
+
+
+# What an explanation shows of a pattern: its first few hits, each with
+# some bytes on either side when it may show the file's bytes.
+EXPLAIN_HITS = 3
+EXPLAIN_SPAN = 16
+
+
+def _explain_child(
+    sources: List[str], options: Options, raw: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Scan one file with the rules of `sources`: the first hits of each
+    pattern of each matching rule, with the bytes around them when
+    `raw["windows"]`. A `raw["cap"]` of
+    matches per pattern stands for every match."""
+    try:
+        data = read_file(raw["path"], raw["max_size"], stored=raw["stored"])
+    except ReadFailed as failed:
+        return dict(error=f"the file can't be read: {failed.outcome.reason}")
+    compiler = yara_x.Compiler(
+        relaxed_re_syntax=options.legacy_regex, includes_enabled=False
+    )
+    for name in options.externals:
+        compiler.define_global(name, "")
+    for source in sources:
+        try:
+            compiler.add_source(source)
+        except yara_x.CompileError as exc:
+            return dict(error=f"a rule did not compile: {exc}")
+    scanner = yara_x.Scanner(compiler.build())
+    scanner.set_timeout(raw["timeout"])
+    scanner.max_matches_per_pattern(raw["cap"] or len(data) + 2)
+    for name, value in externals_for(raw["name"], options).items():
+        scanner.set_global(name, value)
+    try:
+        matching = scanner.scan(data).matching_rules
+    except (yara_x.TimeoutError, yara_x.ScanError) as exc:
+        return dict(error=f"the scan ended early: {exc}")
+    rules: Dict[str, Any] = {}
+    for rule in matching:
+        rules[rule.identifier] = found = {}
+        for pattern in rule.patterns:
+            hits = found.setdefault(pattern.identifier, [])
+            for match in pattern.matches[:EXPLAIN_HITS]:
+                hits.append(dict(offset=match.offset, length=match.length))
+                if raw["windows"]:
+                    start = max(0, match.offset - EXPLAIN_SPAN)
+                    window = data[
+                        start : match.offset
+                        + EXPLAIN_SPAN
+                        + min(match.length, 64)
+                    ]
+                    hits[-1].update(
+                        at=start,
+                        hex=window.hex(" "),
+                        ascii="".join(
+                            chr(c) if 0x20 <= c < 0x7F else "." for c in window
+                        ),
+                    )
+    return dict(size=len(data), rules=rules)
+
+
+def explain_isolated(
+    sources: List[str],
+    options: Options,
+    explain: Dict[str, Any],
+    timeout: float,
+    memory: int = 0,
+) -> Dict[str, Any]:
+    """_explain_child in the bounded child: the binding holds the GIL
+    while it compiles and scans."""
+    request = _child_request("", options, timeout, memory, None, False)
+    request.update(explain=explain, sources=sources)
+    stdout, code = _run_child(request, timeout)
+    if code is None:
+        raise CompileTimeout(f"no explanation within {timeout:g} seconds")
+    try:
+        return json.loads(stdout)
+    except ValueError:
+        raise CompileUnavailable(
+            f"the explanation failed (exit {code})"
+        ) from None
 
 
 if __name__ == "__main__":

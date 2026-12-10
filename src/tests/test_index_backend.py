@@ -2705,3 +2705,84 @@ def test_a_pass_again_from_its_floor_forgets_what_it_found(
     hunt.drain()
     assert hunt.matched(job_id) == hunt.matched(fresh)
     assert len(hunt.matched(job_id)) == 2  # a and d
+
+
+def test_explain_names_the_step_that_decided_each_file(
+    ursadb_hunt, fake_ursadb
+):
+    hunt = ursadb_hunt
+    explain = importlib.import_module(f"{_pkg}.explain").explain
+    files = {"hit": b"HIT!", "late": b"xxHIT", "none": b"x", "retired": b"HIT"}
+    ids, paths = hunt.add_files(files.items())
+    by_name = dict(zip(files, paths, strict=True))
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("s", ids)])
+    hunt.db.retire_catalog_files([by_name["retired"]])
+
+    def select(segments, ir, deadline_ms=None):
+        # The index has no "HIT" in "none", no "ZZZZ" and no file under 3
+        # bytes.
+        held = {i for s in segments for i in s.ids} - {ids[2]}
+        gone = "filesize" in ir or "5a5a5a5a" in ir
+        return sorted(set() if gone else held), True
+
+    fake_ursadb.select = select
+    job_id = hunt.submit(
+        "rule r { strings: $a = { 48 49 54 } condition: $a at 0 }"
+    )
+    hunt.drain()
+    after, _ = hunt.add_files([("after", b"HIT")])
+    plugins = tasks.PluginManager("", hunt.db)
+
+    def why(file, job=job_id):
+        return explain(hunt.db, job, str(file), plugins)
+
+    found = why(by_name["hit"])
+    assert found["stage"] == "match"
+    (hit,) = found["rules"]["r"]["$a"]
+    assert (hit["offset"], hit["ascii"]) == (0, "HIT!")
+    sha256 = hashlib.sha256(b"HIT!").hexdigest()
+    assert why(sha256)["file"]["id"] == ids[0]
+    late = why(ids[1])
+    assert late["stage"] == "condition_false"
+    assert late["hits"] == {"r": {"$a": 1}}
+    assert "hex" not in json.dumps(late)
+    none = why(by_name["none"])
+    assert none["stage"] == "index"
+    assert none["index"]["missing"] == [{"lit": "484954", "gram": "484954"}]
+    assert why(by_name["retired"])["stage"] == "retired"
+    assert why(after[0])["stage"] == "not_pinned"
+    assert why("/nowhere")["stage"] == "not_found"
+    assert why("\u00b2")["stage"] == "not_found"
+
+    sized = hunt.submit(
+        'rule s { strings: $a = "HIT" condition: $a and filesize < 3 }'
+    )
+    hunt.drain()
+    assert why(by_name["hit"], sized)["stage"] == "gate"
+    both = hunt.submit(
+        'rule b { strings: $a = "HIT" $b = "ZZZZ" condition: $a and $b }'
+    )
+    hunt.drain()
+    assert why(by_name["hit"], both)["index"]["missing"] == [
+        {"lit": "5a5a5a5a", "gram": "5a5a5a5a"}
+    ]
+    waiting = hunt.submit(RULE)
+    assert why(by_name["hit"], waiting)["stage"] == "not_scanned"
+    # A path written again after the search still names what it matched.
+    hunt.add_files([("hit", b"HIT!!")])
+    assert why(by_name["hit"])["file"]["id"] == ids[0]
+    # A match stored without its catalog id is found by its path.
+    with hunt.db.session() as session:
+        session.execute(text("UPDATE match SET catalog_file_id = NULL"))
+        session.commit()
+    assert why(by_name["hit"])["stage"] == "match"
+    # A match needs no index; an index that can't answer says so.
+    fake_ursadb.select = lambda segments, ir, deadline_ms=None: ([], False)
+    assert why(by_name["hit"])["stage"] == "match"
+    assert why(ids[1])["stage"] == "unknown"
+    fake_ursadb.select = select
+    # A file that can't be probed lacks nothing it is known to lack.
+    Path(by_name["none"]).unlink()
+    assert why(by_name["none"])["index"]["missing"] is None
+    with pytest.raises(app.HTTPException, match="Job not found"):
+        app.job_explain("nope", "1", plugins)

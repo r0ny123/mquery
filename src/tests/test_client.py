@@ -12,6 +12,7 @@ RULE = 'rule needle { strings: $a = "needle" condition: $a }'
 JOB = {"id": "hunt", "status": "done", "retry_at": None}
 FIRST = {"id": 4, "file": "/samples/first"}
 SECOND = {"id": 7, "file": "/samples/second"}
+WHY = {"stage": "index", "reason": "lacks a gram"}
 
 
 def api(request: httpx.Request) -> httpx.Response:
@@ -38,6 +39,9 @@ def api(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert json.loads(request.content) in ({"live": True}, {"live": False})
         return httpx.Response(200, json={"status": "ok"})
+    if path == "/mquery/api/job/hunt/explain":
+        assert dict(request.url.params) == {"file": "/samples/a b"}
+        return httpx.Response(200, json=WHY)
     if path == "/mquery/api/matches/hunt":
         assert request.method == "GET"
         params = dict(request.url.params)
@@ -97,6 +101,7 @@ def test_sync_client():
         assert client.wait(job_id) == JOB
         assert list(client.matches(job_id, page_size=1)) == [FIRST, SECOND]
         assert client.download(job_id, 7) == b"sample\x00"
+        assert client.explain(job_id, "/samples/a b") == WHY
         client.cancel(job_id)
         client.keep_live(job_id)
         rule = client.live_add(RULE, name="watch", enabled=False)
@@ -129,6 +134,7 @@ def test_async_client():
                 SECOND,
             ]
             assert await client.download(job_id, 7) == b"sample\x00"
+            assert await client.explain(job_id, "/samples/a b") == WHY
             await client.cancel(job_id)
             await client.keep_live(job_id, False)
             rule = await client.live_add(RULE, name="watch", enabled=False)
@@ -371,6 +377,16 @@ def test_cli_live_keep(monkeypatch):
     )
     assert cli.main(["live", "keep", "hunt"]) == 0
     assert cli.main(["live", "keep", "hunt", "--off"]) == 0
+
+
+def test_cli_why(monkeypatch, capsys):
+    monkeypatch.setenv("MQUERY_URL", "https://example.test/mquery")
+    monkeypatch.setenv("MQUERY_TOKEN", "token")
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(api))
+    )
+    assert cli.main(["why", "hunt", "/samples/a b"]) == 0
+    assert json.loads(capsys.readouterr().out) == WHY
 
 
 def test_cli_usage_error_exits_one(capsys):

@@ -50,6 +50,7 @@ from . import (
     admission,
     corpus,
     costestimate,
+    explain,
     livehunt,
     metrics,
     quick,
@@ -816,6 +817,30 @@ def job_translation(job_id: str) -> Dict[str, Any]:
         return translator.report(db, job_id)
     except NoResultFound as exc:
         raise HTTPException(404, "Job not found") from exc
+
+
+@app.get(
+    "/api/job/{job_id}/explain",
+    dependencies=[Depends(can_view_queries), Depends(can_download_files)],
+)
+def job_explain(
+    job_id: str,
+    file: str = Query(..., max_length=4096),
+    plugins: PluginManager = Depends(with_plugins),
+) -> Dict[str, Any]:
+    """Why the search matched a file (a catalog id, the sha256 of a match
+    or a path), with the hits of each pattern, or the first step that
+    left the file out: `stage` and `reason`. Scans the file in a child
+    process; only a match shows the file's bytes."""
+    try:
+        return explain.explain(db, job_id, file, plugins)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
+    except (yarax.CompileUnavailable, indexbackend.BackendError) as exc:
+        logging.warning("No explanation: %s", exc)
+        raise HTTPException(
+            503, "No explanation right now, try later"
+        ) from exc
 
 
 @app.delete(

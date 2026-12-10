@@ -2,6 +2,7 @@ import React from "react";
 import QueryProgressBar from "../components/QueryProgressBar";
 import QueryMatches from "./QueryMatches";
 import QueryTranslation from "./QueryTranslation";
+import WhyNot from "./QueryExplain";
 
 const QueryResultsStatus = (props) => {
     const { job, matches, qhash, pagination, onCancel, onKeepLive } = props;
@@ -37,7 +38,10 @@ const QueryResultsStatus = (props) => {
                 </button>
             )}
             {job.id === qhash && (
-                <QueryTranslation key={qhash} qhash={qhash} job={job} />
+                <>
+                    <QueryTranslation key={qhash} qhash={qhash} job={job} />
+                    <WhyNot key={`why-${qhash}`} qhash={qhash} />
+                </>
             )}
             {canaryMiss && (
                 <div className="alert alert-danger" role="alert">

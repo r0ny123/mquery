@@ -2,9 +2,10 @@ import React from "react";
 import ActionDownload from "../components/ActionDownload";
 import ActionCopyToClipboard from "../components/ActionCopyToClipboard";
 import ActionShowMatchContext from "../components/ActionShowMatchContext";
+import { Why } from "./QueryExplain";
 
 const QueryMatchesItem = (props) => {
-    const { match, download_url } = props;
+    const { match, download_url, qhash } = props;
     const { matches, meta, file, context } = match;
 
     const fileBasename = file.split("/").pop();
@@ -78,6 +79,10 @@ const QueryMatchesItem = (props) => {
                     {matchBadges}
                     {metadataBadges}
                 </div>
+                <Why
+                    qhash={qhash}
+                    file={String(match.catalog_file_id ?? match.file)}
+                />
             </td>
         </tr>
     );
