@@ -6,6 +6,7 @@
 //!
 //! The parser and regex-syntax versions are pinned to the YARA-X release
 //! mquery scans with. Bump them together.
+mod atoms;
 mod cond;
 mod explain;
 mod ir;

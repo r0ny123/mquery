@@ -1,6 +1,7 @@
 mod common;
 
 use common::{pattern, run, selects};
+use serde_json::json;
 
 #[test]
 fn pattern_table_4_2() {
@@ -50,8 +51,12 @@ fn pattern_table_4_2() {
     }
     assert_eq!(pattern(r#""abc" wide"#)["lit"], "610062006300");
     assert_eq!(pattern(r#""ab""#), "all");
-    // Unicode classes need an inline flag, and inline flags are not trusted.
-    assert_eq!(pattern(r"/(?u:[éa])xyz/"), "all");
+    // Unicode classes need an inline flag, and inline flags are not trusted:
+    // the atoms YARA-X extracts take over.
+    assert_eq!(
+        pattern(r"/(?u:[éa])xyz/"),
+        json!({"or": [{"lit": "6178797a"}, {"lit": "c3a97879"}]})
+    );
 }
 
 #[test]

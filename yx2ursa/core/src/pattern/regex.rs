@@ -10,6 +10,8 @@ use re::{
 };
 use regex_syntax as re;
 use yara_x_parser::ast;
+pub(crate) const UNSUPPORTED: &str = "unsupported regular expression";
+
 /// Port of the parse loop in yara-x lib/src/re/parser.rs (strict, or with the
 /// same source edits as `relaxed_re_syntax`).
 fn parse_re_ast(src: &str, relaxed: bool) -> Option<(String, re::ast::Ast)> {
@@ -186,7 +188,7 @@ pub fn regexp(
     let m = &p.modifiers;
     let r = &p.regexp;
     let Some((src, mut ast)) = parse_re_ast(r.src, relaxed) else {
-        return Err("unsupported regular expression");
+        return Err(UNSUPPORTED);
     };
     // YARA-X 1.25.0 does not honour inline flags on every code path: its
     // literal fast path matches `/(?-i:ABCDEF)/i` against `abcdef` (fixed
@@ -205,7 +207,7 @@ pub fn regexp(
         .utf8(false)
         .build();
     let Ok(hir) = tr.translate(&src, &ast) else {
-        return Err("unsupported regular expression");
+        return Err(UNSUPPORTED);
     };
     let base = hir_pat(&hir, budget, if m.wide().is_some() { 3 } else { 1 })?;
     let (ascii, wide) = variants(m);

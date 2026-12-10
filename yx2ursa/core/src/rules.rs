@@ -1,4 +1,5 @@
 use crate::{
+    atoms,
     cond::{size_bounds, RuleCtx},
     explain,
     ir::Q,
@@ -12,7 +13,7 @@ use std::{
     rc::Rc,
 };
 use yara_x_parser::{
-    ast::{Item, Rule, RuleFlags, AST},
+    ast::{Item, Pattern, Rule, RuleFlags, AST},
     cst::{Event, SyntaxKind},
     Parser,
 };
@@ -74,8 +75,22 @@ impl Namespace {
         }
         let mut patterns = Vec::new();
         for p in rule.patterns.iter().flatten() {
-            let (pat, len) = pattern::translate(p, opts, &mut ctx.budget)?;
-            let mut q = lower(&pat, &opts.limits, &mut ctx.budget)?;
+            let mut lowered = pattern::translate(p, opts, &mut ctx.budget)
+                .and_then(|(pat, len)| Ok((lower(&pat, &opts.limits, &mut ctx.budget)?, len)));
+            // A regex that gives no constraint, or no lowering at all, falls
+            // back to the atoms YARA-X extracts for it.
+            let mut by_atoms = false;
+            if matches!(p, Pattern::Regexp(_))
+                && lowered
+                    .as_ref()
+                    .map_or_else(|e| *e == pattern::UNSUPPORTED_RE, |(q, _)| q.is_all())
+            {
+                if let Some(q) = atoms::query(p, src, opts, &mut ctx.budget)? {
+                    lowered = Ok((q, None));
+                    by_atoms = true;
+                }
+            }
+            let (mut q, len) = lowered?;
             // Every literal in `q` is part of one match, and an OR keeps
             // alternatives apart, so `q` holds on the matched bytes alone.
             // A match no longer than the span therefore satisfies `q` inside
@@ -88,7 +103,7 @@ impl Namespace {
                     q = Q::near(len - usize::from(mutate("nearshort")), q);
                 }
             }
-            patterns.push(explain::pattern(p, &q, src, opts.explain));
+            patterns.push(explain::pattern(p, &q, src, opts.explain, by_atoms));
             ctx.idents.push(p.identifier().name);
             ctx.queries.push(q);
         }

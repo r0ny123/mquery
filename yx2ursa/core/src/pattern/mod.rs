@@ -5,6 +5,8 @@ mod text;
 use crate::{ir::Pat, lower::Budget, Options, Result};
 use yara_x_parser::ast::{Pattern, PatternModifier as M, WithSpan};
 
+pub(crate) use regex::UNSUPPORTED as UNSUPPORTED_RE;
+
 /// The pattern IR, and with `near` on, the longest match of the pattern in
 /// bytes as they appear in the file (None when unbounded or not known).
 pub(crate) fn translate(

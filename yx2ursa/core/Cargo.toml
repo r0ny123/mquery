@@ -8,6 +8,7 @@ publish = false
 mutate = []
 
 [dependencies]
+yara-x.workspace = true
 yara-x-parser.workspace = true
 regex-syntax.workspace = true
 serde_json.workspace = true

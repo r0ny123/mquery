@@ -12,17 +12,20 @@ fn inline_flags_never_lose_a_scanner_match() {
         assert!(selects(&q, b"ABCDEF"), "{source}");
         assert!(selects(&q, b"abcdef"), "{source}");
     }
-    // Any inline flag turns the whole regex into "no constraint", also the
-    // ones that are harmless today.
-    for source in [
-        "/(?-i:ABCDEF)/",
-        "/(?i)abcdef/",
-        "/abc(?i:def)ghi/",
-        "/(abc(?s:def))+/",
-        "/abc|(?x: d e f )/",
-        "/(?-i:ABC|DEF)/i",
+    // Any inline flag gives up the lowering, also the ones that are harmless
+    // today. The atoms YARA-X extracts take over.
+    for (source, sample) in [
+        ("/(?-i:ABCDEF)/", &b"ABCDEF"[..]),
+        ("/(?i)abcdef/", b"aBcDeF"),
+        ("/abc(?i:def)ghi/", b"abcDEFghi"),
+        ("/(abc(?s:def))+/", b"abcdef"),
+        ("/abc|(?x: d e f )/", b"def"),
+        ("/(?-i:ABC|DEF)/i", b"abc"),
     ] {
-        assert_eq!(pattern(source), "all", "{source}");
+        let q = pattern(source);
+        assert_ne!(q, "all", "{source}");
+        assert!(selects(&q, sample), "{source}: {q}");
+        assert!(!selects(&q, b"xyz"), "{source}: {q}");
     }
     // A plain group is not a flag.
     assert_eq!(pattern("/(?:ABC)DEF/"), json!({"lit":"414243444546"}));
@@ -152,8 +155,10 @@ fn three_byte_windows_when_four_are_too_wide() {
     assert!(selects(&q, b"aAB9"));
     assert!(!selects(&q, b"0AB"));
     assert!(!selects(&q, b"AB0"));
-    // No three positions fit: nothing is emitted.
-    assert_eq!(pattern("/[0-9a-f]{2}A[0-9a-f]{2}/"), "all");
+    // No three positions fit: YARA-X's atoms, three bytes each, take over.
+    let q = pattern("/[0-9a-f]{2}A[0-9a-f]{2}/");
+    assert_eq!(q["or"].as_array().unwrap().len(), 256, "{q}");
+    assert!(selects(&q, b"00A"));
 }
 
 #[test]
@@ -311,4 +316,29 @@ fn includes_and_global_private_rules_widen_safely() {
     let includes = run(r#"include "other.yar" rule r { strings: $a="abc" condition: $a }"#);
     assert_eq!(includes["combined_ir"], "all");
     assert_eq!(includes["rules"][0]["query"], "{616263}");
+}
+
+#[test]
+fn regexes_without_a_lowering_fall_back_to_scanner_atoms() {
+    let rule = |decl: &str| run(&format!("rule r {{ strings: $p = {decl} condition: $p }}"));
+    let result = rule("/(?i)abc[0-9]xyz/");
+    assert_eq!(result["rules"][0]["all"], false);
+    assert_eq!(result["rules"][0]["patterns"][0]["atoms"], true);
+    // A regex the translator lowers itself is left alone.
+    let result = rule("/abc[0-9]xyz/");
+    assert!(result["rules"][0]["patterns"][0].get("atoms").is_none());
+    // One atom under three bytes leaves the pattern unconstrained.
+    assert_eq!(pattern("/(?i)a.*b/"), "all");
+    assert_eq!(pattern("/a.*b/"), "all");
+    // A regex that does not parse is not YARA-X's either.
+    assert_eq!(pattern("/(?i)ab[c/"), "all");
+    // Only the patterns that need it are compiled, so an import of a module
+    // this crate does not build cannot get in the way.
+    let result = run(r#"import "pe"
+        rule r { strings: $p = /(?i)abcd/ condition: pe.is_dll() and $p }"#);
+    assert_eq!(result["rules"][0]["patterns"][0]["atoms"], true);
+    // Repeated anonymous patterns each get their own atoms.
+    let result = run(r#"rule r { strings: $ = /(?i)abcd/ $ = /(?i)wxyz/ condition: all of them }"#);
+    let q = result["rules"][0]["query"].as_str().unwrap().to_string();
+    assert!(q.contains("{61626364}") && q.contains("{7778797a}"), "{q}");
 }

@@ -81,6 +81,7 @@ MUTATION_MARKS = {
     "eq0": "#",
     "rewide": "wide",
     "b64": "base64",
+    "atoms": "/",
 }
 RULE_EXTENSIONS = (".yar", ".yara")
 

@@ -3,6 +3,7 @@ members = ["core", "cli", "py"]
 resolver = "2"
 
 [workspace.dependencies]
+yara-x = { version = "=1.25.0", default-features = false }
 yara-x-parser = "=1.25.0"
 # Keep the HIR parser in sync with YARA-X's Cargo.lock.
 regex-syntax = "=0.8.12"

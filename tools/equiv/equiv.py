@@ -67,7 +67,7 @@ from check import (  # noqa: E402
 )
 from irev import Chunker  # noqa: E402
 
-MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size"]
+MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "atoms", "size"]
 
 
 def load_regressions(path=os.path.join(HERE, "regressions.jsonl")):
