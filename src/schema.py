@@ -59,6 +59,12 @@ class RuleCheckSchema(BaseModel):
     _raw_yara = _rule_source()
 
 
+class RuleQualitySchema(RuleCheckSchema):
+    # Some of the groups of quality.family_group (comma-separated) to
+    # check the rule's recall on, in place of all of them.
+    family_group: Optional[str] = None
+
+
 class QueryRequestSchema(BaseModel):
     @model_validator(mode="before")
     @classmethod

@@ -29,13 +29,14 @@ function useExplain(qhash) {
 }
 
 // Why the search matched this file: the hits of each pattern.
-export function Why({ qhash, file }) {
+export function Why({ qhash, file, label }) {
     const [answer, ask] = useExplain(qhash);
     return (
         <div>
             <button
                 type="button"
                 className="btn btn-link btn-sm p-0"
+                aria-label={label}
                 onClick={() => ask(file)}
             >
                 why?

@@ -87,6 +87,9 @@ from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
+# The reference of the searches of rule quality checks (see quality.py),
+# left out of job lists.
+QUALITY_CHECK = "mquery:quality-check"
 
 
 # See docs/how-to/enable-auth.md for the permission model.
@@ -771,6 +774,7 @@ class Database:
             query = (
                 select(Job)
                 .where(not_(col(Job.shared_sweep)), not_(col(Job.livehunt)))
+                .where(Job.reference != QUALITY_CHECK)
                 .order_by(col(Job.submitted).desc())
             )
             if username_filter:

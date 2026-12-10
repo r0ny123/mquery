@@ -3,25 +3,30 @@ ones a submission gets, and the module fields it completes."""
 
 import asyncio
 import json
+import logging
 from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlmodel import SQLModel, create_engine, select
+from sqlmodel import SQLModel, col, create_engine, select, update
 
-from .. import admission, app
+from .. import admission, app, quality, tasks
 from ..config import app_config
-from ..db import Database, UserModelConfig
+from ..db import QUALITY_CHECK, Database, UserModelConfig
 from ..lib import filerecord, yarax
+from ..models.huntrange import HuntRange
+from ..models.job import Job
 from ..models.yarax import YaraxRuleset
 from ..schema import (
     MAX_RULE_BYTES,
     LivehuntRuleSchema,
     QueryRequestSchema,
     RuleCheckSchema,
+    RuleQualitySchema,
 )
 from .conftest import reset_database
+from .test_index_backend import fake_ursadb, ursadb_hunt  # noqa: F401
 
 GOOD = 'rule ok { strings: $a = "abc" condition: $a }'
 # "ż" is two bytes in UTF-8 but one UTF-16 unit, as the editor counts;
@@ -336,3 +341,256 @@ def test_modules_list_fields_yarax_accepts():
         'import "pe" rule r { condition: pe.sections[0].name == "x" '
         "and pe.machine == pe.MACHINE_I386 }"
     )
+
+
+EVERY = "rule e { condition: true }"
+HIT_RULE = """rule r { strings: $a = "HIT" condition: $a }
+rule t { strings: $a = "two" condition: $a }"""
+
+
+@pytest.fixture
+def sets(ursadb_hunt, fake_ursadb, monkeypatch, tmp_path):  # noqa: F811
+    """For the rule quality check: a goodware group with two hits in four
+    files, and a family group of three files that misses one. The default
+    group matches too."""
+    db = ursadb_hunt.db
+    ursadb_hunt.add_files([("d", b"HIT")])
+    for group, contents in {
+        "good": [b"HIT one", b"clean", b"HIT two", b"clean"],
+        "fam": [b"HIT", b"no", b"HIT"],
+    }.items():
+        db.register_active_agent(group, {}, [])
+        paths = []
+        for n, content in enumerate(contents):
+            path = tmp_path / f"{group}{n}"
+            path.write_bytes(content)
+            paths.append(str(path))
+        ids = db.register_catalog_files(group, paths, {})
+        segment = ursadb_hunt.segment(f"{group}.seg", ids)
+        db.publish_generation(group, ids[-1], [segment])
+    monkeypatch.setenv("QUALITY_GOODWARE_GROUP", "good")
+    monkeypatch.setenv("QUALITY_FAMILY_GROUP", "fam")
+    app_config.quality.clear_cache()
+
+    def work(seconds):
+        for group in ("good", "fam"):
+            while (claim := db.lease(group)) is not None:
+                tasks.run_claim(db, group, claim)
+
+    monkeypatch.setattr(quality, "sleep", work)
+    yield db
+    app_config.quality.clear_cache()
+
+
+def quality_check(raw_yara=HIT_RULE, family_group=None):
+    data = RuleQualitySchema(raw_yara=raw_yara, family_group=family_group)
+    return app.yara_quality(data, app.User(None))
+
+
+def jobs_left(db):
+    with db.session() as session:
+        return session.exec(select(Job)).all()
+
+
+def test_the_check_counts_goodware_hits_and_family_misses(sets, tmp_path):
+    found = quality_check()
+    good, fam = found["goodware"], found["family"]
+    assert (good["files"], good["matched"], good["complete"]) == (4, 2, True)
+    assert [(hit["path"], hit["rules"]) for hit in good["hits"]] == [
+        (str(tmp_path / "good0"), ["r"]),
+        (str(tmp_path / "good2"), ["r", "t"]),
+    ]
+    assert good["rules"] == {"r": 2, "t": 1}
+    assert all(len(hit["sha256"]) == 64 for hit in good["hits"])
+    assert good["text"].startswith("False positives: 2 of 4 files of good")
+    assert (fam["files"], fam["matched"], fam["rules"]) == (3, 2, {"r": 2})
+    assert fam["misses"] == [str(tmp_path / "fam1")]
+    assert fam["text"].startswith("Recall: 2 of 3 files of fam match")
+    # The family search is kept, to say why it missed, out of job lists
+    # and with no ledger.
+    assert [job.id for job in jobs_left(sets)] == [fam["job"]]
+    assert sets.get_valid_jobs(None) == []
+    with sets.session() as session:
+        assert session.exec(select(HuntRange)).all() == []
+    plugins = tasks.PluginManager("", sets)
+    why = app.job_explain(fam["job"], fam["misses"][0], plugins)
+    assert why["stage"] == "condition_false"
+    # The next check, once this one ended, keeps only its own.
+    with sets.session() as session:
+        ended = update(Job).values(finished=col(Job.finished) - 2)
+        session.execute(ended)
+        session.commit()
+    again = quality_check()["family"]["job"]
+    assert [job.id for job in jobs_left(sets)] == [again]
+
+
+def test_a_check_takes_configured_families_only(sets, monkeypatch):
+    monkeypatch.setenv("QUALITY_FAMILY_GROUP", "fam, good")
+    app_config.quality.clear_cache()
+    found = quality_check(raw_yara=EVERY, family_group="good")["family"]
+    assert (found["groups"], found["files"], found["matched"]) == (
+        ["good"],
+        4,
+        4,
+    )
+    assert "job" not in found and jobs_left(sets) == []
+    with pytest.raises(app.HTTPException) as refused:
+        quality_check(family_group="fam,default")
+    assert refused.value.status_code == 400
+
+
+def test_a_check_reports_what_it_found_by_its_deadline(sets, monkeypatch):
+    monkeypatch.setenv("QUALITY_TIMEOUT", "1")
+    app_config.quality.clear_cache()
+    monkeypatch.setattr(quality, "sleep", lambda seconds: None)
+    found = quality_check()
+    assert not found["goodware"]["complete"]
+    assert found["goodware"]["text"].startswith(
+        "False positives: at least 0 of 4 files"
+    )
+    assert found["family"]["misses"] is None
+    assert jobs_left(sets) == []
+
+
+def test_a_missing_set_is_one_line(sets, monkeypatch):
+    monkeypatch.delenv("QUALITY_GOODWARE_GROUP")
+    app_config.quality.clear_cache()
+    found = quality_check()
+    assert found["goodware"] == {
+        "text": "False positives: no goodware set configured."
+    }
+    assert found["family"]["matched"] == 2
+    monkeypatch.setenv("QUALITY_GOODWARE_GROUP", "good")
+    monkeypatch.delenv("QUALITY_FAMILY_GROUP")
+    app_config.quality.clear_cache()
+    assert quality_check()["family"] == {
+        "text": "Recall: no family set configured."
+    }
+    monkeypatch.delenv("QUALITY_GOODWARE_GROUP")
+    app_config.quality.clear_cache()
+    assert quality_check() == {
+        "text": "No goodware or family set is configured."
+    }
+
+
+def test_a_check_needs_the_rights_to_read_what_it_finds(sets, monkeypatch):
+    (route,) = [r for r in app.app.routes if r.path == "/api/yara/quality"]
+    needed = {d.call for d in route.dependant.dependencies}
+    assert {app.can_manage_queries, app.can_view_queries} <= needed
+
+    def forbidden(user):
+        raise app.HTTPException(403)
+
+    # Without the right to explanations, no search is kept for them.
+    monkeypatch.setattr(app, "can_download_files", forbidden)
+    found = quality_check()["family"]
+    assert found["misses"] and "job" not in found
+    assert jobs_left(sets) == []
+
+
+def test_a_check_waits_for_no_free_slot(sets, monkeypatch):
+    monkeypatch.setattr(quality, "_SLOTS", quality.BoundedSemaphore(1))
+    quality._SLOTS.acquire()
+    with pytest.raises(app.HTTPException) as busy:
+        quality_check()
+    assert busy.value.status_code == 503
+    quality._SLOTS.release()
+    assert quality_check(EVERY)["goodware"]["complete"]
+    assert jobs_left(sets) == []
+
+
+@pytest.mark.parametrize(
+    "rule, refusal",
+    [
+        ("rule r { condition: $a }", "YARA-X rejected the rule"),
+        ("// nothing", "No rule was specified."),
+        ('import "pe"', "No rule was specified."),
+        (EVERY, "require a full Yara scan"),
+    ],
+)
+def test_a_check_refuses_what_a_search_would(sets, rule, refusal):
+    sets.set_config_key("Mquery", "query_allow_slow", "false")
+    with pytest.raises(app.HTTPException, match=refusal) as refused:
+        quality_check(rule)
+    assert refused.value.status_code == 400
+    assert jobs_left(sets) == []
+
+
+def test_a_check_cleans_up_after_a_failure_and_a_dead_check(sets, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quality, "_summary", broken)
+        with pytest.raises(RuntimeError):
+            quality_check()
+    assert jobs_left(sets) == []
+    # A check whose web process died left a search: the next check, of
+    # anyone, removes it once no check could be waiting for it.
+    good = {"good": sets.get_active_agents()["good"]}
+    left = sets.create_search_task(
+        "quality check", "someone", HIT_RULE, 0, QUALITY_CHECK, good, "{}", []
+    )
+    with sets.session() as session:
+        session.execute(
+            update(Job).where(col(Job.id) == left).values(submitted=0)
+        )
+        session.commit()
+    quality_check(EVERY)
+    assert jobs_left(sets) == []
+
+
+def test_a_worker_whose_search_was_removed_says_so_quietly(
+    sets,
+    ursadb_hunt,  # noqa: F811
+    caplog,
+    monkeypatch,
+):
+    job_id = ursadb_hunt.submit()
+    claim = sets.lease("default")
+    sets.remove_query(job_id)
+    monkeypatch.setattr(sets, "lease", lambda *args: claim)
+    with caplog.at_level(logging.INFO):
+        assert tasks.work_once(sets, "default")
+    assert [r.levelname for r in caplog.records] == ["INFO"]
+    assert "it is gone" in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize("other", ["same", "another", "remove"])
+def test_concurrent_checks(sets, monkeypatch, other):
+    """While one check waits, a second one runs (by the same user, from a
+    second tab, or another one), or its searches are removed."""
+    work, second = quality.sleep, {}
+
+    def meanwhile(seconds):
+        if not second:
+            second["found"] = None
+            if other == "remove":
+                for job in jobs_left(sets):
+                    sets.remove_query(job.id)
+            else:
+                user = app.User({"preferred_username": other})
+                data = RuleQualitySchema(raw_yara=HIT_RULE)
+                second["found"] = app.yara_quality(data, user)
+        work(seconds)
+
+    monkeypatch.setattr(quality, "sleep", meanwhile)
+    first = app.yara_quality(
+        RuleQualitySchema(raw_yara=HIT_RULE),
+        app.User({"preferred_username": "same"}),
+    )
+    if other == "remove":
+        assert first["family"]["complete"] is False
+        assert "removed" in first["family"]["text"]
+        return
+    kept = {found["family"]["job"] for found in (first, second["found"])}
+    assert {job.id for job in jobs_left(sets)} == kept
+
+
+def test_a_search_may_not_pass_for_a_check():
+    data = QueryRequestSchema(
+        method="query", raw_yara=HIT_RULE, reference=QUALITY_CHECK
+    )
+    with pytest.raises(HTTPException, match="reserved") as refused:
+        app.query(data, app.User(None))
+    assert refused.value.status_code == 400

@@ -16,6 +16,15 @@ WHY = {"stage": "index", "reason": "lacks a gram"}
 
 
 DIFF = {"new_matches": 0, "new": [], "gone": [], "webhooks": []}
+QUALITY = {
+    "goodware": {
+        "text": "False positives: 1",
+        "complete": True,
+        "matched": 1,
+        "hits": [{"path": "/samples/first", "sha256": "ab", "rules": ["r"]}],
+    },
+    "family": {"text": "Recall: at least 1", "complete": False, "job": "j"},
+}
 
 
 def api(request: httpx.Request) -> httpx.Response:
@@ -85,6 +94,13 @@ def api(request: httpx.Request) -> httpx.Response:
     if path == "/mquery/api/livehunt/rules/1":
         assert request.method == "DELETE"
         return httpx.Response(200, json={"status": "ok"})
+    if path == "/mquery/api/yara/quality":
+        assert json.loads(request.content) == {
+            "raw_yara": RULE,
+            "family_group": "fam",
+        }
+        assert request.extensions["timeout"]["read"] is None  # The server's.
+        return httpx.Response(200, json=QUALITY)
     assert path == "/mquery/api/health"
     assert request.method == "GET"
     return httpx.Response(200, text="ok\n")
@@ -117,6 +133,7 @@ def test_sync_client():
         rule = client.live_add(RULE, name="watch", enabled=False)
         assert client.live_list()["rules"] == [rule]
         client.live_remove(rule["id"])
+        assert client.check(RULE, family_group="fam") == QUALITY
         assert client.health()
 
 
@@ -151,6 +168,7 @@ def test_async_client():
             rule = await client.live_add(RULE, name="watch", enabled=False)
             assert (await client.live_list())["rules"] == [rule]
             await client.live_remove(rule["id"])
+            assert await client.check(RULE, family_group="fam") == QUALITY
             assert await client.health()
 
     asyncio.run(run())
@@ -378,6 +396,26 @@ def test_cli_live_add_and_list(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == "1\n"
     assert cli.main(["live", "ls"]) == 0
     assert json.loads(capsys.readouterr().out) == listing
+
+
+def test_cli_check_prints_its_lines(tmp_path, monkeypatch, capsys):
+    rule_path = tmp_path / "rule.yar"
+    rule_path.write_text(RULE, encoding="utf-8")
+    monkeypatch.setenv("MQUERY_URL", "https://example.test/mquery")
+    monkeypatch.setenv("MQUERY_TOKEN", "token")
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(api))
+    )
+    # An incomplete check exits 2, as an unfinished hunt does.
+    assert cli.main(["check", str(rule_path), "--family", "fam"]) == 2
+    assert capsys.readouterr().out == (
+        "False positives: 1\nRecall: at least 1\n"
+        "Why a file was missed: mquery why j FILE\n"
+    )
+    assert cli.main(["check", str(rule_path), "--family=fam", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == QUALITY
+    args = ["check", str(rule_path), "--family=fam", "--fail-on-hits"]
+    assert cli.main(args) == 1
 
 
 def test_cli_live_keep_and_diff(monkeypatch, capsys):

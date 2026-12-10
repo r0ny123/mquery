@@ -132,6 +132,12 @@ def _submit(rule: str, options: HuntOptions | None) -> _Op:
     )
 
 
+def _check(rule: str, family_group: str | None, timeout: float | None) -> _Op:
+    body = {"raw_yara": rule, "family_group": family_group}
+    options = {"json": body, "timeout": httpx.Timeout(30.0, read=timeout)}
+    return "POST", "api/yara/quality", options, _json
+
+
 def _job(job_id: str) -> _Op:
     return "GET", _job_path(job_id), {}, _json
 
@@ -275,6 +281,20 @@ class Client:
     ) -> str:
         """Submit YARA source and return the public job ID."""
         return self._run(_submit(rule, options))
+
+    def check(
+        self,
+        rule: str,
+        *,
+        family_group: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Run the rule quality check: hits on the server's goodware set,
+        and matches and misses on its family set (or the family groups
+        named). `timeout`: seconds to wait for the answer, by default as
+        long as the server takes: it stops the check after its
+        quality.timeout."""
+        return self._run(_check(rule, family_group, timeout))
 
     def job(self, job_id: str) -> Job:
         """Fetch the job status and counters."""
@@ -472,6 +492,15 @@ class AsyncClient:
         options: HuntOptions | None = None,
     ) -> str:
         return await self._run(_submit(rule, options))
+
+    async def check(
+        self,
+        rule: str,
+        *,
+        family_group: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._run(_check(rule, family_group, timeout))
 
     async def job(self, job_id: str) -> Job:
         return await self._run(_job(job_id))
