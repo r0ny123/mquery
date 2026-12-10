@@ -3214,6 +3214,9 @@ class Database:
                 ]
             if not rows:
                 return []
+            added = time_ns()
+            for row in rows:
+                row.added_ns = added
             session.add_all(rows)
             session.flush()
             ids = [int(row.id) for row in rows if row.id is not None]
@@ -3528,6 +3531,7 @@ class Database:
                     *sorted(not_indexed),
                 ],
                 previous=current.generation if current is not None else None,
+                published_ns=time_ns(),
                 current=True,
                 recheck_cursor=current.recheck_cursor if current else 0,
                 raw_rechecked_ns=current.raw_rechecked_ns if current else None,
