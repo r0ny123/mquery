@@ -37,6 +37,11 @@ const QueryResultsStatus = (props) => {
                     {job.live ? "Stop keeping live" : "Keep live"}
                 </button>
             )}
+            {job.new_matches != null && (
+                <span className="ms-2">
+                    {job.new_matches} new matches since the last run
+                </span>
+            )}
             {job.id === qhash && (
                 <>
                     <QueryTranslation key={qhash} qhash={qhash} job={job} />

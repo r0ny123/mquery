@@ -30,7 +30,7 @@ from sqlalchemy import case, func, insert, not_, or_, text, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Row
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, object_session
 from sqlmodel import (
     Session,
     create_engine,
@@ -82,7 +82,7 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
-from . import costestimate, huntcertificate, jobqueue, lanes, reuse
+from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
@@ -601,6 +601,7 @@ class Database:
                 job.finished = int(time())
                 job.retry_at = None
                 job.error = None
+                self._post_pass(job)
                 self._end_steps(session, job, CANCELLED)
                 if not job.livehunt:  # Not kept live any more.
                     session.execute(
@@ -687,6 +688,7 @@ class Database:
             return JobDetail(
                 **job.model_dump(),
                 live=self._kept_live(session, job),
+                new_matches=self._new_matches(session, job),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
                     files_scanned=work.files_processed,
@@ -879,6 +881,7 @@ class Database:
             job.status = JobStatus.done
             job.finished = int(time())
             self._took(job)
+            self._post_pass(job)
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
             elif job.index_backend == indexbackend.URSADB:
@@ -1857,6 +1860,7 @@ class Database:
         else:
             job.retry_at = None
             job.finished = now
+            self._post_pass(job)
         self._end_steps(session, job, CANCELLED)
         if job.shared_sweep and job.finished is not None:
             self._close_sweep(session, job, now)
@@ -1992,6 +1996,15 @@ class Database:
         job.error = reason
         job.retry_at = None
         job.finished = now
+        self._post_pass(job)
+
+    @staticmethod
+    def _post_pass(job: Job) -> None:
+        """At the end of a pass of a search kept live, however it ended:
+        the webhook POSTs of what it found and dropped."""
+        session = object_session(job)
+        if job.diff_gone is not None and session is not None:
+            webhooks.enqueue_pass(session, job, job.diff_gone)  # type: ignore
 
     def _close_sweep(self, session: Session, sweep: Job, now: int) -> None:
         """The sweep is over: its members are too. A member is done only
@@ -2253,6 +2266,7 @@ class Database:
             .execution_options(synchronize_session=False)
         )
         if not catch_up:
+            job.diff_mark = job.diff_gone = job.diff_sent = None
             session.execute(
                 delete(Match)
                 .where(col(Match.job_id) == job.internal_id)
@@ -2748,11 +2762,14 @@ class Database:
             ).all()
         )
 
-    def keep_live(self, job_id: JobId, live: bool) -> None:
+    def keep_live(
+        self, job_id: JobId, live: bool, webhook: Optional[str] = None
+    ) -> None:
         """Keep a done search live, or stop. Live, it takes one more pass
         now and whenever one of its groups publishes an index generation
-        (see _catch_up), and is done between passes. ValueError for a
-        search that cannot be kept live."""
+        (see _catch_up), and is done between passes; the new matches of
+        each pass are POSTed to `webhook` (or the default) if given.
+        ValueError for a search that cannot be kept live."""
         with self.session() as session:
             job = session.exec(
                 select(Job).where(Job.id == job_id).with_for_update()
@@ -2772,6 +2789,8 @@ class Database:
                 and self._kept_live(session, job)
             ):
                 raise ValueError("Only a done search can be kept live")
+            if webhook is not None:
+                job.webhook = webhook or None
             mark = update(JobAgent).where(
                 col(JobAgent.job_id) == job.internal_id
             )
@@ -2869,14 +2888,32 @@ class Database:
                 )
             )
             # Matches of retired files go now, new files or not.
-            job.files_matched -= session.execute(retired).rowcount
+            gone = list(
+                session.execute(
+                    retired.returning(col(Match.catalog_file_id))
+                ).scalars()
+            )
+            job.files_matched -= len(gone)
             if not any(
                 (scopes[b.id].tail_watermark or 0) > floors[b.id]
                 and (force or scopes[b.id].generation_id != b.generation_id)
                 for b, _ in bindings
             ):
+                # A pass that ends incomplete reports them when it is done.
+                if gone and not again:
+                    webhooks.enqueue_pass(session, job, gone, new=False)
+                if job.diff_gone is not None:  # The last pass's diff.
+                    job.diff_gone = [*job.diff_gone, *gone]
                 session.commit()
                 return
+            if not again:
+                job.diff_mark = session.exec(
+                    select(func.max(Match.id)).where(
+                        Match.job_id == internal_id
+                    )
+                ).one()
+                job.diff_gone, job.diff_sent = [], []
+            job.diff_gone = [*(job.diff_gone or []), *gone]
             pinned_ns = job.pinned_ns = time_ns()
             job.reuse_seq = job.certificate = job.sweep_id = None
             job.files_retired = job.attempt_no = 0
@@ -2941,6 +2978,52 @@ class Database:
                 matches=serialized,
                 next_cursor=next_cursor,
             )
+
+    @staticmethod
+    def _new_matches(session: Session, job: Job) -> Optional[int]:
+        """The number of matches new in the last pass of a search kept
+        live, or None before its first."""
+        if job.diff_gone is None:
+            return None
+        return session.exec(
+            select(func.count(col(Match.id)))
+            .where(Match.job_id == job.internal_id)
+            .where(col(Match.id) > (job.diff_mark or 0))
+        ).one()
+
+    def get_job_diff(
+        self, job_id: JobId, limit: int = 100, after: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """The last pass of a search kept live: its new matches (a page,
+        after the match id `after`), the files whose matches went as they
+        were retired, and its latest webhook POSTs. ValueError before
+        its first pass."""
+        with self.session() as session:
+            job = self.__get_job(session, job_id)
+            if job.diff_gone is None:
+                raise ValueError("The search has had no pass since it ran")
+            since = max(after or 0, job.diff_mark or 0)
+            new = session.exec(job_matches_query(job, 0, limit, since)).all()
+            gone = session.exec(
+                select(CatalogFile.path).where(
+                    col(CatalogFile.id).in_(job.diff_gone)
+                )
+            ).all()
+            return {
+                "status": job.status.value,
+                "new_matches": self._new_matches(session, job),
+                "new": [
+                    {
+                        "id": m.id,
+                        "file": display_path(m.file),
+                        "rules": m.matches,
+                    }
+                    for m in new
+                ],
+                "next_cursor": new[-1].id if len(new) == limit else None,
+                "gone": [display_path(p) for p in gone],
+                "webhooks": webhooks.deliveries(session, job.id),
+            }
 
     def get_job_download_targets(self, job_id: JobId) -> List[Tuple[str, str]]:
         """Return (sha256, raw_path) pairs for every match in `job_id`."""

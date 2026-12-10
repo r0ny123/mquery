@@ -55,6 +55,7 @@ from . import (
     metrics,
     quick,
     translator,
+    webhooks,
 )
 from .schema import (
     JobDetail,
@@ -868,19 +869,65 @@ def job_keep_live(
     job_id: str,
     live: bool = Body(True, embed=True),
     user: User = Depends(current_user),
+    webhook: Optional[str] = Body(None, embed=True),
 ) -> StatusSchema:
     """Keep a done search live (`live` true), or stop (`live` false).
     Live, it searches the files added since it ran, now and each time
     the index publishes a generation, adds their matches and drops those
-    of files retired since. It is done between these passes."""
+    of files retired since. It is done between these passes. The new
+    matches of each pass are POSTed as JSON to `webhook` ("" for the
+    configured default), which only an admin may set: see webhooks.py
+    for the POST, its Idempotency-Key and its X-Mquery-Signature."""
     _may_manage(job_id, user, "change")
+    _check_webhook(webhook, user)
     try:
-        db.keep_live(job_id, live)
+        db.keep_live(job_id, live, webhook)
     except NoResultFound as exc:
         raise HTTPException(404, "Job not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return StatusSchema(status="ok")
+
+
+def _check_webhook(url: Optional[str], user: User) -> None:
+    """A webhook URL may be set by an admin only: the daemon sends to
+    it, which is all a user could otherwise reach."""
+    if url and UserRole.can_manage_all_queries not in get_user_roles(user):
+        raise HTTPException(403, "Only an admin may set a webhook")
+    try:
+        webhooks.check_url(url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get(
+    "/api/job/{job_id}/diff",
+    tags=["stable"],
+    dependencies=[Depends(can_view_queries)],
+)
+def job_diff(
+    job_id: str,
+    limit: int = Query(100, ge=1, le=1000),
+    after: Optional[int] = Query(None),
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """The last pass of a search kept live: the matches new in it (pass
+    next_cursor as `after` for the next page), the files whose matches
+    went as they were retired, and, for its owner, its latest webhook
+    POSTs. Match ids are taken as matches are found, not as they are
+    committed: page through a pass that is still running again from the
+    start once its status is no longer processing."""
+    try:
+        diff = db.get_job_diff(job_id, limit, after)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    try:
+        _may_manage(job_id, user, "see the webhooks of")
+    except HTTPException:
+        del diff["webhooks"]
+    return diff
 
 
 @app.get(
@@ -940,6 +987,7 @@ def _save_livehunt(
     rule_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     delete, data = data is None, data or LivehuntRuleSchema()
+    _check_webhook(data.webhook, user)
     admin = UserRole.can_manage_all_queries in get_user_roles(user)
     if rule_id is not None and not admin:
         owned = livehunt.list_rules(db, user.name)["rules"]
@@ -952,6 +1000,7 @@ def _save_livehunt(
             name=data.name,
             raw_yara=data.raw_yara,
             enabled=data.enabled,
+            webhook=data.webhook,
             actor=user.name,
             delete=delete,
         )
@@ -969,7 +1018,7 @@ def _save_livehunt(
         raise HTTPException(404, "Livehunt rule not found") from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"rule": rule, "ruleset_version": version}
+    return {"rule": livehunt.public(rule), "ruleset_version": version}
 
 
 @app.post(
@@ -981,7 +1030,9 @@ def livehunt_create_rule(
     data: LivehuntRuleSchema = Body(...), user: User = Depends(current_user)
 ) -> Dict[str, Any]:
     """Add a livehunt rule set. It sees files added from now on; POST
-    /api/query to search the ones already indexed."""
+    /api/query to search the ones already indexed. Its new matches are
+    POSTed as JSON to its `webhook` (set by an admin only), or the
+    configured default."""
     return _save_livehunt(user, data)
 
 
@@ -1008,7 +1059,8 @@ def livehunt_update_rule(
     data: LivehuntRuleSchema = Body(...),
     user: User = Depends(current_user),
 ) -> Dict[str, Any]:
-    """Change a livehunt rule set: its name, rules or whether it is on."""
+    """Change a livehunt rule set: its name, rules, webhook or whether it
+    is on."""
     return _save_livehunt(user, data, rule_id)
 
 

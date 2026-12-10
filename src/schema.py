@@ -110,6 +110,8 @@ class JobResult(JobView):
     live: bool = False
     """Kept live: the search takes a pass over new files as they are
     indexed."""
+    new_matches: Optional[int] = None
+    """Kept live: the matches new in its last pass."""
 
 
 class MatchesSchema(BaseModel):
@@ -166,6 +168,8 @@ class LivehuntRuleSchema(BaseModel):
     raw_yara: Optional[str] = None
     _raw_yara = _rule_source()
     enabled: Optional[bool] = None
+    webhook: Optional[str] = None
+    """Where its new matches are POSTed; empty for the default."""
 
 
 class HuntAccounting(BaseModel):

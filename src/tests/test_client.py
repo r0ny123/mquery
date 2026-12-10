@@ -15,6 +15,9 @@ SECOND = {"id": 7, "file": "/samples/second"}
 WHY = {"stage": "index", "reason": "lacks a gram"}
 
 
+DIFF = {"new_matches": 0, "new": [], "gone": [], "webhooks": []}
+
+
 def api(request: httpx.Request) -> httpx.Response:
     path = request.url.path
     assert request.headers["Authorization"] == "Bearer token"
@@ -37,11 +40,17 @@ def api(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=JOB)
     if path == "/mquery/api/job/hunt/live":
         assert request.method == "POST"
-        assert json.loads(request.content) in ({"live": True}, {"live": False})
+        assert json.loads(request.content) in (
+            {"live": True, "webhook": "https://hook.test/"},
+            {"live": False},
+        )
         return httpx.Response(200, json={"status": "ok"})
     if path == "/mquery/api/job/hunt/explain":
         assert dict(request.url.params) == {"file": "/samples/a b"}
         return httpx.Response(200, json=WHY)
+    if path == "/mquery/api/job/hunt/diff":
+        assert dict(request.url.params) == {"limit": "100"}
+        return httpx.Response(200, json=DIFF)
     if path == "/mquery/api/matches/hunt":
         assert request.method == "GET"
         params = dict(request.url.params)
@@ -103,7 +112,8 @@ def test_sync_client():
         assert client.download(job_id, 7) == b"sample\x00"
         assert client.explain(job_id, "/samples/a b") == WHY
         client.cancel(job_id)
-        client.keep_live(job_id)
+        client.keep_live(job_id, webhook="https://hook.test/")
+        assert client.diff(job_id) == DIFF
         rule = client.live_add(RULE, name="watch", enabled=False)
         assert client.live_list()["rules"] == [rule]
         client.live_remove(rule["id"])
@@ -137,6 +147,7 @@ def test_async_client():
             assert await client.explain(job_id, "/samples/a b") == WHY
             await client.cancel(job_id)
             await client.keep_live(job_id, False)
+            assert await client.diff(job_id) == DIFF
             rule = await client.live_add(RULE, name="watch", enabled=False)
             assert (await client.live_list())["rules"] == [rule]
             await client.live_remove(rule["id"])
@@ -369,14 +380,18 @@ def test_cli_live_add_and_list(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == listing
 
 
-def test_cli_live_keep(monkeypatch):
+def test_cli_live_keep_and_diff(monkeypatch, capsys):
     monkeypatch.setenv("MQUERY_URL", "https://example.test/mquery")
     monkeypatch.setenv("MQUERY_TOKEN", "token")
     monkeypatch.setattr(
         cli, "Client", partial(Client, transport=httpx.MockTransport(api))
     )
-    assert cli.main(["live", "keep", "hunt"]) == 0
+    webhook = ["--webhook", "https://hook.test/"]
+    assert cli.main(["live", "keep", "hunt", *webhook]) == 0
     assert cli.main(["live", "keep", "hunt", "--off"]) == 0
+    capsys.readouterr()
+    assert cli.main(["live", "diff", "hunt"]) == 0
+    assert json.loads(capsys.readouterr().out) == DIFF
 
 
 def test_cli_why(monkeypatch, capsys):

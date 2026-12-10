@@ -147,9 +147,19 @@ def _cancel(job_id: str) -> _Op:
     return "DELETE", _job_path(job_id), {}, _ok
 
 
-def _keep_live(job_id: str, live: bool) -> _Op:
+def _webhook(url: str | None) -> dict[str, str]:
+    return {} if url is None else {"webhook": url}
+
+
+def _keep_live(job_id: str, live: bool, webhook: str | None) -> _Op:
     path = _job_path(job_id) + "/live"
-    return "POST", path, {"json": {"live": live}}, _ok
+    body = {"live": live} | _webhook(webhook)
+    return "POST", path, {"json": body}, _ok
+
+
+def _diff(job_id: str, limit: int, after: int | None) -> _Op:
+    params = _page_params(limit, after)
+    return "GET", _job_path(job_id) + "/diff", {"params": params}, _json
 
 
 def _download(job_id: str, match_id: int) -> _Op:
@@ -162,8 +172,9 @@ def _download(job_id: str, match_id: int) -> _Op:
     )
 
 
-def _live_add(rule: str, name: str, enabled: bool) -> _Op:
+def _live_add(rule: str, name: str, enabled: bool, webhook: str | None) -> _Op:
     body = {"name": name, "raw_yara": rule, "enabled": enabled}
+    body |= _webhook(webhook)
     return "POST", _LIVE_RULES, {"json": body}, lambda r: _json(r)["rule"]
 
 
@@ -280,19 +291,35 @@ class Client:
     def cancel(self, job_id: str) -> None:
         self._run(_cancel(job_id))
 
-    def keep_live(self, job_id: str, live: bool = True) -> None:
+    def keep_live(
+        self, job_id: str, live: bool = True, webhook: str | None = None
+    ) -> None:
         """Keep a done hunt searching new files as they are indexed, or
-        stop (`live=False`). It is done between its passes."""
-        self._run(_keep_live(job_id, live))
+        stop (`live=False`). It is done between its passes. The new
+        matches of each pass are POSTed to `webhook` ("" for the server's
+        default)."""
+        self._run(_keep_live(job_id, live, webhook))
+
+    def diff(
+        self, job_id: str, limit: int = 100, after: int | None = None
+    ) -> dict[str, Any]:
+        """The last pass of a hunt kept live: its new matches, the files
+        whose matches went as they were retired, and its webhook POSTs."""
+        return self._run(_diff(job_id, limit, after))
 
     def download(self, job_id: str, match_id: int) -> bytes:
         """Download the bytes for a match by its numeric ID."""
         return self._run(_download(job_id, match_id))
 
     def live_add(
-        self, rule: str, *, name: str, enabled: bool = True
+        self,
+        rule: str,
+        *,
+        name: str,
+        enabled: bool = True,
+        webhook: str | None = None,
     ) -> LiveRule:
-        return self._run(_live_add(rule, name, enabled))
+        return self._run(_live_add(rule, name, enabled, webhook))
 
     def live_list(self) -> LivehuntListing:
         return self._run(_live_list())
@@ -395,16 +422,28 @@ class AsyncClient:
     async def cancel(self, job_id: str) -> None:
         await self._run(_cancel(job_id))
 
-    async def keep_live(self, job_id: str, live: bool = True) -> None:
-        await self._run(_keep_live(job_id, live))
+    async def keep_live(
+        self, job_id: str, live: bool = True, webhook: str | None = None
+    ) -> None:
+        await self._run(_keep_live(job_id, live, webhook))
+
+    async def diff(
+        self, job_id: str, limit: int = 100, after: int | None = None
+    ) -> dict[str, Any]:
+        return await self._run(_diff(job_id, limit, after))
 
     async def download(self, job_id: str, match_id: int) -> bytes:
         return await self._run(_download(job_id, match_id))
 
     async def live_add(
-        self, rule: str, *, name: str, enabled: bool = True
+        self,
+        rule: str,
+        *,
+        name: str,
+        enabled: bool = True,
+        webhook: str | None = None,
     ) -> LiveRule:
-        return await self._run(_live_add(rule, name, enabled))
+        return await self._run(_live_add(rule, name, enabled, webhook))
 
     async def live_list(self) -> LivehuntListing:
         return await self._run(_live_list())

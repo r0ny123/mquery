@@ -221,6 +221,24 @@ class Job(JobView, table=True):
     )
     """Finished search that this follower was created from."""
 
+    diff_mark: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """Kept live: the highest match id before its last pass. The matches
+    after it are new in that pass."""
+    diff_gone: Optional[List[int]] = Field(
+        default=None, sa_column=Column(ARRAY(BigInteger))
+    )
+    """Kept live: the catalog ids whose matches the last pass dropped, as
+    their files were retired."""
+    diff_sent: Optional[List[int]] = Field(
+        default=None, sa_column=Column(ARRAY(BigInteger))
+    )
+    """Kept live: the catalog ids its last pass posted to the webhook, as
+    new matches, and negated, as files gone."""
+    webhook: Optional[str] = None
+    """Kept live: where each pass's new matches are POSTed."""
+
     internal_id: Union[int, None] = Field(default=None, primary_key=True)
     """Unique job database ID."""
 

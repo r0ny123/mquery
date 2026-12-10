@@ -1,6 +1,7 @@
 """Livehunt tests. The database ones need Postgres, as in conftest."""
 
 import importlib
+import json
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ samples = importlib.import_module(f"{_pkg}.lib.samples")
 schema = importlib.import_module(f"{_pkg}.schema")
 sweep = importlib.import_module(f"{_pkg}.sweep")
 tasks = importlib.import_module(f"{_pkg}.tasks")
+webhooks = importlib.import_module(f"{_pkg}.webhooks")
 yarax = importlib.import_module(f"{_pkg}.lib.yarax")
 jobmodels = importlib.import_module(f"{_pkg}.models.job")
 Job, JobStatus = jobmodels.Job, jobmodels.JobStatus
@@ -386,6 +388,46 @@ def test_livehunt_api_crud(lh_env):
     with pytest.raises(HTTPException) as gone:
         app.livehunt_delete_rule(rule_id, ANON)
     assert gone.value.status_code == 404
+
+
+def _posts(db):
+    with db.session() as session:
+        rows = session.exec(select(webhooks.WebhookOutbox)).all()
+        return [(r.source, r.url, json.loads(r.body)["matches"]) for r in rows]
+
+
+def test_livehunt_posts_each_rule_sets_new_matches(lh_env, monkeypatch):
+    """A step's new or changed matches are written for each rule set's
+    webhook, or the default, with that step: once, and only its own."""
+    with pytest.raises(HTTPException, match="http:// or https://"):
+        create("a", webhook="ftp://hook.test")
+    a = create("a", 'rule ra { strings: $a = "AAAA" condition: $a }')
+    create("b", 'rule rb { strings: $a = "BBBB" condition: $a }')
+    lh_env.add_files([("f.bin", b"AAAA BBBB")])
+    lh_env.drain()
+    assert _posts(lh_env.db) == []  # No webhook anywhere.
+
+    public = [(2, 1, 6, "", ("93.184.216.34", 80))]
+    monkeypatch.setattr(webhooks.socket, "getaddrinfo", lambda *a, **k: public)
+    monkeypatch.setenv("WEBHOOK_URL", "https://default.test/")
+    config.app_config.webhook.clear_cache()
+    update(a["rule"]["id"], webhook="http://a.test/")
+    lh_env.add_files([("g.bin", b"AAAA BBBB"), ("h.bin", b"AAAA")])
+    lh_env.drain()
+    lh_env.add_files([("g.bin", b"AAAA BBBB")])  # Unchanged: no POST.
+    lh_env.drain()
+    config.app_config.webhook.clear_cache()
+    posts = _posts(lh_env.db)
+    files = [[m["file"].rsplit("/")[-1] for m in p[2]] for p in posts]
+    assert [p[:2] for p in posts] == [
+        ("livehunt:1", "http://a.test/"),
+        ("livehunt:2", "https://default.test/"),
+    ]
+    assert files == [["g.bin", "h.bin"], ["g.bin"]]
+    assert [m["rules"] for m in posts[1][2]] == [["r2_b:rb"]]
+    rules = app.livehunt_list_rules(ANON)["rules"]
+    assert rules[0]["webhooks"][0]["sent"] is None
+    assert rules[0]["webhook"] == "http://a.test:80"  # Never its path.
 
 
 def test_livehunt_owners_see_their_own(lh_env, monkeypatch):
