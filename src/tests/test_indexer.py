@@ -3567,3 +3567,93 @@ def test_the_old_ursadb_bin_flag_still_works(monkeypatch, caplog):
     indexer.main(["run", "--ursadb-bin", "/new/ursadb"])
     assert [o.ursadb_bin for o in seen] == ["/old/s2", "/new/ursadb"]
     assert caplog.text.count("--s2-bin is deprecated") == 1
+
+
+def test_corpus_report_matches_the_catalog_and_the_disk(
+    ursadb_env, monkeypatch, tmp_path
+):
+    corpus = importlib.import_module(f"{_pkg}.corpus")
+    fast = _fast_dir(monkeypatch, tmp_path / "fast")
+    db = ursadb_env.db
+    _, paths = ursadb_env.add_files(
+        [(f"r{i}", f"RAW_{i} ".encode() * 40) for i in range(3)]
+    )
+    indexer.drain(db, "default", ursadb_env.opts())
+    sources = [ursadb_env.corpus_dir / f"s{i}" for i in range(2)]
+    for i, source in enumerate(sources):
+        source.write_bytes(b"STORED" * (i + 7))
+    store, other = tmp_path / "store", tmp_path / "other"
+    samplestore.store_samples(db, "default", [str(sources[0])], store)
+    samplestore.store_samples(db, "default", [str(sources[1])], other)
+    legacy = _legacy_sample(tmp_path / "legacy", sources[0])
+    db.register_catalog_files("old", [legacy], {legacy: str(sources[0])})
+    db.retire_catalog_files([paths[0]])
+    os.unlink(paths[0])
+    report = corpus.build(db)
+    (gen,) = report["groups"]["default"]["generations"]
+    current = _current(db)
+    specs = indexbackend.parse_manifest(current.manifest)
+    segments = Path(specs[0].path).parent
+    assert gen["watermark"] == current.watermark == 3
+    assert (gen["files"], gen["segments"]) == (3, len(specs))
+    assert gen["bytes"] == sum(os.path.getsize(s.path) for s in specs)
+    assert 0 <= gen["age_seconds"] < 60 and gen["current"]
+    group = report["groups"]["default"]
+    assert group["health"] == {
+        "last_scrub": None,
+        "never_scrubbed": len(specs),
+        "fast_copies": len(specs),
+    }
+    assert group["tail"] == {"files": 2, "bytes": 6 * 7 + 6 * 8}
+    assert group["retired"] == 1
+    assert group["added"] == {"files": 5, "bytes": 3 * 240 + 6 * 7 + 6 * 8}
+    assert 0 <= report["added_seconds"] < 60
+
+    def du(*dirs):
+        out = subprocess.run(
+            ["du", "-cb", "--apparent-size", *map(str, dirs)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return int(out.splitlines()[-1].split()[0])
+
+    with db.session() as session:
+        pg = session.execute(
+            text("SELECT pg_database_size(current_database())")
+        ).scalar_one()
+    disk = report["disk"]
+    assert disk["index"] == du(*segments.iterdir())
+    assert disk["fast_copies"] == du(*fast.iterdir())
+    packs = [
+        *(store / "packs").glob("*.pack"),
+        *(other / "packs").glob("*.pack"),
+    ]
+    assert len(packs) == 2 and disk["sample_store"] == du(*packs)
+    assert disk["stores_not_counted"] == [str(tmp_path / "legacy")]
+    assert abs(disk["postgres"] - pg) < 1 << 20
+    assert report["overdue_segments"] == 0
+
+
+def test_corpus_finds_every_store_and_ends_on_odd_paths(ursadb_env):
+    corpus = importlib.import_module(f"{_pkg}.corpus")
+    name = "0" * 64 + "-0123456789abcdef.zst"
+    paths = [
+        # Half migrated: <xx> directories sort before the packs.
+        f"/s/ab/{name}",
+        f"/s/cd/{name}",
+        f"/s/packs/00000001.pack/0+10/{name}",
+        f"/t/packs/00000001.pack/0+10/{name}",
+        # Not <store>/<xx>/<name>.
+        f"/ab/{name}",
+        f"/{name}",
+    ]
+    with Session(ursadb_env.db.engine) as session:
+        for path in paths:
+            session.add(
+                CatalogFile(agent_group="default", path=path, source="/in/x")
+            )
+        session.commit()
+        packs, legacy = corpus._stores(session)
+    assert packs == {Path("/s/packs"), Path("/t/packs")}
+    assert legacy == {Path("/s"), Path("/")}

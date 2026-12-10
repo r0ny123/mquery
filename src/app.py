@@ -46,7 +46,15 @@ from .db import Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import display_path, fs_path
-from . import admission, costestimate, livehunt, metrics, quick, translator
+from . import (
+    admission,
+    corpus,
+    costestimate,
+    livehunt,
+    metrics,
+    quick,
+    translator,
+)
 from .schema import (
     JobDetail,
     JobsSchema,
@@ -415,6 +423,21 @@ def backend_status() -> BackendStatusSchema:
             "index_backend": indexbackend.URSADB,
         },
     )
+
+
+@app.get(
+    "/api/corpus",
+    tags=["internal"],
+    dependencies=[Depends(is_admin)],
+)
+def corpus_status() -> Dict[str, Any]:
+    """Each group's index generations and their health, the files added
+    in the last day by hour, the unindexed tail, the retired files, and
+    disk use. Kept for corpus.CACHE_SECONDS.
+
+    This endpoint is not stable and may be subject to change in the future.
+    """
+    return corpus.cached(db)
 
 
 @app.get(
@@ -1016,6 +1039,7 @@ def serve_index(path: str) -> FileResponse:
 
 @app.get("/recent", include_in_schema=False)
 @app.get("/status", include_in_schema=False)
+@app.get("/corpus", include_in_schema=False)
 @app.get("/query", include_in_schema=False)
 @app.get("/config", include_in_schema=False)
 @app.get("/auth", include_in_schema=False)

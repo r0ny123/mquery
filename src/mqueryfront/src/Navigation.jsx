@@ -92,6 +92,13 @@ function Navigation(props) {
                                 </Link>
                             </li>
                         ) : null}
+                        {isAdmin ? (
+                            <li className="nav-item">
+                                <Link className="nav-link" to={"/corpus"}>
+                                    Corpus
+                                </Link>
+                            </li>
+                        ) : null}
                         {aboutHtml ? (
                             <li className="nav-item">
                                 <Link className="nav-link" to={"/about"}>

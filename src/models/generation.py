@@ -51,6 +51,12 @@ class CatalogFile(SQLModel, table=True):
             # Sums of retired sizes read the index alone.
             postgresql_include=["size", "retired_ns", "superseded_by"],
         ),
+        Index(
+            "ix_catalogfile_added",
+            "added_ns",
+            postgresql_where=text("added_ns IS NOT NULL"),
+            postgresql_include=["agent_group", "size"],
+        ),
     )
 
     id: Optional[int] = Field(
@@ -71,6 +77,8 @@ class CatalogFile(SQLModel, table=True):
     retired_ns: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
+    # When the row was added. Rows from before it was kept have none.
+    added_ns: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
     # Set with retired_ns when the raw path was registered again: the
     # newer row that took this one's place. Not a retirement to count.
     superseded_by: Optional[int] = Field(
@@ -127,6 +135,11 @@ class IndexGeneration(SQLModel, table=True):
         default=0,
         sa_column=Column(BigInteger, nullable=False, server_default="0"),
     )
+    published_ns: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """When it was published. Generations from before it was kept have
+    none."""
     raw_rechecked_ns: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
