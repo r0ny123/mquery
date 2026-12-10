@@ -112,6 +112,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     keep = live_commands.add_parser("keep", help="keep a done hunt live")
     keep.add_argument("job_id")
     keep.add_argument("--off", action="store_true", help="stop keeping it")
+    for command in (add, keep):
+        command.add_argument(
+            "--webhook", help="http(s) URL to POST new matches to"
+        )
+    diff = live_commands.add_parser(
+        "diff", help="what the last pass of a hunt kept live found, as JSON"
+    )
+    diff.add_argument("job_id")
     args = parser.parse_args(argv)
     hunting = args.command in ("hunt", "quick")
     if hunting and args.timeout is not None and not args.wait:
@@ -131,11 +139,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(client.explain(args.job_id, args.file)))
                 return 0
             if args.action == "keep":
-                client.keep_live(args.job_id, not args.off)
+                client.keep_live(args.job_id, not args.off, args.webhook)
+            elif args.action == "diff":
+                print(json.dumps(client.diff(args.job_id)))
             elif args.action == "add":
                 rule = client.live_add(
                     args.rule.read_text(encoding="utf-8"),
                     name=args.name or args.rule.stem,
+                    webhook=args.webhook,
                 )
                 print(rule["id"])
             else:

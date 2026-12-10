@@ -6,7 +6,7 @@ from typing import Any, List, Tuple
 from sqlalchemy import text
 from sqlmodel import Session
 
-from . import lanes
+from . import lanes, webhooks
 
 # Work of the retained hunt attempts and live workers, per worker group.
 # A shared sweep holds the batches of its searches, so a file it scans
@@ -98,6 +98,15 @@ def exposition(session: Session) -> str:
         [
             (f'lane="{lane}"', queued.get(priority, 0))
             for lane, priority in lanes.PRIORITY.items()
+        ],
+    )
+    posts = dict(session.execute(webhooks.COUNTS).tuples().all())
+    gauge(
+        "webhook_posts",
+        "Webhook POSTs in the outbox: sent, pending or given up (failed).",
+        [
+            (f'state="{k}"', posts.get(k, 0))
+            for k in ("sent", "pending", "failed")
         ],
     )
     return "\n".join(lines) + "\n"

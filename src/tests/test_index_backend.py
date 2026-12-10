@@ -8,9 +8,11 @@ Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 import base64
 import gzip
 import hashlib
+import hmac
 import importlib
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -45,6 +47,7 @@ scanworker = importlib.import_module(f"{_pkg}.scanworker")
 tasks = importlib.import_module(f"{_pkg}.tasks")
 indexer = importlib.import_module(f"{_pkg}.indexer")
 yarax = importlib.import_module(f"{_pkg}.lib.yarax")
+webhooks = importlib.import_module(f"{_pkg}.webhooks")
 conftest = importlib.import_module(f"{_pkg}.tests.conftest")
 ursadb_or_skip = conftest.ursadb_or_skip
 
@@ -576,6 +579,7 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
         matched=matched,
     )
     config.app_config.mquery.clear_cache()
+    config.app_config.webhook.clear_cache()
     db.engine.dispose()
 
 
@@ -2509,8 +2513,8 @@ def test_a_step_deadline_is_written_once_a_budget():
     assert timer == [30] * 100 and written == [60]
 
 
-def keep_live(job_id, live=True):
-    return app.job_keep_live(job_id, live, app.User(None))
+def keep_live(job_id, live=True, webhook=None):
+    return app.job_keep_live(job_id, live, app.User(None), webhook)
 
 
 def test_a_search_kept_live_finds_what_a_fresh_run_finds(
@@ -2786,3 +2790,198 @@ def test_explain_names_the_step_that_decided_each_file(
     assert why(by_name["none"])["index"]["missing"] is None
     with pytest.raises(app.HTTPException, match="Job not found"):
         app.job_explain("nope", "1", plugins)
+
+
+@pytest.fixture
+def hooks(monkeypatch, tmp_path):
+    """Webhook hosts resolve to a public address; POSTs are recorded,
+    and answered with the statuses (or exceptions) in `replies`."""
+    found = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))
+    ]
+    monkeypatch.setattr(webhooks.socket, "getaddrinfo", lambda *a, **k: found)
+    state = SimpleNamespace(posts=[], replies=[])
+
+    def post(url, body, headers):
+        webhooks.check_url(url)
+        state.posts.append((url, json.loads(body), headers))
+        reply = state.replies.pop(0) if state.replies else 204
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(webhooks, "post", post)
+    return state
+
+
+def test_a_pass_reports_its_diff_and_posts_it_once(
+    ursadb_hunt, fake_ursadb, monkeypatch, tmp_path, hooks
+):
+    """A pass's new matches and the files it dropped as retired show in
+    its diff and go out in one signed POST, tried again with the same
+    key after a failure and with the rows behind it held back too."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    with pytest.raises(app.HTTPException, match="http:// or https://"):
+        keep_live(job_id, webhook="file:///etc/passwd")
+    keep_live(job_id, webhook="http://hook.test/in/SECRET")
+    assert db.get_job_detail(job_id).new_matches is None  # No pass yet.
+    with pytest.raises(app.HTTPException, match="no pass"):
+        app.job_diff(job_id, 1, None, app.User(None))
+    assert db.retire_catalog_files([paths[0]]) == 1
+    job = publish([("c", b"HIT c"), ("d", b"HIT d"), ("e", b"no")])
+    assert job.new_matches == 2
+    diff = app.job_diff(job_id, 1, None, app.User(None))
+    assert diff["gone"] == [paths[0]] and diff["new_matches"] == 2
+    assert [m["rules"] for m in diff["new"]] == [["r"]]
+    after = diff["next_cursor"]
+    assert len(app.job_diff(job_id, 10, after, app.User(None))["new"]) == 1
+    publish([("f", b"HIT f")])  # A second POST for the same URL.
+
+    secret = tmp_path / "secret"
+    secret.write_text("s3cret\n")
+    monkeypatch.setenv("WEBHOOK_SECRET_FILE", str(secret))
+    config.app_config.webhook.clear_cache()
+    hooks.replies = [ConnectionRefusedError("to /in/SECRET"), 204, 204]
+    now = int(time.time())
+    assert webhooks.send_due(db, now)
+    assert not webhooks.send_due(db, now + 1)  # The second waits too.
+    assert webhooks.send_due(db, now + 2)
+    url, body, headers = hooks.posts[-1]
+    assert hooks.posts[0] == hooks.posts[1]
+    assert url == "http://hook.test/in/SECRET"
+    assert body["gone"] == [paths[0]] and len(body["matches"]) == 2
+    assert headers["Idempotency-Key"] == body["key"]
+    sign = hmac.new(b"s3cret", json.dumps(body).encode(), hashlib.sha256)
+    assert headers["X-Mquery-Signature"] == "sha256=" + sign.hexdigest()
+    assert body["text"].startswith("mquery: 2 new matches for search")
+    sent = app.job_diff(job_id, 1, None, app.User(None))["webhooks"]
+    assert [(d["attempts"], d["sent"], d["error"]) for d in sent] == [
+        (0, None, None),
+        (1, now + 2, None),
+    ]
+    assert webhooks.send_due(db, now + 2)
+    assert not webhooks.send_due(db, now + 2)
+    assert webhooks.prune(db, now + webhooks.KEEP + 1) == 0
+    with db.session() as session:
+        assert dict(session.execute(webhooks.COUNTS).all()) == {"sent": 2}
+
+
+def test_a_pass_that_ends_incomplete_posts_once(
+    ursadb_hunt, fake_ursadb, hooks
+):
+    """A pass posts what it found however it ends, out of attempts too;
+    run again from its floor, it posts only what it had not, and a file
+    it posted that is retired since as gone."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    keep_live(job_id, webhook="http://hook.test/")
+    job = publish([("x", b"HIT x"), ("d", b"HIT d")], stored=False, lost=1)
+    assert job.status == JobStatus.incomplete
+    job = publish([("f", b"HIT f")])
+    assert job.status == JobStatus.incomplete  # x is still lost.
+    while webhooks.send_due(db):
+        pass
+    posted = [m["file"] for _, b, _ in hooks.posts for m in b["matches"]]
+    assert [p.rsplit("/")[-1] for p in posted] == ["d", "f.zst"]
+
+    assert db.retire_catalog_files([posted[0]]) == 1
+    select_all = fake_ursadb.select
+    fake_ursadb.select = lambda segments, ir, deadline_ms=None: (
+        ([], False) if deadline_ms else select_all(segments, ir)
+    )
+    job = publish([("g", b"HIT g")])
+    while job.retry_at is not None:  # Every attempt runs out of time.
+        db.watch_searches(job.retry_at)
+        hunt.drain()
+        job = db.get_job_detail(job_id)
+    assert job.status == JobStatus.incomplete
+    while webhooks.send_due(db):
+        pass
+    assert [b["gone"] for _, b, _ in hooks.posts[2:]] == [[posted[0]]]
+
+
+def test_a_webhook_is_set_by_an_admin_to_a_public_host(
+    ursadb_hunt, fake_ursadb, monkeypatch, hooks
+):
+    job_id, _, _ = _kept_live_hunt(ursadb_hunt)
+    private = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))
+    ]
+    monkeypatch.setattr(
+        webhooks.socket, "getaddrinfo", lambda *a, **k: private
+    )
+    with pytest.raises(app.HTTPException, match="not a public address"):
+        keep_live(job_id, webhook="http://metadata.test/")
+    for address in (
+        "64:ff9b::a9fe:a9fe",
+        "::7f00:1",
+        "fec0::1",
+        "192.88.99.1",
+    ):
+        assert not webhooks._public(address)
+    assert webhooks._public("64:ff9b::5db8:d822")  # 93.184.216.34
+    for bad in (
+        "http://a..b/",
+        "http://" + "a" * 64 + ".test/",
+        "http://h:x/",
+    ):
+        with pytest.raises(app.HTTPException, match="valid host"):
+            keep_live(job_id, webhook=bad)
+    monkeypatch.setattr(app, "get_user_roles", lambda user: [])
+    with pytest.raises(app.HTTPException, match="Only an admin"):
+        keep_live(job_id, webhook="http://hook.test/")
+
+
+def test_one_bad_webhook_holds_back_no_other(ursadb_hunt, hooks):
+    """A row whose URL or address fails, or that is refused for good,
+    backs off or is given up without holding other URLs back; errors
+    never show a URL's path."""
+    db = ursadb_hunt.db
+    with db.session() as session:
+        for url in (
+            "http://a..b/x",
+            "http://hook.test/SECRET",
+            "http://ok.test/",
+        ):
+            webhooks.enqueue(session, url, "s", "t", [(1, "f", ["r"])])
+        session.commit()
+    hooks.replies = [400, 204]
+    now = int(time.time())
+    while webhooks.send_due(db, now):
+        pass
+    with db.session() as session:
+        rows = session.exec(select(webhooks.WebhookOutbox)).all()
+    assert [(r.sent, r.next_try, r.error) for r in rows] == [
+        (None, now + 2, "A webhook URL needs a valid host and port"),
+        (None, None, "HTTP 400"),
+        (now, now + webhooks.LEASE, None),
+    ]
+    assert webhooks.prune(db, now + webhooks.KEEP + 1) == 1
+
+
+def test_a_post_has_one_deadline(monkeypatch):
+    """A receiver that trickles its reply gets TIMEOUT seconds in all."""
+    monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE_NETWORKS", "true")
+    config.app_config.webhook.clear_cache()
+    monkeypatch.setattr(webhooks, "TIMEOUT", 1)
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def trickle():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        try:
+            for byte in b"HTTP/1.1 200 OK\r\nA: b\r\n\r\n":
+                conn.send(bytes([byte]))
+                time.sleep(0.1)
+        except OSError:
+            pass
+        conn.close()
+
+    threading.Thread(target=trickle, daemon=True).start()
+    url = f"http://127.0.0.1:{server.getsockname()[1]}/"
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        webhooks.post(url, b"{}", {})
+    assert time.monotonic() - started < 2
+    config.app_config.webhook.clear_cache()

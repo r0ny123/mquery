@@ -1,6 +1,8 @@
 from typedconfig import Config, key, section, group_key  # type: ignore
 from typedconfig.source import EnvironmentConfigSource, IniFileConfigSource  # type: ignore
 import os
+from typing import Tuple
+from urllib.parse import urlsplit
 
 
 def strict_bool(value: str) -> bool:
@@ -195,6 +197,47 @@ class LanesConfig(Config):
     reserved_workers = key(cast=int, required=False, default=-1)
 
 
+def webhook_target(value: str) -> Tuple[str, str, int, str]:
+    """The scheme, host, port and path (with the query) of an http(s)
+    URL to POST to. ValueError, without the URL, if it is not one."""
+    try:
+        parts = urlsplit(value)
+        host, port = parts.hostname or "", parts.port
+        host.encode("idna")  # Label rules: no empty or long labels.
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("A webhook URL needs a valid host and port") from exc
+    if (
+        parts.scheme not in ("http", "https")
+        or not host
+        or "@" in parts.netloc
+    ):
+        raise ValueError("A webhook URL must be http:// or https://host/...")
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    default = 443 if parts.scheme == "https" else 80
+    return parts.scheme, host, port or default, path
+
+
+def webhook_url(value: str) -> str:
+    """An http(s) URL to POST to, or empty for none."""
+    if value:
+        webhook_target(value)
+    return value
+
+
+@section("webhook")
+class WebhookConfig(Config):
+    # Where the new matches of livehunt rule sets and searches kept live
+    # are POSTed when they have no webhook of their own (empty: nowhere).
+    url = key(cast=webhook_url, required=False, default="")
+    # File holding the secret that signs each POST (X-Mquery-Signature).
+    # Without one, POSTs are not signed.
+    secret_file = key(cast=str, required=False, default="")
+    # Allow webhooks to loopback, private and link-local addresses.
+    allow_private_networks = key(
+        cast=strict_bool, required=False, default=False
+    )
+
+
 @section("canary")
 class CanaryConfig(Config):
     enabled = key(cast=strict_bool, required=False, default=False)
@@ -207,6 +250,7 @@ class AppConfig(Config):
     yarax = group_key(YaraxConfig)
     lanes = group_key(LanesConfig)
     canary = group_key(CanaryConfig)
+    webhook = group_key(WebhookConfig)
 
 
 def _config_sources():
@@ -238,5 +282,6 @@ app_config.mquery.read()
 app_config.yarax.read()
 app_config.lanes.read()
 app_config.canary.read()
+app_config.webhook.read()
 if app_config.lanes.interactive > app_config.lanes.batch:
     raise ValueError("lanes.interactive must not be above lanes.batch")

@@ -14,9 +14,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from . import admission, lanes, reuse, sweep
+from . import admission, lanes, reuse, sweep, webhooks
 from .lib import yarax
-from .lib.paths import display_path, encode_path
+from .lib.paths import decode_path, display_path, encode_path
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile
 from .models.job import Job, JobStatus
@@ -149,6 +149,7 @@ def _edit(
     name: Optional[str],
     raw_yara: Optional[str],
     enabled: Optional[bool],
+    webhook: Optional[str],
     actor: str,
     delete: bool,
 ) -> Dict[str, Any]:
@@ -167,9 +168,14 @@ def _edit(
             return entry
         if clean and clean != entry["name"] and clean in taken:
             raise DuplicateRuleError(f"Rule set {clean!r} already exists")
-        new = dict(name=clean or None, raw_yara=raw_yara, enabled=enabled)
+        new = dict(
+            name=clean or None,
+            raw_yara=raw_yara,
+            enabled=enabled,
+            webhook=webhook,
+        )
         new = {k: v for k, v in new.items() if v is not None}
-        if any(entry[k] != v for k, v in new.items()):
+        if any(entry.get(k, "") != v for k, v in new.items()):
             entry.update(new, updated=now)
         return entry
     if not clean:
@@ -188,6 +194,7 @@ def _edit(
         "owner": actor,
         "raw_yara": raw_yara,
         "enabled": True if enabled is None else enabled,
+        "webhook": webhook or "",
         "created": now,
         "updated": now,
     }
@@ -202,15 +209,17 @@ def save_rule(
     name: Optional[str] = None,
     raw_yara: Optional[str] = None,
     enabled: Optional[bool] = None,
+    webhook: Optional[str] = None,
     actor: str = "anonymous",
     delete: bool = False,
 ) -> Tuple[Dict[str, Any], int]:
     """Create, change or delete a rule set and publish the ruleset
     version that results, unless nothing changed. Gives the rule set
-    and the version."""
+    and the version. The new matches of a rule set are POSTed to its
+    `webhook` ("" for the default, see webhooks.py)."""
     if raw_yara is not None and not raw_yara.strip():
         raise yarax.RuleRejected("Empty YARA rule source", [])
-    change = (rule_id, name, raw_yara, enabled, actor, delete)
+    change = (rule_id, name, raw_yara, enabled, webhook, actor, delete)
 
     def edit(session: Session):
         latest = _latest(session)
@@ -314,16 +323,31 @@ def _cursor(session: Session, lh: Livehunt) -> Tuple[int, int, int]:
     )
 
 
+def public(rule: Dict[str, Any]) -> Dict[str, Any]:
+    """A rule set as shown: of its webhook, the scheme and host only."""
+    url = rule.get("webhook")
+    return rule | {"webhook": url and webhooks.origin(url)}
+
+
 def list_rules(db: Any, owner: Optional[str] = None) -> Dict[str, Any]:
-    """The current rule sets (only `owner`'s, if given), the version and
-    each group's progress."""
+    """The current rule sets (only `owner`'s, if given) with their latest
+    webhook POSTs, the version and each group's progress."""
     with db.session() as session:
         latest = _latest(session)
         rules = (latest.rules if latest else {}).values()
         groups = session.exec(select(Livehunt).order_by(col(Livehunt.id)))
         return {
             "rules": sorted(
-                (r for r in rules if owner in (None, r["owner"])),
+                (
+                    public(r)
+                    | {
+                        "webhooks": webhooks.deliveries(
+                            session, f"livehunt:{r['id']}", 5
+                        )
+                    }
+                    for r in rules
+                    if owner in (None, r["owner"])
+                ),
                 key=lambda r: r["id"],
             ),
             "ruleset_version": latest.version if latest else None,
@@ -479,11 +503,31 @@ def settle(
             },
         )
     if matches:
-        session.execute(
+        rows = session.execute(
             UPSERT_MATCHES_SQL,
             {"job": job, "matches": match_rows(list(matches))},
-        )
+        ).all()
+        _notify(session, version, rows)
     session.delete(step)
+
+
+def _notify(session: Session, version: int, rows: Sequence[Any]) -> None:
+    """The webhook POSTs of the new or changed matches `rows`: each rule
+    set's to its own."""
+    for rule in session.get_one(LivehuntVersion, version).rules.values():
+        ns = rule["namespace"] + ":"
+        mine = [
+            (i, decode_path(bytes(file)), found)
+            for i, file, rules in rows
+            if (found := [r for r in rules if r.startswith(ns)])
+        ]
+        webhooks.enqueue(
+            session,
+            rule.get("webhook"),
+            f"livehunt:{rule['id']}",
+            f"livehunt rule set {rule['name']}",
+            mine,
+        )
 
 
 def _merge(
@@ -528,6 +572,7 @@ UPSERT_MATCHES_SQL = text(
     WHERE (match.meta::jsonb, match.matches, match.context::jsonb)
         IS DISTINCT FROM
         (EXCLUDED.meta::jsonb, EXCLUDED.matches, EXCLUDED.context::jsonb)
+    RETURNING id, file, matches
     """
 )
 

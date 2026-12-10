@@ -1618,3 +1618,17 @@ def test_hunt_coverage_moves_a_livehunt_onto_the_stream(tmp_path):
     alembic(tmp_path, "upgrade", "head")
     with engine.connect() as c:
         assert c.execute(stream).one() == (True, 5, 16, [11, 12])
+
+
+def test_webhook_outbox_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "head")
+    assert {"diff_mark", "diff_gone", "webhook"} <= set(column_types(engine))
+    alembic(tmp_path, "downgrade", "-1")
+    assert "webhook" not in column_types(engine)
+    assert not inspect(engine).has_table("webhookoutbox")
+    alembic(tmp_path, "upgrade", "head")
+    assert inspect(engine).has_table("webhookoutbox")
