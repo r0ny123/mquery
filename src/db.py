@@ -2933,6 +2933,7 @@ class Database:
                         "matches": match.matches,
                         "job_id": match.job_id,
                         "context": match.context,
+                        "catalog_file_id": match.catalog_file_id,
                     }
                 )
             return MatchesSchema(

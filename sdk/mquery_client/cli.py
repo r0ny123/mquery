@@ -95,6 +95,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     matches = commands.add_parser("matches", help="list matches as JSON lines")
     matches.add_argument("job_id")
 
+    why = commands.add_parser(
+        "why", help="explain why a job matched a file, or did not"
+    )
+    why.add_argument("job_id")
+    why.add_argument("file", help="catalog id, sha256 or path")
+
     live = commands.add_parser("live", help="manage livehunt rules")
     live_commands = live.add_subparsers(dest="action", required=True)
     add = live_commands.add_parser("add", help="add a livehunt rule")
@@ -121,6 +127,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _quick(client, args)
             if args.command == "matches":
                 return _matches(client, args.job_id)
+            if args.command == "why":
+                print(json.dumps(client.explain(args.job_id, args.file)))
+                return 0
             if args.action == "keep":
                 client.keep_live(args.job_id, not args.off)
             elif args.action == "add":

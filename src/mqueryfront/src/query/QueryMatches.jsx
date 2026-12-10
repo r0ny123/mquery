@@ -102,6 +102,7 @@ const QueryMatches = (props) => {
                 <QueryMatchesItem
                     key={match.id ?? match.file}
                     match={match}
+                    qhash={qhash}
                     download_url={downloadUrl.href}
                     filters={filters}
                     setFilter={setFilter}

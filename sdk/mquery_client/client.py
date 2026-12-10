@@ -138,6 +138,11 @@ def _match_page(job_id: str, limit: int, after: int | None) -> _Op:
     return "GET", _job_path(job_id, "matches"), {"params": params}, _json
 
 
+def _explain(job_id: str, file: str) -> _Op:
+    path = _job_path(job_id) + "/explain"
+    return "GET", path, {"params": {"file": file}}, _json
+
+
 def _cancel(job_id: str) -> _Op:
     return "DELETE", _job_path(job_id), {}, _ok
 
@@ -267,6 +272,11 @@ class Client:
             if after is None:
                 return
 
+    def explain(self, job_id: str, file: str) -> dict[str, Any]:
+        """Why the job matched a file (catalog id, sha256 or path), or the
+        first step that left it out: `stage`, `reason` and details."""
+        return self._run(_explain(job_id, file))
+
     def cancel(self, job_id: str) -> None:
         self._run(_cancel(job_id))
 
@@ -378,6 +388,9 @@ class AsyncClient:
             after = _next_cursor(page, after)
             if after is None:
                 return
+
+    async def explain(self, job_id: str, file: str) -> dict[str, Any]:
+        return await self._run(_explain(job_id, file))
 
     async def cancel(self, job_id: str) -> None:
         await self._run(_cancel(job_id))

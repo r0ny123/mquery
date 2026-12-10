@@ -172,6 +172,7 @@ test("the job page shows the panel only for the current job", () => {
     const { default: Status } = load(React, {}, "QueryResultsStatus", {
         "../components/QueryProgressBar": empty,
         "./QueryMatches": empty,
+        "./QueryExplain": empty,
         "./QueryTranslation": panel,
     });
     const job = { id: "first", lane: "batch", status: "processing" };
@@ -186,6 +187,7 @@ test("a canary miss is visible outside the collapsed hunt certificate", () => {
     const { default: Status } = load(React, {}, "QueryResultsStatus", {
         "../components/QueryProgressBar": empty,
         "./QueryMatches": empty,
+        "./QueryExplain": empty,
         "./QueryTranslation": empty,
     });
     const render = (status) =>
@@ -203,4 +205,25 @@ test("a canary miss is visible outside the collapsed hunt certificate", () => {
     assert.match(render("miss"), /role="alert">The canary found a match/);
     assert.doesNotMatch(render("pending"), /role="alert"/);
     assert.doesNotMatch(render("complete"), /role="alert"/);
+});
+
+test("explains a file's stage and its reason", () => {
+    const { Explanation } = load(React, {}, "QueryExplain");
+    const html = renderToStaticMarkup(
+        React.createElement(Explanation, {
+            answer: {
+                stage: "match",
+                reason: "It matched.",
+                error: "the file can't be read",
+            },
+        }),
+    );
+    assert.match(html, /<strong>match<\/strong>: It matched\./);
+    assert.match(html, /the file can&#x27;t be read/);
+    assert.match(
+        renderToStaticMarkup(
+            React.createElement(Explanation, { answer: { error: "busy" } }),
+        ),
+        /busy/,
+    );
 });
