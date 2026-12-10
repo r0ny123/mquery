@@ -254,6 +254,18 @@ class LibraryConfig(Config):
     fetch_timeout = key(cast=positive_int, required=False, default=300)
 
 
+@section("quality")
+class QualityConfig(Config):
+    # Worker groups (comma-separated) a rule check searches: known-good
+    # files, for false positives, and files of a known family, for recall
+    # (a check may name others). Empty: that part of the check is off.
+    goodware_group = key(cast=str, required=False, default="")
+    family_group = key(cast=str, required=False, default="")
+    # Seconds a check waits for its searches before it reports what they
+    # found so far.
+    timeout = key(cast=positive_int, required=False, default=20)
+
+
 class AppConfig(Config):
     database = group_key(DatabaseConfig)
     queue = group_key(QueueConfig)
@@ -263,6 +275,7 @@ class AppConfig(Config):
     canary = group_key(CanaryConfig)
     webhook = group_key(WebhookConfig)
     library = group_key(LibraryConfig)
+    quality = group_key(QualityConfig)
 
 
 def _config_sources():
@@ -296,5 +309,6 @@ app_config.lanes.read()
 app_config.canary.read()
 app_config.webhook.read()
 app_config.library.read()
+app_config.quality.read()
 if app_config.lanes.interactive > app_config.lanes.batch:
     raise ValueError("lanes.interactive must not be above lanes.batch")

@@ -101,6 +101,24 @@ def _matches(client: Client, job_id: str) -> int:
     return 0 if client.job(job_id)["status"] == "done" else 2
 
 
+def _check(client: Client, args: argparse.Namespace) -> int:
+    rule = args.rule.read_text(encoding="utf-8")
+    found = client.check(rule, family_group=args.family)
+    parts = [found, found.get("goodware"), found.get("family")]
+    parts = [part for part in parts if part]
+    if args.json:
+        print(json.dumps(found))
+    else:
+        for part in parts:
+            if "text" in part:
+                print(part["text"])
+            if "job" in part:
+                print(f"Why a file was missed: mquery why {part['job']} FILE")
+    if args.fail_on_hits and (found.get("goodware") or {}).get("matched"):
+        return 1
+    return 2 if any(part.get("complete") is False for part in parts) else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _Parser(prog="mquery", description=__doc__)
     parser.add_argument(
@@ -130,6 +148,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--json", action="store_true")
         command.add_argument("--force-slow-queries", action="store_true")
         command.add_argument("--full-run", action="store_true")
+
+    check = commands.add_parser(
+        "check", help="count a rule's goodware hits and family matches"
+    )
+    check.add_argument("rule", type=Path)
+    check.add_argument(
+        "--family", help="worker groups (comma-separated) it should match"
+    )
+    check.add_argument("--json", action="store_true")
+    check.add_argument(
+        "--fail-on-hits", action="store_true", help="exit 1 on goodware hits"
+    )
 
     matches = commands.add_parser("matches", help="list matches as JSON lines")
     matches.add_argument("job_id")
@@ -209,6 +239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.command == "quick":
                 return _quick(client, args)
+            if args.command == "check":
+                return _check(client, args)
             if args.command == "matches":
                 return _matches(client, args.job_id)
             if args.command == "why":

@@ -47,8 +47,9 @@ import base64
 from cryptography.hazmat.primitives import serialization
 
 from .config import app_config
+from . import quality
 from .util import mquery_version
-from .db import Database, SearchTopologyError, UserRole
+from .db import QUALITY_CHECK, Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import display_path, fs_path
@@ -88,6 +89,7 @@ from .schema import (
     RuleCheckSchema,
     QuickRequestSchema,
     QuickResponseSchema,
+    RuleQualitySchema,
 )
 
 
@@ -625,42 +627,18 @@ def query(
     """Starts a new search. Response will contain a new job ID that can be used
     to check the job status and download matched files.
     """
+    if data.reference == QUALITY_CHECK:  # Hidden from job lists, pruned.
+        raise HTTPException(400, f"The reference {QUALITY_CHECK} is reserved.")
     # YARA-X compiles the rule once, here, in a bounded child process, and
     # yx2ursa (on YARA-X's parser) plans its ursadb query.
     started = monotonic_ns()
-    admitted = admission.admit_quietly(db, data.raw_yara)
-    if admitted.too_slow:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "The rule takes too long to compile "
-                f"({admitted.too_slow}, see yarax.compile_timeout)."
-            ),
-        )
-    if admitted.unavailable:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "YARA-X could not check the rule right now "
-                f"({admitted.unavailable}). Try again."
-            ),
-            headers={"Retry-After": "30"},
-        )
-    if admitted.error:
-        raise HTTPException(
-            status_code=400,
-            detail=f"YARA-X rejected the rule: {admitted.error}",
-        )
+    admitted = _admitted(data.raw_yara)
     planning = monotonic_ns()
     plan = translator.plan(admitted)
     translate_ns = monotonic_ns() - planning
     if admitted.translation is not None:
         translate_ns += admitted.translation.elapsed_ns
-    names = [str(rule["rule"]) for rule in plan.rules] or RULE_NAME.findall(
-        data.raw_yara
-    )
-    if not names:
-        raise HTTPException(status_code=400, detail="No rule was specified.")
+    names = _rule_names(plan, data.raw_yara)
 
     if data.method == RequestQueryMethod.parse:
         return [
@@ -675,26 +653,7 @@ def query(
             for rule in plan.rules
         ]
 
-    slow_rules = plan.slow_rules()
-    allow_slow = db.config.query_allow_slow
-    if slow_rules and not (allow_slow and data.force_slow_queries):
-        if allow_slow:
-            # Warning: "You can force a slow query" literal is used to
-            # pattern match on the error message in the frontend.
-            help_message = "You can force a slow query if you want."
-        else:
-            help_message = "This is not allowed by this server."
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid query. Some of the rules require a full Yara scan of "
-                "every indexed file. "
-                f"{help_message} "
-                f"Slow rules: {', '.join(slow_rules)}. "
-                "Require a fixed byte sequence (such as a literal string) "
-                "in each matching condition to help the index narrow the search."
-            ),
-        )
+    _refuse_slow(plan, data.force_slow_queries)
 
     active_agents = db.get_active_agents()
 
@@ -732,6 +691,65 @@ def query(
         query_hash=job,
         warnings=[*admission.unused_imports(data.raw_yara), *admitted.slow],
     )
+
+
+def _admitted(raw_yara: str) -> admission.Admission:
+    """YARA-X's compile of a rule to search for, or why there is none."""
+    admitted = admission.admit_quietly(db, raw_yara)
+    if admitted.too_slow:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "The rule takes too long to compile "
+                f"({admitted.too_slow}, see yarax.compile_timeout)."
+            ),
+        )
+    if admitted.unavailable:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "YARA-X could not check the rule right now "
+                f"({admitted.unavailable}). Try again."
+            ),
+            headers={"Retry-After": "30"},
+        )
+    if admitted.error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"YARA-X rejected the rule: {admitted.error}",
+        )
+    return admitted
+
+
+def _rule_names(plan: translator.Plan, raw_yara: str) -> List[str]:
+    names = [str(rule["rule"]) for rule in plan.rules]
+    names = names or RULE_NAME.findall(raw_yara)
+    if not names:
+        raise HTTPException(status_code=400, detail="No rule was specified.")
+    return names
+
+
+def _refuse_slow(plan: translator.Plan, force: bool) -> None:
+    slow_rules = plan.slow_rules()
+    allow_slow = db.config.query_allow_slow
+    if slow_rules and not (allow_slow and force):
+        if allow_slow:
+            # Warning: "You can force a slow query" literal is used to
+            # pattern match on the error message in the frontend.
+            help_message = "You can force a slow query if you want."
+        else:
+            help_message = "This is not allowed by this server."
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid query. Some of the rules require a full Yara scan of "
+                "every indexed file. "
+                f"{help_message} "
+                f"Slow rules: {', '.join(slow_rules)}. "
+                "Require a fixed byte sequence (such as a literal string) "
+                "in each matching condition to help the index narrow the search."
+            ),
+        )
 
 
 @app.post(
@@ -795,6 +813,41 @@ def quick_rule(data: QuickRequestSchema = Body(...)) -> QuickResponseSchema:
 def yara_modules() -> Dict[str, Any]:
     """Modules a rule can import, with the fields the editor completes."""
     return filerecord.module_fields()
+
+
+@app.post(
+    "/api/yara/quality",
+    tags=["yara"],
+    dependencies=[Depends(can_manage_queries), Depends(can_view_queries)],
+)
+def yara_quality(
+    data: RuleQualitySchema = Body(...), user: User = Depends(current_user)
+) -> Dict[str, Any]:
+    """Search a goodware set (quality.goodware_group) and a known family
+    (quality.family_group, or those of its groups named) for the rule,
+    the way a search does, and say how many files of each it matches,
+    with the first few goodware hits and family misses. Waits up to
+    quality.timeout; a search not done by then gives what it found."""
+    admitted = _admitted(data.raw_yara)
+    plan = translator.plan(admitted)
+    _rule_names(plan, data.raw_yara)
+    # The groups are few and configured: a slow rule is fine where the
+    # server allows slow searches at all.
+    _refuse_slow(plan, True)
+    try:
+        can_download_files(user)
+        explained = True
+    except HTTPException:
+        explained = False
+    return quality.run(
+        db,
+        user.name,
+        data.raw_yara,
+        plan,
+        admitted.ruleset_id,
+        data.family_group,
+        keep=explained,
+    )
 
 
 @app.get(

@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, NoResultFound
 
 from .db import (
     BATCH_SIZE,
@@ -259,6 +259,14 @@ def match_metadata(
     return metadata
 
 
+def _removed(db: Database, job_id: str) -> bool:
+    try:
+        db.get_job(job_id)
+    except NoResultFound:
+        return True
+    return False
+
+
 @contextmanager
 def search_step(db: Database, group: str, claim: Claim):
     """Run a leased step: check that this worker may run it, and turn
@@ -287,6 +295,11 @@ def search_step(db: Database, group: str, claim: Claim):
                 "Search %s step %s: database error", job_id, token
             )
             raise
+        if _removed(db, job_id):  # By a rule check, for one.
+            logging.info(
+                "Search %s step %s: it is gone (%s)", job_id, token, exc
+            )
+            return
         logging.exception("Search %s step %s failed", job_id, token)
         try:
             db.fail_attempt(

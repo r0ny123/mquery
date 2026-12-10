@@ -9,8 +9,14 @@ mquery hunt rule.yar --wait --json
 mquery matches JOB_ID
 mquery live add rule.yar
 mquery live ls
+mquery check rule.yar --family emotet --fail-on-hits
 ```
 
 The CLI exits with 0 for a completed operation, 1 on error, and 2 for
 an unfinished, cancelled, or incomplete hunt. `matches` writes one JSON
 object per line and can return partial results while a hunt is running.
+
+`check` runs the server's rule quality check: it prints how many files of
+the goodware set the rule matches and how many of the family set it finds,
+and exits with 1 on goodware hits if `--fail-on-hits` is given, or 2 if a
+search ran out of time.

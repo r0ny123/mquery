@@ -25,7 +25,7 @@ hard_timeout = 300
 enabled = true
 ```
 
-Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax` and `lanes` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
+Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax`, `lanes` and `quality` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
 
 ## database
 
@@ -108,6 +108,18 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `cache_dir` | `LIBRARY_CACHE_DIR` | path | empty | Directory that rule library syncs fetch git sources into, a fresh subdirectory each, deleted afterwards. Empty uses the system's temporary directory. In the Compose setup that is `/tmp`, a tmpfs, so a sync takes up to `max_bytes` of the container's memory. |
 | `max_bytes` | `LIBRARY_MAX_BYTES` | integer, more than 0 | `268435456` (256 MiB) | A fetch that takes more bytes than this is given up. |
 | `fetch_timeout` | `LIBRARY_FETCH_TIMEOUT` | integer, more than 0 | `300` | A fetch that takes more seconds than this is given up. |
+
+## quality
+
+The rule quality check (the editor's "Check rule", `POST /api/yara/quality`, `mquery check`) searches these worker groups for a rule, waits up to `timeout`, and reports the goodware files it matches and the family files it misses. Each web process runs at most 4 checks at once.
+
+The endpoint takes `{"raw_yara": ..., "family_group": ...}` (`family_group` optional: some of the configured family groups, comma-separated) from a user who may search, and answers with a `goodware` and a `family` part: `files`, `matched`, matches per rule (`rules`), `complete`, a `text` line, the first goodware `hits` and the first family `misses`. A user who may also download files gets the `job` of a family search with misses, kept so that `GET /api/job/{job}/explain?file=` (`mquery why`) can say why a file was missed, until their next check or an hour. Check searches run in the interactive lane and stay out of job lists, so keep these groups small.
+
+| Key | Environment variable | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `goodware_group` | `QUALITY_GOODWARE_GROUP` | string | empty | Comma-separated worker groups of known-good files. Matches there are false positives. Empty turns that part of the check off. |
+| `family_group` | `QUALITY_FAMILY_GROUP` | string | empty | Comma-separated worker groups of files a rule should match. A check may name some of them. Empty turns that part of the check off. |
+| `timeout` | `QUALITY_TIMEOUT` | integer, more than 0 | `20` | Seconds a check waits for its searches before it reports what they found so far. |
 
 ## Other environment variables
 

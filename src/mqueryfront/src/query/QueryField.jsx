@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import QueryQuality from "./QueryQuality";
 import QueryNavigation from "./QueryNavigation";
 import QueryMonaco from "./QueryMonaco";
 import QuickSearch from "./QuickSearch";
@@ -30,6 +31,7 @@ const QueryField = (props) => {
                     Search cost now: {cost}
                 </div>
             )}
+            {!props.readOnly && <QueryQuality rawYara={props.rawYara} />}
         </div>
     );
 };
