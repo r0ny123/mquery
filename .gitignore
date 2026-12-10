@@ -17,4 +17,5 @@ dist/
 .ci-yara-x/
 secrets/
 s2/
+/library/
 site/

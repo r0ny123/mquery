@@ -30,6 +30,8 @@ x-mquery: &mquery
     DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
     MQUERY_PLUGINS: ${MQUERY_PLUGINS:-}
     CANARY_ENABLED: ${CANARY_ENABLED:-false}
+    # Not /tmp, which is memory: library syncs fetch git sources into it.
+    LIBRARY_CACHE_DIR: /var/lib/mquery/library
   depends_on: &mquery-deps
     postgres:
       condition: service_healthy
@@ -61,6 +63,7 @@ services:
     volumes:
       - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
       - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2:ro
+      - ${LIBRARY_DIR:-./library}:/var/lib/mquery/library
     depends_on:
       <<: *mquery-deps
       web:
@@ -108,9 +111,10 @@ services:
   volume-init:
     image: mquery:${MQUERY_TAG:-local}
     user: "0:0"
-    entrypoint: ["chown", "-R", "10001:0", "/var/lib/mquery/s2"]
+    entrypoint: ["chown", "-R", "10001:0", "/var/lib/mquery/s2", "/var/lib/mquery/library"]
     volumes:
       - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2
+      - ${LIBRARY_DIR:-./library}:/var/lib/mquery/library
     network_mode: none
     logging: *logging
 

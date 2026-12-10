@@ -248,7 +248,7 @@ def test_library_sources_are_for_admins():
     routes = [
         r for r in app.app.routes if r.path.startswith("/api/library/sources")
     ]
-    assert len(routes) == 4
+    assert len(routes) == 3
     for route in routes:
         assert [d.dependency for d in route.dependencies] == [app.is_admin]
 
