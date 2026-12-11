@@ -1,146 +1,79 @@
-# Livehunt on catalog ids
+# Livehunt
 
-This page explains the standing search that follows new samples. Livehunt does
-not keep an index cursor per rule set. It leases catalog ids that appeared
-after the ones it last saw, and it works the same on an in-place collection and
-on a sample store.
+This page explains the two standing searches: livehunt rule sets, which scan each file added to the catalog, and finished hunts kept live, which take another pass on each new index generation. Read it before you change `src/livehunt.py` or `src/reuse.py`.
 
-> In short
-> - Every enabled rule set compiles into one versioned ruleset with a namespace per set.
-> - Each group leases the non-retired ids newer than its last seen id and scans them as an ordinary batch.
-> - A done hunt can be kept live, taking one pass on each published index generation.
+!!! info "In short"
+    - All enabled livehunt rule sets compile into one versioned rule set, with a namespace per set. Each group has one standing job that follows the catalog by id.
+    - An edit patches the changed rules onto the last full build, so it blocks a worker for about 0.13 s instead of several seconds.
+    - A hunt kept live reuses its earlier verdicts and scans only files added since it ran.
 
 ## What it does and where it sits
 
-A livehunt rule set watches the catalog, so files added later are searched
-without submitting a new hunt. In the
-[architecture picture](../concepts/architecture.md) it sits beside the indexer
-and the worker queue: the indexer adds ids to the catalog, and the livehunt
-daemon leases them into the interactive lane. Results go to Postgres and, when
-configured, to a webhook.
-
-## Before and now
-
-| Component | Before | Now |
-| --- | --- | --- |
-| Position tracking | One index cursor per rule set | One last-seen catalog id per group |
-| Compilation | Recompile the whole ruleset on an edit | Delta compile; an edit blocks one worker briefly |
-| Namespaces | One namespace for all rules | One namespace per rule set and version |
-| New generations | Rescan by hand | A kept hunt takes one pass per published generation |
-| Change feed | Poll results for differences | A recorded diff with new and gone matches |
-
-Legend: solid boxes take part in a scan, and the hatched box is the catalog of
-ids that drives it. Both layouts are lease, scan, then report.
-
-| What changed | Why it matters | Evidence |
-| --- | --- | --- |
-| Catalog ids instead of cursors | No cursor to lose when the index is rebuilt | 300 files, 20 kills and a database restart: 300 outcomes, 0 missing, 0 duplicates |
-| Delta compile | An edit does not stall a worker for seconds | 0.13 s block at 14,000 rules instead of 8.8 s for a full compile |
-| Keep-live on each generation | Old verdicts reused instead of files rescanned | 107x fewer bytes and 4.8x faster across 5 rounds and a 200-file pass |
-| Recorded diff and webhook | Downstream systems see only what changed | One POST per pass with new or gone matches |
-
-![A hunt becomes query IR, the index returns candidates, and a leased step scans them with YARA-X](../img/deep-dive-hunt.svg)
-
-*Notice that the scan is a separate step: keeping a hunt live reuses that step on each published generation.*
+Both features are new; the old design had neither. A livehunt job is an ordinary job in the [queue](job-pipeline-and-queue.md), in the interactive lane, whose steps are catalog files instead of index candidates. Results go to Postgres, and to a webhook when one is set (see [Webhooks and exports](webhooks-and-exports.md)). How to use both is in [Run live hunts](../guides/livehunt.md).
 
 ## How it works
 
-1. When a rule set is enabled, the daemon starts its group after the largest
-   catalog id, so files already indexed are not scanned again.
-2. Every lease asks for non-retired ids newer than the group's last seen id.
-   Those ids become an ordinary batch in the interactive lane.
-3. All enabled sets compile into one ruleset. Each set gets a namespace derived
-   from its version, so a rule id from an older version is never reused. One
-   engine scans the batch for all sets at once and verdicts are split back by
-   namespace.
-4. An edit publishes a new version under an advisory lock. Only the changed
-   rules are compiled, and every group's progress moves to the new version.
-5. A pass records new matches and the ids whose matches went away because a
-   file was retired. `GET /api/job/{JOB}/diff` and `mquery live diff JOB` return
-   them, and a webhook POST goes out through an outbox with the same idempotency
-   key.
+**Livehunt rule sets**
+
+1. Saving a rule set compiles it with YARA-X first; a rule that does not compile is refused and the current version stays in force.
+2. The edit publishes a new version of the combined rule set under an advisory lock. Each set gets a namespace from its id, which is never reused, so a match always says which set made it.
+3. A group's standing job starts after the group's newest catalog id, so files already indexed are not scanned again. It then takes new, non-retired catalog files in id order.
+4. One shared scanner scans each batch for all enabled sets at once, and verdicts are split back by namespace. A set that times out or fails on a file loses only its own result for that file.
+5. An edit of up to a size limit is patched onto the scan process's last full build, which takes a moment. A second process compiles the full build in the background and takes over when it is ready.
+
+**Hunts kept live**
+
+1. `POST /api/job/{id}/live` turns keep-live on for a finished hunt. With it on, the hunt takes one pass over files added since it ran, then one on each generation the indexer publishes.
+2. Each pass reuses the earlier verdicts recorded for the same query plan and YARA-X build, and scans only the new files.
+3. Each pass records new matches and the files whose matches went away because they were retired. `GET /api/job/{id}/diff` returns them, and a webhook POST is queued if one is set.
 
 ```mermaid
 sequenceDiagram
-    participant Indexer as Indexer
-    participant Catalog as Postgres catalog
-    participant Daemon as Livehunt daemon
-    participant Engine as YARA-X engine
-    participant Results as Matches, diff, webhook
-
-    Indexer->>Catalog: register new file ids
-    Daemon->>Catalog: lease ids after the group's last seen id
-    Daemon->>Engine: scan new files in per-set namespaces
-    Engine-->>Daemon: verdicts per rule set and file
-    Daemon->>Results: store matches, drop retired ones
-    Results->>Results: record the pass as a diff
-    Results->>Results: POST new and gone matches if a webhook is set
+    participant I as Indexer
+    participant C as Catalog
+    participant W as Worker
+    participant R as Matches and diff
+    I->>C: register new files
+    W->>C: lease files after the last one seen
+    W->>W: scan for every enabled set
+    W->>R: record matches per namespace
+    R->>R: queue a webhook POST
 ```
 
-## Why it is faster and safer
+*Notice that the livehunt follows catalog ids, not the index, so it sees a file as soon as it is registered.*
 
-Reusing verdicts instead of scanning files again is the main saving. A kept
-hunt over 5 rounds and a 200-file pass produced 0 diffs against a fresh hunt,
-with a median of 107x fewer bytes and 4.8x less wall time, measured in a cloud
-container (estimate). Method: compare kept hunt against a fresh full hunt;
-corpus: 5 rounds plus a 200-file pass; box: cloud container. See
-[Performance](../concepts/performance.md).
+## Evidence
 
-An edit must not stall the worker holding the engine. In a 14,000-rule ruleset,
-a full compile blocked a worker for 8.8 s, while the delta path blocked it for
-0.13 s, measured in a cloud container (estimate). Method: timed the compile
-block on a worker; corpus: 14,000 rules; box: cloud container. See
-[Performance](../concepts/performance.md).
+| Measured | Result |
+| --- | --- |
+| Rule edit at 14,000 rules | worker blocked 0.13 s instead of 8.8 s for a full compile |
+| Chaos: 300 files, 3 workers, 20 `kill -9`, a Postgres restart and a rule edit | 300 outcomes, 0 missing, 0 duplicates |
+| Keep-live over 5 rounds and a 200-file pass | 0 differences from a fresh hunt, median 107 times fewer bytes, 4.8 times faster |
 
-Durability comes from the catalog lease, not from a local cursor. Under chaos
-with 300 files, 3 workers, 20 kill signals, a database restart and a rule edit,
-the daemon produced 300 cursor positions and 300 outcomes with 0 missing and 0
-duplicates, measured in a cloud container (estimate). Method: chaos stress;
-corpus: 300 files; box: cloud container. See
-[Performance](../concepts/performance.md). A new group starts after its newest
-file, so to search what is already there you submit a normal hunt.
+All measured in a cloud container (estimate); see [Performance](../concepts/performance.md#livehunt-and-keep-live).
 
 ## Configuration
 
-| Setting | Default | When to change |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `webhook.url` | empty | Set the destination for new and gone matches of rule sets that have no webhook of their own. Empty sends nothing. |
-| `webhook.secret_file` | empty | Point at a file holding the signing secret when the receiver verifies HMAC-SHA256. |
-
-Only an admin can set a webhook URL when keeping a hunt live. The signing and
-retry rules are covered on [Webhooks and exports](webhooks-and-exports.md), and
-the keys are listed in [Configuration](../reference/configuration.md).
+| [`webhook.url`](../reference/configuration.md) | empty | Where new matches are POSTed when a set or kept hunt has no webhook of its own. |
+| [`webhook.secret_file`](../reference/configuration.md) | empty | File with the secret that signs each POST. |
 
 ## Design decisions and trade-offs
 
-Tracking catalog ids rather than index positions means a rebuild or a rollback
-does not disturb a standing search. The cost is that a brand new group starts
-after its newest file and misses what is already there, which is why a normal
-hunt is still needed for a first pass.
-
-One versioned ruleset with a namespace per set keeps a single engine loaded.
-An edit changes a shared object, so all groups move to the new version together
-instead of drifting apart. We chose that over one engine per set, which would
-cost more memory.
-
-A kept hunt can only take over verdicts when the rule plan, engine build and
-rule set are deterministic. Rules that read time, environment or unknown
-modules are excluded, because their old answers would not be safe to reuse.
+- **Follow catalog ids, not the index.** A rebuild or rollback of the index does not move a livehunt. The cost is that a new rule set does not search files already there; submit a normal hunt for those.
+- **One rule set for all sets.** One scanner and one pass per file serve every set. An edit therefore changes a shared object, and all groups move to the new version together.
+- **Reuse only what cannot change.** A kept hunt reuses a verdict only for a stored sample, which is written once, and only when the rules use modules whose answers depend on the file alone. A raw path can be written over, so it is always scanned again.
 
 ## Edge cases and failure modes
 
-- Cancelling a pass of a kept hunt turns keep-live off. A sweep-lane hunt
-  cannot be kept live at all.
-- A missing or slow webhook does not block the pass. The POST stays in the
-  outbox and is retried with the same idempotency key.
-- A retired file whose matches went away appears in the diff as gone. It is not
-  reported as a new match on a later pass.
-- A rule that cannot be compiled leaves the previous version in force. The
-  new version is only published after a successful delta compile.
+- A step that keeps losing its worker: after three lost leases its files get a `lease_lost` error instead of holding the job up.
+- Cancelling a pass of a kept hunt turns keep-live off. A hunt in the sweep lane cannot be kept live.
+- A webhook that is down does not block a pass; the POST waits in the outbox and is retried.
 
 ## Related
 
-- [Live hunt guide](../guides/livehunt.md)
-- [Performance](../concepts/performance.md)
+- [Run live hunts](../guides/livehunt.md)
 - [Webhooks and exports](webhooks-and-exports.md)
-- [HTTP API](../reference/api.md)
+- [Job pipeline and queue](job-pipeline-and-queue.md)
+- [Performance](../concepts/performance.md#livehunt-and-keep-live)

@@ -1,98 +1,77 @@
 # Rule translator
 
-This page explains how a YARA rule becomes an index query. The translation has one job: let the index skip files that cannot match, while never leaving out a file that does match.
+This page explains how a YARA rule becomes an index query. The translation has one job: let the index skip files that cannot match, and never leave out a file that does. Read it before you change `yx2ursa/` or `src/translator.py`.
 
-!!! note "In short"
-    - The old path used yaramod and yaraparse; the current path uses yx2ursa on the YARA-X parser and emits an intermediate representation.
-    - Literals of four bytes or more become exact grams, printable UTF-16LE becomes wide grams, shorter literals widen to all files, and a filesize leaf carries size bounds.
-    - If a rule has no usable gram, an unsupported modifier, an oversized query or a translation timeout, the hunt falls back to a full scan instead of a narrowed query.
+!!! info "In short"
+    - yx2ursa, a Rust library on the YARA-X parser, turns the rule's condition into a query that every matching file satisfies.
+    - It replaced yaramod and the Python yaraparse module, so the index query and the scan now read the rule with the same parser.
+    - When the translator has no trustworthy answer, the rule has no index plan and needs a full scan. A query is used whole or not at all.
 
-## 1. What it does and where it sits
+## What it does and where it sits
 
-The translator sits between admission and the index. Admission compiles a rule and asks the translator for a query; the index uses that query to return candidate files; the scan workers apply the real rule and remove the extras. The guarantee is one-way: the index returns a superset of matching files. Extra candidates cost scan time, but a missing candidate would be a wrong answer.
+The translator runs during admission, in the same child process as the YARA-X compile (see [Admission and lanes](admission-and-lanes.md)). Its query goes to the index, which returns candidate files; the scan workers then run the real rule on them (see [Scan workers](scan-workers.md)). Extra candidates only cost scan time. A missing candidate would be a wrong answer, so every rule the translator cannot constrain becomes "every file".
 
-Where the translator fits in the whole flow is shown in the architecture diagram linked from [Architecture](../concepts/architecture.md).
+![Two panels with the same layout. Before: rule text went to yaramod and the Python yaraparse module to make query text, and libyara parsed the rule a second time. Now: the YARA-X parser feeds yx2ursa, which makes a query, and the YARA-X compile shares that parse](../img/translator-before-after.svg)
 
-![Before, yaramod and yaraparse lowered a rule into a query; now, the YARA-X parser feeds yx2ursa, which emits an intermediate representation and then an index query](../img/translator-before-after.svg)
+*Notice that before, two different parsers read the rule; now one does.*
 
-*What to notice: the parser and the lowering now share one engine, and the intermediate representation is checked separately from the final query text.*
+## Before and now
 
-## 2. Before and now
-
-| What changed | Why it matters | Evidence |
+| | Before | Now |
 | --- | --- | --- |
-| yaramod and yaraparse replaced by yx2ursa on the YARA-X parser | Rule syntax and matching use one parser, so the query follows what the engine actually reads | 3,980 of 3,992 rule files translated, with 0 false negatives on the live index |
-| The lowering emits an intermediate representation before query text | The IR can be checked on its own, including the chunker and its seam bytes | Both the IR and the query text are evaluated in the equivalence harness |
-| A filesize leaf carries comparisons on file size | Size bounds cut candidate bytes before scanning | 6.4 times fewer candidate bytes and class A p95 from 2.5 s to 1.4 s |
-| `near` is optional and bounded by the chunk window | Close grams narrow chunked segments without breaking whole-file segments | 0 false negatives across 43,766 true pairs |
+| Parser | yaramod, separate from libyara | YARA-X's own parser |
+| Lowering | Python, to query text | Rust, to a small query tree, then text |
+| File size conditions | not used | sent to the index as size bounds |
 
-![A parsed rule becomes gram lookups, posting lists intersect shortest first, and the result is candidate file ids](../img/deep-dive-translator.svg)
+On 4,423 Malpedia files, 1,840 hunts found all 43,766 true file and rule pairs, with no false negative. Sending `filesize` bounds to the index cut candidate bytes 6.4 times. Both were measured in a cloud container (estimate); see [Performance](../concepts/performance.md#translation-and-correctness).
 
-*Notice that the gram lookups decide which files are read; the YARA-X scan still decides which ones match.*
+## How it works
 
-## 3. How it works
-
-1. The YARA-X parser produces a syntax tree. The lowering walks its condition and builds a "must" query: anything that satisfies the rule also satisfies the query.
-2. A conjunction becomes the conjunction of its parts' queries; a disjunction becomes their disjunction. Counts, `of` and `for ... of` become minimum-count nodes. Expressions the lowering cannot constrain become `all`.
-3. A pattern contributes its literals. Literals of four bytes or more use exact four-byte grams; printable UTF-16LE text uses wide grams; a literal of exactly three bytes gets a three-byte gram. Shorter literals give no gram, so that part becomes `all`.
-4. Size comparisons are collected only from the operands of a conjunction. Less than, at most, greater than and at least become size leaves; equality becomes both bounds. A comparison elsewhere adds no bound.
-5. The IR is turned into query text over a fixed character set and checked against the query limit. A rule that needs more than the limit gets no index plan at all.
+1. The lowering walks the rule's condition and builds a "must" query: anything that satisfies the rule also satisfies the query. `and` and `or` map to themselves; counts, `of` and `for ... of` become minimum-count nodes; anything it cannot constrain becomes "every file".
+2. Each string contributes the byte sequences it can match. Hex jumps, masks and not-bytes become gaps between fixed bytes. `xor` lists each key as its own sequence, `base64` gives one encoding per alignment, and `nocase` and `wide` add variants. In regexes, repeats that can match nothing, non-ASCII classes and lookarounds become gaps.
+3. Size comparisons that are operands of a top-level `and` become size bounds; `==` gives both bounds. A comparison anywhere else adds none.
+4. The query tree is written as text and checked against `yarax.translator_max_query`. A longer query, a version mismatch between the translator's parser and the YARA-X engine, or a query that selects every file means no plan.
+5. The index picks grams from each byte sequence: 4-byte grams for sequences of 4 bytes or more, wide grams for UTF-16LE text, a 3-byte gram only for a sequence of exactly 3 bytes. A shorter sequence constrains nothing.
 
 ```mermaid
 flowchart LR
-    R[Rule text] --> P[YARA-X parser]
-    P --> L[Lower condition]
-    L --> G[Gram and filesize leaves]
-    G --> I[IR]
-    I --> C{Within query limit?}
-    C -->|no| A[All files]
-    C -->|yes| Q[Index query]
-    A --> S[Full scan]
-    Q --> S
+    R[Rule] --> P[YARA-X parser]
+    P --> L[Lower the condition]
+    L --> Q[Query tree]
+    Q --> C{Fits and constrains?}
+    C -->|yes| I[Index query]
+    C -->|no| F[No plan: full scan]
 ```
 
-*What to notice: a limited or unconstrained rule widens to all files, and the whole query is used or nothing is.*
+*Notice that there is no path from an oversized query to a shortened one.*
 
-Hex jumps, masks and not-bytes become gaps between fixed bytes. `xor` enumerates its keys as separate patterns. Base64 becomes three encodings, one for each alignment of the text, trimmed to characters that do not depend on neighbouring bytes. `nocase` and `wide` widen the variants. Regexes are conservative: repetitions that can match nothing, non-ASCII classes and lookarounds become gaps. Inline flags add no constraint, so they are not used to narrow a query.
+Expansions are bounded. Too many alternatives, too many `xor` keys or too large a tree become "every file" for that part. The lowering of conditions has no catch-all branch, so a new parser form fails the build until someone handles it.
 
-Expansions are bounded. Too many alternatives, a wide key set or an oversized tree falls back to `all` rather than producing a query the index cannot run. An include or an unknown public rule does the same. The condition matcher has no catch-all branch, so a new parser form breaks the build until someone handles it.
+The query for a hunt can be read back through `GET /api/job/{id}/translation` (see [API reference](../reference/api.md)).
 
-## 4. Why it is faster and safer
+## Configuration
 
-The size leaf was the largest single change. On the D10 stack it cut candidate bytes by 6.4 times, took class A hunts routed to the sweep from 10 to 0 and cut class A p95 from 2.5 s to 1.4 s on a busy box. Method: the filesize leaf compared against the prior lowering; corpus: 4,423 Malpedia files and 2.59 GB in three segments; box: measured in a cloud container (estimate), with the p95 taken under load. Details in [Performance](../concepts/performance.md).
-
-Correctness is checked by an equivalence harness that evaluates the index query and YARA-X on the same inputs. A file that YARA-X matches but the query does not select is a false negative. The harness runs crafted cases, generated rules, planted bugs and real rule and file pairs, and evaluates both the IR and the query text. On the D10 gate it found 0 false negatives in 43,766 true pairs across 1,840 hunts. Method: held-out equivalence check; corpus: 43,766 true pairs; box: measured in a cloud container (estimate). Details in [Performance](../concepts/performance.md).
-
-The current translator translated 3,980 of 3,992 rule files, with 0 false negatives on the live index. On one signator pack the candidate counts were identical for all 1,687 rules: 11,764 candidates in total, p50 of 6, p95 of 13 and a maximum of 490. Method: batch translation and index lookup; corpus: 3,992 rule files and a 1,687-rule pack; box: live index. Details in [Performance](../concepts/performance.md).
-
-## 5. Configuration
-
-| Key | Default | When to change |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `yarax.translator_max_query` | `1048576` (1 MiB) | Raise only for rule sets that legitimately produce long queries and that you accept as full scans; an oversized query is dropped whole, never shortened. |
-| `yarax.translator_near` | `0` (off) | Enable on segments built with chunks so close grams narrow further. `true` means 256 bytes, the chunk window; a number sets the span. Keep it at or below 256. |
+| [`yarax.translator_max_query`](../reference/configuration.md) | `1048576` | Longest query in bytes. A longer one is dropped whole and the rule needs a full scan. |
+| [`yarax.translator_near`](../reference/configuration.md) | `0` | Ask for `near` nodes: strings whose matches lie within this many bytes. `true` means 256. Only helps on segments built with `--chunk-bytes`; 2 to 7 is refused as too short. |
 
-Both keys are described in [Configuration](../reference/configuration.md). The resulting query for a hunt is visible through `GET /api/job/{id}/translation`, listed in [API reference](../reference/api.md).
+## Design decisions and trade-offs
 
-## 6. Design decisions and trade-offs
+- **The engine's own parser.** A second parser can read a rule differently from the engine that scans it, and every difference is a chance to miss a file. Using YARA-X's parser removes that class of bug.
+- **Whole query or none.** Cutting a long query down could drop a branch and miss files. The cost is that a large, harmless rule set loses its index plan and is scanned in full.
+- **Translations are tied to a build.** A stored translation records the translator build that made it and is not reused by another build, even one with the same version number. During a mixed rollout hunts fall back to full scans rather than trust a stale plan.
+- **`near` is opt-in.** It helps only on chunked segments; on others it falls back to whole-file matching, which is still correct.
 
-`near` is opt-in because it only helps on chunked segments. On a segment without chunks the node falls back to whole-file matching, and the text form of a query drops locality while keeping the inner query. That is still a superset, but it can cost scan time. Spans of two to seven bytes are refused because they cannot be expressed safely.
+## Edge cases and failure modes
 
-The query text is checked against a fixed character set and capped at one MiB. Dropping the whole query avoids a partial translation that silently narrows a hunt. The price is that a large but harmless rule loses its index plan and is scanned fully.
+- An `include`, or a condition on a rule the translator cannot see, becomes "every file" for that part.
+- A translation that does not finish in time is remembered for `yarax.compile_retry_after` seconds, so the rule stops taking compile slots.
+- A rule whose query selects every file is refused unless slow queries are allowed and forced; see [Admission and lanes](admission-and-lanes.md).
 
-Translation is allowed only when the parser version equals the engine version and the build id matches. The build id is part of the cache key, so a translation made by another build is never reused. This makes a mixed rollout conservative: hunts fall back to full scans rather than trust a stale plan.
+## Related
 
-## 7. Edge cases and failure modes
-
-- Unsupported syntax or a modifier the lowering cannot constrain yields `all` for that part. The hunt still runs, but as a full scan; the translation endpoint shows the resulting query.
-- An oversized query is discarded whole. Admission treats the rule as slow, so it needs the slow-query setting to run, and the cost line shows a whole-corpus estimate.
-- A translation that runs past its deadline is remembered for the compile retry window. The slot is freed and the rule can be tried again later; meanwhile other submissions are not blocked.
-- A rule with an include or an unknown public rule widens to `all` rather than guessing at the referenced content.
-- An oversized expansion, a wide key set or a regex form that cannot be constrained becomes a gap or `all`. The scan stage, not the index, makes the final decision.
-
-## 8. Related
-
-- [Performance](../concepts/performance.md)
 - [Admission and lanes](admission-and-lanes.md)
 - [Scan workers](scan-workers.md)
+- [Performance](../concepts/performance.md#translation-and-correctness)
 - [Configuration](../reference/configuration.md)

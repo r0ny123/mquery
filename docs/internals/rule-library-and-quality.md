@@ -1,137 +1,64 @@
 # Rule library and quality
 
-This page explains how rule sets enter mquery and how a rule is checked before
-it is trusted. The library imports files or syncs git sources and keeps every
-version. The quality check searches a known-good group and a known-family group
-to report false positives and missed families.
+This page explains how rule sets enter mquery from files or git, and how the quality check tests a rule before you trust it. Read it before you change `src/library.py` or `src/quality.py`.
 
-> In short
-> - A file import or a git sync creates rule set versions with a diff between them.
-> - A git source defaults to branch main, glob *.yar and an interval of 86400 seconds.
-> - The quality check uses `goodware_group` and `family_group`, waits 20 s and runs at most 4 at once.
+!!! info "In short"
+    - Imported files and synced git sources become livehunt rule sets, with every version and its diff kept.
+    - The daemon searches the corpus once for each new or changed set; livehunt then matches it against new files.
+    - The quality check searches a goodware group for false positives and a family group for misses, within 20 seconds.
 
 ## What it does and where it sits
 
-The library is a store of rule sets, each with its own history and search. A
-change to a set is searched once over the corpus and picked up by livehunt for
-new files. The quality check is a separate tool that runs a candidate rule
-against two groups. In the
-[architecture picture](../concepts/architecture.md) both sit in the web service
-and hand searches to the queue.
-
-## Before and now
-
-| Component | Before | Now |
-| --- | --- | --- |
-| Rule source | Local files on disk | Imported files and synced git sources |
-| History | No stored versions | Each change saved as a version with a source diff |
-| Updates | Copy files by hand | Branch, glob and interval, with a sync command |
-| Check | Read the rule and guess | Search goodware and family groups and count hits and misses |
-| Access | Editor only | API endpoints and `mquery check` on the CLI |
-
-| What changed | Why it matters | Evidence |
-| --- | --- | --- |
-| Versions per set | A bad change can be identified and rolled back | History view shows who saved each version |
-| Bounded git sync | One source cannot consume the whole disk | 10,000 files per source, 1 MiB per file |
-| Two-sided quality check | False positives and missed families are both visible | Reported as goodware hits and family misses |
-| Concurrent cap | Checks cannot crowd out ordinary hunts | At most 4 checks per web process |
+Both are new; the old design had neither. The library feeds [livehunt](livehunt.md): each library file is a livehunt rule set named `<source>/<path>`. The daemon runs syncs and the corpus searches; the web service runs quality checks. How to use them is in [Rule library](../guides/rule-library.md) and [Check a rule](../guides/check-a-rule.md).
 
 ## How it works
 
-1. `mquery library import FILE` makes one rule set from a `.yar` file. A
-   directory adds every `.yar` and `.yara` file below it, named by its path in
-   that directory. Empty sets and sets YARA-X rejects are listed as failed.
-2. An admin adds a git source with an https URL, a branch or commit, a path glob
-   and an interval. The defaults are branch `main`, glob `*.yar` and 86400
-   seconds; 0 means sync only when asked.
-3. A sync is shallow and reads files straight from git's object store. No hooks,
-   filters, submodules or LFS objects run, and symlinks are skipped. One sync
-   takes at most 10,000 files, 1 MiB per file and 256 MiB in total.
-4. Each new or changed set is saved as a version and searched once over the
-   corpus. The history view lists every version and the diff of its source. A
-   metadata-only edit takes over the last search's results instead of scanning
-   again.
-5. The quality check takes a rule and optional family groups. It searches the
-   configured goodware group for false positives and the family group for
-   misses, waits up to `quality.timeout` and reports what it found.
+**Import and sync**
+
+1. `mquery library import` makes one rule set from a `.yar` file, or one per `.yar` and `.yara` file below a directory.
+2. An admin adds a git source: an https URL, a branch or commit (default `main`), a path glob (default `*.yar`, where `*` also matches `/`) and an interval in seconds (default 86400; 0 syncs only when asked).
+3. A sync fetches the tip shallowly into a fresh bare repository under `library.cache_dir`, within `library.max_bytes` and `library.fetch_timeout`. It reads matching files from git's object store; nothing is checked out, so no hook, filter, LFS or submodule runs, and symlinks are skipped. git runs with no user or system config.
+4. At most 10,000 files of at most 1 MiB each are taken. The files whose source changed are saved as one new livehunt version; files gone upstream are deleted. A file that is empty or that YARA-X rejects fails alone.
+5. The daemon then searches the corpus once for each set it has not searched in its current form. An edit that changes only metadata takes over the last search's results and scans nothing.
+
+**Quality check**
+
+1. `POST /api/yara/quality` (or `mquery check`) runs the rule as hidden searches over `quality.goodware_group` and `quality.family_group`, in the interactive lane.
+2. It waits up to `quality.timeout` seconds and reports the goodware matches and the family files the rule missed, with up to 5 examples of each. If time runs out, it answers with what it found and `complete` set to false.
+3. At most 4 checks run at once per web process. For a user who may download files, the search behind a family miss is kept for an hour, so `GET /api/job/{id}/explain?file=...` can say which step left the file out.
 
 ```mermaid
 flowchart LR
-    A[Import file] --> B[Saved rule set version]
-    C[Git sync] --> B
-    B --> D[Search over corpus]
-    B --> E[History and diff]
-    B --> F[Livehunt picks up new files]
-    G[Quality check] --> H[Goodware group]
-    G --> I[Family group]
-    H --> J[Hits and misses report]
-    I --> J
+    I[Import] --> V[New livehunt version]
+    G[Git sync] --> V
+    V --> S[One corpus search per changed set]
+    V --> L[Livehunt on new files]
+    Q[Quality check] --> GW[Goodware group]
+    Q --> F[Family group]
 ```
 
-## Why it is safer
-
-The quality check looks in both directions. A match in the goodware group is a
-false positive; a file in the family group that the rule misses is a recall
-gap. The check reports counts per rule, a short text line and the first examples
-of each, so a rule can be judged before it is put into a standing search.
-
-With `family_group` named, a user who may download files also gets the search
-of a family miss, kept until their next check or an hour. That lets
-`GET /api/job/{JOB}/explain?file=FILE` say which step left the file out.
-Check searches run in the interactive lane and stay out of job lists, so these
-groups should be small.
-
-The git fetch is deliberately narrow. Reading the object store directly avoids
-running code from the source repository, and the file and byte caps bound what
-a single sync can do. Private hosts are refused unless
-`webhook.allow_private_networks` is set.
+*Notice that a sync never scans the corpus itself; it saves a version, and the search follows from that.*
 
 ## Configuration
 
-| Key | Default | When to change |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `library.cache_dir` | empty | Put sync checkouts on a disk with room for one full source. |
-| `library.max_bytes` | `268435456` (256 MiB) | Raise for a large source, lower to bound disk use. |
-| `library.fetch_timeout` | `300` | Raise for a slow host. |
-| `quality.goodware_group` | empty | Name the groups of known-good files; empty turns that half off. |
-| `quality.family_group` | empty | Name the groups of files a rule should match. |
-| `quality.timeout` | `20` | Seconds a check waits before reporting what it has so far. |
-
-An admin adds git sources through `mquery library source` and the API. The keys
-are listed in [Configuration](../reference/configuration.md) and the endpoints
-in [HTTP API](../reference/api.md).
+| [`library.cache_dir`](../reference/configuration.md) | empty | Where syncs fetch git sources. |
+| [`library.max_bytes`](../reference/configuration.md) | `268435456` | Most bytes one sync may fetch. |
+| [`library.fetch_timeout`](../reference/configuration.md) | `300` | Seconds one fetch may take. |
+| [`quality.goodware_group`](../reference/configuration.md) | empty | Groups of known-good files; empty skips that half. |
+| [`quality.family_group`](../reference/configuration.md) | empty | Groups of files the rule should match; empty skips that half. |
+| [`quality.timeout`](../reference/configuration.md) | `20` | Seconds a check waits. |
 
 ## Design decisions and trade-offs
 
-Every change is saved as a version rather than overwriting a set, because the
-history and diff are the only way to explain why a rule's results changed. The
-extra storage is small compared with the searches it triggers.
-
-A sync searches each changed set once instead of using livehunt alone. That
-gives a complete view of the corpus at the time of the change, at the cost of a
-search per version. A metadata-only edit reuses results, since the rule plan is
-unchanged.
-
-The quality check is a bounded preview, not a certification. It waits a fixed
-20 seconds and reports what it found by then, so a large group gives a partial
-answer. Keeping the groups small is the trade-off for a fast check.
-
-## Edge cases and failure modes
-
-- An empty set or one YARA-X rejects is listed as failed. The other sets in the
-  same import are still saved.
-- A sync that takes too many files, too many bytes or too long is given up, and
-  the source keeps its previous state.
-- A git URL on a private or loopback address is refused unless explicitly
-  allowed, so a source cannot reach services inside the network.
-- A check that runs out of its 20 s window answers with `complete` set false and
-  the hits and misses found so far.
-- With either group empty, that half of the check is skipped and the report
-  contains only the other side.
+- **Keep every version.** The history and diff are the only way to explain why a rule's results changed. The storage is small next to the searches a change triggers.
+- **Read git objects, never check out.** Nothing from the source repository runs on the server. Hosts on private networks are refused unless `webhook.allow_private_networks` is set, the same rule as for webhooks.
+- **A short, bounded check.** The quality check is a preview. With large groups it returns a partial answer, so keep the groups small.
 
 ## Related
 
-- [Rule library guide](../guides/rule-library.md)
-- [Check a rule guide](../guides/check-a-rule.md)
-- [Configuration](../reference/configuration.md)
+- [Rule library](../guides/rule-library.md)
+- [Check a rule](../guides/check-a-rule.md)
+- [Livehunt](livehunt.md)
 - [HTTP API](../reference/api.md)

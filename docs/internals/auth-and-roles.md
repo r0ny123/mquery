@@ -1,135 +1,86 @@
 # Auth and roles
 
-This page explains who may submit, view and change hunts in mquery. Roles are
-checked on every request, and the same rules apply to the web UI, the HTTP API
-and the SDK.
+This page explains who may submit, read and change hunts. The checks run in the web service, so the interface, the HTTP API and the SDK follow the same rules. Read it before you add an endpoint or change `get_user_roles` in `src/app.py`.
 
-> In short
-> - With authentication off every caller has every role; with it on a signed-in user starts with nobody.
-> - Tokens are JWT RS256 with the audience account; roles come from the token plus `auth_default_roles`.
-> - Results and tags are owner-scoped, and only an admin may set a webhook URL.
+!!! info "In short"
+    - With authentication off every caller is an admin. With it on, a caller without a valid token has no roles.
+    - Tokens are JWTs signed with RS256 for the audience `account`; a user's roles are the token's roles plus `auth_default_roles`.
+    - Users see and change only their own hunts unless they hold an all-hunts role; only such a role may set a webhook.
 
 ## What it does and where it sits
 
-Authentication answers who the caller is. Roles answer what the caller may do.
-Both are checked in the web service before a rule is admitted, before results
-are read and before a hunt is changed. In the
-[architecture picture](../concepts/architecture.md) this is a gate in the web
-box, ahead of the queue and the workers.
+Each endpoint names the roles that may call it. Before the route runs, the web service reads the caller's token, works out the caller's roles and refuses the request if none fits. See [Web, UI, and HTTP API](web-and-api.md) for where this sits in a request.
 
 ## Before and now
 
-| Component | Before | Now |
-| --- | --- | --- |
-| Default with auth off | Not modelled | Admin, so a fresh install works without setup |
-| Default with auth on | Not modelled | Nobody, so a new account gets nothing until roles are granted |
-| Role set | Coarse access | nobody, user and admin, plus four action roles |
-| Result visibility | Shared list | Owner-scoped hunts, matches and tags unless admin |
-| Webhook URL | Any manager | Admin only |
+The roles and the owner checks on hunts are inherited from the old design. What changed is who gets roles by default.
 
-| What changed | Why it matters | Evidence |
+| | Before | Now |
 | --- | --- | --- |
-| Nobody default | A new account cannot read other users' results by accident | Applied when `auth_enabled` is true |
-| Action roles | Fine grants without giving away admin | view, manage, list and download actions |
-| Owner scope | One user cannot retag another user's matches | `user` implies all four actions on own hunts |
-| Admin-only webhook | A URL cannot be set to an internal address by a normal user | Checked on keep-live and rule set changes |
+| `auth_default_roles` unset | `admin` for everyone | `admin` with auth off, `nobody` with auth on |
+| Caller without a token, auth on | got the default roles, so admin unless configured | no roles: 401 |
+| Unknown role name in the setting | error when a request read it | refused when the setting is saved |
+| Tags on matches, webhooks | did not exist | tags removable only by their author; a webhook needs an all-hunts role |
 
 ## How it works
 
-1. A request reaches the web service with a bearer token, or without one when
-   authentication is off.
-2. With authentication on, the token is a JWT signed with RS256. Its audience
-   must be `account`, and its signature is checked with the public key from
-   `openid_secret`.
-3. The roles in the token are combined with `auth_default_roles`. Unknown role
-   names are refused when the setting is saved.
-4. Each endpoint requires a role. The action roles are `can_view_queries`,
-   `can_manage_queries`, `can_list_queries` and `can_download_files`. The `user`
-   role implies all four; `admin` implies them too and may manage all hunts and
-   library sources.
-5. A manager who is not an admin can only change their own hunts, and tags on
-   matches are limited to hunts they own.
+1. With authentication off, role checks are skipped and every caller may do everything.
+2. With it on, a request without an `Authorization` header is anonymous and has no roles. A header that is not `Bearer <token>`, or a token with a bad signature, wrong audience or past expiry, gets 401.
+3. A valid token's roles are read from `resource_access.<openid_client_id>.roles` and joined with `auth_default_roles`.
+4. Each role expands to the roles it implies (table below). If none of the endpoint's roles is among them, the caller gets 401 when anonymous and 403 otherwise.
+5. Routes on one hunt then check ownership: a caller without `can_manage_all_queries` may change only hunts they submitted, and one without `can_list_all_queries` lists only their own.
+
+| Role | Implies |
+| --- | --- |
+| `nobody` | nothing |
+| `user` | `can_view_queries`, `can_manage_queries`, `can_list_queries`, `can_download_files`, `can_view_queues` |
+| `admin` | `user`, `can_list_all_queries`, `can_manage_all_queries`, `can_manage_queues` |
 
 ```mermaid
 flowchart LR
-    A[Request with bearer token] --> B{Auth enabled?}
-    B -->|no| C[All roles]
-    B -->|yes| D[Verify RS256 signature and audience account]
-    D --> E{Valid token?}
-    E -->|no| F[401]
-    E -->|yes| G[Token roles plus auth_default_roles]
-    G --> H{Role for this endpoint?}
-    H -->|no| I[403]
-    H -->|yes| J{Owner or admin?}
-    J -->|no| I
-    J -->|yes| K[Allow]
+    A[Request] --> B{Auth on?}
+    B -->|no| K[Allowed]
+    B -->|yes| C{Token?}
+    C -->|none| N[No roles]
+    C -->|invalid| U[401]
+    C -->|valid| R[Token roles plus defaults]
+    N --> H{Role fits?}
+    R --> H
+    H -->|no| F[401 or 403]
+    H -->|yes| O{Owner or all-hunts role?}
+    O -->|no| F
+    O -->|yes| K
 ```
 
-## Why it is safer
-
-The two defaults are chosen so that neither a fresh install nor a new account
-is over-privileged by accident. With authentication off, role checks are
-skipped and everyone is admin, which is what makes a first search work with no
-setup. With authentication on, the default is nobody, so a user gets nothing
-until roles are granted.
-
-Owner scope is applied to results and tags, not just to hunt submission. A
-user who may manage can cancel and retag only their own hunts. `query_allow_slow`
-is a separate admin gate: a rule that would scan the whole collection is
-refused unless it is true and the caller confirms the search.
-
-The web service adds security headers to its responses. They are fixed by the
-service and have no setting here.
+*Notice that an anonymous caller never gets the default roles when authentication is on.*
 
 ## Configuration
 
-| Key | Default | When to change |
-| --- | --- | --- |
-| `auth_enabled` | off | Turn on before exposing the service to other users. |
-| `auth_default_roles` | none | Grant roles to every signed-in user on top of their token roles. |
-| `openid_url` | none | Set the OpenID Connect base URL. |
-| `openid_client_id` | none | Set the client whose roles are read from the token. |
-| `openid_secret` | none | Set the public key used to verify tokens, required once auth is on. |
-| `query_allow_slow` | off | Allow whole-collection searches, with confirmation on each request. |
+These keys live in the database and an admin edits them on the Config page; see [Configuration](../reference/configuration.md).
 
-These keys are stored in the database and edited on the Config page by an
-admin, not read from the environment. The full list is in
-[Configuration](../reference/configuration.md) and the role required by each
-endpoint in [HTTP API](../reference/api.md).
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auth_enabled` | off | Turn authentication on. |
+| `auth_default_roles` | unset | Roles every signed-in user gets on top of the token's. Unset means `nobody` with auth on. |
+| `openid_url` | none | OpenID Connect base URL; also allowed in the interface's content security policy. |
+| `openid_client_id` | none | The client whose roles are read from the token. |
+| `openid_secret` | none | Base64 DER public key that verifies tokens. Required with auth on. |
 
 ## Design decisions and trade-offs
 
-Roles are attached to actions, not to pages, so the API and the UI enforce the
-same rules. The cost is a longer list of names to understand, but a grant can
-be narrow, for example download without manage.
-
-Admin is the default only when there is no authentication to bypass. Once tokens
-are in use, the safe default is nobody. That change in default is intentional
-and is the most common source of a surprising 403 after enabling auth.
-
-Webhook URLs are admin-only because a URL is an outgoing request from the
-server. A normal user being able to set one would turn the service into a way
-to reach internal addresses.
-
-Upgrading from 1.x: read the [upgrade section](../guides/operate.md) before
-turning `auth_enabled` on.
+- **No roles by default once auth is on.** An install that turns on authentication does not leave anonymous callers as admins. The cost is a 403 for every user until roles are granted in the identity provider or in `auth_default_roles`; this is the most common surprise after turning auth on.
+- **Webhooks need an all-hunts role.** A webhook is an outgoing request from the server, so letting any user set one would let them make the server call internal addresses.
+- **Tags belong to their author.** Tags are on catalog files and show in every hunt that matched the file, so only the user who set a tag may take it off.
 
 ## Edge cases and failure modes
 
-- A token with the wrong audience, a bad signature or an unknown key is refused
-  with 401. No roles are granted from it.
-- A signed-in user with no roles can still reach the public server info
-  endpoint, but gets 403 on hunt and library endpoints.
-- Turning auth on without setting `openid_secret` prevents tokens from being
-  verified. Set it first.
-- An unknown name in `auth_default_roles` is refused when the setting is saved,
-  so a typo cannot silently grant nothing.
-- A non-admin who sets a webhook on a kept hunt gets 403; the pass itself is
-  still allowed.
+- Auth on without `openid_secret`: every request with a token fails with a server error, because the token cannot be checked. Set the key first.
+- A user with a valid token and no roles can call `GET /api/server` and `GET /api/health`, which need none, and gets 403 elsewhere.
+- A non-admin who keeps a hunt live with a webhook URL gets 403.
 
 ## Related
 
-- [Operate: authentication](../guides/operate.md)
+- [Operate: authentication](../guides/operate.md#authentication)
 - [Configuration](../reference/configuration.md)
 - [HTTP API](../reference/api.md)
 - [Webhooks and exports](webhooks-and-exports.md)
