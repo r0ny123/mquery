@@ -14,7 +14,7 @@ Access depends on two settings:
 | on | `false` | Requests with a bearer token of an admin. |
 | on | `true` | Anyone who can reach the web server. |
 
-A Prometheus server usually can't get a login token, so with authentication on set `MQUERY_METRICS_PUBLIC=true` on the `web` service and block `/metrics` at the reverse proxy for everyone else. See [Monitor](../how-to/monitor.md#metrics).
+A Prometheus server usually can't get a login token, so with authentication on set `MQUERY_METRICS_PUBLIC=true` on the `web` service and block `/metrics` at the reverse proxy for everyone else. See [Monitor](../guides/operate.md#metrics).
 
 ```yaml
 scrape_configs:

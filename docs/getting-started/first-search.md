@@ -78,6 +78,6 @@ match count and duration.
 
 ![Recent jobs with rule names, authors, progress, match counts and durations](../img/recent-jobs.png)
 
-The next pages cover [search controls](../how-to/search.md), the
-[results workbench](../how-to/read-results.md) and
-[live hunts](../how-to/livehunt.md).
+The next pages cover [search controls](../guides/search.md), the
+[results workbench](../guides/read-results.md) and
+[live hunts](../guides/livehunt.md).
