@@ -1,0 +1,89 @@
+# Performance
+
+This page collects the measurements behind mquery's design. Each one gives the number, what was measured and where, so you can judge how far it carries.
+
+!!! info "In short"
+    The leased Postgres queue made a 20,000-file hunt about 4.9 times faster than Redis and rq on the same host. A worker spends about 55 us of CPU per benign file instead of about 1,190 us. Reserved workers keep a selective hunt near its solo time while broad hunts run. Most numbers come from a 4-vCPU cloud container and are estimates.
+
+## How we measure
+
+- **Cloud container:** 4 shared vCPU Xeon at 2.10 to 2.30 GHz, about 15 GiB RAM, SSD storage. Numbers taken there are marked "measured in a cloud container (estimate)", because the CPU is shared.
+- **Quiet box:** a host with load below about 1.5. Runs under load above 2 were thrown away.
+- **Before:** the old design, with Redis and rq, libyara, yaramod and the C++ ursadb daemon over ZMQ.
+- Where several runs were taken, the headline is the median. When two measurements of the same thing disagree, the later one wins and is the one shown.
+
+## Hunt and queue
+
+![Two pairs of horizontal bars, grey for before and violet for now: the 20,000-file hunt falls from 20.81 s to 4.21 s and the Malpedia broad hunt from 4.06 s to 3.16 s](../img/perf-hunt-time.svg)
+
+*Notice that the gain is largest on the many-file hunt, where the old design paid a fixed cost for every 50-file batch.*
+
+- **End-to-end hunt:** 20,000 files, four workers, 20.81 s before and 4.21 s now (4.9x). A broad hunt over Malpedia took 4.06 s before and 3.16 s now (1.29x). Same host and index for both, measured in a cloud container (estimate).
+- **Where the old time went:** one old agent scanned 56,355 benign files (3.83 GiB) in 79.24 s, 711 files/s, on the quiet box. Only about 41% of its CPU was libyara rule matching. The rest was per-batch overhead: a fork, a new database connection, five SQL round trips, a rule compile and a pop, about 1.15 ms per file against about 0.5 ms of scanning.
+- **Dispatch alone:** a harness that only hands out 50-file batches to four workers measured 24 batches/s for Redis and rq, 448 for the leased Postgres table with synchronous commit, and 2,249 without it. mquery commits leases and heartbeats without waiting for the disk and results with it, so its rate lies between the two.
+- **Fault tolerance:** rq lost 15 of 20 batches when a worker host was killed and 2,924 of 3,000 when Redis restarted. In a one-hour chaos run the leased queue served 764,705 batches (212.4/s) to 32 workers through 1,763 `kill -9` signals and 59 cancels, with 0 lost and 0 delivered twice, measured in a cloud container (estimate).
+- **Streaming candidates:** a sweep over one million files used to load every candidate path at once. Streaming them in ranges cut peak memory from 522.4 MB to 2.9 MB and time to the first batch from 12.97 s to 0.16 s, measured in a cloud container (estimate). Both runs are of the new design, before and after this change.
+
+![Three horizontal bars for dispatched 50-file batches per second: 24 for Redis and rq in grey, 448 and 2,249 for Postgres with and without synchronous commit in violet](../img/perf-dispatch.svg)
+
+*Notice that even the slowest Postgres setting hands out batches about 18 times faster than rq did.*
+
+## Scan speed
+
+![One pair of horizontal bars for worker CPU per benign file: 1,190 us before in grey and 55 us now in violet](../img/perf-scan-cpu.svg)
+
+*Notice that most of the drop is overhead that no longer exists, not faster matching. The two runs were on different hosts.*
+
+- **Worker CPU per file:** 1,125 to 1,190 us before on 56,355 benign files (quiet box). Now 55.2 us on 56,289 benign files with the worker pinned to one CPU, down from 70.6 us after a fix to the read path; syscalls per file fell from 16.04 to 7.48. Measured in a cloud container (estimate).
+- **Engine:** on Malpedia signator candidates, one thread including reads, YARA-X scanned 1.08 GiB/s and libyara 0.44 GiB/s. A later run of the current worker reached 1.26 GiB per CPU second, measured in a cloud container (estimate).
+- **Threads:** the patched YARA-X build that releases the GIL and scans memory-mapped files gave 743 files/s with 4 threads against 174 for the stock build (1,500 Malpedia files, 1,687 signator rules), and used 40 to 55% less memory than 4 processes. Measured in a cloud container (estimate). It needs Python 3.11 or newer.
+- **Slow rules:** on 100 Malpedia files the full Yara-Rules set took 117.05 s; 3 of its 12,911 rules caused 97.9% of that time. A slow rule hurts every hunt that shares its batch, which is why rule cost decides the lane (see [Admission and lanes](../internals/admission-and-lanes.md)).
+
+![One pair of horizontal bars for scan throughput on the same files and rules: 0.44 GiB/s for libyara in grey and 1.08 GiB/s for YARA-X in violet](../img/perf-scan-speed.svg)
+
+*Notice that the engine alone gives about 2.5 times; the larger per-file gain above comes from removing overhead.*
+
+## Selective hunts beside broad ones
+
+![Three pairs of horizontal bars for selective hunt p50 latency, grey with lanes off and violet with two of four workers reserved: alone 0.116 and 0.114 s, behind one broad hunt 1.292 and 0.113 s, behind two 0.763 and 0.132 s](../img/perf-lanes.svg)
+
+*Notice that with reserved workers the selective hunt takes the same time whether broad hunts run or not.*
+
+- With lanes off, a selective hunt submitted while one broad hunt ran took 1.292 s p50 instead of 0.116 s alone. With two of four workers reserved it took 0.113 s. Measured in a cloud container (estimate).
+- The price is broad throughput: four broad hunts at once took 7.41 s instead of 5.00 s with the reservation on, about 1.5 times longer.
+- In the old design the same effect was far larger: on the quiet box a 0.70 s selective hunt took 14.27 s p50 behind one broad hunt and 35.59 s behind two.
+
+## Translation and correctness
+
+- **No missed files:** on 4,423 Malpedia files in 3 segments, 1,840 hunts found all 43,766 true file and rule pairs, 0 false negatives, measured in a cloud container (estimate).
+- **Coverage:** YARA-X parsed and translated 3,980 of 3,992 public rule files; the other 12 are rejected with an error.
+- **File size in the index query:** sending a rule's `filesize` condition to the index cut candidate bytes 6.4 times, took the broad hunts sent to the sweep lane from 10 to 0 and the p95 hunt time from 2.5 s to 1.4 s on a busy box, measured in a cloud container (estimate).
+- **Metadata records:** rules with no strings, checked against stored file metadata, matched 2,136 true pairs with 0 missed and 0 extra over 26,534 files. They read far fewer bytes but were 1.4 to 2.2 times slower in wall time, so they are off by default.
+
+## Livehunt and keep-live
+
+- **Rule edits:** recompiling a full rule set blocked a worker for 5.5 s at 11,000 rules and 7.9 s at 14,000. A delta compile of the changed rules takes 22 to 85 ms, and an edit now blocks a worker for 0.13 s instead of 8.8 s at 14,000 rules.
+- **Livehunt chaos:** 300 files, three workers, 20 `kill -9` signals, one Postgres restart and one rule edit gave 300 outcomes, 0 missing and 0 duplicates, measured in a cloud container (estimate).
+- **Keep-live:** rerunning a finished hunt on each new index generation gave 0 differences from a fresh hunt over 5 rounds, reading a median of 107 times fewer bytes and running 4.8 times faster, measured in a cloud container (estimate).
+- **Canaries:** on 4,051 Malpedia files the auditor found 13 of 13 planted faults with its relaxed sampling and 0 of 13 with uniform sampling.
+
+## Storage
+
+- **Sample store:** zstd level 3 frames with checksums saved 33.5% of disk on Malpedia and 51.9% on SOREL. Decoding cost 6.9 to 9.1% of scan CPU. Stored and raw files gave 0 differences in results.
+- **Shared sweep:** batching many hunts into one pass over 6.13 GB of SOREL with 516 rules ran at 0.968 of the in-process scan rate. Cost-model arithmetic puts one shared pass at about 2.5 times cheaper than separate passes for 3 hunts, 5.9 times for 10 and 12.6 times for 33.
+
+## Cost and sizing
+
+![One pair of horizontal bars for sample storage cost per TB-month: 23.5 dollars for cloud object storage in grey and at most 1.9 dollars for an owned box in violet](../img/perf-cost.svg)
+
+*Notice that the cloud figure is object storage alone, before any compute.*
+
+- **Reference box (estimate):** 8 to 16 cores, 32 to 64 GB RAM, a 2 TB NVMe disk and 4 x 20 TB hard disks, about $2,000 to $2,900, drawing 120 to 200 W. It holds about 35 TB of samples and about 24 TB of index. Written off over 4 years that is $1.3 to $1.9 per TB-month.
+- **Broad sweep time (estimate):** CPU seconds per GB fit 3.2 + 0.038 x rules^0.58 on SOREL and 2.05 + 0.073 x rules^0.48 on Malpedia. On 35 TB, 300 to 500 rules take about 8 to 11 hours on 4 cores and 2 to 2.8 hours on 16. These are arithmetic from the fitted curves, not a production run.
+
+## Related
+
+- [What changed](what-changed.md)
+- [Job pipeline and queue](../internals/job-pipeline-and-queue.md)
+- [Scan workers](../internals/scan-workers.md)
+- [Operate](../guides/operate.md)

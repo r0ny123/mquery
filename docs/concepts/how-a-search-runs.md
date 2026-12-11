@@ -1,0 +1,53 @@
+# How a search runs
+
+This page follows one hunt from `POST /api/query` to the certificate written when it finishes. It is for contributors who need to know where each step happens.
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant API as Web and API
+    participant Admission as Admission and translator
+    participant DB as Postgres jobdelivery
+    participant Index as ursadb segments
+    participant Worker as Scan worker
+    participant Canary as Canary auditor
+
+    You->>API: POST /api/query with a YARA rule
+    API->>Admission: compile and translate in a bounded child
+    Admission-->>API: compiled ruleset, index query, warnings
+    API->>DB: create hunt, pin segment generation, choose lane
+    Worker->>DB: lease the select step
+    Worker->>Index: select candidate ids on pinned segments
+    Index-->>Worker: candidate ids
+    Worker->>DB: write candidates in 50-file batches
+    loop until no batch is left
+        Worker->>DB: lease a batch
+        Worker->>Worker: read bytes and scan with YARA-X
+        Worker->>DB: record verdict, bytes and CPU time
+    end
+    Worker->>DB: finish the hunt and write its certificate
+    Canary->>DB: claim the audit
+    Canary->>Index: sample files the index left out
+    Canary-->>DB: audit result on the certificate
+```
+
+## The walk
+
+1. Submit. You send the rule to `POST /api/query`, or use the web UI, which sends the same request. The [web service](../internals/web-and-api.md) is the only entry point for a hunt.
+2. Compile and translate. [Admission](../internals/admission-and-lanes.md) compiles the rule once in a child process bounded by time and memory. The same child uses the [translator](../internals/rule-translator.md), which reads the YARA-X parser tree, to build the index query. The query may select extra files, but never a file the rule matches.
+3. Accept or refuse. A rule with no usable gram widens to every file, so it is refused unless the server allows it and the caller forces it. A rule whose translation is oversized or unavailable is dropped as a whole, never shortened.
+4. Create the job. The web service writes the job and one select step per dataset to the `jobdelivery` table, pins the current segment generation for each group and chooses a lane. The lanes are interactive, batch and sweep, in that priority order. The [job pipeline](../internals/job-pipeline-and-queue.md) owns this step.
+5. Select. A worker leases the select step from Postgres and runs the index query on the pinned segments. The [index client](../internals/index-client.md) returns catalog ids whose grams could satisfy the query. Files added after that generation are not in it yet, so they are all candidates. Pinning the generation means a newer index cannot affect this hunt.
+6. Batch. The worker writes those candidates back to Postgres in batches of up to 50 files. The first 128 batches are queued and the rest wait, so a later hunt does not queue behind all of them.
+7. Scan. The worker leases a batch, reads each file once and scans the bytes with YARA-X in a child process. It records one verdict per file, plus bytes and CPU time. See [scan workers](../internals/scan-workers.md).
+8. Report progress. Matches and counts become visible while the hunt runs. A broad rule waiting in the sweep lane shares one pass over the collection with other waiting rules; each hunt still counts its own candidates.
+9. Finish. When every candidate has a verdict the hunt is `done`. If some files could not be scanned, after a timeout or a read error, it is `incomplete`, so a missing result is never shown as no match. The last batch triggers the [certificate](../internals/certificates-and-canaries.md): coverage counts and sha256 digests, not the full file list.
+10. Audit. When canaries are enabled, an auditor thread claims the finished hunt and samples files the index left out under a relaxed plan. Its result is attached to the same certificate.
+11. Read. You fetch matches and the job record through the API, along with the translation and the explanation of why each file was or was not a candidate.
+
+## Related
+
+- [Certificates and canaries](../internals/certificates-and-canaries.md)
+- [Admission and lanes](../internals/admission-and-lanes.md)
+- [Job pipeline and queue](../internals/job-pipeline-and-queue.md)
+- [Architecture](architecture.md)

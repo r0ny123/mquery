@@ -1,0 +1,70 @@
+# Certificates and canaries
+
+This page explains the two records a finished hunt can carry. The certificate says which files were in scope and what happened to them. The canary checks the other side: a sample of the files the index left out. Read it before you change `src/huntcertificate.py`, `src/huntcanary.py` or `src/lib/canaryplan.py`.
+
+!!! info "In short"
+    - A certificate holds counts and a sha256 digest of the candidate ids, not a list of them, and can be checked again later.
+    - With `canary.enabled`, a finished hunt that excluded files gets one audit: a sample of excluded files is scanned with a widened plan.
+    - An audit has a budget of 10 CPU seconds and 32 files; on 4,051 Malpedia files it found 13 of 13 planted faults.
+
+## What it does and where it sits
+
+Both are new; the old design recorded neither. The certificate is written when a hunt finishes and is shown on its job page. The canary is a separate audit that runs afterwards in the same group, one at a time per group. How to read both is in [Read results](../guides/read-results.md).
+
+## How it works
+
+**Certificate**
+
+1. The hunt's scope is recorded from its pins: when the pin was taken, the generation's manifest hash, the catalog row count, the rows rechecked and retired, and the count and digest of files not yet indexed.
+2. The candidate count is recorded with `candidate_digest`, a sha256 over the distinct candidate ids in ascending order. A hunt in a shared sweep has no digest, because its candidates came from the shared pass.
+3. The rule plan hash, the YARA-X build hash and the outcome counts are added. Files answered from an earlier hunt's results count as reused.
+4. A later check replays the scope from the pins and compares counts and digest; it does not need a stored list of ids.
+
+**Canary**
+
+1. A hunt that finished with coverage verified and with files excluded by the index queues one audit, if `canary.enabled` is on.
+2. The auditor widens the hunt's index plan: it admits every file the plan admits, plus files one gram, one branch of a threshold, a `near` or a size step away. A fault in the index or the translator is most likely to drop exactly those files.
+3. It draws up to 32 excluded files that the widened plan admits, reads at most 16 MiB of each and scans them with the hunt's rules, within 10 CPU seconds.
+4. The result is attached to the certificate: `complete`, `partial` when the budget ran out, `miss` when an excluded file matched, or `unavailable` with a reason.
+
+```mermaid
+flowchart LR
+    H[Hunt finishes] --> C[Certificate]
+    C --> E{Canary on and files excluded?}
+    E -->|no| N[No audit]
+    E -->|yes| P[Widen the plan]
+    P --> D[Draw up to 32 excluded files]
+    D --> S[Scan within 10 CPU s]
+    S --> R[complete, partial, miss or unavailable]
+```
+
+*Notice that the canary only scans files the hunt skipped; it never repeats the hunt.*
+
+## Evidence
+
+On 4,051 Malpedia files with planted index faults, the widened draw found 13 of 13 faults and a uniform draw over all excluded files found 0 of 13. See [Performance](../concepts/performance.md#livehunt-and-keep-live).
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| [`canary.enabled`](../reference/configuration.md) | `false` | Audit finished hunts that excluded files. |
+
+## Design decisions and trade-offs
+
+- **A digest, not a list.** The certificate stays small and still shows whether the candidate set changed. It cannot say which id changed; for that, run the hunt again and compare.
+- **A widened draw, not a uniform one.** Index faults drop files close to what the plan admits, so sampling there finds them; a uniform sample over millions of excluded files almost never does.
+- **Off by default.** The audit spends CPU on files the index said to skip. The budget keeps it small, and one auditor per group keeps it from competing with real scans.
+
+## Edge cases and failure modes
+
+- Listing the excluded files is bounded at 65,536 ids and 3 seconds of database time. Past that, the auditor tries random ids for at most 0.5 CPU seconds.
+- An audit that fails is retried up to 3 times, then recorded as `unavailable` with a reason, such as the pinned generation being gone. It never reports coverage it did not check.
+- A worker with file filter plugins cannot audit; the result is `unavailable`.
+
+## Related
+
+- [Read results](../guides/read-results.md)
+- [Rule translator](rule-translator.md)
+- [Index client](index-client.md)
+- [Configuration](../reference/configuration.md)

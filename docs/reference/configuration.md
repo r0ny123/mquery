@@ -52,7 +52,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
 | `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
 | `scrub_days` | `MQUERY_SCRUB_DAYS` | integer | `30` | Days between full verifications of each index segment. The indexer scrubs by this period (`--scrub-days` overrides it there), and `/api/health` warns about segments overdue by twice this. |
-| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a hard disk](../how-to/fast-disk.md). |
+| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a hard disk](../guides/operate.md#fast-disk). |
 
 ## yarax
 
@@ -71,7 +71,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `compile_retry_after` | `YARAX_COMPILE_RETRY_AFTER` | integer, seconds | `600` | How long to remember that the translator gave no answer for a rule, so the same rule doesn't keep taking compile slots. |
 | `worker_memory` | `YARAX_WORKER_MEMORY` | integer, bytes | `0` | Address space limit of each worker's scan process. `0` means no limit. |
 | `translator_max_query` | `YARAX_TRANSLATOR_MAX_QUERY` | integer, bytes | `1048576` (1 MiB) | Longest index query the translator may produce. A rule whose query is longer gets no index plan, so it counts as a slow rule (see `query_allow_slow`). |
-| `translator_near` | `YARAX_TRANSLATOR_NEAR` | boolean or integer, bytes | `0` (off) | Ask the index for strings whose grams lie close together, so that chunked segments narrow searches further. `true` means 256 bytes, the window chunked segments are built with. A number sets the span; 2 to 7 are refused. Keep it at or below 256, or those strings fall back to whole-file matching. Only helps on segments built with `--chunk-bytes`. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
+| `translator_near` | `YARAX_TRANSLATOR_NEAR` | boolean or integer, bytes | `0` (off) | Ask the index for strings whose grams lie close together, so that chunked segments narrow searches further. `true` means 256 bytes, the window chunked segments are built with. A number sets the span; 2 to 7 are refused. Keep it at or below 256, or those strings fall back to whole-file matching. Only helps on segments built with `--chunk-bytes`. See [Index chunks](../guides/add-samples.md#index-chunks-for-closer-matches). |
 | `file_records` | `YARAX_FILE_RECORDS` | boolean | `false` | Keep a record of every file indexed from now on (YARA-X's `pe`, `elf`, `dotnet` and `macho` output, the first 4 KiB and the size), and answer a search from those records instead of reading files when its rules need nothing else. Records assume samples are never changed in place. Needs the yx2ursa package. |
 
 ## lanes
@@ -144,7 +144,7 @@ These settings live in the database and are edited on the Config page of the web
 
 `auth_enabled` and `query_allow_slow` take the same boolean values as the environment settings (`true`, `1`, `yes`, `on`, or `false`, `0`, `no`, `off`). Any other value is refused when you save it.
 
-See [Enable authentication](../how-to/enable-auth.md) before turning on `auth_enabled`.
+See [Authentication](../guides/operate.md#authentication) before turning on `auth_enabled`.
 
 Each active plugin can add its own keys, listed on the Config page under the plugin's class name once a daemon that loads the plugin has started. The bundled plugins use these:
 
