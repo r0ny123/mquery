@@ -1,0 +1,44 @@
+# Glossary
+
+Short definitions of the words used across the concepts and internals pages. Each link leads to the page that explains the term in more detail.
+
+- [Candidate](../internals/index.md):
+  A file the index query said could match a rule. It is a file to check, not a match.
+- [Gram, n-gram](../internals/index.md):
+  A short byte sequence taken from a file and stored in the index. A literal of 4 bytes or more gives an exact 4-byte gram; shorter and UTF-16LE strings give other gram forms.
+- [Segment](../internals/index.md):
+  An immutable index file holding the grams of a set of files. The indexer writes segments; workers and the web service read them.
+- [Generation](../internals/index.md):
+  A published list of segments. A hunt pins the generation that was current when it started, so the index cannot change under it.
+- [Lane](../internals/admission-and-lanes.md):
+  A priority class for jobs in the queue. Interactive, batch and sweep are tried in that order.
+- [Lease](../internals/job-pipeline-and-queue.md):
+  A time-limited claim on a job step. A heartbeat keeps it alive and a reaper returns the step if the worker dies.
+- [Sweep](../internals/scan-workers.md):
+  One shared pass over the collection for several queued broad hunts. A file is read only if at least one rule's index query selected it.
+- [Canary](../internals/certificates-and-canaries.md):
+  A sampled check of files the index left out. The result is attached to a finished hunt's certificate.
+- [Certificate](../internals/certificates-and-canaries.md):
+  The record written when a hunt finishes. It holds coverage counts and sha256 digests, not the full file list.
+- [Keep-live](../internals/livehunt.md):
+  Reuse of earlier livehunt results when files change, instead of scanning the same files again.
+- [Pack](../internals/sample-store.md):
+  A 1 GiB unit of the sample store, named in catalog-id order.
+- [Fast copy](../internals/sample-store.md):
+  A local copy of sample bytes on fast storage, so repeated reads do not go back to cold disks.
+- [YARA-X](../internals/scan-workers.md):
+  The matching engine. It compiles rules and makes the final decision on the bytes of each candidate file.
+- [Query IR](../internals/rule-translator.md):
+  The intermediate index query built from the parsed rule. It can select extra files but never drops a file the rule would match.
+- [Admission](../internals/admission-and-lanes.md):
+  The web-side step that compiles and translates a submitted rule, checks it and decides whether to accept it.
+- [Match cap](../internals/scan-workers.md):
+  A server-side limit on recorded matches, so one noisy rule cannot fill the result store.
+- [Incomplete](how-a-search-runs.md):
+  The state of a hunt when some candidates got no verdict, after a timeout or a read error. A missing result is not shown as no match.
+
+## Related
+
+- [Architecture](architecture.md)
+- [How a search runs](how-a-search-runs.md)
+- [Performance](performance.md)

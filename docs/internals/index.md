@@ -1,24 +1,37 @@
-# Deep dive
+# Internals
 
-These pages are for contributors. They describe how the parts of mquery
-work together, with the code paths and the measured numbers behind the
-design. They are not needed to run a search.
+These pages are for contributors and for readers who want the reasoning behind
+mquery. Each one covers a single component, the evidence for its design, and
+the settings that change its behaviour.
 
-![A hunt from submission through admission, Postgres, lanes, the index, scan workers, the certificate and the canary](../img/deep-dive-hunt.svg)
+For the short tour, read [Architecture](../concepts/architecture.md) and
+[How a search runs](../concepts/how-a-search-runs.md) first.
 
-Start with [how a search runs](../explanation/how-a-search-runs.md) for the
-short version. Then read:
+## The pages
 
-- [Translator](translator.md): how a YARA rule becomes an index query and
-  why the query never drops a true match.
-- [Admission and lanes](lanes.md): how a rule is accepted, priced and put in
-  a lane, and how the shared sweep works.
-- [Scan workers](scanning.md): how batches are leased and scanned, and what
-  a verdict means.
-- [Certificates and canaries](certificates.md): what a hunt records and how
-  exclusions are audited.
-- [Livehunt](livehunt.md): how standing rule sets follow catalog ids.
+- [Internals index](index.md): this page, with the full list and the reading order.
+- [Web and API](web-and-api.md): how the server admits a rule and serves the results back.
+- [Job pipeline and queue](job-pipeline-and-queue.md): leased steps in Postgres, with lanes and a reaper.
+- [Rule translator](rule-translator.md): how a YARA-X rule becomes an index query that cannot miss a file.
+- [Admission and lanes](admission-and-lanes.md): the compile gate, the cost guard and the three lanes.
+- [Scan workers](scan-workers.md): how a batch is leased, read, scanned and reported.
+- [Index client](index-client.md): the in-process Python binding and the ursadb CLI replace the old ZMQ daemon.
+- [Sample store](sample-store.md): 1 GiB packs of checksummed compressed samples and how they are fenced.
+- [Livehunt](livehunt.md): standing rule sets that follow catalog ids instead of an index cursor.
+- [Certificates and canaries](certificates-and-canaries.md): a scope proof for each hunt and an audit of the files the index left out.
+- [Auth and roles](auth-and-roles.md): nobody, user and admin, plus action roles and owner-scoped results.
+- [Rule library and quality](rule-library-and-quality.md): imported and synced rule sets and the false positive check.
+- [Webhooks and exports](webhooks-and-exports.md): the signed outbox and the four export formats.
 
-Numbers marked "measured in a cloud container, estimate" come from runs on
-a small cloud machine with four virtual CPUs. They show order of magnitude,
-not the performance of your hardware.
+## Reading the numbers
+
+A measured number on these pages carries its method, the corpus and the box it
+was taken on. Numbers marked "measured in a cloud container (estimate)" come
+from a four virtual CPU cloud machine and show order of magnitude, not the
+speed of your hardware. The full method is on [Performance](../concepts/performance.md).
+
+## Related
+
+- [Architecture](../concepts/architecture.md)
+- [How a search runs](../concepts/how-a-search-runs.md)
+- [Writing docs](../contributing/writing-docs.md)
