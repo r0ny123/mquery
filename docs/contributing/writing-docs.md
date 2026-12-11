@@ -29,13 +29,15 @@ Write in short sentences and plain words, using "you" for the reader. Define a t
 Each component page follows eight sections. Short components may merge sections 4 to 6, but do not pad a page.
 
 1. What it does, in two sentences, and where it sits in the architecture picture.
-2. Before and now: a diagram pair with the same layout and legend, plus a three to five row "what changed / why it matters / evidence" table.
+2. Before and now: a diagram pair with the same layout and legend, plus a short table of what changed. If the component is new, say so in one sentence instead of inventing a "before".
 3. How it works: a numbered flow with one diagram.
 4. Why it is faster or safer: the mechanism, then a measured number with its method.
-5. Configuration: the keys that change behaviour, their defaults and when to change them.
-6. Design decisions and trade-offs: what was chosen, what was given up and what was rejected.
-7. Edge cases and failure modes: crash, full disk, timeout and bad input, and how each shows up.
+5. Configuration: the keys that change behaviour and their defaults, linked to their rows in the reference.
+6. Design decisions and trade-offs: what was chosen and what was given up.
+7. Edge cases and failure modes: the ones the code handles, and how each shows up.
 8. Related: two to four links.
+
+Write each section from the code. A default, a limit or a status code on a page must be the one in `src/`.
 
 Every internals page links to its rows in the reference section and to the performance page for any number it quotes.
 
@@ -45,16 +47,22 @@ Use plain `mermaid` fences with the default theme. Choose `flowchart LR`, `flowc
 
 ## SVG rules
 
-Architecture pictures, on-disk layouts and before and after pairs are SVG files in `docs/img/`, generated from a checked-in script.
+Architecture pictures, before and after pairs and charts are SVG files in `docs/img/`, written by `tools/docs/generate_diagrams.py`. Change the script, not the SVG, and run it from the repository root:
+
+```sh
+python3 tools/docs/generate_diagrams.py
+```
+
+It needs only the Python standard library. The font is embedded from `tools/docs/excalifont.b64`, so the pictures look the same everywhere. Open each changed SVG in a browser before you commit it: no text may overlap a box or another label.
 
 - Use one hue, violet, with tints for fills, and Excalifont.
 - A solid box is compute, a hatched box is data or storage, and a dashed box is an optional step or gate.
 - Label arrows with what flows, such as rule text or file ids.
 - One idea per picture, with a one-line caption saying what to notice.
-- Before and after pairs use the same layout and legend. In before, removed parts are greyed or dashed; in now, new parts are highlighted.
+- Before and after pairs are one picture, before above now, built from one layout. In before, replaced parts are grey and dashed; in now, new parts have a thick border. Every picture has a legend.
 - Alt text states the content, not just "diagram".
 
-Charts are SVG too: horizontal bars, violet for now and grey for before, value labels on the bars and the unit in the title.
+Charts are SVG too: horizontal bars, violet for now and grey for before, value labels on the bars and the unit in the title. Only put two numbers side by side when they measure the same thing; say in the chart note when the hosts differ.
 
 ## Evidence rules
 
@@ -65,11 +73,14 @@ Every performance claim carries the number, what was measured, the data and mach
 Run these from the repository root:
 
 ```sh
-uvx zensical==0.1.5 serve
-uvx zensical build --strict
+uvx --no-config --python 3.12 zensical==0.1.5 serve
+uvx --no-config --python 3.12 zensical==0.1.5 build --strict
+uv run --with playwright python tools/docs/check_render.py
 ```
 
-The build must pass with no warnings. Then check the built output with a browser pass: serve `site/`, open every page with Playwright and fail on any Mermaid "Syntax error", broken image or console error. Install the browser once with `uv run --with playwright playwright install chromium`.
+The build must pass with no warnings; CI runs the same pinned build. `check_render.py` builds the site, serves it, opens every page in Chromium and fails on a Mermaid syntax error, a diagram that did not render, a broken image, an image without alt text or a console error. Pass `--chrome PATH` if Chromium is not at `/usr/bin/google-chrome`, or install one with `uv run --with playwright playwright install chromium`.
+
+Screenshots and the interface GIF are retaken with `tools/docs/screenshots.py` against a running stack; its docstring lists what the stack needs.
 
 ## Related
 

@@ -30,11 +30,15 @@ def free_port():
 
 
 def build():
-    subprocess.run(["uvx", "zensical", "build", "--strict"], cwd=ROOT, check=True)
+    subprocess.run(
+        ["uvx", "zensical", "build", "--strict"], cwd=ROOT, check=True
+    )
 
 
 def serve():
-    handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(SITE), **kwargs)
+    def handler(*args, **kwargs):
+        return QuietHandler(*args, directory=str(SITE), **kwargs)
+
     server = ThreadingHTTPServer(("127.0.0.1", free_port()), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -48,14 +52,21 @@ def check_page(page, base, href, failures):
     console = []
     page.on(
         "console",
-        lambda msg: console.append(f"{msg.text} [{msg.location.get('url', '')}]")
-        if msg.type == "error" else None,
+        lambda msg: (
+            console.append(f"{msg.text} [{msg.location.get('url', '')}]")
+            if msg.type == "error"
+            else None
+        ),
     )
     page.on("pageerror", lambda err: console.append(f"pageerror: {err}"))
-    response = page.goto(f"{base}/{href}", wait_until="networkidle", timeout=60000)
+    response = page.goto(
+        f"{base}/{href}", wait_until="networkidle", timeout=60000
+    )
     page.wait_for_timeout(300)
     if response is None or response.status != 200:
-        failures.append(f"{href}: HTTP {response.status if response else 'no response'}")
+        failures.append(
+            f"{href}: HTTP {response.status if response else 'no response'}"
+        )
         return
     result = page.evaluate(
         """() => {
@@ -75,13 +86,21 @@ def check_page(page, base, href, failures):
         }"""
     )
     if result["broken"]:
-        failures.append(f"{href}: broken images: {', '.join(result['broken'])}")
+        failures.append(
+            f"{href}: broken images: {', '.join(result['broken'])}"
+        )
     if result["noAlt"]:
-        failures.append(f"{href}: missing alt text: {', '.join(result['noAlt'])}")
+        failures.append(
+            f"{href}: missing alt text: {', '.join(result['noAlt'])}"
+        )
     if result["mermaid"] or result["bodyError"]:
-        failures.append(f"{href}: Mermaid syntax error: {result['mermaid'] or 'error text on page'}")
+        failures.append(
+            f"{href}: Mermaid syntax error: {result['mermaid'] or 'error text on page'}"
+        )
     if result["unrendered"]:
-        failures.append(f"{href}: {result['unrendered']} Mermaid block(s) did not render")
+        failures.append(
+            f"{href}: {result['unrendered']} Mermaid block(s) did not render"
+        )
     for message in console:
         if "favicon.ico" in message or GITHUB_LOOKUP in message:
             continue
@@ -106,7 +125,9 @@ def main():
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chrome)
-            context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="light")
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 900}, color_scheme="light"
+            )
             page = context.new_page()
             for href in pages:
                 check_page(page, base, href, failures)

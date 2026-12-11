@@ -2,13 +2,13 @@
 
 Short definitions of the words used across the concepts and internals pages. Each link leads to the page that explains the term in more detail.
 
-- [Candidate](../internals/index.md):
+- [Candidate](how-a-search-runs.md):
   A file the index query said could match a rule. It is a file to check, not a match.
-- [Gram, n-gram](../internals/index.md):
+- [Gram, n-gram](../internals/rule-translator.md):
   A short byte sequence taken from a file and stored in the index. A literal of 4 bytes or more gives an exact 4-byte gram; shorter and UTF-16LE strings give other gram forms.
-- [Segment](../internals/index.md):
+- [Segment](../internals/index-client.md):
   An immutable index file holding the grams of a set of files. The indexer writes segments; workers and the web service read them.
-- [Generation](../internals/index.md):
+- [Generation](../guides/add-samples.md):
   A published list of segments. A hunt pins the generation that was current when it started, so the index cannot change under it.
 - [Lane](../internals/admission-and-lanes.md):
   A priority class for jobs in the queue. Interactive, batch and sweep are tried in that order.
@@ -21,11 +21,11 @@ Short definitions of the words used across the concepts and internals pages. Eac
 - [Certificate](../internals/certificates-and-canaries.md):
   The record written when a hunt finishes. It holds coverage counts and sha256 digests, not the full file list.
 - [Keep-live](../internals/livehunt.md):
-  Reuse of earlier livehunt results when files change, instead of scanning the same files again.
+  A finished hunt kept running on each new index generation. It reuses the earlier results and scans only what the new generation adds.
 - [Pack](../internals/sample-store.md):
-  A 1 GiB unit of the sample store, named in catalog-id order.
-- [Fast copy](../internals/sample-store.md):
-  A local copy of sample bytes on fast storage, so repeated reads do not go back to cold disks.
+  A file of the sample store that holds many compressed samples back to back, up to 1 GiB.
+- [Fast copy](../guides/operate.md#fast-disk):
+  A copy of the small, often read parts of each index segment on a fast disk. The posting lists stay on the large disks.
 - [YARA-X](../internals/scan-workers.md):
   The matching engine. It compiles rules and makes the final decision on the bytes of each candidate file.
 - [Query IR](../internals/rule-translator.md):
@@ -33,7 +33,7 @@ Short definitions of the words used across the concepts and internals pages. Eac
 - [Admission](../internals/admission-and-lanes.md):
   The web-side step that compiles and translates a submitted rule, checks it and decides whether to accept it.
 - [Match cap](../internals/scan-workers.md):
-  A server-side limit on recorded matches, so one noisy rule cannot fill the result store.
+  The most matches of one pattern that YARA-X keeps per file. mquery sets it to the file size plus two, so no match can be dropped; a lower `yarax.match_cap_limit` leaves larger files incomplete.
 - [Incomplete](how-a-search-runs.md):
   The state of a hunt when some candidates got no verdict, after a timeout or a read error. A missing result is not shown as no match.
 

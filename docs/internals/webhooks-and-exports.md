@@ -1,138 +1,60 @@
 # Webhooks and exports
 
-This page explains how results leave mquery. Webhooks POST changes to an
-external receiver through a durable outbox. Exports turn a filtered match list
-into a file a person or another tool can read.
+This page explains how results leave mquery: webhooks POST new matches to a receiver through an outbox in Postgres, and exports turn a hunt's matches into a file. Read it before you change `src/webhooks.py` or the export code in `src/workbench.py`.
 
-> In short
-> - The outbox signs each POST with HMAC-SHA256 and sends at most 500 matches at a time.
-> - Delivery is at least once, so the `Idempotency-Key` lets a receiver deduplicate.
-> - Exports are csv, jsonl, stix or misp; at most two run at once and the third gets 429.
+!!! info "In short"
+    - Each livehunt step or kept-hunt pass with new matches writes outbox rows in the same transaction as the matches, up to 500 matches per row.
+    - The daemon POSTs each row at least once, with the same `Idempotency-Key` on every try, signed with HMAC-SHA256 when a secret is set.
+    - Exports are `csv`, `jsonl`, `stix` (a STIX 2.1 bundle) or `misp` (a MISP event); a third export while two run gets 429.
 
 ## What it does and where it sits
 
-A webhook carries the new and gone matches of a livehunt pass or a kept hunt to
-a configured URL. An export is a one-off download of the matches of a hunt. In
-the [architecture picture](../concepts/architecture.md) both are in the web
-service: the webhook outbox reads from Postgres, and the export reads the same
-match list that the results page shows.
-
-## Before and now
-
-| Component | Before | Now |
-| --- | --- | --- |
-| Delivery | Send inline and lose it on a failure | Durable outbox with leases and retries |
-| Signing | None | HMAC-SHA256 in `X-Mquery-Signature` when a secret file is set |
-| Duplicate control | None | Same `Idempotency-Key` on every retry |
-| Batch size | Whole change in one POST | At most 500 matches per POST |
-| Formats | One download shape | csv, jsonl, STIX 2.1 bundle and MISP event |
-
-Legend: solid boxes are work the web service does, the hatched box is the
-outbox in Postgres, and the dashed gate is the address check before a POST.
-
-| What changed | Why it matters | Evidence |
-| --- | --- | --- |
-| Outbox instead of inline POST | A receiver outage cannot lose a change | `mquery_webhook_posts` shows sent, pending and failed |
-| Signature and idempotency key | A receiver can verify and deduplicate | Same key on every retry of one POST |
-| Bounded POST | Large passes do not stall one request | 500 matches per POST |
-| Four export formats | Feeds other tools without a conversion step | Two exports may run at once |
+Both are new; the old design could only download matched files and hash lists. Webhooks serve [livehunt](livehunt.md) and hunts kept live. Exports are served by the web service from the same match list as the results page; see [Read results](../guides/read-results.md).
 
 ## How it works
 
-1. A pass with new or gone matches creates one outbox row. The row carries the
-   destination, the payload and an idempotency key that stays the same across
-   retries.
-2. A sender leases a pending row for 60 s and POSTs it. The body holds at most
-   500 matches; a larger pass is split into several POSTs.
-3. If `webhook.secret_file` is set, the body is signed with HMAC-SHA256 and the
-   signature goes in `X-Mquery-Signature`. The receiver checks it with the same
-   secret.
-4. The URL is checked before delivery. Loopback, private, link-local and cloud
-   metadata addresses are refused unless `webhook.allow_private_networks` is
-   true, and redirects are not followed.
-5. A failed POST goes back to pending with a delay that doubles up to 120 s.
-   Rows are kept for 7 days. An export runs separately and produces a csv,
-   jsonl, STIX 2.1 bundle or MISP event.
+1. When a livehunt step or a kept-hunt pass records new matches, it writes outbox rows in the same transaction: one per 500 matches, each with a random key.
+2. The daemon's sender claims a due row by moving its next try 60 seconds ahead, commits, and POSTs the body with `Idempotency-Key` set to the row's key.
+3. With `webhook.secret_file` set, `X-Mquery-Signature` is `sha256=` followed by the hex HMAC-SHA256 of the exact body bytes.
+4. The host must resolve to a public address, checked when the URL is set and again at each POST, and the POST connects to the address that was checked. Redirects are not followed and the response body is not read.
+5. A POST that fails or takes over 10 seconds is tried again later, the wait doubling up to 120 seconds. A row not sent within 7 days is given up and shown as failed; all rows are deleted after 14 days.
 
 ```mermaid
 flowchart LR
-    A[Pass with changes] --> B[Outbox row with idempotency key]
-    B --> C[Lease for 60 seconds]
-    C --> D{Public address?}
-    D -->|no| E[Failed, no POST]
-    D -->|yes| F[Sign with HMAC-SHA256]
-    F --> G[POST up to 500 matches]
-    G --> H{10 second timeout?}
-    H -->|ok| I[Sent]
-    H -->|fail| J[Backoff up to 120 seconds]
-    J --> B
-    K[Export request] --> L{Two running?}
-    L -->|yes| M[429]
-    L -->|no| N[csv, jsonl, stix or misp]
+    M[Matches recorded] --> O[(Outbox row)]
+    O --> C[Claim for 60 s]
+    C --> A{Public address?}
+    A -->|no| F[Failed]
+    A -->|yes| P[POST, 10 s timeout]
+    P -->|2xx| S[Sent]
+    P -->|error| B[Wait up to 120 s]
+    B --> C
 ```
 
-## Why it is safer
+*Notice that the outbox row is written with the matches, so a crash cannot record one without the other.*
 
-At-least-once delivery means a POST can happen twice if a lease runs out before
-the receiver answers. The `Idempotency-Key` stays the same for all attempts of
-one row, so a receiver that remembers keys can apply the change once. The
-signature lets it check that the body came from this server and was not changed
-in transit.
-
-The address check runs on every attempt, not only when the URL is saved. A DNS
-name that later resolves to a private address is refused at send time. Not
-following redirects closes the other route to an internal address.
-
-Exports are limited to two at a time so a large match list cannot consume all
-the workers. A third request gets 429 and can retry. The formats are fixed:
-`stix` produces a STIX 2.1 bundle and `misp` produces a MISP event, so a receiver
-does not need to know the match table layout.
+A crash after the receiver took a POST but before the result was recorded sends it again after 60 seconds, with the same key. A receiver that ignores keys it has seen gets each match once.
 
 ## Configuration
 
-| Key | Default | When to change |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `webhook.url` | empty | Set the receiver for rule sets and kept hunts with no webhook of their own. |
-| `webhook.secret_file` | empty | Point at the signing secret to enable HMAC-SHA256 signatures. |
-| `webhook.allow_private_networks` | `false` | Only when the receiver really is on a private network you trust. |
-| `mquery.metrics_public` | `false` | Allow an unauthenticated Prometheus scrape of `webhook_posts` and the other gauges. |
+| [`webhook.url`](../reference/configuration.md) | empty | Receiver for rule sets and kept hunts without their own URL. |
+| [`webhook.secret_file`](../reference/configuration.md) | empty | File with the signing secret; without it POSTs are not signed. |
+| [`webhook.allow_private_networks`](../reference/configuration.md) | `false` | Allow loopback, private and link-local receivers. |
 
-The delivery limits are fixed: 500 matches per POST, 10 s timeout, 60 s lease,
-120 s backoff cap and 7 days retention. The URL on a kept hunt is admin only.
-The keys are in [Configuration](../reference/configuration.md), the endpoints
-in [HTTP API](../reference/api.md) and the gauge in
-[Metrics](../reference/metrics.md).
+Sent, pending and failed rows are counted by [`mquery_webhook_posts`](../reference/metrics.md). Setting a webhook on a kept hunt needs an admin; see [Auth and roles](auth-and-roles.md).
 
 ## Design decisions and trade-offs
 
-A durable outbox costs a database row per change and a polling sender, but it
-means a receiver being down does not lose a pass. Sending inline would be
-simpler and would drop changes on the first failure.
-
-At-least-once was chosen over exactly once because it needs no transaction
-across the network. The idempotency key moves the deduplication to the receiver,
-where it belongs.
-
-Splitting a large pass into POSTs of 500 matches avoids one huge request, at
-the cost of more attempts and more chances for a partial delivery. Checking
-the broadcast state through `mquery_webhook_posts` makes that visible.
-
-## Edge cases and failure modes
-
-- A stalled reader that never answers holds its lease for 60 s. The row is then
-  leased again and the same idempotency key is used.
-- A destination on a private network is refused without the explicit setting,
-  and a redirect is never followed even when the first address was public.
-- A failed POST goes back to pending with doubling backoff up to 120 s. After
-  7 days the row is no longer retried and is shown as failed.
-- A receiver that reports success but applied nothing will not get another
-  attempt, so it must check the idempotency key.
-- A third simultaneous export gets 429; the two running exports finish
-  normally.
+- **An outbox, not an inline POST.** A receiver that is down does not lose a change, and a slow one does not hold up a scan. The cost is a row per POST and a polling sender.
+- **At least once.** Exactly once would need a transaction across the network. The key moves deduplication to the receiver, which is the only side that knows what it applied.
+- **Check the address at send time.** A name that later resolves to a private address is refused then, and not following redirects closes the other way in.
+- **Two exports at a time.** A large export streams the whole match list; the limit keeps exports from taking all of the web service.
 
 ## Related
 
-- [Live hunt guide](../guides/livehunt.md)
+- [Run live hunts](../guides/livehunt.md)
+- [Read results](../guides/read-results.md)
 - [HTTP API](../reference/api.md)
 - [Metrics](../reference/metrics.md)
-- [Configuration](../reference/configuration.md)

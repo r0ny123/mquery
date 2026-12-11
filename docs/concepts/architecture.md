@@ -17,13 +17,13 @@ This page shows the parts of mquery and how they fit together. Read it first if 
 |---|---|---|---|
 | Web and API | the `web` service | Serves the UI and HTTP API, checks submitted rules and creates jobs | [Web and API](../internals/web-and-api.md) |
 | Admission and lanes | in the web service | Refuses rules that cannot be narrowed and picks a lane | [Admission and lanes](../internals/admission-and-lanes.md) |
-| Translator | a bounded child process | Turns the parsed rule into an index query | [Rule translator](../internals/rule-translator.md) |
+| Translator | a child process with time and memory limits | Turns the parsed rule into an index query | [Rule translator](../internals/rule-translator.md) |
 | Queue and catalog | Postgres | Holds jobs, leases, matches, settings and indexed file records | [Job pipeline and queue](../internals/job-pipeline-and-queue.md) |
 | Scan workers | `mquery-daemon --scale N` | Lease steps, select candidates and scan with YARA-X | [Scan workers](../internals/scan-workers.md) |
 | Index client | in workers and the web service | Runs queries against the pinned segments | [Index client](../internals/index-client.md) |
-| Indexer | `mquery-indexer run` | Adds files, merges segments and publishes generations | [Index](../internals/index.md) |
+| Indexer | `mquery-indexer run` | Adds files, merges segments and publishes generations | [Add samples](../guides/add-samples.md) |
 | Sample store | files on disk | Keeps the bytes that get scanned, grouped into packs | [Sample store](../internals/sample-store.md) |
-| Livehunt | a daemon thread | Reuses earlier results as files are added | [Livehunt](../internals/livehunt.md) |
+| Livehunt | a standing job per group | Scans each newly added file with the saved livehunt rules | [Livehunt](../internals/livehunt.md) |
 | Certificates | written at job end | Records coverage counts and digests for a finished hunt | [Certificates and canaries](../internals/certificates-and-canaries.md) |
 | Auth and roles | web middleware | Decides who can submit, read and export | [Auth and roles](../internals/auth-and-roles.md) |
 | Rule library | web and API | Imports and versions rule sets and runs quality checks | [Rule library and quality](../internals/rule-library-and-quality.md) |
@@ -33,7 +33,7 @@ There is no separate message broker. A worker takes a step from Postgres with a 
 
 With lanes on, small hunts run in the interactive lane and broad ones wait in the shared sweep lane. A sweep reads the collection once for all the waiting rules, and only reads a file if at least one rule's index query selected it. Without lanes every hunt is in the batch lane, first come first served. The byte shares and the lane order are described in [Admission and lanes](../internals/admission-and-lanes.md).
 
-The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. Old generations are kept for a while and can be undone, as described in [Index](../internals/index.md).
+The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. The newest three generations are kept, and an older one can be made current again, as described in [Roll back the index](../guides/add-samples.md#roll-back-the-index).
 
 A group name, `default` unless set, ties a catalog, an index and a set of workers together. Several groups let one instance search collections that live on different disks. The daemon and indexer only take work from their own group.
 

@@ -272,7 +272,7 @@ If it has, the old version may not understand the new database. Restore the back
 
 A large index is cheapest on hard disks, but a search on a cold cache spends most of its time waiting for the disk to seek. Most of those seeks land in the small parts of each segment (headers, gram tables, file list), not in the posting lists that hold the bulk of the data. mquery can keep a copy of those small parts on a fast disk (an NVMe) and read only the posting lists from the hard disk.
 
-The copy takes about 0.15 GB per GB of indexed files, so a 1 TB NVMe covers an index of several TB of samples. On a simulated hard disk, 73 to 79% of a cold lookup's disk requests moved to the copy and cold lookups got 2.6 to 3.6 times faster. Those are estimates from a model, not numbers from real hardware. See [Performance](../concepts/performance.md).
+The copy takes about 0.15 GB per GB of indexed files, so a 1 TB NVMe covers an index of several TB of samples. On a simulated hard disk, 73 to 79% of a cold lookup's disk requests moved to the copy and cold lookups got 2.6 to 3.6 times faster. Those are estimates from a model, not numbers from real hardware. See the [ursadb performance page](https://r0ny123.github.io/ursadb/concepts/performance/).
 
 ```mermaid
 flowchart TB
