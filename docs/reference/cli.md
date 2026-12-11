@@ -125,7 +125,7 @@ usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
 | `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
 | `--run-mib N` | not passed | Passed to `ursadb build --run-mib`. |
 | `--workers N` | not passed | Passed to `ursadb build --workers`. |
-| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
+| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../guides/add-samples.md#index-chunks-for-closer-matches). |
 | `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
 | `--scrub-days N` | `scrub_days` setting, `30` | Days between full verifications of each segment. |
 | `--scrub-interval SECONDS` | `600` | Least time between two scrubs. Each scrub verifies one segment. |
@@ -197,7 +197,7 @@ mquery-indexer scrub default --status
 ### migrate-store, compact-store, verify-store
 
 Look after a sample store written with `add --store`. See
-[Look after the store](../how-to/add-samples.md#look-after-the-store).
+[Look after the store](../guides/add-samples.md#look-after-the-store).
 
 ```text
 usage: mquery-indexer migrate-store [-h] [--data-dir DATA_DIR] store

@@ -44,7 +44,7 @@ manage but is not an admin may only change their own hunts.
 | `POST /api/yara/check` | manage | Errors, plain-language speed warnings and a cost preview for a rule. |
 | `POST /api/quick` | manage | The rule generated for a hex string, text or hash. |
 | `GET /api/yara/modules` | manage | Modules and fields available for editor completion. |
-| `POST /api/yara/quality` | manage + view | Goodware hits and family misses for a rule; see [Check a rule](../how-to/check-a-rule.md). |
+| `POST /api/yara/quality` | manage + view | Goodware hits and family misses for a rule; see [Check a rule](../guides/check-a-rule.md). |
 
 ## Livehunt
 
@@ -74,4 +74,4 @@ manage but is not an admin may only change their own hunts.
 | `GET /api/server` | none | Version, authentication state, OpenID settings and the About HTML. |
 
 The health check and Prometheus metrics live at `/api/health` and
-`/metrics`; see [Monitor](../how-to/monitor.md).
+`/metrics`; see [Monitor](../guides/operate.md#monitor).

@@ -7,46 +7,62 @@ repo_name = "r0ny123/mquery"
 edit_uri = "edit/dev/docs/"
 nav = [
   { "Overview" = "index.md" },
-  { "Getting started" = [
+  { "Get started" = [
     "getting-started/install.md",
     "getting-started/first-search.md",
   ] },
-  { "How-to guides" = [
-    "how-to/search.md",
-    "how-to/read-results.md",
-    "how-to/livehunt.md",
-    "how-to/rule-library.md",
-    "how-to/check-a-rule.md",
-    "how-to/use-the-cli-and-sdk.md",
-    "how-to/add-samples.md",
-    "how-to/fast-disk.md",
-    "how-to/deploy.md",
-    "how-to/enable-auth.md",
-    "how-to/backup-and-restore.md",
-    "how-to/upgrade.md",
-    "how-to/monitor.md",
-    "how-to/benchmark.md",
-    "how-to/develop.md",
+  { "Guides" = [
+    "guides/search.md",
+    "guides/read-results.md",
+    "guides/check-a-rule.md",
+    "guides/rule-library.md",
+    "guides/livehunt.md",
+    "guides/add-samples.md",
+    "guides/use-the-cli-and-sdk.md",
+    "guides/operate.md",
+  ] },
+  { "Concepts" = [
+    "concepts/architecture.md",
+    "concepts/how-a-search-runs.md",
+    "concepts/what-changed.md",
+    "concepts/performance.md",
+    "concepts/glossary.md",
+  ] },
+  { "Internals" = [
+    "internals/index.md",
+    { "Request path" = [
+      "internals/web-and-api.md",
+      "internals/job-pipeline-and-queue.md",
+      "internals/rule-translator.md",
+      "internals/admission-and-lanes.md",
+      "internals/scan-workers.md",
+    ] },
+    { "Storage and integrations" = [
+      "internals/index-client.md",
+      "internals/sample-store.md",
+      "internals/livehunt.md",
+      "internals/certificates-and-canaries.md",
+      "internals/auth-and-roles.md",
+      "internals/rule-library-and-quality.md",
+      "internals/webhooks-and-exports.md",
+    ] },
   ] },
   { "Reference" = [
     "reference/configuration.md",
-    "reference/api.md",
-    "reference/compose.md",
     "reference/cli.md",
+    "reference/api.md",
     "reference/metrics.md",
+    "reference/compose.md",
   ] },
-  { "Explanation" = [
-    "explanation/architecture.md",
-    "explanation/how-a-search-runs.md",
+  { "Contributing" = [
+    "contributing/develop.md",
+    "contributing/writing-docs.md",
   ] },
-  { "Deep dive" = [
-    "deep-dive/index.md",
-    "deep-dive/translator.md",
-    "deep-dive/lanes.md",
-    "deep-dive/scanning.md",
-    "deep-dive/certificates.md",
-    "deep-dive/livehunt.md",
-  ] },
+]
+
+extra_javascript = [
+  "https://cdn.jsdelivr.net/npm/mermaid@12/dist/mermaid.min.js",
+  "javascripts/mermaid-init.js",
 ]
 
 [project.theme]

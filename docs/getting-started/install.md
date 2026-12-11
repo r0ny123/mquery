@@ -46,7 +46,7 @@ the index tool). When the command returns, every service is healthy and the
 web UI is at <http://localhost> (or the port you set).
 
 The UI listens on `127.0.0.1` only. Keep it that way until you have turned
-on [authentication](../how-to/enable-auth.md): without it, everyone who can
+on [authentication](../guides/operate.md): without it, everyone who can
 reach the port is an admin.
 
 ## Index your files
@@ -93,5 +93,5 @@ Every search is listed under **Recent jobs**:
 A search that ends as **done** found exactly what scanning every file with
 YARA-X would find. One that ends as **incomplete** could not scan some
 files (a timeout, a read error): its matches are real, but there may be
-more. [Architecture](../explanation/architecture.md) explains how a search
+more. [Architecture](../concepts/architecture.md) explains how a search
 runs.

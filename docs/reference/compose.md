@@ -12,11 +12,11 @@ All mquery services run the same image, `mquery:${MQUERY_TAG:-local}`, built fro
 | `daemon` | `mquery-daemon --scale ${MQUERY_WORKERS:-4}` | none | `${DAEMON_MEMORY:-6g}` | as `web`, plus `web` healthy |
 | `indexer` | `mquery-indexer run` | none | `${INDEXER_MEMORY:-4g}` | as `web`, plus `web` healthy |
 | `postgres` | `postgres -c shared_buffers=${PG_SHARED_BUFFERS:-1GB}` | none | `${POSTGRES_MEMORY:-3g}` | nothing |
-| `volume-init` | `chown -R 10001:0 /var/lib/mquery/s2`, then exits | none | none | nothing |
+| `volume-init` | `chown -R 10001:0 /var/lib/mquery/s2 /var/lib/mquery/library`, then exits | none | none | nothing |
 
 The web server applies database migrations when it starts, which is why `daemon` and `indexer` wait for it to be healthy.
 
-`postgres` uses the `postgres:17-trixie` image, pinned by digest, with database `mquery` and a 1 GB `/dev/shm` (`shm_size`), since the Docker default of 64 MB breaks parallel queries. `volume-init` runs as root with no network and hands the index directory to the user the services run as (uid 10001).
+`postgres` uses the `postgres:17-trixie` image, pinned by digest, with database `mquery` and a 1 GB `/dev/shm` (`shm_size`), since the Docker default of 64 MB breaks parallel queries. `volume-init` runs as root with no network and hands the index and library directories to the user the services run as (uid 10001).
 
 ### Settings shared by web, daemon and indexer
 
@@ -32,6 +32,8 @@ The web server applies database migrations when it starts, which is why `daemon`
 | `DATABASE_URL` | `postgresql://postgres@postgres:5432/mquery` |
 | `DATABASE_PASSWORD_FILE` | `/run/secrets/postgres_password` |
 | `MQUERY_PLUGINS` | `${MQUERY_PLUGINS:-}` |
+| `CANARY_ENABLED` | `${CANARY_ENABLED:-false}` |
+| `LIBRARY_CACHE_DIR` | `/var/lib/mquery/library` |
 
 To set other mquery settings, add their environment variables (see [Configuration](configuration.md)) to these services, for example in a `compose.override.yaml`.
 
@@ -48,7 +50,7 @@ All storage is bind mounts of host directories.
 | `${LIBRARY_DIR:-./library}` | `/var/lib/mquery/library` | | read-write | | | read-write |
 | `${POSTGRES_DIR:-./postgres}` | `/var/lib/postgresql/data` | | | | read-write | |
 
-Since the samples are mounted read-only, `mquery-indexer add --store` and `mquery-indexer place` need a separate writable mount. See [Add and index samples](../how-to/add-samples.md#keep-samples-compressed).
+Since the samples are mounted read-only, `mquery-indexer add --store` and `mquery-indexer place` need a separate writable mount. See [Add and index samples](../guides/add-samples.md#keep-samples-compressed).
 
 ## Secrets
 
@@ -115,4 +117,4 @@ To start Keycloak too:
 docker compose -f compose.yaml -f compose.dev.yaml --profile auth up --build --watch
 ```
 
-Backups: see [Back up and restore](../how-to/backup-and-restore.md).
+Backups: see [Back up and restore](../guides/operate.md#backup-and-restore).
