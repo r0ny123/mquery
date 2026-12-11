@@ -1,110 +1,45 @@
 # Architecture
 
-This page explains what each part of mquery does and how a search moves
-through them.
+This page shows the parts of mquery and how they fit together. Read it first if you want a map of the system before following one search through it.
 
-![mquery components and data flow](../img/architecture.svg)
+> **In short**
+> - The web service accepts rules and Postgres holds the queue, results and catalog.
+> - Daemon workers lease steps, ask the index for candidates and scan those files with YARA-X.
+> - The indexer writes new segments and publishes them as generations; a search pins one generation.
 
-## Parts
+![The mquery components: web UI and API, Postgres queue and catalog, daemon scan workers, the indexer, immutable ursadb segments and the sample store, with arrows labelled by what flows between them](../img/architecture.svg)
 
-| Part | Runs as | What it does |
-|---|---|---|
-| Web | `uvicorn mquery.app:app` (the `web` service) | Serves the React UI and the HTTP API. Checks each submitted rule and puts the search in the queue. Runs database migrations at start. |
-| Daemon | `mquery-daemon --scale N` (the `daemon` service) | Starts N worker processes. Each one leases a step of a search from the queue, runs it and reports the result. The parent process hands the steps of dead workers back to the queue. |
-| Indexer | `mquery-indexer run` (the `indexer` service) | Indexes newly added files into ursadb segments, merges small segments, and publishes each new state of the index as a generation. |
-| Postgres | `postgres:17` | Holds everything that is not file content: searches, matches, the work queue, the catalog of indexed files, index generations, settings. |
-| ursadb index | files under `URSADB_DIR` | Immutable segment files with the n-grams of every indexed file. Written only by the indexer, read by the workers and by the web service. |
-| Samples | files under `SAMPLES_DIR` | The files being searched, read only. Kept where they are, or copied into a zstd-compressed sample store. |
+*Notice that every path between the web service and the workers goes through Postgres. The workers read segments and sample bytes, but they never coordinate with each other directly.*
 
-There is no message broker. Postgres is the queue: a worker takes a step
-with a lease and keeps it alive with a heartbeat. If the worker dies, the
-lease runs out and another worker picks the step up again.
+## Components
 
-## How a search runs
+| Component | Runs as | What it does | More |
+|---|---|---|---|
+| Web and API | the `web` service | Serves the UI and HTTP API, checks submitted rules and creates jobs | [Web and API](../internals/web-and-api.md) |
+| Admission and lanes | in the web service | Refuses rules that cannot be narrowed and picks a lane | [Admission and lanes](../internals/admission-and-lanes.md) |
+| Translator | a bounded child process | Turns the parsed rule into an index query | [Rule translator](../internals/rule-translator.md) |
+| Queue and catalog | Postgres | Holds jobs, leases, matches, settings and indexed file records | [Job pipeline and queue](../internals/job-pipeline-and-queue.md) |
+| Scan workers | `mquery-daemon --scale N` | Lease steps, select candidates and scan with YARA-X | [Scan workers](../internals/scan-workers.md) |
+| Index client | in workers and the web service | Runs queries against the pinned segments | [Index client](../internals/index-client.md) |
+| Indexer | `mquery-indexer run` | Adds files, merges segments and publishes generations | [Index](../internals/index.md) |
+| Sample store | files on disk | Keeps the bytes that get scanned, grouped into packs | [Sample store](../internals/sample-store.md) |
+| Livehunt | a daemon thread | Reuses earlier results as files are added | [Livehunt](../internals/livehunt.md) |
+| Certificates | written at job end | Records coverage counts and digests for a finished hunt | [Certificates and canaries](../internals/certificates-and-canaries.md) |
+| Auth and roles | web middleware | Decides who can submit, read and export | [Auth and roles](../internals/auth-and-roles.md) |
+| Rule library | web and API | Imports and versions rule sets and runs quality checks | [Rule library and quality](../internals/rule-library-and-quality.md) |
+| Webhooks and exports | web service | Sends notifications and writes result files | [Webhooks and exports](../internals/webhooks-and-exports.md) |
 
-```mermaid
-sequenceDiagram
-    actor You
-    participant Web
-    participant PG as Postgres
-    participant W as Worker
-    participant IDX as ursadb index
-    participant FS as Samples
+There is no separate message broker. A worker takes a step from Postgres with a lease and keeps it alive with a heartbeat. The parent daemon returns the steps of a worker that dies, so a crash does not lose a job.
 
-    You->>Web: submit a YARA rule
-    Web->>Web: compile with YARA-X, translate to an index query
-    Web->>PG: store the search, pin the current index generation
-    W->>PG: lease the select step
-    W->>IDX: run the index query
-    IDX-->>W: candidate files
-    W->>PG: queue candidates in batches
-    loop each batch
-        W->>PG: lease a batch
-        W->>FS: read each candidate once
-        W->>W: scan with YARA-X
-        W->>PG: store matches and counters
-    end
-    You->>Web: read results
-    Web->>PG: matches so far
-```
+With lanes on, small hunts run in the interactive lane and broad ones wait in the shared sweep lane. A sweep reads the collection once for all the waiting rules, and only reads a file if at least one rule's index query selected it. Without lanes every hunt is in the batch lane, first come first served. The byte shares and the lane order are described in [Admission and lanes](../internals/admission-and-lanes.md).
 
-1. **Admission.** The web service compiles the rule with YARA-X in a
-   separate process. A rule that does not compile is refused. The same
-   process turns the rule into an index query with the `yx2ursa`
-   translator, which uses YARA-X's own parser.
-2. **Planning.** The search is pinned to the current index generation, so
-   a running search never sees the index change under it. With
-   `lanes.enabled` (off by default), mquery also measures how many bytes
-   the candidates add up to and puts the search in a lane: interactive
-   (small, answered first), batch, or sweep (broad). Without lanes every
-   search is in the batch lane, first come first served.
-3. **Select.** A worker runs the index query on the pinned segments and
-   queues the candidate files in batches.
-4. **Scan.** Workers lease batches, read each candidate file once and scan
-   it with YARA-X. Matches and counters go to Postgres as each batch ends.
-5. **Finish.** When every candidate has an outcome the search is done. If
-   some files could not be scanned (a timeout, a read error), the search
-   ends as incomplete instead, so a missing result is never shown as "no
-   match".
+The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. Old generations are kept for a while and can be undone, as described in [Index](../internals/index.md).
 
-With lanes on, broad rules wait in the sweep lane. A sweep scans the
-collection once for all the waiting rules together, instead of once per
-rule. It reads a file only if at least one rule's index query selects it,
-so several selective rules cost little more than one. A rule with no index
-plan makes the sweep read every file. Each search still counts its own
-candidates and the files its index query left out.
+A group name, `default` unless set, ties a catalog, an index and a set of workers together. Several groups let one instance search collections that live on different disks. The daemon and indexer only take work from their own group.
 
-Each search page shows its plan under **How this search runs**: the lane,
-and the index query each rule was turned into.
+## Related
 
-![A finished hunt with the rule, its progress, the collapsed How this search runs section and the matches](../img/search-rule-results.png)
-
-## Why the index never hides a match
-
-The index only decides which files to skip. A file is skipped only when it
-lacks an n-gram that every possible match of the rule must contain. YARA-X
-always makes the final decision on the file bytes, so the result is the
-same as scanning everything, only faster.
-
-Some rules give the index nothing to work with: no strings, strings
-shorter than three bytes, or a condition the translator cannot express
-safely. Such a rule would have to scan every file, so mquery refuses it
-by default. An admin can allow it by setting `query_allow_slow` to `true`
-on the Config page; the user then has to confirm the search.
-
-## Index generations
-
-The indexer never changes a segment in place. Each build or merge writes
-new segment files and then publishes a new generation, a list of segments,
-in one Postgres transaction. Searches pin the generation that was current
-when they started. A generation is deleted only when it is not current,
-not among the newest `--keep-generations`, and not pinned by an unfinished
-search. A bad generation
-can be undone with `mquery-indexer rollback`.
-
-## Worker groups
-
-The daemon and the indexer take a group name, `default` unless set. A group is one
-catalog of files with one index. Several groups let one mquery instance
-search collections that live on different disks or machines; workers only
-take steps of their own group.
+- [How a search runs](how-a-search-runs.md)
+- [What changed](what-changed.md)
+- [Performance](performance.md)
+- [Glossary](glossary.md)
