@@ -30,7 +30,7 @@ import signal
 import subprocess
 import tempfile
 from fnmatch import fnmatch
-from threading import Event
+from threading import Event, Timer
 from typing import (
     Any,
     Callable,
@@ -182,6 +182,9 @@ def files(
         shas.write(b"".join(sha + b"\n" for _, sha, _ in wanted))
         shas.seek(0)
         proc = _git(repo, ["cat-file", "--batch"], stdin=shas, stdout=-1)
+        # A git that stalls is killed, and the reads below see it end.
+        deadline = Timer(app_config.library.fetch_timeout, proc.kill)
+        deadline.start()
         try:
             assert proc.stdout is not None
             for path, sha, size in wanted:
@@ -190,6 +193,10 @@ def files(
                 if head != [sha, b"blob", str(size).encode()] or (
                     len(body) != size + 1
                 ):
+                    if not deadline.is_alive():
+                        raise SourceError(
+                            "git went over library.fetch_timeout"
+                        )
                     raise SourceError("git failed, see the daemon's log")
                 body = body[:size]
                 try:
@@ -197,6 +204,7 @@ def files(
                 except UnicodeDecodeError:
                     skipped[path] = "not UTF-8 text"
         finally:
+            deadline.cancel()
             proc.kill()
             proc.wait()
     return found, skipped
@@ -235,10 +243,13 @@ def save(
     actor: str,
     tags: Optional[List[str]] = None,
     origin: Optional[LibrarySource] = None,
+    owner: Optional[str] = None,
+    kept: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Save rule set sources by name as one livehunt version, those whose
-    source (or tags) changed. With `origin`, the source's rule sets that
-    are not in `sources` are deleted."""
+    source (or tags) changed. With `owner`, a name another user's rule set
+    has fails. With `origin`, the source's rule sets that are not in
+    `sources` or `kept` are deleted."""
     current = livehunt.list_rules(db)["rules"]
     by_name = {r["name"]: r for r in current}
     own = {"id": origin.id, "name": origin.name} if origin else {}
@@ -257,6 +268,9 @@ def save(
         elif origin and old.get("source") != own:
             failed[name] = "A rule set of another source has this name"
             continue
+        elif owner and old["owner"] != owner:
+            failed[name] = "A rule set of another user has this name"
+            continue
         else:
             changed = old["raw_yara"] != raw
             retag = tags is not None and old.get("tags") != sorted(set(tags))
@@ -267,7 +281,8 @@ def save(
         changes.append(dict(change, source=own or {"import": actor}))
         names.append(name)
     for rule in current if origin else ():
-        if rule.get("source") == own and rule["name"] not in sources:
+        gone = rule["name"] not in sources and rule["name"] not in kept
+        if rule.get("source") == own and gone:
             changes.append(dict(rule_id=rule["id"], delete=True))
             names.append(rule["name"])
     rejected: Dict[int, str] = {}
@@ -283,10 +298,15 @@ def save(
 
 
 def import_rules(
-    db: Any, sources: Dict[str, str], actor: str, tags: Optional[List[str]]
+    db: Any,
+    sources: Dict[str, str],
+    actor: str,
+    tags: Optional[List[str]],
+    owner: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """save() of an import, or None while another import runs."""
-    return _locked(db, -1, lambda: save(db, sources, actor, tags))
+    """save() of an import by `owner` (None for an admin), or None while
+    another import runs."""
+    return _locked(db, -1, lambda: save(db, sources, actor, tags, owner=owner))
 
 
 def _search(db: Any, rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
@@ -417,7 +437,9 @@ def _sync(db: Any, source_id: int) -> Dict[str, Any]:
             commit = fetch(repo, source.url, source.branch, pin)
             found, skipped = files(repo, commit, source.glob)
         named = {f"{source.name}/{p}": raw for p, raw in found.items()}
-        report = save(db, named, source.owner, origin=source)
+        # A file skipped now keeps the rule set it had: it is not gone.
+        kept = [f"{source.name}/{p}" for p in skipped]
+        report = save(db, named, source.owner, origin=source, kept=kept)
         report.update(commit=commit, skipped=skipped)
     except Exception as exc:
         logging.exception("Library sync of %s", source.name)
@@ -518,7 +540,7 @@ def log(db: Any, rule_id: int) -> List[Dict[str, Any]]:
                 version=version,
                 created=created,
                 actor=actor,
-                rule=entry,
+                rule=entry and livehunt.public(entry),
                 diff="".join(diff),
             )
         )
