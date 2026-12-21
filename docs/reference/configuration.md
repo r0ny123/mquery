@@ -130,7 +130,7 @@ The endpoint takes `{"raw_yara": ..., "family_group": ...}` (`family_group` opti
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `MQUERY_URSADB_BIN` | `mquery-indexer run` | Path of the `ursadb` program, when `--ursadb-bin` is not given. Without either, `ursadb` is looked up on `PATH`. The old name `MQUERY_S2_BIN` still works, with a warning. |
+| `MQUERY_URSADB_BIN` | `mquery-indexer run` | Path of the `ursadb` program, when `--ursadb-bin` is not given. Without either, `ursadb` is looked up on `PATH`. |
 
 For the variables that `compose.yaml` reads, see [Compose](compose.md).
 

@@ -46,7 +46,7 @@ All storage is bind mounts of host directories.
 | Host directory | Container path | web | daemon | indexer | postgres | volume-init |
 | --- | --- | --- | --- | --- | --- | --- |
 | `${SAMPLES_DIR:-./samples}` | `/mnt/samples` | read-only | read-only | read-only | | |
-| `${URSADB_DIR:-${S2_DIR:-./s2}}` | `/var/lib/mquery/s2` | read-only | read-only | read-write | | read-write |
+| `${URSADB_DIR:-./s2}` | `/var/lib/mquery/s2` | read-only | read-only | read-write | | read-write |
 | `${LIBRARY_DIR:-./library}` | `/var/lib/mquery/library` | | read-write | | | read-write |
 | `${POSTGRES_DIR:-./postgres}` | `/var/lib/postgresql/data` | | | | read-write | |
 
@@ -75,7 +75,7 @@ Copy `.env.example` to `.env` and edit it. Every variable has a default in `comp
 | --- | --- | --- |
 | `POSTGRES_PASSWORD_FILE` | `./secrets/postgres_password` | File with the Postgres password. Postgres only reads it when its data directory is first created; for an existing database, put the current password in the file. |
 | `SAMPLES_DIR` | `./samples` | Host directory with the samples. |
-| `URSADB_DIR` | `./s2` | Host directory for the index. Put it on your fastest disk. The old name `S2_DIR` is read when `URSADB_DIR` is not set. The default stays `./s2`, so an existing index keeps its place. |
+| `URSADB_DIR` | `./s2` | Host directory for the index. Put it on your fastest disk. The default stays `./s2`, so an existing index keeps its place. |
 | `POSTGRES_DIR` | `./postgres` | Host directory for the Postgres data. Put it on your fastest disk. |
 | `LIBRARY_DIR` | `./library` | Host directory the rule library fetches git sources into. |
 | `MQUERY_BIND` | `127.0.0.1` | Address the web UI is published on. Keep `127.0.0.1` until authentication is on. |

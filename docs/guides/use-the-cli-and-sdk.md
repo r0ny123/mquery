@@ -37,7 +37,7 @@ mquery-indexer run default --once
 | `mquery hunt RULE [--wait] [--timeout S] [--json] [--force-slow-queries] [--full-run]` | Submit a rule file. `--wait` polls to a final status. |
 | `mquery quick hex\|text\|hash VALUE [--ascii] [--wide] [--nocase] [--wait] [--timeout S] [--json] [--force-slow-queries] [--full-run]` | Make a rule from a value, print it to stderr and hunt with it. |
 | `mquery check RULE [--family GROUPS] [--json] [--fail-on-hits]` | Run the rule quality check; see [Check a rule](check-a-rule.md). |
-| `mquery matches JOB` | Print available matches as JSON lines. |
+| `mquery matches JOB [--wait] [--save DIR]` | Print available matches as JSON lines. `--wait` lists them once the hunt is over, and `--save` also downloads each sample, named by its SHA-256. |
 | `mquery why JOB FILE` | Explain a match or non-match; FILE is a catalog id, SHA-256 or path. |
 | `mquery export JOB [--format csv\|jsonl\|stix\|misp] [--keep FACET=VALUE]` | Stream the filtered matches to stdout. Repeat `--keep` for more facets. |
 | `mquery live add RULE [--name NAME] [--webhook URL]` | Add a livehunt rule set; the name defaults to the file stem. |

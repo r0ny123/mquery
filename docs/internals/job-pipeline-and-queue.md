@@ -6,6 +6,7 @@ This page explains how a submitted hunt becomes steps in Postgres and how worker
     - The `jobdelivery` table holds one row per step: a select step per dataset, then scan batches of at most 50 files.
     - A worker leases a row with `SELECT ... FOR UPDATE SKIP LOCKED` and renews the lease while it works. The daemon puts a step whose lease ran out back in the queue.
     - Only 128 batches of a dataset are queued at a time, so a later hunt gets workers before an earlier, bigger one has drained.
+    - A select with fewer batches than its group has live workers is cut into up to one batch per worker, so a small hunt uses all of them.
 
 ## What it does and where it sits
 
@@ -74,6 +75,7 @@ Queued and waiting steps per lane are exported as [`mquery_queue_depth`](../refe
 ## Design decisions and trade-offs
 
 - **Postgres instead of a broker.** One statement claims and locks a row, and the claim commits with the rest of the state, so there is no second system to keep in step. The cost is that every batch is a few writes in Postgres; at 50 files a batch this is far below what scanning costs.
+- **Spreading small selects.** Fifty files a batch would leave most workers idle on a hunt of a few hundred files. When a select would make fewer batches than the group has live workers (busy ones count, and the workers kept for the interactive lane do not count for other lanes), it is cut into up to one batch per worker, with about equal bytes, in the same file order. Every batch holds at least 8 MiB of catalog bytes and at most 50 files, because a smaller batch saves less scan time than its extra lease and rule load costs. The cut is not made for shared sweeps or livehunts, before any worker has reported, or when the catalog has no sizes to weigh by; then the plain 50-file batches stay.
 - **50 files a batch.** Small enough that a lost lease repeats little work and a cancel takes effect quickly, large enough that per-batch cost stays small next to scanning.
 - **A window of 128 batches.** A hunt with a million candidates does not fill the queue, so a hunt submitted after it still gets workers soon.
 - **Lanes on the row.** A lane is a column, so reserved workers need no second queue.

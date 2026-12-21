@@ -12,15 +12,20 @@ This page shows how to move to a new version and how to go back if it goes wrong
     MQUERY_TAG=2026-12-08 docker compose build
     ```
 
-3. Set `MQUERY_TAG=2026-12-08` in `.env` and restart:
+3. Set `MQUERY_TAG=2026-12-08` in `.env`, stop the old workers and start the new version:
 
     ```sh
+    docker compose stop daemon
     docker compose up -d --wait
     ```
 
 4. Check that the services are healthy (`docker compose ps`) and run a search.
 
 Some migrations rebuild an index on a large table, and writes to that table wait while it runs, so the web service takes longer to come up. The cost estimates added in December 2026 rebuild an index on the file catalog: about 1 second per 18 million catalog rows. Running searches are not lost: their steps are leased from Postgres, and a step whose worker stopped is picked up again by the new workers.
+
+The old workers have to stop first because they do not know about revocations: when a [canary audit](../internals/certificates-and-canaries.md) finds a file the index missed, earlier results of that rule plan are no longer reused. The migration that added this also revokes the results of every miss already on record, and an old worker would keep using them.
+
+The old names `mquery-s2-indexer`, `MQUERY_S2_BIN`, `--s2-bin` and `S2_DIR` are gone. Use `mquery-indexer`, `MQUERY_URSADB_BIN`, `--ursadb-bin` and `URSADB_DIR`. The script `src/utils/mquery.py` is gone too: use the [`mquery` command](use-the-cli-and-sdk.md), where `mquery matches JOB --wait --save DIR` downloads the samples.
 
 ## Roll back
 

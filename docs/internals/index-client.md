@@ -43,7 +43,7 @@ A search no longer goes through a socket to a shared daemon that copied its stat
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | [`mquery.ursadb_fast_dir`](../reference/configuration.md) | empty | Directory on a fast disk for the segments' fast copies. Set it on the indexer, the daemon and the web service. |
-| [`--ursadb-bin`](../reference/cli.md) | unset | Path of the `ursadb` program for `mquery-indexer`. Otherwise `MQUERY_URSADB_BIN`, then `ursadb` on `PATH`. The old name `MQUERY_S2_BIN` still works with a warning. |
+| [`--ursadb-bin`](../reference/cli.md) | unset | Path of the `ursadb` program for `mquery-indexer`. Otherwise `MQUERY_URSADB_BIN`, then `ursadb` on `PATH`. |
 
 ## Design decisions and trade-offs
 

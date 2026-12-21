@@ -33,7 +33,7 @@ The measurements are in [Performance](../concepts/performance.md#selective-hunts
 3. A rule the index cannot narrow at all needs a full scan. It is refused with 400 unless the server setting `query_allow_slow` is on and the request forces it.
 4. With lanes off, every hunt goes to the batch lane and the steps below are skipped.
 5. With lanes on, the cost guard counts the candidates' bytes on the pinned index as a share of all indexed bytes, within 2 seconds. It stops counting once the share is past the batch boundary, since more cannot change the lane. If the count does not finish in time, the hunt goes to the batch lane.
-6. The share picks the lane. A rule that selects every file goes to the sweep. A hunt with a file limit, or a server with a YARA scan limit, never goes to the sweep, because a sweep reads every file; it runs in the batch lane.
+6. The share picks the lane. A rule that selects every file goes to the sweep, unless an earlier hunt with the same plan left results in one of its groups that no canary miss has revoked. A hunt with a file limit, or a server with a YARA scan limit, never goes to the sweep, because a sweep reads every file; it runs in the batch lane.
 7. While it runs, a hunt that scans more bytes than its lane's share moves down a lane. A sweep step that has waited 60 seconds in the queue moves up to the batch lane, so steady batch work cannot starve it.
 
 ```mermaid

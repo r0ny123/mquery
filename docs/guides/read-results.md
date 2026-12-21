@@ -49,7 +49,7 @@ A certificate is written after a hunt ends `done`, in a transaction of its own; 
 
 ![An expanded hunt certificate with the scope, candidate digest, outcome counts and canary result](../img/hunt-certificate.png)
 
-A canary may end as `complete`, `partial` or `unavailable`, and as `miss` if it finds a match the index excluded. An audit that reports `unavailable` is not retried; one that fails without a report is tried up to three times. The certificate is evidence, not a separate result list.
+A canary may end as `complete`, `partial` or `unavailable`, and as `miss` if it finds a match the index excluded. After a miss, later hunts with the same rule plan do not reuse earlier results on that group and scan its files again. An audit that reports `unavailable` is not retried; one that fails without a report is tried up to three times. The certificate is evidence, not a separate result list.
 
 ## Related
 
