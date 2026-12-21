@@ -1136,19 +1136,31 @@ def test_a_full_run_miss_closes_the_plans_ledger(
 def test_a_miss_revokes_the_salt_its_pass_selected_with(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    """An audit claimed after an index salt bump revokes the ledger of the
-    salt its pass ran with, not the new one."""
+    """An audit claimed after an index salt bump draws from and revokes
+    the ledger of the salt its pass ran with, not the new one."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
-    rule, _, _ = _missing_index(hunt, fake_ursadb, monkeypatch)
+    rule, _, add = _missing_index(hunt, fake_ursadb, monkeypatch)
     bad = hunt.submit(rule)
     hunt.drain()
-    monkeypatch.setattr(huntcanary, "INDEX_SALT", reuse.INDEX_SALT + 1)
+    add([("z0", b"zzz new"), ("z1", b"zzz newer")])
+    with db.session() as session:
+        ids = sorted(session.exec(select(CatalogFile.id)).all())
+    db.publish_generation("default", ids[-1], [hunt.segment("g2", ids)])
+    taker = hunt.submit(rule)
+    hunt.drain()
+    salt = reuse.INDEX_SALT
+    monkeypatch.setattr(reuse, "INDEX_SALT", salt + 1)
+    monkeypatch.setattr(huntcanary, "INDEX_SALT", salt + 1)
     canary_miss(db, bad)
     with db.session() as session:
         salts = session.execute(
             text("SELECT index_salt FROM huntrevocation")
         ).all()
-    assert salts == [(reuse.INDEX_SALT,)]
+    assert salts == [(salt,)]
+    # Only the taker's own files: its ledger answered the rest.
+    huntcanary._tick(db, "default")
+    report = db.get_job_detail(taker).certificate["canary"]["default"]
+    assert (report["status"], report["sampled"]) == ("complete", 2)
 
 
 def test_a_miss_takes_the_closing_order_last(
@@ -1173,19 +1185,22 @@ def test_a_miss_takes_the_closing_order_last(
             target=huntcanary._store, args=(db, audit, report)
         )
         store.start()
+        # The store waits for the row this connection holds.
         waiting = text(
             "SELECT count(*) FROM pg_stat_activity"
-            " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
-            " AND datname = current_database()"
+            " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
         )
+        deadline = time.monotonic() + 10
         while not other.execute(waiting).scalar_one():
+            assert store.is_alive() and time.monotonic() < deadline
             time.sleep(0.01)
         other.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": indexbackend.CLOSE_LOCK},
         )
         other.commit()
-    store.join()
+    store.join(10)
+    assert not store.is_alive()
     canary = db.get_job_detail(bad).certificate["canary"]["default"]
     assert canary["status"] == "miss"
     with db.session() as session:
@@ -1206,11 +1221,14 @@ def test_a_streamed_search_keeps_its_count_across_a_miss(
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
     hunt, db = ursadb_hunt, ursadb_hunt.db
-    ids, _ = hunt.add_files([(f"f{i}", b"x") for i in range(4)], stored=True)
+    # Raw files, scanned again, between the stored samples it reuses.
+    ids = []
+    for i in range(4):
+        ids += hunt.add_files([(f"r{i}", b"x")])[0]
+        ids += hunt.add_files([(f"s{i}", b"x")], stored=True)[0]
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
     hunt.submit(raw_yara=EVERY_FILE_RULE)
     hunt.drain()
-    hunt.add_files([(f"t{i}", b"x") for i in range(3)], stored=True)
     job_id = hunt.submit(raw_yara=EVERY_FILE_RULE)
     tasks.run_claim(db, "default", db.lease("default"))
     with db.session() as session:
@@ -1239,7 +1257,7 @@ def test_a_streamed_search_keeps_its_count_across_a_miss(
     hunt.drain()
     job = db.get_job(job_id)
     assert (job.status, job.candidates_reused) == (JobStatus.done, 4)
-    assert job.files_processed == 3
+    assert job.files_processed == 4
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
@@ -1464,6 +1482,7 @@ def ledger(db, job_id):
             text(
                 "SELECT r.id, r.last_id, r.closed FROM huntrange r"
                 " JOIN job j ON j.internal_id = r.job_id WHERE j.id = :id"
+                " ORDER BY r.id"
             ),
             {"id": job_id},
         ).all()

@@ -41,7 +41,8 @@ def upgrade() -> None:
         ["plan_hash", "engine_build_hash", "agent_group", "index_salt", "seq"],
     )
     op.execute(f"SELECT pg_advisory_xact_lock({CLOSE_LOCK})")
-    # A miss recorded no index salt: revoke each salt its ledger has.
+    # A miss recorded no index salt: revoke each salt its ledger has, and
+    # the only one there has been, 1, for a ledger with no range yet.
     op.execute(
         """
         INSERT INTO huntrevocation
@@ -52,7 +53,8 @@ def upgrade() -> None:
                m.index_salt, m.agent_group, m.job_id
         FROM (
             SELECT DISTINCT y.plan_hash, y.engine_build_hash,
-                   y.translator_key, r.index_salt, a.key AS agent_group,
+                   y.translator_key, coalesce(r.index_salt, 1) AS index_salt,
+                   a.key AS agent_group,
                    j.internal_id AS job_id
             FROM job j
             JOIN yaraxjob y ON y.job_id = j.internal_id
@@ -60,12 +62,13 @@ def upgrade() -> None:
                 CASE WHEN json_typeof(j.certificate -> 'canary') = 'object'
                      THEN j.certificate -> 'canary' END
             ) AS a
-            JOIN huntrange r
+            LEFT JOIN huntrange r
               ON r.plan_hash = y.plan_hash
              AND r.engine_build_hash = y.engine_build_hash
              AND r.translator_key IS NOT DISTINCT FROM y.translator_key
              AND r.agent_group = a.key
-            WHERE json_typeof(a.value) = 'object'
+            WHERE y.plan_hash IS NOT NULL AND y.engine_build_hash IS NOT NULL
+              AND json_typeof(a.value) = 'object'
               AND a.value ->> 'status' = 'miss'
         ) m
         """

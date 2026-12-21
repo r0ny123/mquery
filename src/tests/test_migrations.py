@@ -1680,7 +1680,7 @@ def test_file_tags_up_and_down(tmp_path, monkeypatch):
 
 def test_revocation_up_and_down(tmp_path):
     """The upgrade revokes the ledgers of misses certificates recorded
-    before it, after every closed range. The release before ignores
+    before it, after every closed range, with no range of theirs too. The release before ignores
     revocations: going back to it drops the ranges of revoked ledgers,
     with their match rows, and no other."""
     engine = create_engine(db_url())
@@ -1689,7 +1689,12 @@ def test_revocation_up_and_down(tmp_path):
         c.execute(text("create schema public"))
     alembic(tmp_path, "upgrade", "a8c3e5f7b912")
     with engine.begin() as c:
-        for id, plan, status in ((1, "bad", "miss"), (2, "good", "complete")):
+        rows = (
+            (1, "bad", "miss"),
+            (2, "good", "complete"),
+            (3, "lone", "miss"),
+        )
+        for id, plan, status in rows:
             c.execute(
                 text(
                     "insert into job (id, status, rule_name, rule_author, "
@@ -1712,6 +1717,8 @@ def test_revocation_up_and_down(tmp_path):
                 ),
                 dict(plan=plan),
             )
+            if plan == "lone":  # A full run: no range.
+                continue
             c.execute(
                 text(
                     "insert into huntrange (id, plan_hash, engine_build_hash,"
@@ -1734,7 +1741,10 @@ def test_revocation_up_and_down(tmp_path):
                 "select seq, plan_hash, engine_build_hash, translator_key,"
                 " index_salt, agent_group from huntrevocation"
             )
-        ).all() == [(3, "bad", "b", None, 1, "g")]
+        ).all() == [
+            (3, "bad", "b", None, 1, "g"),
+            (4, "lone", "b", None, 1, "g"),
+        ]
     assert "ix_huntrevocation_ledger" in {
         i["name"] for i in inspect(engine).get_indexes("huntrevocation")
     }

@@ -284,7 +284,9 @@ def _probe(
     return drawn, False
 
 
-def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
+def _hunt(
+    session: Session, job: Job, group: str, salt: int | None = None
+) -> dict[str, Any]:
     certificate = job.certificate or {}
     audit = (certificate.get("canary") or {}).get(group)
     if audit is None:  # A pass restarted and rebuilt the certificate.
@@ -323,7 +325,8 @@ def _hunt(session: Session, job: Job, group: str) -> dict[str, Any]:
 
     assert binding.id is not None
     ledger = indexbackend.search_ledger(session, job, binding.id)
-    to_scan = indexbackend.to_scan(job.pinned_ns, ledger)
+    # The files the pass left out itself, under the salt it selected with.
+    to_scan = indexbackend.to_scan(job.pinned_ns, ledger, salt)
 
     def eligible(ids: list[int]) -> set[int]:
         # The files of the group still in the search's own scope.
@@ -444,7 +447,8 @@ def _run(db: Database, audit: Audit) -> dict[str, Any]:
         job = session.get(Job, audit.job_id)
         if job is None:
             return dict(status="unavailable", reason="job is gone")
-        return _hunt(session, job, audit.group)
+        salt = audit.key[3] if audit.key is not None else None
+        return _hunt(session, job, audit.group, salt)
 
 
 def _child(conn: Any, audit: Audit) -> None:

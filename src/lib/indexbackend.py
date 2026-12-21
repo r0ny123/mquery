@@ -695,25 +695,25 @@ def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:
     return found.exists()
 
 
-def answering(ledger: Tuple[Any, ...]) -> Any:
+def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
     """SQL condition: the range is a closed one of the `ledger` that
     covers the catalog file, a stored sample active at its pin, and no
-    miss the search could see revoked it."""
+    miss the search could see revoked it. Of the index `salt`, by default
+    the running one."""
     from ..reuse import INDEX_SALT
 
+    salt = INDEX_SALT if salt is None else salt
     plan, build, translator = ledger[:3]
     seq = ledger[3] if len(ledger) > 3 else None
     seen = [col(HuntRange.closed_seq) <= seq] if seq is not None else []
     return and_(
         col(HuntRange.closed),
         *seen,
-        ~revoked(
-            (plan, build, translator, INDEX_SALT), HuntRange.agent_group, seq
-        ),
+        ~revoked((plan, build, translator, salt), HuntRange.agent_group, seq),
         col(HuntRange.plan_hash) == plan,
         col(HuntRange.engine_build_hash) == build,
         col(HuntRange.translator_key).is_not_distinct_from(translator),
-        col(HuntRange.index_salt) == INDEX_SALT,
+        col(HuntRange.index_salt) == salt,
         col(HuntRange.agent_group) == CatalogFile.agent_group,
         col(CatalogFile.id) <= HuntRange.last_id,
         col(CatalogFile.source).is_not(None),
@@ -721,13 +721,15 @@ def answering(ledger: Tuple[Any, ...]) -> Any:
     )
 
 
-def answered(ledger: Ledger, matches: bool = False) -> Any:
+def answered(
+    ledger: Ledger, matches: bool = False, salt: Optional[int] = None
+) -> Any:
     """SQL condition: a closed range of the `ledger` has the file's
     verdict: a match row, or no row at all for no match. With `matches`,
     only a match."""
     if ledger is None:
         return literal(False)
-    found = sa_select(col(HuntRange.id)).where(answering(ledger))
+    found = sa_select(col(HuntRange.id)).where(answering(ledger, salt))
     if matches:
         found = found.where(
             sa_select(col(HuntMatch.range_id))
@@ -738,10 +740,12 @@ def answered(ledger: Ledger, matches: bool = False) -> Any:
     return found.exists()
 
 
-def to_scan(pinned_ns: Optional[int], ledger: Ledger = None) -> Any:
+def to_scan(
+    pinned_ns: Optional[int], ledger: Ledger = None, salt: Optional[int] = None
+) -> Any:
     """SQL condition: the file is active at the pin and the `ledger`
     has no outcome for it that a search can take over."""
-    return and_(~retired_at(pinned_ns), ~answered(ledger))
+    return and_(~retired_at(pinned_ns), ~answered(ledger, salt=salt))
 
 
 def _selected(
