@@ -11,7 +11,7 @@ This page explains how a YARA rule becomes an index query. The translation has o
 
 The translator runs during admission, in the same child process as the YARA-X compile (see [Admission and lanes](admission-and-lanes.md)). Its query goes to the index, which returns candidate files; the scan workers then run the real rule on them (see [Scan workers](scan-workers.md)). Extra candidates only cost scan time. A missing candidate would be a wrong answer, so every rule the translator cannot constrain becomes "every file".
 
-![Two panels with the same layout. Before: rule text went to yaramod and the Python yaraparse module to make query text, and libyara parsed the rule a second time. Now: the YARA-X parser feeds yx2ursa, which makes a query, and the YARA-X compile parses the rule again with the same parser](../img/translator-before-after.svg)
+![Two panels with the same layout. Before: rule text went to yaramod and the Python yaraparse module to make query text, and libyara parsed the rule a second time. Now: YARA-X compiles the rule first, then yx2ursa parses it again with the same YARA-X parser and makes a query](../img/translator-before-after.svg)
 
 *Notice that before, two different parsers read the rule; now both use the YARA-X parser.*
 

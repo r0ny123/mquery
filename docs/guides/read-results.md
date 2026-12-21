@@ -45,7 +45,7 @@ Explanations rescan one file in a child process. At most two run at once, each w
 
 ## Read the certificate
 
-A hunt that ends `done` has a certificate; an incomplete, failed or cancelled one does not. Expand **Hunt certificate** to see the pinned catalog scope, the compiled rule plan hash, the engine build, the candidate count and a digest of the candidate ids, the outcome counts, and whether the catalog coverage check passed. When the canary is enabled, its audit of index-excluded files is recorded here too.
+A certificate is written after a hunt ends `done`, in a transaction of its own; if that fails, the hunt has none. An incomplete, failed or cancelled hunt has none. Expand **Hunt certificate** to see the pinned catalog scope, the compiled rule plan hash, the engine build, the candidate count and a digest of the candidate ids, the outcome counts, and whether the catalog coverage check passed. When the canary is enabled, its audit of index-excluded files is recorded here too.
 
 ![An expanded hunt certificate with the scope, candidate digest, outcome counts and canary result](../img/hunt-certificate.png)
 

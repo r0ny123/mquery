@@ -1,6 +1,6 @@
 # Run live hunts
 
-A livehunt rule set watches files added to the catalog from the moment it is created. A finished search can also be kept live, so it takes another pass whenever the index publishes a generation. This page covers both and the optional webhooks.
+A livehunt rule set watches files added to the catalog from the moment it is created. A finished search can also be kept live, so it takes another pass over new files when the index publishes a generation. This page covers both and the optional webhooks.
 
 ## Add a livehunt rule set
 
@@ -22,7 +22,7 @@ mquery live keep JOB
 mquery live keep JOB --off
 ```
 
-On switch-on the hunt takes one pass over new files, then another when the indexer publishes a generation with files past the last pass. Each pass scans only catalog ids above the last pass's end. A pass that ends incomplete is taken again from the same point. A sweep-lane hunt cannot be kept live, and neither can a hunt whose matches predate catalog ids: run it again first. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
+On switch-on the hunt takes a pass if files were added since it ran, and later another when the indexer publishes a generation and the catalog has files past the last pass. Each pass scans only catalog ids above the last pass's end. A pass that ends incomplete is taken again from the same point at the next such check. A sweep-lane hunt cannot be kept live, and neither can a hunt whose matches predate catalog ids: run it again first. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
 
 ![A finished hunt on its job page, with the Keep live button beside the progress bar](../img/live-hunt.png)
 

@@ -4,12 +4,12 @@ This page explains the two records a finished hunt can carry. The certificate sa
 
 !!! info "In short"
     - A certificate holds counts and a sha256 digest of the candidate ids, not a list of them, and can be checked again later.
-    - With `canary.enabled`, a certified hunt that excluded files gets one pending audit per eligible worker group, and a hunt kept live gets them again on each pass: a sample of excluded files is scanned with a widened plan.
+    - With `canary.enabled`, a certified hunt that excluded files queues an audit for each eligible worker group, again on each pass of a hunt kept live: a sample of excluded files is scanned with a widened plan.
     - An audit has a budget of 10 CPU seconds and 32 files; on 4,051 Malpedia files it found 13 of 13 planted faults.
 
 ## What it does and where it sits
 
-Both are new; the old design recorded neither. The certificate is written when a hunt ends `done` and is shown on its job page. The canary is a separate audit that runs afterwards in the same group, one at a time per group. How to read both is in [Read results](../guides/read-results.md).
+Both are new; the old design recorded neither. The certificate is written after a hunt ends `done`, as a separate step that can fail without failing the hunt, and is shown on its job page. The canary is a separate audit that runs afterwards in the same group, one at a time per group. How to read both is in [Read results](../guides/read-results.md).
 
 ## How it works
 
@@ -22,7 +22,7 @@ Both are new; the old design recorded neither. The certificate is written when a
 
 **Canary**
 
-1. Each hunt that ends `done`, and each pass of a hunt kept live that ends `done`, gets one certificate. If `canary.enabled` is on, coverage was verified and the index excluded files, the certificate gets one pending audit per worker group pinned to an index generation. A member of a shared sweep and a hunt whose plan is a full scan get none. The result of an audit of an earlier pass is not attached once a later pass has started; a miss it found is still logged.
+1. After a hunt, or a pass of a hunt kept live, ends `done`, mquery tries to write its certificate. If `canary.enabled` is on, coverage was verified and the index excluded files, it also adds a pending audit for each group that was pinned to a generation and not read in full. A member of a shared sweep and a hunt whose plan is a full scan get none, and an audit that cannot be set up is left out without failing the certificate. The result of an audit of an earlier pass is not attached once a later pass has started; a miss it found is still logged.
 2. The auditor widens the hunt's index plan: it admits every file the plan admits, plus files one gram, one branch of a threshold, a `near` or a size step away. A fault in the index or the translator is most likely to drop exactly those files.
 3. It draws up to 32 excluded files that the widened plan admits, reads at most 16 MiB of each and scans them with the hunt's rules, within 10 CPU seconds.
 4. The result is attached to that group's entry in the certificate: `complete`, `partial` when the budget ran out, `miss` when an excluded file matched, or `unavailable` with a reason.

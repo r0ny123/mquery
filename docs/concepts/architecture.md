@@ -41,7 +41,7 @@ A hunt goes from the web service through Postgres to the workers and back; [How 
 
 ## Why the index never hides a match
 
-The index only decides which files to skip, and it skips a file only when the file lacks a gram that every match of the rule must contain. YARA-X makes the final decision on the file bytes. A rule that gives the index nothing to work with would scan every file, so it is refused unless an admin sets `query_allow_slow` and the user forces the search.
+The index only decides which files to skip. It checks conditions every match must meet: grams a match must contain, combined with and, or and min-of, and file size bounds. A file is skipped only when it fails them, and YARA-X makes the final decision on the file bytes. A rule with no byte literal, only size bounds or nothing, selects nearly every file, so it is refused unless an admin sets `query_allow_slow` and the user forces the search.
 
 ## Index generations
 

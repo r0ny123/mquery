@@ -1,6 +1,6 @@
 # Livehunt
 
-This page explains the two standing searches: livehunt rule sets, which scan each file added to the catalog, and finished hunts kept live, which take another pass when a new index generation has files past their last pass. Read it before you change `src/livehunt.py` or `src/reuse.py`.
+This page explains the two standing searches: livehunt rule sets, which scan each file added to the catalog, and finished hunts kept live, which take another pass when the catalog has grown past their last one. Read it before you change `src/livehunt.py` or `src/reuse.py`.
 
 !!! info "In short"
     - All enabled livehunt rule sets compile into one versioned rule set, with a namespace per set. Each group has one standing job that follows the catalog by id.
@@ -23,8 +23,8 @@ Both features are new; the old design had neither. A livehunt job is an ordinary
 
 **Hunts kept live**
 
-1. `POST /api/job/{id}/live` turns keep-live on for a finished hunt. With it on, the hunt takes one pass over files added since it ran. After that, a new generation starts a pass only if its newest catalog id is past the hunt's floor.
-2. A pass scans only catalog ids above the floor, then moves the floor to the newest id it pinned. A pass that ends incomplete runs again from the previous floor. This is a position in the catalog, not reuse of verdicts: a file below the floor is not scanned again, stored sample or raw path.
+1. `POST /api/job/{id}/live` turns keep-live on for a finished hunt. Turning it on starts a pass if the catalog has ids above the hunt's floor. After that, each published generation is checked: a pass starts if the generation changed and the catalog's newest id is above the floor.
+2. A pass scans only catalog ids above the floor, up to the catalog's newest id when it starts, which becomes the next floor. A pass that ends incomplete runs again from its previous floor at the next check that qualifies. This is a position in the catalog, not reuse of verdicts: a file below the floor is not scanned again, stored sample or raw path.
 3. Each pass records new matches and the files whose matches went away because they were retired. `GET /api/job/{id}/diff` returns them, and a webhook POST is queued if one is set.
 
 ```mermaid

@@ -10,7 +10,7 @@ flowchart TB
     search --> hdd[("Segment on hard disk<br>posting lists")]
 ```
 
-*Notice that only the posting lists are still read from the hard disk.*
+*Notice that once a segment is open with a valid fast copy, section lookups use the copy and only posting lists come from the hard disk.*
 
 ## Turn it on
 

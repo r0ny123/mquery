@@ -3,7 +3,7 @@
 This page explains how results leave mquery: webhooks POST new matches to a receiver through an outbox in Postgres, and exports turn a hunt's matches into a file. Read it before you change `src/webhooks.py` or the export code in `src/workbench.py`.
 
 !!! info "In short"
-    - A livehunt step writes its outbox rows in the same transaction as its matches. A hunt kept live writes them when a pass ends, for the matches of that pass. Each row holds up to 500 matches.
+    - A livehunt step writes its outbox rows in the same transaction as its matches. A hunt kept live writes them when a pass ends, or when retired files drop out of its matches and no pass follows. Each row holds up to 500 matches.
     - The daemon POSTs each row at least once, with the same `Idempotency-Key` on every try, signed with HMAC-SHA256 when a secret is set.
     - Exports are `csv`, `jsonl`, `stix` (a STIX 2.1 bundle) or `misp` (a MISP event); a third export while two run gets 429.
 
@@ -13,7 +13,7 @@ Both are new; the old design could only download matched files and hash lists. W
 
 ## How it works
 
-1. A livehunt step writes outbox rows in the same transaction that records its new or changed matches. A hunt kept live records its matches batch by batch, and writes its rows when the pass ends, however it ended: the matches recorded since the last pass and the files that dropped out. Files a pass already posted are left out, so a pass that runs again from its floor does not post them twice. Each row holds up to 500 matches and has a random key.
+1. A livehunt step writes outbox rows in the same transaction that records its new or changed matches. A hunt kept live records its matches batch by batch, and writes its rows when the pass ends, however it ended: the matches recorded since the last pass and the files that dropped out. When a new generation retires matched files but starts no pass, the kept hunt writes a row for those files alone. Files a pass already posted are left out, so a pass that runs again from its floor does not post them twice. Each row holds up to 500 matches and has a random key.
 2. The daemon's sender claims a due row by moving its next try 60 seconds ahead, commits, and POSTs the body with `Idempotency-Key` set to the row's key.
 3. With `webhook.secret_file` set, `X-Mquery-Signature` is `sha256=` followed by the hex HMAC-SHA256 of the exact body bytes.
 4. The host must resolve to an allowed address, checked when the URL is set and again at each POST, and the POST connects to the address that was checked. Only public addresses are allowed unless `webhook.allow_private_networks` is on. Redirects are not followed and the response body is not read.
@@ -40,7 +40,7 @@ A crash after the receiver took a POST but before the result was recorded sends 
 
 ## Why it is safer
 
-The outbox makes delivery safe rather than fast. A livehunt match and its POST are committed together, and a kept hunt's POSTs are written in the transaction that ends its pass. A claim is a 60-second lease rather than a lock held across the network, and every try carries the same key. The address check at send time, the pinned connection and no redirects keep a receiver name from being turned against the private network, unless private networks are allowed on purpose.
+The outbox makes delivery safe rather than fast. A livehunt match and its POST are committed together, and a kept hunt's POSTs are written in the transaction that ends its pass or drops its retired files. A claim is a 60-second lease rather than a lock held across the network, and every try carries the same key. The address check at send time, the pinned connection and no redirects keep a receiver name from being turned against the private network, unless private networks are allowed on purpose.
 
 ## Configuration
 

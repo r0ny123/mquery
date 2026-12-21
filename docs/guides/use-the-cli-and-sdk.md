@@ -55,7 +55,7 @@ mquery-indexer run default --once
 | Code | Meaning |
 | --- | --- |
 | `0` | The command completed. A hunt submitted without `--wait` is `submitted`, not finished. |
-| `2` | A hunt ended incomplete, cancelled or failed, `matches` read a still running hunt, or `check` gave an incomplete answer and `--fail-on-hits` found no goodware hits. |
+| `2` | A hunt ended incomplete, cancelled or failed, `matches` read a still running hunt, or `check` gave an incomplete answer, unless goodware hits with `--fail-on-hits` take precedence. |
 | `1` | A client error, an HTTP error, or goodware hits with `check --fail-on-hits`. For `check` this wins over `2`. |
 | `130` | Interrupted with Ctrl-C. |
 

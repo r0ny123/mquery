@@ -12,7 +12,7 @@ flowchart TB
     M -.-> P
 ```
 
-*Notice that a file is searchable once a published generation holds it; merges only tidy up afterwards.*
+*Notice that registering a file makes it searchable, scanned directly; publishing a generation that holds it lets the index narrow it.*
 
 ## Register files where they are
 

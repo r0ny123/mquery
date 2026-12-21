@@ -8,9 +8,10 @@ Use `--chrome PATH` to point at another Chromium executable.
 
 The theme draws each Mermaid block into a closed shadow root, both on a full
 page load and after an in-site click (instant navigation). So a block counts
-as rendered once its `pre.mermaid` source has been replaced. The number of
-drawn diagrams must equal the number of Mermaid blocks in the built page, and
-every page with blocks is checked both ways.
+as rendered once its `pre.mermaid` source has been replaced. The
+number of Mermaid fences in each page's Markdown source must match the blocks
+in the built page and the diagrams drawn, and every page with fences is checked
+both ways.
 """
 
 import argparse
@@ -27,6 +28,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "site"
+DOCS = ROOT / "docs"
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -61,6 +63,24 @@ def serve():
 
 DEFAULT_CHROME = "/usr/bin/google-chrome"
 MERMAID_BLOCK = re.compile(r'<pre class="mermaid"')
+MERMAID_FENCE = re.compile(r"^[ \t]*(```|~~~)mermaid[ \t]*$", re.MULTILINE)
+
+
+def source_diagrams():
+    """The number of Mermaid fences of each page, by its built path."""
+    counts = {}
+    for path in sorted(DOCS.rglob("*.md")):
+        fences = len(MERMAID_FENCE.findall(path.read_text()))
+        if not fences:
+            continue
+        rel = path.relative_to(DOCS).with_suffix("")
+        if rel.name == "index":
+            href = (rel.parent / "index.html").as_posix().removeprefix("./")
+        else:
+            href = (rel / "index.html").as_posix()
+        counts[href] = fences
+    return counts
+
 
 GITHUB_LOOKUP = "https://api.github.com/repos/r0ny123/"
 
@@ -158,7 +178,8 @@ def main():
     )
     args = parser.parse_args()
     build()
-    pages, moved, expected = [], [], {}
+    pages, moved, built = [], [], {}
+    expected = source_diagrams()
     for path in sorted(SITE.rglob("*.html")):
         if path.name == "404.html":
             continue
@@ -167,14 +188,21 @@ def main():
         text = path.read_text()
         is_stub = "<title>Redirecting...</title>" in text
         (moved if is_stub else pages).append(href)
-        blocks = len(MERMAID_BLOCK.findall(text))
-        if blocks and not is_stub:
-            expected[href] = blocks
+        if not is_stub:
+            built[href] = len(MERMAID_BLOCK.findall(text))
     if not pages:
         print("No built pages found", file=sys.stderr)
         return 1
-    server, base = serve()
     failures = []
+    for href in sorted(set(expected) | {h for h, n in built.items() if n}):
+        want, got = expected.get(href, 0), built.get(href)
+        if got is None:
+            failures.append(f"{href}: no built page for {want} Mermaid blocks")
+        elif got != want:
+            failures.append(
+                f"{href}: {got} Mermaid blocks built, {want} in the source"
+            )
+    server, base = serve()
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chrome)
@@ -191,6 +219,8 @@ def main():
                         f"{href}: {count} of {want} diagrams drawn"
                     )
             for href, count in expected.items():
+                if href not in built:
+                    continue
                 again = check_instant(page, base, href, failures, console)
                 if again != count:
                     failures.append(
