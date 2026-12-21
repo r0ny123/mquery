@@ -1,6 +1,7 @@
 import React, { Component } from "react";
 import api, { errorText } from "../api";
 import { isStatusFinished } from "../utils";
+import { latestOnly } from "./latest";
 import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
 import { useParams, useLocation, useNavigate } from "react-router";
@@ -23,6 +24,8 @@ const PAGE_SIZE = 20;
 class QueryPageInner extends Component {
     constructor(props) {
         super(props);
+        this.latestMatches = latestOnly();
+        this.latestFacets = latestOnly();
 
         this.state = INITIAL_STATE;
         this.editorRef = React.createRef();
@@ -105,9 +108,14 @@ class QueryPageInner extends Component {
         // Only the facets with a value narrow the matches.
         keep = Object.fromEntries(Object.entries(keep).filter(([, v]) => v));
         this.setState({ keep, activePage: 1 }, async () => {
-            this.setState(await this.loadMatches());
+            this.showMatches(await this.loadMatches());
             this.loadFacets();
         });
+    }
+
+    showMatches(loaded) {
+        // A newer load (another filter or page) overtook this one.
+        if (loaded !== undefined) this.setState(loaded);
     }
 
     async handleTag(name, ids, remove) {
@@ -117,13 +125,13 @@ class QueryPageInner extends Component {
             ids,
             remove,
         });
-        this.setState(await this.loadMatches());
+        this.showMatches(await this.loadMatches());
         this.loadFacets();
     }
 
     handlePageChange(pageNumber) {
         this.setState({ activePage: pageNumber }, async () => {
-            this.setState(await this.loadMatches());
+            this.showMatches(await this.loadMatches());
         });
     }
 
@@ -153,8 +161,13 @@ class QueryPageInner extends Component {
 
     async trackJob(checkCertificate = true) {
         // The canary can report after the hunt finishes.
-        const { job, matches } = await this.loadMatches();
-
+        const loaded = await this.loadMatches();
+        if (loaded === undefined) {
+            // A filter or page change answered meanwhile: poll again.
+            this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
+            return;
+        }
+        const { job, matches } = loaded;
         this.setState({ job, matches });
         // Facets read all the matches: they load once the job is done
         // (and when the filter changes).
@@ -183,22 +196,21 @@ class QueryPageInner extends Component {
     }
 
     async loadMatches() {
-        // Loads matches from the current page
+        // Loads matches from the current page, or undefined if a newer
+        // load started meanwhile (its answer is the one to show).
         const OFFSET = (this.state.activePage - 1) * PAGE_SIZE;
-        const response = await api.get(`/matches/${this.queryHash}`, {
-            offset: OFFSET,
-            limit: PAGE_SIZE,
-            ...this.state.keep,
-        });
-        return response ? response.data : {};
+        const params = { offset: OFFSET, limit: PAGE_SIZE, ...this.state.keep };
+        const response = await this.latestMatches(() =>
+            api.get(`/matches/${this.queryHash}`, params),
+        );
+        return response === undefined ? undefined : (response?.data ?? {});
     }
 
     async loadFacets() {
-        const response = await api.get(
-            `/facets/${this.queryHash}`,
-            this.state.keep,
+        const response = await this.latestFacets(() =>
+            api.get(`/facets/${this.queryHash}`, this.state.keep),
         );
-        this.setState({ facets: response.data });
+        if (response !== undefined) this.setState({ facets: response.data });
     }
 
     async submitJob(method) {

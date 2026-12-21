@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { transformSync } from "esbuild";
 import { suggest } from "../src/query/yaraComplete.js";
+import * as latest from "../src/query/latest.js";
 
 const require = createRequire(import.meta.url);
 const error = { code: "E009", message: "unknown identifier", start: 0, end: 2 };
@@ -215,6 +216,7 @@ test("a submission's answer is shown only beside the text it was for", async () 
             errorText: (error) => error.message,
         },
         "../utils": {},
+        "./latest": latest,
         "./QueryLayoutManager": "layout",
         "../components/ErrorBoundary": "boundary",
         "react-router": {
@@ -286,4 +288,39 @@ test("completion offers module functions with their arguments", () => {
         },
         { label: "sections", kind: "field" },
     ]);
+});
+
+test("matches shown are those of the latest filter", async () => {
+    const asked = [];
+    const QueryPage = load("QueryPage", {
+        "../api": {
+            get: (path, params) =>
+                new Promise((resolve) => asked.push({ params, resolve })),
+            errorText: (error) => error.message,
+        },
+        "../utils": {},
+        "./latest": latest,
+        "./QueryLayoutManager": "layout",
+        "../components/ErrorBoundary": "boundary",
+        "react-router": {
+            useParams: () => ({}),
+            useLocation: () => ({}),
+            useNavigate: () => () => {},
+        },
+    });
+    const { type: Page, props } = QueryPage();
+    const page = new Page(props);
+    page.setState = (state, then) => {
+        page.state = { ...page.state, ...state };
+        then?.();
+    };
+    page.handleFilter({ rule: "a" });
+    page.handleFilter({ rule: "b" });
+    const [a, b] = asked;
+    assert.deepEqual([a.params.rule, b.params.rule], ["a", "b"]);
+    b.resolve({ data: { matches: ["b"] } });
+    a.resolve({ data: { matches: ["a"] } }); // Late: overtaken by b.
+    await new Promise((resolve) => setTimeout(resolve));
+    assert.deepEqual(page.state.matches, ["b"]);
+    assert.equal(page.state.keep.rule, "b");
 });
