@@ -1163,6 +1163,18 @@ def test_a_miss_revokes_the_salt_its_pass_selected_with(
     assert (report["status"], report["sampled"]) == ("complete", 2)
 
 
+def _wait_for_blocked(holder, thread):
+    """Until `thread` waits for a lock of the connection `holder`."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+    )
+    deadline = time.monotonic() + 10
+    while not holder.execute(waiting).scalar_one():
+        assert thread.is_alive() and time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 def test_a_miss_takes_the_closing_order_last(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
@@ -1185,15 +1197,7 @@ def test_a_miss_takes_the_closing_order_last(
             target=huntcanary._store, args=(db, audit, report)
         )
         store.start()
-        # The store waits for the row this connection holds.
-        waiting = text(
-            "SELECT count(*) FROM pg_stat_activity"
-            " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
-        )
-        deadline = time.monotonic() + 10
-        while not other.execute(waiting).scalar_one():
-            assert store.is_alive() and time.monotonic() < deadline
-            time.sleep(0.01)
+        _wait_for_blocked(other, store)
         other.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": indexbackend.CLOSE_LOCK},
@@ -1914,19 +1918,24 @@ def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
     assert ledger(db, second) == []
 
 
+def _expire(db, job_id, claim):
+    """The lease of the claim runs out."""
+    with db.session() as session:
+        job = db._job_for_update(session, job_id)
+        step = session.exec(
+            select(JobDelivery).where(JobDelivery.token == claim.token)
+        ).one()
+        db._expire(session, job, step, db._clock(session))
+        session.commit()
+
+
 def _late_select(db, job_id, before, after, monkeypatch):
     """Run a search's first select twice: its lease runs out, a worker of
     the `before` kind takes it over and selects, then the first worker
     (of the `after` kind) runs late."""
     late = db.lease("default")
     assert late.part == indexbackend.SELECT_PART
-    with db.session() as session:
-        job = db._job_for_update(session, job_id)
-        step = session.exec(
-            select(JobDelivery).where(JobDelivery.token == late.token)
-        ).one()
-        db._expire(session, job, step, db._clock(session))
-        session.commit()
+    _expire(db, job_id, late)
     live = db.lease("default")
     assert live.part == indexbackend.SELECT_PART
     for claim, blind in ((live, before), (late, after)):
@@ -1986,6 +1995,27 @@ def test_a_late_plain_select_leaves_a_blind_stream_whole(
     assert (job.total_files, job.candidates_reused) == (6, 0)
     assert job.certificate["coverage_ok"]
     assert ursadb_hunt.matched(second) == set(paths[1::2])
+
+
+def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A search kept live between its end and its certificate forgets the
+    match of a retired file. A search pinned before that must not take
+    the file for one that did not match."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    first = hunt.submit()
+    hunt.drain()
+    second = hunt.submit()
+    db.retire_catalog_files(paths[:1])
+    db.keep_live(first, True)
+    dbmodule.Database._certify(db, ended)
+    hunt.drain()
+    assert hunt.matched(second) == set(paths[:1])
 
 
 def test_ursadb_without_an_index_refuses_searches(ursadb_hunt):

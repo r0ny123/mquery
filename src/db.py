@@ -3100,6 +3100,8 @@ class Database:
                 ).scalars()
             )
             job.files_matched -= len(gone)
+            if gone:  # Ranges not closed yet would lack these matches.
+                self._drop_ranges(session, job)
             if not any(
                 (scopes[b.id].tail_watermark or 0) > floors[b.id]
                 and (force or scopes[b.id].generation_id != b.generation_id)
