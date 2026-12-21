@@ -1216,18 +1216,20 @@ def test_a_miss_takes_the_closing_order_last(
         )
 
 
+@pytest.mark.parametrize("pairs, refill", [(4, 16), (3, 2)])
 def test_a_streamed_search_keeps_its_count_across_a_miss(
-    ursadb_hunt, fake_ursadb, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch, pairs, refill
 ):
     """A search of every file counts what the ledger leaves it at its
     select and reads it a window at a time: a miss between windows does
     not change what it reads."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    monkeypatch.setattr(dbmodule, "STREAM_REFILL", refill)
     hunt, db = ursadb_hunt, ursadb_hunt.db
     # Raw files, scanned again, between the stored samples it reuses.
     ids = []
-    for i in range(4):
+    for i in range(pairs):
         ids += hunt.add_files([(f"r{i}", b"x")])[0]
         ids += hunt.add_files([(f"s{i}", b"x")], stored=True)[0]
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
@@ -1260,8 +1262,8 @@ def test_a_streamed_search_keeps_its_count_across_a_miss(
         session.commit()
     hunt.drain()
     job = db.get_job(job_id)
-    assert (job.status, job.candidates_reused) == (JobStatus.done, 4)
-    assert job.files_processed == 4
+    assert (job.status, job.candidates_reused) == (JobStatus.done, pairs)
+    assert (job.files_processed, job.files_matched) == (pairs, 2 * pairs)
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
