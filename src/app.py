@@ -1299,16 +1299,23 @@ def library_log(
 def library_import(
     data: LibraryImportSchema = Body(...), user: User = Depends(current_user)
 ) -> Dict[str, Any]:
-    """Add or update rule sets by name, as one version. One that is empty
-    or that YARA-X rejects is listed under "failed". The daemon then
+    """Add or update rule sets by name, as one version. One that is
+    empty, that YARA-X rejects or that has another user's name is listed
+    under "failed". The daemon then
     searches the corpus for each new or changed one."""
     admin = UserRole.can_manage_all_queries in get_user_roles(user)
-    mine = {r["name"] for r in livehunt.list_rules(db, user.name)["rules"]}
-    others = {r["name"] for r in livehunt.list_rules(db)["rules"]} - mine
-    if not admin and others & set(data.rules):
+    owner = None if admin else user.name
+    # Refused whole while it can be told now; save() checks again under
+    # the import's lock, for a rule set saved in between.
+    taken = {r["name"]: r["owner"] for r in livehunt.list_rules(db)["rules"]}
+    if owner is not None and any(
+        taken.get(name, owner) != owner for name in data.rules
+    ):
         raise HTTPException(409, "A rule set of another user has this name")
     try:
-        report = library.import_rules(db, data.rules, user.name, data.tags)
+        report = library.import_rules(
+            db, data.rules, user.name, data.tags, owner
+        )
     except yarax.CompileUnavailable as exc:
         raise HTTPException(503, f"Try again shortly: {exc}") from exc
     if report is None:

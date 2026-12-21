@@ -1465,3 +1465,79 @@ def test_no_library_search_without_an_agent(lh_env, monkeypatch):
     monkeypatch.setattr(lh_env.db, "get_active_agents", lambda: {})
     monkeypatch.setattr(library, "_search", lambda *a: 1 / 0)
     assert library.search_pending(lh_env.db) is False
+
+
+def test_a_skipped_file_keeps_the_rule_set_it_had(
+    lh_env, upstream, monkeypatch
+):
+    # Too big now, or not UTF-8: not gone upstream, so not deleted.
+    assert upstream.sync()["changed"] == ["up/rules/a.yar"]
+    monkeypatch.setattr(library, "MAX_FILE", 100)
+    _commit(upstream.repo, {"rules/a.yar": "// " + "x" * 200})
+    report = upstream.sync()
+    assert report["skipped"] == {"rules/a.yar": "over 100 bytes"}
+    assert report["removed"] == []
+    names = [r["name"] for r in livehunt.list_rules(lh_env.db)["rules"]]
+    assert names == ["up/rules/a.yar"]
+
+
+def test_an_import_cannot_take_another_users_rule_set(lh_env, monkeypatch):
+    # Checked under the import's lock: bob's rule set may have appeared
+    # after alice's request was let in.
+    library.import_rules(lh_env.db, {"r": V.format(1)}, "bob", None, "bob")
+    report = library.import_rules(
+        lh_env.db, {"r": V.format(2)}, "alice", None, "alice"
+    )
+    assert report["failed"] == {
+        "r": "A rule set of another user has this name"
+    }
+    (rule,) = livehunt.list_rules(lh_env.db)["rules"]
+    assert (rule["owner"], rule["raw_yara"]) == ("bob", V.format(1))
+    # The API refuses the whole import while it can tell, so a caller
+    # never half-imports.
+    roles = [app.UserRole.can_manage_queries]
+    monkeypatch.setattr(app, "get_user_roles", lambda user: roles)
+    alice = app.User({"preferred_username": "alice"})
+    data = schema.LibraryImportSchema(rules={"r": V.format(2), "s": HIT})
+    with pytest.raises(HTTPException, match="another user"):
+        app.library_import(data, alice)
+    assert [r["name"] for r in livehunt.list_rules(lh_env.db)["rules"]] == [
+        "r"
+    ]
+    # An admin imports over anyone's.
+    report = library.import_rules(
+        lh_env.db, {"r": V.format(2)}, "admin", None, None
+    )
+    assert report["changed"] == ["r"]
+
+
+def test_a_rule_sets_history_shows_only_its_webhooks_origin(
+    lh_env, monkeypatch
+):
+    public = [(2, 1, 6, "", ("93.184.216.34", 80))]
+    monkeypatch.setattr(webhooks.socket, "getaddrinfo", lambda *a, **k: public)
+    rule = create("r", webhook="https://hook.test/secret/FIXTURE")["rule"]
+    update(rule["id"], webhook="")
+    events = app.library_log(rule["id"], ANON)
+    assert len(events) == 2
+    assert "FIXTURE" not in json.dumps(events)
+    assert events[0]["rule"]["webhook"] == "https://hook.test:443"
+
+
+def test_a_git_that_stalls_fails_the_sync_in_time(
+    lh_env, upstream, monkeypatch
+):
+    real = library._git
+
+    def stalling(repo, args, **run):
+        if args[0] != "cat-file":
+            return real(repo, args, **run)
+        return subprocess.Popen(["sleep", "30"], **run)
+
+    monkeypatch.setattr(library, "_git", stalling)
+    monkeypatch.setenv("LIBRARY_FETCH_TIMEOUT", "1")
+    config.app_config.library.clear_cache()
+    started = time.monotonic()
+    error = "The sync failed: git went over library.fetch_timeout"
+    assert upstream.sync() == {"error": error}
+    assert time.monotonic() - started < 10
