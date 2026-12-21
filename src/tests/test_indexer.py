@@ -951,6 +951,69 @@ def test_batches_end_at_a_byte_bound():
     assert indexer.bounded([], 1) == []
 
 
+def test_run_size_keeps_a_build_in_one_merge_pass():
+    gib = 1 << 30
+
+    def rows(*sizes):
+        return [(i, f"f{i}", None, s, None) for i, s in enumerate(sizes)]
+
+    four = Options(workers=4)
+    # ursadb's default run size already fits: pass nothing.
+    assert indexer.run_mib(rows(gib, None), four) is None
+    assert indexer.run_mib(rows(15 * gib), four) is None
+    # 20 GiB of input is about 40 GiB of pairs: 240 runs of 171 MiB, and
+    # room for the partial runs the workers spill.
+    assert indexer.run_mib(rows(10 * gib, 10 * gib), four) == 171
+    # The largest run four workers can sort within the memory budget,
+    # and the batch it keeps in one merge pass.
+    assert indexer.run_mib(rows(64 * gib), four) == 256
+    assert indexer.batch_limit(four) == 256 * 240 // 2
+    # Eight workers can't afford bigger runs, so batches get smaller.
+    eight = Options(workers=8)
+    assert indexer.run_mib(rows(64 * gib), eight) is None
+    assert indexer.batch_limit(eight) == 128 * 224 // 2
+    assert indexer.batch_limit(replace(eight, batch_mib=1024)) == 1024
+    assert indexer.batch_limit(replace(eight, batch_mib=None)) == 14336
+    # A configured run size is kept, and leaves the batch bound alone.
+    fixed = replace(eight, run_mib=64)
+    assert indexer.run_mib(rows(64 * gib), fixed) == 64
+    assert indexer.batch_limit(fixed) == 32 * 1024
+
+
+@pytest.mark.parametrize("workers, run, built", [(4, "231", 3), (8, None, 2)])
+def test_large_batches_are_built_in_one_merge_pass(
+    ursadb_env, monkeypatch, workers, run, built
+):
+    ids, _ = ursadb_env.add_files(
+        [(f"r{i}", b"RUNS_%d" % i) for i in range(3)]
+    )
+    # The catalog sizes of three large samples.
+    with ursadb_env.db.session() as session:
+        session.exec(
+            update(CatalogFile)
+            .where(col(CatalogFile.id).in_(ids))
+            .values(size=9 << 30)
+        )
+        session.commit()
+    real_make, builds = indexer._make_segment, []
+
+    def record(exe, args, *rest):
+        builds.append((args, Path(args[1]).read_text().count("\n")))
+        return real_make(exe, args, *rest)
+
+    monkeypatch.setattr(indexer, "_make_segment", record)
+    opts = ursadb_env.opts(workers=workers)
+    assert indexer.step(ursadb_env.db, "default", opts)
+    ((args, inputs),) = builds
+    # Four workers can sort runs big enough for all 27 GiB in one merge
+    # pass. Eight can't, so the batch ends once it passes 14 GiB.
+    assert inputs == built
+    flags = dict(zip(args[2::2], args[3::2], strict=True))
+    assert flags == {"--workers": str(workers)} | (
+        {"--run-mib": run} if run else {}
+    )
+
+
 def test_ursadb_build_resumes_after_sigkill(tmp_path):
     ursadb_bin = _find_ursadb()
     ursadb = conftest.ursadb_or_skip()

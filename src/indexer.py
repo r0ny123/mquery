@@ -320,6 +320,49 @@ def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
     return list(batch)
 
 
+# `ursadb build` merges this many runs at once (its --fan-in default); past
+# that it adds merge passes that run on one thread, up to half again the time.
+FAN_IN = 256
+DEFAULT_RUN_MIB = 128
+# Buffered (gram, file) pairs per input byte; about 1.8 measured.
+PAIR_DENSITY = 2
+# For the workers' runs and as much again to sort them, within the
+# indexer's default 4 GiB.
+BUILD_MEMORY_MIB = 2048
+
+
+def _run_budget(opts: Options) -> Tuple[int, int]:
+    """The largest run in MiB the build's workers can sort at once, and
+    how many full runs fit in one merge pass beside the partial runs a
+    worker spills when it runs out of files or takes over others' (3 to
+    5 per worker measured)."""
+    workers = opts.workers or min(os.cpu_count() or 1, 8)
+    largest = max(DEFAULT_RUN_MIB, BUILD_MEMORY_MIB // (2 * workers))
+    return largest, max(FAN_IN - 4 * workers, FAN_IN // 2)
+
+
+def batch_limit(opts: Options) -> Optional[int]:
+    """`opts.batch_mib`, but with no run size set, at most what the
+    largest affordable runs build in one merge pass."""
+    if opts.run_mib is not None:
+        return opts.batch_mib
+    largest, runs = _run_budget(opts)
+    cap = largest * runs // PAIR_DENSITY
+    return cap if opts.batch_mib is None else min(opts.batch_mib, cap)
+
+
+def run_mib(batch: Sequence[Any], opts: Options) -> Optional[int]:
+    """The run size for building `batch`: `opts.run_mib`, else the
+    smallest affordable one that keeps it to one merge pass, or None
+    while ursadb's default does."""
+    if opts.run_mib is not None:
+        return opts.run_mib
+    largest, runs = _run_budget(opts)
+    pairs = sum(row[3] or 0 for row in batch) * PAIR_DENSITY
+    mib = min(-(-pairs // (runs << 20)), largest)
+    return mib if mib > DEFAULT_RUN_MIB else None
+
+
 def _make_segment(
     exe: str,
     args: List[str],
@@ -409,7 +452,7 @@ def _build_batch(
         _write_manifest(manifest, list(inputs.items()), stored)
         args = ["build", str(manifest)]
         for flag, value in (
-            ("--run-mib", opts.run_mib),
+            ("--run-mib", run_mib(batch, opts)),
             ("--workers", opts.workers),
             ("--chunk-bytes", opts.chunk_bytes),
         ):
@@ -564,7 +607,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        batch = bounded(batch, opts.batch_mib)
+        batch = bounded(batch, batch_limit(opts))
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
