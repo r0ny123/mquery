@@ -1389,18 +1389,25 @@ class Database:
         claimed: tuple[Job, JobDelivery, JobDataset],
         token: str,
         mine: Any,
-        batches: int,
+        expected: int,
         now: int,
     ) -> None:
-        """Cut the staged batches of a select of fewer of them than its
-        group has live workers again, into up to one for each worker and
-        SPREAD_MIN_BYTES, of about equal catalog bytes, in the same file
-        order and never more than BATCH_SIZE files. They are no work yet,
-        so their parts and offsets can still change."""
+        """Cut the staged batches of a select of fewer of them than the
+        workers that may take them again: into at most one for each
+        worker, each of at least SPREAD_MIN_BYTES of catalog bytes and at
+        most BATCH_SIZE files, in the same file order. Where that can't
+        be done the plain batches stay. They are no work yet, so their
+        parts and offsets can still change."""
         job, step, _ = claimed
-        if job.shared_sweep or job.livehunt:
+        batches = -(-expected // BATCH_SIZE)
+        if expected <= 1 or job.shared_sweep or job.livehunt:
             return
+        # Busy workers count too: a burst of small searches each spreads.
         workers = self._live_workers(session, step.agent_id, unknown=0)
+        if job.lane != lanes.INTERACTIVE:
+            # Reserved workers count per daemon: taken from the group's
+            # total, as in costestimate.workers.
+            workers -= lanes.reserved_workers(workers)
         if batches >= workers:
             return
         staged = session.exec(
@@ -1424,15 +1431,26 @@ class Database:
         cuts = min(workers, total // SPREAD_MIN_BYTES, len(names))
         if cuts <= batches:
             return
-        starts: List[int] = []
-        last, done = -1, 0
+        # A batch ends once it holds its share of the bytes.
+        starts, held = [0], 0
         for index, weight in enumerate(weights):
-            # Each file goes to the share of the bytes it starts in.
-            share = min(cuts - 1, done * cuts // total)
-            if share != last or index - starts[-1] == BATCH_SIZE:
+            if index - starts[-1] == BATCH_SIZE or held * cuts >= total:
                 starts.append(index)
-                last = share
-            done += weight
+                held = 0
+            held += weight
+        if len(starts) > 1 and held < SPREAD_MIN_BYTES:
+            starts.pop()  # A short tail goes with the batch before it.
+        spans = list(zip(starts, starts[1:] + [len(names)], strict=True))
+        if (
+            len(spans) > cuts
+            or starts == list(range(0, len(names), BATCH_SIZE))
+            or any(
+                end - start > BATCH_SIZE
+                or sum(weights[start:end]) < SPREAD_MIN_BYTES
+                for start, end in spans
+            )
+        ):
+            return
         session.exec(
             delete(JobDelivery)
             .where(mine)
@@ -1448,9 +1466,7 @@ class Database:
                 ids[start:end],
                 now,
             )
-            for part, (start, end) in enumerate(
-                zip(starts, starts[1:] + [len(names)], strict=True)
-            )
+            for part, (start, end) in enumerate(spans)
         ]
         session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
 
@@ -1501,7 +1517,7 @@ class Database:
                 expected,
             ):
                 raise RuntimeError("Staged batches do not cover the select")
-            self._spread(session, claimed, token, mine, batches, now)
+            self._spread(session, claimed, token, mine, expected, now)
             session.execute(
                 update(JobDelivery)
                 .where(mine)
