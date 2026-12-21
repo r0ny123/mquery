@@ -168,6 +168,11 @@ SWEEP_BATCH_FILES = 4096
 SWEEP_MIN_FILES = 16
 # Workers a sweep is sized for until a daemon has reported its own.
 SWEEP_WORKERS = 16
+# A select of fewer batches than its group has live workers is cut into
+# up to one batch for each, of about equal bytes, so they scan it
+# together. Each holds at least this many bytes: smaller ones save less
+# scan time than the extra batch's lease and rule compile cost.
+SPREAD_MIN_BYTES = 8 << 20
 # A step is leased this many times in one attempt of a search. A step
 # whose worker keeps getting lost (a file that kills it, say) ends the
 # attempt instead of going round for ever.
@@ -1326,40 +1331,128 @@ class Database:
             now = self._clock(session)
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
-            rows = []
-            for offset in range(0, len(files), BATCH_SIZE):
-                names = files[offset : offset + BATCH_SIZE]
-                part = (start + offset) // BATCH_SIZE
-                rows.append(
-                    dict(
-                        dataset_id=dataset.id,
-                        job_id=job.internal_id,
-                        agent_id=step.agent_id,
-                        part=part,
-                        # The job's lane: the select may have aged.
-                        lane=lanes.PRIORITY[job.lane],
-                        count=len(names),
-                        token=f"{token}:{part}",
-                        timeout=step.timeout,
-                        state=STAGED,
-                        queued_at=now,
-                        attempts=0,
-                        start_offset=start + offset,
-                        end_offset=start + offset + len(names),
-                        manifest_sha256=manifest_digest(names),
-                        files=names,
-                        candidate_ids=(
-                            candidate_ids[offset : offset + BATCH_SIZE]
-                            if candidate_ids is not None
-                            else None
-                        ),
-                        filtered=0,
-                        matched=0,
-                    )
+            rows = [
+                self._staged_row(
+                    claimed,
+                    token,
+                    (start + offset) // BATCH_SIZE,
+                    start + offset,
+                    files[offset : offset + BATCH_SIZE],
+                    candidate_ids[offset : offset + BATCH_SIZE]
+                    if candidate_ids is not None
+                    else None,
+                    now,
                 )
+                for offset in range(0, len(files), BATCH_SIZE)
+            ]
             session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
             session.commit()
         return True
+
+    @staticmethod
+    def _staged_row(
+        claimed: tuple[Job, JobDelivery, JobDataset],
+        token: str,
+        part: int,
+        start: int,
+        names: List[str],
+        ids: Optional[List[int]],
+        now: int,
+    ) -> Dict[str, Any]:
+        """A batch row of a select, staged at position `start`."""
+        job, step, dataset = claimed
+        return dict(
+            dataset_id=dataset.id,
+            job_id=job.internal_id,
+            agent_id=step.agent_id,
+            part=part,
+            # The job's lane: the select may have aged.
+            lane=lanes.PRIORITY[job.lane],
+            count=len(names),
+            token=f"{token}:{part}",
+            timeout=step.timeout,
+            state=STAGED,
+            queued_at=now,
+            attempts=0,
+            start_offset=start,
+            end_offset=start + len(names),
+            manifest_sha256=manifest_digest(names),
+            files=names,
+            candidate_ids=ids,
+            filtered=0,
+            matched=0,
+        )
+
+    def _spread(
+        self,
+        session: Session,
+        claimed: tuple[Job, JobDelivery, JobDataset],
+        token: str,
+        mine: Any,
+        batches: int,
+        now: int,
+    ) -> None:
+        """Cut the staged batches of a select of fewer of them than its
+        group has live workers again, into up to one for each worker and
+        SPREAD_MIN_BYTES, of about equal catalog bytes, in the same file
+        order and never more than BATCH_SIZE files. They are no work yet,
+        so their parts and offsets can still change."""
+        job, step, _ = claimed
+        if job.shared_sweep or job.livehunt:
+            return
+        workers = self._live_workers(session, step.agent_id, unknown=0)
+        if batches >= workers:
+            return
+        staged = session.exec(
+            select(JobDelivery.files, JobDelivery.candidate_ids)
+            .where(mine)
+            .order_by(col(JobDelivery.part))
+        ).all()
+        names = [name for files, _ in staged for name in files or []]
+        ids = [id for _, found in staged for id in found or []]
+        if len(ids) != len(names):
+            return  # No catalog ids to weigh the files by.
+        size = dict(
+            session.exec(
+                select(CatalogFile.id, CatalogFile.size).where(
+                    col(CatalogFile.id).in_(ids)
+                )
+            ).all()
+        )
+        weights = [size.get(id) or 0 for id in ids]
+        total = sum(weights)
+        cuts = min(workers, total // SPREAD_MIN_BYTES, len(names))
+        if cuts <= batches:
+            return
+        starts: List[int] = []
+        last, done = -1, 0
+        for index, weight in enumerate(weights):
+            # Each file goes to the share of the bytes it starts in.
+            share = min(cuts - 1, done * cuts // total)
+            if share != last or index - starts[-1] == BATCH_SIZE:
+                starts.append(index)
+                last = share
+            done += weight
+        session.exec(
+            delete(JobDelivery)
+            .where(mine)
+            .execution_options(synchronize_session=False)
+        )
+        rows = [
+            self._staged_row(
+                claimed,
+                token,
+                part,
+                start,
+                names[start:end],
+                ids[start:end],
+                now,
+            )
+            for part, (start, end) in enumerate(
+                zip(starts, starts[1:] + [len(names)], strict=True)
+            )
+        ]
+        session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
 
     def record_select(
         self,
@@ -1408,6 +1501,7 @@ class Database:
                 expected,
             ):
                 raise RuntimeError("Staged batches do not cover the select")
+            self._spread(session, claimed, token, mine, batches, now)
             session.execute(
                 update(JobDelivery)
                 .where(mine)
@@ -1661,9 +1755,11 @@ class Database:
             )
 
     @staticmethod
-    def _live_workers(session: Session, agent_id: int) -> int:
-        """Workers of the group's live daemons, or SWEEP_WORKERS before
-        any has reported."""
+    def _live_workers(
+        session: Session, agent_id: int, unknown: int = SWEEP_WORKERS
+    ) -> int:
+        """Workers of the group's live daemons, or `unknown` before any
+        has reported."""
         live = session.execute(
             text(
                 "SELECT coalesce(sum(workers), 0) FROM workerpresence "
@@ -1672,7 +1768,7 @@ class Database:
             ),
             dict(agent=agent_id),
         ).scalar_one()
-        return int(live) or SWEEP_WORKERS
+        return int(live) or unknown
 
     # A batch result, once its job is locked and its lease checked: the
     # matches (each file once per job), the step, the next batch behind

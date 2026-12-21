@@ -575,6 +575,77 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
     ]
 
 
+def sized_files(hunt, tmp_path, sizes):
+    """Samples of these byte sizes, each holding "candidate"."""
+    for index, size in enumerate(sizes):
+        path = tmp_path / f"sized-{index}"
+        path.write_bytes(b"candidate".ljust(size, b"."))
+        hunt.datasets["a"].append(str(path))
+
+
+def spread_batches(hunt, job_id):
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    return [(b.part, b.start_offset, b.end_offset) for b in batches]
+
+
+def test_small_select_spreads_over_the_live_workers(
+    hunt, tmp_path, monkeypatch
+):
+    """A select of fewer batches than the group has workers is cut into
+    one batch for each, of about the same bytes, so they scan it
+    together."""
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1000)
+    hunt.db.report_workers("daemon", WORKER, 4)
+    sized_files(hunt, tmp_path, [4000] + [500] * 8 + [1000] * 4)
+    job_id = hunt.submit(NARROW)
+    hunt.run_one()  # The select.
+    assert spread_batches(hunt, job_id) == [
+        (0, 0, 1),
+        (1, 1, 5),
+        (2, 5, 10),
+        (3, 10, 13),
+    ]
+    assert [step.state for step in hunt.steps(job_id)][1:] == ["queued"] * 4
+    # A worker that loses its batch leaves it to another.
+    lost = hunt.lease()
+    hunt.db.watch_searches(hunt.lease_expiry())
+    hunt.drain()
+    assert hunt.db.heartbeat(lost.token) is False
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.total_files, job.files_processed) == (
+        JobStatus.done,
+        13,
+        13,
+    )
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+    assert len(hunt.db.get_job_matches(job_id).matches) == 13
+
+
+@pytest.mark.parametrize(
+    "workers, sizes, expected",
+    [
+        (None, [1000] * 4, [(0, 0, 4)]),  # no daemon has reported
+        (4, [100] * 4, [(0, 0, 4)]),  # too few bytes to share
+        (4, [1000] * 2, [(0, 0, 1), (1, 1, 2)]),  # fewer files than workers
+        (2, [1000] * 60, [(0, 0, 50), (1, 50, 60)]),  # as many as workers
+        # a big file alone, the rest still at most BATCH_SIZE a batch
+        (4, [20000] + [100] * 60, [(0, 0, 1), (1, 1, 51), (2, 51, 61)]),
+    ],
+)
+def test_select_spreads_only_where_workers_and_bytes_allow(
+    hunt, tmp_path, monkeypatch, workers, sizes, expected
+):
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1000)
+    if workers is not None:
+        hunt.db.report_workers("daemon", WORKER, workers)
+    sized_files(hunt, tmp_path, sizes)
+    job_id = hunt.submit(NARROW)
+    hunt.drain()
+    assert spread_batches(hunt, job_id) == expected
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, len(sizes))
+
+
 def test_queued_steps_wait_for_a_worker(hunt):
     hunt.files("a", 2)
     job_id = hunt.submit()
