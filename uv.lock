@@ -550,7 +550,6 @@ dependencies = [
     { name = "psycopg2-binary" },
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
-    { name = "requests" },
     { name = "sqlalchemy" },
     { name = "sqlmodel" },
     { name = "typed-config" },
@@ -569,6 +568,7 @@ dev = [
     { name = "mquery-client" },
     { name = "pytest" },
     { name = "pytest-timeout" },
+    { name = "requests" },
     { name = "ruff" },
     { name = "ty" },
     { name = "types-requests" },
@@ -582,6 +582,7 @@ test = [
     { name = "mquery-client" },
     { name = "pytest" },
     { name = "pytest-timeout" },
+    { name = "requests" },
 ]
 
 [package.metadata]
@@ -593,7 +594,6 @@ requires-dist = [
     { name = "psycopg2-binary" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pyjwt", extras = ["crypto"] },
-    { name = "requests" },
     { name = "sqlalchemy", specifier = ">=2,<2.1" },
     { name = "sqlmodel" },
     { name = "typed-config" },
@@ -608,6 +608,7 @@ dev = [
     { name = "mquery-client", editable = "sdk" },
     { name = "pytest" },
     { name = "pytest-timeout" },
+    { name = "requests" },
     { name = "ruff", specifier = "==0.17.6" },
     { name = "ty", specifier = "==1.2.0" },
     { name = "types-requests" },
@@ -621,6 +622,7 @@ test = [
     { name = "mquery-client", editable = "sdk" },
     { name = "pytest" },
     { name = "pytest-timeout" },
+    { name = "requests" },
 ]
 
 [[package]]
