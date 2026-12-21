@@ -16,7 +16,7 @@ from threading import Event
 from time import process_time
 from typing import Any, Callable, Iterator, NamedTuple
 
-from sqlalchemy import BigInteger, any_, func, literal, text, update
+from sqlalchemy import BigInteger, any_, delete, func, literal, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
@@ -26,6 +26,7 @@ from .db import Database
 from .lib import canaryplan, filerecord, indexbackend, samples, yarax
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile, IndexGeneration
+from .models.huntrange import HuntRange
 from .models.job import Job
 from .models.jobagent import JobAgent
 from .models.yarax import YaraxJob, YaraxRuleset
@@ -528,6 +529,13 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 miss,
             )
+            # Its no-match verdicts are not proof: no later search reuses
+            # them.
+            session.execute(
+                delete(HuntRange)
+                .where(col(HuntRange.job_id) == audit.job_id)
+                .where(col(HuntRange.agent_group) == audit.group)
+            )
         elif report.get("status") == "unavailable":
             logging.warning(
                 "Canary audit unavailable: job=%s group=%r: %s",
@@ -536,6 +544,7 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 report.get("reason"),
             )
         if job is None or job.pinned_ns != audit.pinned_ns:
+            session.commit()  # The miss still holds for the pass it audited.
             return  # A later pass has a certificate and an audit of its own.
         session.execute(
             update(JobAgent)

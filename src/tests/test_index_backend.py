@@ -858,13 +858,9 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
         assert report["population"] == ("catalog" if wide else "relaxed")
         assert report["miss"]["catalog_file_id"] in new
         assert bool(probes) == (list_size is not None)
-        # The next search reuses the first one's range, not this one's.
-        with db.session() as session:
-            session.execute(
-                text("DELETE FROM huntrange WHERE job_id = :job"),
-                {"job": job.internal_id},
-            )
-            session.commit()
+        # Its ranges went with the miss: the next search reuses the first
+        # one's range, not this one's.
+        assert ledger(db, job_id) == []
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
