@@ -1300,3 +1300,21 @@ def test_the_editor_check_says_what_a_search_would_cost(costs, monkeypatch):
     # A query too long to prepare in time is not counted at all.
     monkeypatch.setattr(costestimate, "PREVIEW_MAX_IR", 10)
     assert not check("efgh")["exact"] and len(counts) == 1
+
+
+def test_a_sweep_members_match_is_explained_as_one(tmp):
+    from .. import explain
+
+    lane_hunt = tmp
+    lane_hunt.files("a", 3)
+    job_id = lane_hunt.submit(raw_yara="rule s { condition: true }")
+    lane_hunt.db.watch_searches(lane_hunt.db.now())
+    assert lane_hunt.db.get_job(job_id).sweep_id
+    lane_hunt.drain()
+    match = lane_hunt.db.get_job_matches(job_id, limit=1).matches[0]
+    plugins = tasks.PluginManager("", lane_hunt.db)
+    # The member pinned nothing: the sweep that ran it did.
+    found = explain.explain(
+        lane_hunt.db, job_id, str(match["catalog_file_id"]), plugins
+    )
+    assert found["stage"] == "match"

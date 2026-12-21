@@ -2688,6 +2688,37 @@ def test_a_search_kept_live_outlives_failed_passes(ursadb_hunt, fake_ursadb):
         keep_live(job_id)
 
 
+def test_a_generation_published_during_a_failed_pass_is_searched(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A pass that fails for good catches up with a generation published
+    while it ran, as a done one does: no later publish may come."""
+    hunt = ursadb_hunt
+    job_id, _, publish = _kept_live_hunt(hunt)
+    with monkeypatch.context() as patch:
+        patch.setattr(hunt, "drain", lambda: None)  # The pass still runs.
+        publish([("lost", b"HIT")], stored=False, lost=1)
+    job = publish([("new", b"HIT new")])
+    assert job.status == JobStatus.incomplete  # "lost" has no verdict.
+    assert "new.zst" in {Path(p).name for p in hunt.matched(job_id)}
+
+
+def test_a_search_older_than_catalog_ids_is_not_kept_live(
+    ursadb_hunt, fake_ursadb
+):
+    hunt = ursadb_hunt
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    hunt.drain()
+    with hunt.db.session() as session:
+        session.execute(text("UPDATE match SET catalog_file_id = NULL"))
+        session.commit()
+    # Its matches could not be dropped when their files are retired.
+    with pytest.raises(app.HTTPException, match="older than catalog ids"):
+        keep_live(job_id)
+
+
 def test_a_pass_drops_retired_matches_and_keeps_its_lane(
     ursadb_hunt, fake_ursadb
 ):
@@ -2949,6 +2980,26 @@ def test_a_pass_that_ends_incomplete_posts_once(
     while webhooks.send_due(db):
         pass
     assert [b["gone"] for _, b, _ in hooks.posts[2:]] == [[posted[0]]]
+
+
+def test_a_file_retired_during_a_failed_pass_is_posted_gone(
+    ursadb_hunt, fake_ursadb, hooks, monkeypatch
+):
+    """The catch-up after a pass that failed for good drops the matches
+    of files retired meanwhile, and no pass follows to post them."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    keep_live(job_id, webhook="http://hook.test/")
+    with monkeypatch.context() as patch:
+        patch.setattr(hunt, "drain", lambda: None)
+        publish([("lost", b"HIT")], stored=False, lost=1)
+    assert db.retire_catalog_files([paths[0]]) == 1
+    hunt.drain()
+    assert db.get_job_detail(job_id).status == JobStatus.incomplete
+    assert hunt.matched(job_id) == set()
+    while webhooks.send_due(db):
+        pass
+    assert [paths[0]] in [b["gone"] for _, b, _ in hooks.posts]
 
 
 def test_a_webhook_is_set_by_an_admin_to_a_public_host(
