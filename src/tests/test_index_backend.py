@@ -1997,6 +1997,29 @@ def test_a_late_plain_select_leaves_a_blind_stream_whole(
     assert ursadb_hunt.matched(second) == set(paths[1::2])
 
 
+def test_a_select_under_another_salt_closes_no_range(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A worker of the release before an index fix selects a search the
+    new release took in: what it missed is not the new salt's answer."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    old, new = reuse.INDEX_SALT, reuse.INDEX_SALT + 1
+    monkeypatch.setattr(reuse, "INDEX_SALT", new)
+    missed = hunt.submit()
+    monkeypatch.setattr(reuse, "INDEX_SALT", old)
+    select_ids = fake_ursadb.select
+    fake_ursadb.select = lambda *args: ([], True)
+    hunt.drain()
+    assert hunt.matched(missed) == set()
+    monkeypatch.setattr(reuse, "INDEX_SALT", new)
+    fake_ursadb.select = select_ids
+    again = hunt.submit()
+    hunt.drain()
+    assert hunt.matched(again) == set(paths[:1])
+
+
 def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):

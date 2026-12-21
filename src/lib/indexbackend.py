@@ -1081,6 +1081,8 @@ def begin_select(
     lease: a late select must not change the flag of the one that took
     its place. The search stays locked until the commit, so the lease
     can't change hands in between."""
+    from ..reuse import INDEX_SALT
+
     job = claim.job
     if not db.holds_select(session, job.id, claim.token):
         return False
@@ -1089,19 +1091,21 @@ def begin_select(
         .where(col(JobAgent.id) == job_agent_id)
         .values(blind=blind or None)
     )
-    if blind:
-        session.execute(
-            delete(HuntRange)
-            .where(col(HuntRange.job_id) == job.internal_id)
-            .where(
-                col(HuntRange.agent_group)
-                == sa_select(col(AgentGroup.name))
-                .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
-                .where(col(JobAgent.id) == job_agent_id)
-                .scalar_subquery()
-            )
-            .where(~col(HuntRange.closed))
+    # Its worker may be of a release with another index than the one that
+    # took the search in.
+    session.execute(
+        delete(HuntRange)
+        .where(col(HuntRange.job_id) == job.internal_id)
+        .where(
+            col(HuntRange.agent_group)
+            == sa_select(col(AgentGroup.name))
+            .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
+            .where(col(JobAgent.id) == job_agent_id)
+            .scalar_subquery()
         )
+        .where(~col(HuntRange.closed))
+        .where(literal(blind) | (col(HuntRange.index_salt) != INDEX_SALT))
+    )
     started = session.execute(
         sa_select(col(Job.reuse_seq)).where(
             col(Job.internal_id) == job.internal_id
