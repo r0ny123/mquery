@@ -15,7 +15,6 @@ dependencies = [
     "psycopg2-binary",
     "pydantic>=2.9",
     "pyjwt[crypto]",
-    "requests",
     "sqlalchemy>=2,<2.1",
     "sqlmodel",
     "typed-config",
@@ -30,7 +29,7 @@ dependencies = [
 mwdb = ["mwdblib==3.2.1"]
 
 [dependency-groups]
-test = ["mquery-client", "pytest", "pytest-timeout"]
+test = ["mquery-client", "pytest", "pytest-timeout", "requests"]
 lint = ["ruff==0.17.6", "ty==1.2.0", "types-requests"]
 dev = [{ include-group = "test" }, { include-group = "lint" }]
 
