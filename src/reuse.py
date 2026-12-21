@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any, Dict, Optional, Sequence
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from .config import app_config
 from .lib import yarax
@@ -116,18 +116,26 @@ def vouches(session: Session, job: Job) -> bool:
     was admitted with, so the search's ranges can close."""
     from .admission import options
 
-    admitted = session.get(YaraxJob, job.internal_id)
-    ruleset = admitted and admitted.ruleset_id
-    ruleset = session.get(YaraxRuleset, ruleset) if ruleset else None
-    return (
-        admitted is not None
-        and ruleset is not None
-        and admitted.engine_build_hash == yarax.engine_build_hash()
-        and job.reuse_key
+    if job.internal_id is None:
+        return False
+    row = session.exec(
+        select(
+            YaraxJob.engine_build_hash,
+            YaraxRuleset.compiled_sha256,
+            YaraxRuleset.imports,
+        )
+        .join(YaraxRuleset, col(YaraxRuleset.id) == YaraxJob.ruleset_id)
+        .where(YaraxJob.job_id == job.internal_id)
+    ).first()
+    if row is None:
+        return False
+    engine_build_hash, compiled_sha256, imports = row
+    return engine_build_hash == yarax.engine_build_hash() and (
+        job.reuse_key
         == plan_hash(
             session,
-            ruleset.compiled_sha256,
-            ruleset.imports,
+            compiled_sha256,
+            imports,
             options().key(),
             job.rule_author,
             files_limit=job.files_limit,
