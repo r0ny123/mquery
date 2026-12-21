@@ -76,7 +76,10 @@ def run(
             if not names:
                 answer[kind] = {"text": f"{title}: no {kind} set configured."}
             elif unknown:
-                answer[kind] = {"text": f"{title}: no group {unknown}."}
+                answer[kind] = {
+                    "text": f"{title}: no group {unknown}.",
+                    "complete": False,
+                }
             else:
                 try:
                     # Only configured groups, small ones by intent: they
@@ -96,7 +99,10 @@ def run(
                         reuse_results=False,  # So it leaves no ledger.
                     )
                 except SearchTopologyError as exc:
-                    answer[kind] = {"text": f"{title}: {exc}."}
+                    answer[kind] = {
+                        "text": f"{title}: {exc}.",
+                        "complete": False,
+                    }
         created = list(jobs.values())
         while time() < started + timeout and any(
             _running(db, job) for job in created

@@ -50,8 +50,14 @@ samples=${samples:-$out/samples}
 python3 -I "$here/fetch.py" "$samples" --count "$count"
 
 if [ "$(git -C "$out/rules" rev-parse HEAD 2>/dev/null)" != "$RULES_COMMIT" ]; then
+  # Only a checkout this script made is replaced.
+  if [ -e "$out/rules" ] && [ ! -e "$out/rules/.git/mquery-bench" ]; then
+    echo "$out/rules is not the benchmark's: move it or pick another --out" >&2
+    exit 2
+  fi
   rm -rf "$out/rules"
   git init -q "$out/rules"
+  touch "$out/rules/.git/mquery-bench"
   git -C "$out/rules" fetch -q --depth 1 "$RULES_REPO" "$RULES_COMMIT"
   git -C "$out/rules" checkout -q FETCH_HEAD
 fi

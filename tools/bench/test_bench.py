@@ -1,6 +1,10 @@
 import json
+import os
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from argparse import Namespace
+from pathlib import Path
 
 import bench
 import pytest
@@ -78,3 +82,24 @@ def test_check_needs_a_finished_canary_audit(tmp_path):
     assert stop.value.code == 0
     with pytest.raises(SystemExit, match="no canary audit finished"):
         bench.check(check_summary(tmp_path, float("nan")))
+
+
+def test_run_keeps_a_rules_dir_it_did_not_make(tmp_path):
+    # The launcher with a corpus fetch that does nothing and no network.
+    here = tmp_path / "tools" / "bench"
+    here.mkdir(parents=True)
+    shutil.copy(Path(bench.__file__).with_name("run.sh"), here)
+    (here / "fetch.py").write_text("")
+    out = tmp_path / "out"
+    (out / "rules").mkdir(parents=True)
+    (out / "rules" / "mine.yar").write_text("rule mine { condition: true }")
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file")
+    run = subprocess.run(
+        ["bash", here / "run.sh", "--out", out],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode != 0
+    assert "not the benchmark's" in run.stderr
+    assert (out / "rules" / "mine.yar").exists()
