@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+import hashlib
 import json
 
 import httpx
@@ -336,22 +337,70 @@ def test_cli_matches_prints_json_lines(monkeypatch, capsys, status, code):
     ]
 
 
-def test_cli_matches_reads_status_after_the_matches(monkeypatch, capsys):
-    running = dict(JOB, status="processing")
+@pytest.mark.parametrize("sent, code", [(b"sample", 0), (b"other", 1)])
+def test_cli_matches_saves_only_the_right_bytes(
+    tmp_path, monkeypatch, capsys, sent, code
+):
+    sha256 = hashlib.sha256(b"sample").hexdigest()
+    match = dict(FIRST, meta={"sha256": {"display_text": sha256}})
+    copy = dict(match, id=7)
 
     def handle(request):
         if request.url.path == "/api/job/hunt":
             return httpx.Response(200, json=JOB)
+        if request.url.path == "/api/download":
+            # Never asked for the second match with the same content.
+            assert dict(request.url.params) == {
+                "job_id": "hunt",
+                "match_id": "4",
+            }
+            return httpx.Response(200, content=sent)
         return httpx.Response(
-            200, json={"job": running, "matches": [], "next_cursor": None}
+            200,
+            json={"job": JOB, "matches": [match, copy], "next_cursor": None},
         )
 
     monkeypatch.setattr(
         cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
     )
-    # The job finished while matches were being read: it is done, not 2.
-    assert cli.main(["matches", "hunt"]) == 0
-    capsys.readouterr()
+    saved = tmp_path / "new" / "samples"
+    if not code:
+        # A half-written file of the same name is replaced.
+        saved.mkdir(parents=True)
+        (saved / sha256).write_bytes(b"sam")
+    assert cli.main(["matches", "hunt", "--save", str(saved)]) == code
+    assert {f.name: f.read_bytes() for f in saved.iterdir()} == (
+        {} if code else {sha256: b"sample"}
+    )
+    assert ("changed" in capsys.readouterr().err) == bool(code)
+
+
+@pytest.mark.parametrize("wait, code", [(False, 2), (True, 0)])
+def test_cli_matches_of_a_hunt_that_ends_meanwhile(
+    monkeypatch, capsys, wait, code
+):
+    """Matches stored after the last page was read must not be lost
+    behind an exit code of 0."""
+    monkeypatch.setattr(sdk, "sleep", lambda _: None)
+    statuses = iter(["processing", "done", "done"])
+    status = "new"
+
+    def handle(request):
+        nonlocal status
+        if request.url.path == "/api/job/hunt":
+            status = next(statuses)
+            return httpx.Response(200, json=dict(JOB, status=status))
+        matches = [FIRST, SECOND] if status == "done" else [FIRST]
+        return httpx.Response(
+            200, json={"job": JOB, "matches": matches, "next_cursor": None}
+        )
+
+    monkeypatch.setattr(
+        cli, "Client", partial(Client, transport=httpx.MockTransport(handle))
+    )
+    flags = ["--wait"] if wait else []
+    assert cli.main(["matches", "hunt", *flags]) == code
+    assert len(capsys.readouterr().out.splitlines()) == (2 if wait else 1)
 
 
 def test_cli_interrupt_exits_130_without_traceback(monkeypatch, capsys):

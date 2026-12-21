@@ -48,7 +48,7 @@ services:
       - ${MQUERY_BIND:-127.0.0.1}:${MQUERY_PORT:-80}:5000
     volumes:
       - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
-      - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2:ro
+      - ${URSADB_DIR:-./s2}:/var/lib/mquery/s2:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/api/health', timeout=4)"]
       interval: 10s
@@ -62,7 +62,7 @@ services:
     command: ["mquery-daemon", "--scale", "${MQUERY_WORKERS:-4}"]
     volumes:
       - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
-      - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2:ro
+      - ${URSADB_DIR:-./s2}:/var/lib/mquery/s2:ro
       - ${LIBRARY_DIR:-./library}:/var/lib/mquery/library
     depends_on:
       <<: *mquery-deps
@@ -77,7 +77,7 @@ services:
     command: ["mquery-indexer", "run"]
     volumes:
       - ${SAMPLES_DIR:-./samples}:/mnt/samples:ro
-      - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2
+      - ${URSADB_DIR:-./s2}:/var/lib/mquery/s2
     depends_on:
       <<: *mquery-deps
       web:
@@ -113,7 +113,7 @@ services:
     user: "0:0"
     entrypoint: ["chown", "-R", "10001:0", "/var/lib/mquery/s2", "/var/lib/mquery/library"]
     volumes:
-      - ${URSADB_DIR:-${S2_DIR:-./s2}}:/var/lib/mquery/s2
+      - ${URSADB_DIR:-./s2}:/var/lib/mquery/s2
       - ${LIBRARY_DIR:-./library}:/var/lib/mquery/library
     network_mode: none
     logging: *logging

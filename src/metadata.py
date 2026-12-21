@@ -67,7 +67,7 @@ class MetadataPlugin(ABC):
         return matched_fname
 
     def run(self, matched_fname: str, current_meta: Metadata) -> Metadata:
-        """Extracts metadata and updates cache. This method can only be run if
+        """Extracts metadata. This method can only be run if
         the plugin sets `is_extractor` to True.
 
         :param matched_fname: Filename of the processed file

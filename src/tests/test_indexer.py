@@ -264,16 +264,6 @@ def test_group_dirs_and_resolve_ursadb_bin(tmp_path, monkeypatch):
     assert indexer.resolve_ursadb_bin("/y/ursadb") == "/y/ursadb"
 
 
-def test_the_old_ursadb_bin_names_still_work(monkeypatch, caplog):
-    monkeypatch.delenv("MQUERY_URSADB_BIN", raising=False)
-    monkeypatch.setenv("MQUERY_S2_BIN", "/old/s2")
-    assert indexer.resolve_ursadb_bin() == "/old/s2"
-    assert "MQUERY_S2_BIN is deprecated" in caplog.text
-    # The new name wins when both are set.
-    monkeypatch.setenv("MQUERY_URSADB_BIN", "/new/ursadb")
-    assert indexer.resolve_ursadb_bin() == "/new/ursadb"
-
-
 def test_write_manifest_and_rejects_bad_paths(tmp_path):
     manifest = tmp_path / "m.manifest"
     indexer._write_manifest(manifest, [(1, "/tmp/a"), (2, "/tmp/b")])
@@ -3749,15 +3739,13 @@ def test_searches_while_a_raw_path_is_superseded(ursadb_env, monkeypatch):
     }
 
 
-def test_the_old_ursadb_bin_flag_still_works(monkeypatch, caplog):
+def test_the_ursadb_bin_flag_reaches_the_indexer(monkeypatch):
     seen = []
     monkeypatch.setattr(
         indexer, "indexer_main", lambda group, opts, *rest: seen.append(opts)
     )
-    indexer.main(["run", "--s2-bin", "/old/s2"])
     indexer.main(["run", "--ursadb-bin", "/new/ursadb"])
-    assert [o.ursadb_bin for o in seen] == ["/old/s2", "/new/ursadb"]
-    assert caplog.text.count("--s2-bin is deprecated") == 1
+    assert [o.ursadb_bin for o in seen] == ["/new/ursadb"]
 
 
 def test_corpus_report_matches_the_catalog_and_the_disk(
