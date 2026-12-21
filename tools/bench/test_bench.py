@@ -105,9 +105,9 @@ def test_run_keeps_a_rules_dir_it_did_not_make(tmp_path):
     assert (out / "rules" / "mine.yar").exists()
 
 
-def test_run_replaces_only_its_own_rules_checkout(tmp_path):
-    # A marked checkout at another commit is replaced; one swapped in
-    # for it meanwhile (here: during the fetch) is put back untouched.
+def _run_with_fetch(tmp_path, fetch):
+    """run.sh over a marked rules checkout at another commit, with a git
+    whose fetch runs the shell `fetch` (no network here)."""
     here = tmp_path / "tools" / "bench"
     here.mkdir(parents=True)
     shutil.copy(Path(bench.__file__).with_name("run.sh"), here)
@@ -117,28 +117,40 @@ def test_run_replaces_only_its_own_rules_checkout(tmp_path):
     (out / "rules" / ".git" / "mquery-bench").touch()
     bin = tmp_path / "bin"
     bin.mkdir()
-    # A git whose fetch swaps the user's own directory in (and fetches
-    # nothing: no network here).
     real = shutil.which("git")
     (bin / "git").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        '  *" fetch "*)\n'
-        f'    rm -rf "{out}/rules"; mkdir -p "{out}/rules/.git"\n'
-        f'    echo mine > "{out}/rules/mine.yar"; exit 0;;\n'
+        f'  *" fetch "*) {fetch.format(out=out)};;\n'
         '  *" checkout "*) exit 0;;\n'
         "esac\n"
         f'exec {real} "$@"\n'
     )
     (bin / "git").chmod(0o755)
     env = dict(os.environ, PATH=f"{bin}:{os.environ['PATH']}")
-    env["GIT_ALLOW_PROTOCOL"] = "file"
     run = subprocess.run(
         ["bash", here / "run.sh", "--out", out],
         env=env,
         capture_output=True,
         text=True,
     )
+    return run, out
+
+
+def test_run_replaces_only_its_own_rules_checkout(tmp_path):
+    # One swapped in for the checkout meanwhile (here: during the fetch)
+    # is put back untouched.
+    run, out = _run_with_fetch(
+        tmp_path,
+        'rm -rf "{out}/rules"; mkdir -p "{out}/rules/.git"; '
+        'echo mine > "{out}/rules/mine.yar"; exit 0',
+    )
     assert run.returncode == 2 and "not the benchmark's" in run.stderr
     assert (out / "rules" / "mine.yar").read_text() == "mine\n"
+    assert [p.name for p in out.iterdir()] == ["rules"]
+
+
+def test_a_failed_rules_fetch_leaves_nothing_behind(tmp_path):
+    run, out = _run_with_fetch(tmp_path, "exit 1")
+    assert run.returncode != 0
     assert [p.name for p in out.iterdir()] == ["rules"]

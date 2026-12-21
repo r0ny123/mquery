@@ -58,6 +58,7 @@ if [ "$(git -C "$out/rules" rev-parse HEAD 2>/dev/null)" != "$RULES_COMMIT" ]; t
     exit 2
   fi
   new=$(mktemp -d "$out/.rules-new.XXXXXX")
+  trap 'rm -rf "$new"' EXIT  # a failed fetch leaves nothing behind
   git init -q "$new"
   touch "$new/.git/mquery-bench"
   git -C "$new" fetch -q --depth 1 "$RULES_REPO" "$RULES_COMMIT"
@@ -74,6 +75,7 @@ if [ "$(git -C "$out/rules" rev-parse HEAD 2>/dev/null)" != "$RULES_COMMIT" ]; t
     rm -rf "$old"
   fi
   mv "$new" "$out/rules"
+  trap - EXIT
 fi
 
 if ! python3 -c 'import httpx, mquery_client' 2>/dev/null; then
