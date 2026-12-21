@@ -951,7 +951,7 @@ def test_batches_end_at_a_byte_bound():
     assert indexer.bounded([], 1) == []
 
 
-def test_run_size_keeps_a_build_in_one_merge_pass():
+def test_run_size_keeps_a_build_in_one_merge_pass(monkeypatch):
     gib = 1 << 30
 
     def rows(*sizes):
@@ -967,22 +967,55 @@ def test_run_size_keeps_a_build_in_one_merge_pass():
     # The largest run four workers can sort within the memory budget,
     # and the batch it keeps in one merge pass.
     assert indexer.run_mib(rows(64 * gib), four) == 256
-    assert indexer.batch_limit(four) == 256 * 240 // 2
+    assert indexer.batch_cap(four) == 256 * 240 // 2
     # Eight workers can't afford bigger runs, so batches get smaller.
     eight = Options(workers=8)
     assert indexer.run_mib(rows(64 * gib), eight) is None
-    assert indexer.batch_limit(eight) == 128 * 224 // 2
-    assert indexer.batch_limit(replace(eight, batch_mib=1024)) == 1024
-    assert indexer.batch_limit(replace(eight, batch_mib=None)) == 14336
-    # A configured run size is kept, and leaves the batch bound alone.
+    assert indexer.batch_cap(eight) == 128 * 224 // 2
+    # More workers than 128 MiB runs fit: smaller runs, even for a
+    # small batch.
+    assert indexer.run_mib(rows(gib), Options(workers=16)) == 64
+    assert indexer.batch_cap(Options(workers=16)) == 64 * 192 // 2
+    assert indexer.run_mib(rows(gib), Options(workers=32)) == 32
+    assert indexer.batch_cap(Options(workers=32)) == 32 * 128 // 2
+    # A configured run size is kept, and leaves batches alone.
     fixed = replace(eight, run_mib=64)
     assert indexer.run_mib(rows(64 * gib), fixed) == 64
-    assert indexer.batch_limit(fixed) == 32 * 1024
+    assert indexer.batch_cap(fixed) is None
+    # Unset, workers are counted as ursadb does: CPUs this process may
+    # run on, at most 8.
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    for cpus, workers in ((2, 2), (16, 8)):
+        monkeypatch.setattr(
+            os, "sched_getaffinity", lambda _, n=cpus: set(range(n))
+        )
+        assert indexer.build_workers(Options()) == workers
+    assert indexer.build_workers(four) == 4
 
 
-@pytest.mark.parametrize("workers, run, built", [(4, "231", 3), (8, None, 2)])
+def test_a_batch_stops_before_its_cap():
+    gib = 1 << 30
+    rows = [(i, f"f{i}", None, s) for i, s in enumerate([9 * gib, 9 * gib])]
+    assert indexer.bounded(rows, 32 * 1024, 14 * 1024) == rows[:1]
+    assert indexer.bounded(rows, 32 * 1024, 18 * 1024) == rows
+    assert indexer.bounded(rows, 32 * 1024) == rows
+    # A first file larger than the cap still makes a batch.
+    assert indexer.bounded(rows, 32 * 1024, 1024) == rows[:1]
+
+
+@pytest.mark.parametrize(
+    "workers, run, cpus, flags, built",
+    [
+        (4, None, None, {"--run-mib": "231", "--workers": "4"}, 3),
+        (8, None, None, {"--workers": "8"}, 1),
+        (16, None, None, {"--run-mib": "64", "--workers": "16"}, 1),
+        (None, None, 2, {"--run-mib": "223", "--workers": "2"}, 3),
+        # A configured run size is passed as it was.
+        (None, 64, 2, {"--run-mib": "64"}, 3),
+    ],
+)
 def test_large_batches_are_built_in_one_merge_pass(
-    ursadb_env, monkeypatch, workers, run, built
+    ursadb_env, monkeypatch, workers, run, cpus, flags, built
 ):
     ids, _ = ursadb_env.add_files(
         [(f"r{i}", b"RUNS_%d" % i) for i in range(3)]
@@ -995,6 +1028,10 @@ def test_large_batches_are_built_in_one_merge_pass(
             .values(size=9 << 30)
         )
         session.commit()
+    if cpus is not None:
+        monkeypatch.setattr(
+            os, "sched_getaffinity", lambda _: set(range(cpus))
+        )
     real_make, builds = indexer._make_segment, []
 
     def record(exe, args, *rest):
@@ -1002,16 +1039,14 @@ def test_large_batches_are_built_in_one_merge_pass(
         return real_make(exe, args, *rest)
 
     monkeypatch.setattr(indexer, "_make_segment", record)
-    opts = ursadb_env.opts(workers=workers)
+    opts = ursadb_env.opts(workers=workers, run_mib=run)
     assert indexer.step(ursadb_env.db, "default", opts)
     ((args, inputs),) = builds
-    # Four workers can sort runs big enough for all 27 GiB in one merge
-    # pass. Eight can't, so the batch ends once it passes 14 GiB.
+    # Four workers, or two, sort runs big enough for all 27 GiB in one
+    # merge pass. Eight or more can't, so a batch stops before its cap,
+    # though one file alone may pass it; their runs fit the budget.
     assert inputs == built
-    flags = dict(zip(args[2::2], args[3::2], strict=True))
-    assert flags == {"--workers": str(workers)} | (
-        {"--run-mib": run} if run else {}
-    )
+    assert dict(zip(args[2::2], args[3::2], strict=True)) == flags
 
 
 def test_ursadb_build_resumes_after_sigkill(tmp_path):

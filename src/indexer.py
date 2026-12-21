@@ -306,61 +306,77 @@ def _compaction_kind(
     raise BackendError(f"Cannot read chunk parameters for {spec.path!r}")
 
 
-def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
+def bounded(
+    batch: Sequence[Any], mib: Optional[int], cap: Optional[int] = None
+) -> List[Any]:
     """The first rows of `batch`, (id, path, source, size) rows, up to
-    the one that brings it to `mib` MiB; at least one. Sizes not known
-    count as nothing."""
-    if mib is None:
-        return list(batch)
-    total, limit = 0, mib << 20
+    the one that brings it to `mib` MiB and short of the one that would
+    take it past `cap` MiB; at least one. Sizes not known count as
+    nothing."""
+    total = 0
     for n, row in enumerate(batch):
         total += row[3] or 0
-        if total >= limit:
+        if cap is not None and n and total > cap << 20:
+            return list(batch[:n])
+        if mib is not None and total >= mib << 20:
             return list(batch[: n + 1])
     return list(batch)
 
 
-# `ursadb build` merges this many runs at once (its --fan-in default); past
-# that it adds merge passes that run on one thread, up to half again the time.
+# Best effort at keeping `ursadb build` to one merge pass: it merges this
+# many runs at once (its --fan-in default), and runs past that in extra
+# merge passes on one thread, up to half again the time.
 FAN_IN = 256
 DEFAULT_RUN_MIB = 128
-# Buffered (gram, file) pairs per input byte; about 1.8 measured.
+# Buffered (gram, file) pairs per input byte: about 1.8 measured on
+# executables. Random or packed data can take 7.5; its batches fall back
+# to the extra merge passes, slower but the same index.
 PAIR_DENSITY = 2
 # For the workers' runs and as much again to sort them, within the
 # indexer's default 4 GiB.
 BUILD_MEMORY_MIB = 2048
 
 
+def build_workers(opts: Options) -> int:
+    """`opts.workers`, else as ursadb counts its workers: one per CPU
+    this process may run on, at most 8."""
+    if opts.workers is not None:
+        return opts.workers
+    if hasattr(os, "sched_getaffinity"):
+        return min(len(os.sched_getaffinity(0)), 8)
+    return min(os.cpu_count() or 1, 8)
+
+
 def _run_budget(opts: Options) -> Tuple[int, int]:
-    """The largest run in MiB the build's workers can sort at once, and
-    how many full runs fit in one merge pass beside the partial runs a
-    worker spills when it runs out of files or takes over others' (3 to
-    5 per worker measured)."""
-    workers = opts.workers or min(os.cpu_count() or 1, 8)
-    largest = max(DEFAULT_RUN_MIB, BUILD_MEMORY_MIB // (2 * workers))
+    """The largest run in MiB the workers can sort within the memory
+    budget, and the full runs to plan for in one merge pass. The rest
+    is left for the partial runs a worker spills when it runs out of
+    files or takes over others': 3 to 5 per worker measured, though
+    nothing bounds them."""
+    workers = max(build_workers(opts), 1)
+    largest = max(BUILD_MEMORY_MIB // (2 * workers), 1)
     return largest, max(FAN_IN - 4 * workers, FAN_IN // 2)
 
 
-def batch_limit(opts: Options) -> Optional[int]:
-    """`opts.batch_mib`, but with no run size set, at most what the
-    largest affordable runs build in one merge pass."""
+def batch_cap(opts: Options) -> Optional[int]:
+    """With no run size set, the MiB of input the largest affordable
+    runs should build in one merge pass."""
     if opts.run_mib is not None:
-        return opts.batch_mib
+        return None
     largest, runs = _run_budget(opts)
-    cap = largest * runs // PAIR_DENSITY
-    return cap if opts.batch_mib is None else min(opts.batch_mib, cap)
+    return largest * runs // PAIR_DENSITY
 
 
 def run_mib(batch: Sequence[Any], opts: Options) -> Optional[int]:
     """The run size for building `batch`: `opts.run_mib`, else the
-    smallest affordable one that keeps it to one merge pass, or None
-    while ursadb's default does."""
+    smallest affordable one that should keep it to one merge pass, or
+    None while ursadb's default does."""
     if opts.run_mib is not None:
         return opts.run_mib
     largest, runs = _run_budget(opts)
     pairs = sum(row[3] or 0 for row in batch) * PAIR_DENSITY
-    mib = min(-(-pairs // (runs << 20)), largest)
-    return mib if mib > DEFAULT_RUN_MIB else None
+    mib = min(max(-(-pairs // (runs << 20)), DEFAULT_RUN_MIB), largest)
+    return None if mib == DEFAULT_RUN_MIB else mib
 
 
 def _make_segment(
@@ -451,9 +467,14 @@ def _build_batch(
         manifest = staging / f"{build_key}.manifest"
         _write_manifest(manifest, list(inputs.items()), stored)
         args = ["build", str(manifest)]
+        run = run_mib(batch, opts)
+        workers = opts.workers
+        if opts.run_mib is None and run is not None:
+            # The run size was chosen for this many workers.
+            workers = build_workers(opts)
         for flag, value in (
-            ("--run-mib", run_mib(batch, opts)),
-            ("--workers", opts.workers),
+            ("--run-mib", run),
+            ("--workers", workers),
             ("--chunk-bytes", opts.chunk_bytes),
         ):
             if value is not None:
@@ -607,7 +628,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        batch = bounded(batch, batch_limit(opts))
+        batch = bounded(batch, opts.batch_mib, batch_cap(opts))
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
