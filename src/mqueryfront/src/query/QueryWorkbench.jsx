@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api_url, errorText } from "../api";
+import { facetOptions } from "./ruleFilter";
 
 const FACETS = { size: "Size", type: "File type", rule: "Rule", tag: "Tag" };
 const FORMATS = { csv: "CSV", jsonl: "JSON lines", stix: "STIX", misp: "MISP" };
@@ -35,11 +36,13 @@ const QueryWorkbench = ({ qhash, workbench, selected, onTagged }) => {
                     }
                 >
                     <option value="">{label}: any</option>
-                    {Object.entries(facets?.[facet] ?? {}).map(([v, n]) => (
-                        <option key={v} value={v}>
-                            {v} ({n})
-                        </option>
-                    ))}
+                    {facetOptions(facets?.[facet], keep[facet]).map(
+                        ([v, n]) => (
+                            <option key={v} value={v}>
+                                {n === null ? v : `${v} (${n})`}
+                            </option>
+                        ),
+                    )}
                 </select>
             ))}
             <input
