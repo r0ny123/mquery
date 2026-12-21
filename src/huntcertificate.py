@@ -63,6 +63,7 @@ WITH pins AS (
                SELECT 1 FROM huntrange r
                JOIN ledger l USING (plan_hash, engine_build_hash)
                WHERE r.closed AND r.closed_seq <= l.reuse_seq
+                 AND coalesce(r.revoked_seq > l.reuse_seq, true)
                  AND r.translator_key IS NOT DISTINCT FROM l.translator_key
                  AND r.index_salt = :salt AND r.agent_group = c.agent_group
                  AND c.id <= r.last_id AND c.source IS NOT NULL

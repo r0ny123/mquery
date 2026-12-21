@@ -36,6 +36,12 @@ class HuntRange(SQLModel, table=True):
         default=None, sa_column=Column(BigInteger)
     )
     """The place of the range in the order ranges closed in."""
+    revoked_seq: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger)
+    )
+    """Set when a canary found a match the plan's index left out: from
+    this place in the closing order on, the range proves nothing. A
+    search that began before it still counts it, as it did."""
 
 
 class HuntMatch(SQLModel, table=True):
