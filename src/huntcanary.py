@@ -501,6 +501,8 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
         row = session.execute(
             update(JobAgent)
             .where(col(JobAgent.id) == pending)
+            # Again: a restart may have cleared it since the subquery read.
+            .where(col(JobAgent.canary_attempts).isnot(None))
             .values(canary_attempts=col(JobAgent.canary_attempts) + 1)
             .returning(col(JobAgent.job_id), col(JobAgent.canary_attempts))
         ).first()

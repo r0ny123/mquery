@@ -2940,8 +2940,8 @@ class Database:
                 and (force or scopes[b.id].generation_id != b.generation_id)
                 for b, _ in bindings
             ):
-                # A pass that ends incomplete reports them when it is done.
-                if gone and not again:
+                # No pass follows to report them (POSTs are at least once).
+                if gone:
                     webhooks.enqueue_pass(session, job, gone, new=False)
                 if job.diff_gone is not None:  # The last pass's diff.
                     job.diff_gone = [*job.diff_gone, *gone]

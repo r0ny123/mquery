@@ -2982,6 +2982,26 @@ def test_a_pass_that_ends_incomplete_posts_once(
     assert [b["gone"] for _, b, _ in hooks.posts[2:]] == [[posted[0]]]
 
 
+def test_a_file_retired_during_a_failed_pass_is_posted_gone(
+    ursadb_hunt, fake_ursadb, hooks, monkeypatch
+):
+    """The catch-up after a pass that failed for good drops the matches
+    of files retired meanwhile, and no pass follows to post them."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, paths, publish = _kept_live_hunt(hunt)
+    keep_live(job_id, webhook="http://hook.test/")
+    with monkeypatch.context() as patch:
+        patch.setattr(hunt, "drain", lambda: None)
+        publish([("lost", b"HIT")], stored=False, lost=1)
+    assert db.retire_catalog_files([paths[0]]) == 1
+    hunt.drain()
+    assert db.get_job_detail(job_id).status == JobStatus.incomplete
+    assert hunt.matched(job_id) == set()
+    while webhooks.send_due(db):
+        pass
+    assert [paths[0]] in [b["gone"] for _, b, _ in hooks.posts]
+
+
 def test_a_webhook_is_set_by_an_admin_to_a_public_host(
     ursadb_hunt, fake_ursadb, monkeypatch, hooks
 ):
