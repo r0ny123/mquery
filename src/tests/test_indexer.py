@@ -3166,6 +3166,37 @@ def test_a_member_that_leaves_out_unindexed_files_is_not_covered(
     assert certificate["candidate_digest"] is None
 
 
+def test_a_sweep_members_non_match_is_its_own(
+    ursadb_env, monkeypatch, tmp_path, sweep_lane
+):
+    """Why a member did not match a file the sweep read for another
+    member: its own index query, not that member's scan errors."""
+    explain = importlib.import_module(f"{_pkg}.explain")
+    JobDelivery = importlib.import_module(
+        f"{_pkg}.models.jobdataset"
+    ).JobDelivery
+
+    _union_corpus(ursadb_env, tmp_path)
+    jobs = _together(ursadb_env, monkeypatch, ("a", "b"))
+    db = ursadb_env.db
+    (match,) = [
+        m
+        for m in db.get_job_matches(jobs["a"], limit=100).matches
+        if Path(m["file"]).name == "ra"
+    ]
+    file = str(match["catalog_file_id"])
+    plugins = tasks.PluginManager("", db)
+    assert explain.explain(db, jobs["b"], file, plugins)["stage"] == "index"
+    with db.session() as session:
+        session.execute(
+            update(JobDelivery)
+            .where(col(JobDelivery.job_id) == db.get_job(jobs["a"]).sweep_id)
+            .values(exceptions=[[match["file"], "timeout:scan", jobs["a"]]])
+        )
+        session.commit()
+    assert explain.explain(db, jobs["b"], file, plugins)["stage"] == "index"
+
+
 def test_raw_file_changed_after_indexing_is_not_missed(ursadb_env):
     rule = 'rule r { strings: $a = "NEEDLE_RAW_REFRESH_0001" condition: $a }'
     ids, paths = ursadb_env.add_files(

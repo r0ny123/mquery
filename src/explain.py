@@ -113,15 +113,18 @@ def _row(
     return None, False
 
 
-def _left_out(session: Session, work: int, path: str) -> Optional[str]:
-    """Why a batch of the search did not scan the file, if one said."""
+def _left_out(
+    session: Session, work: int, path: str, member: str
+) -> Optional[str]:
+    """Why a batch of the search did not scan the file, if one said. A
+    shared sweep's no-verdict entries name the member they are for."""
     for exceptions in session.exec(
         select(JobDelivery.exceptions)
         .where(JobDelivery.job_id == work)
         .where(col(JobDelivery.exceptions).is_not(None))
     ):
-        for name, reason, *_ in exceptions or []:
-            if name == path:
+        for name, reason, *of in exceptions or []:
+            if name == path and of[:1] in ([], [member]):
                 return reason
     return None
 
@@ -215,7 +218,9 @@ def explain(
         if _retired(run, row):
             return said("retired", "The file was retired before the pin.")
         work = run.internal_id
-        left_out = None if matched else _left_out(session, work, row.path)
+        left_out = (
+            None if matched else _left_out(session, work, row.path, job.id)
+        )
         if left_out == FILTERED:
             return said("gate", "A filter plugin left the file out.")
         if left_out is not None and left_out.endswith(":size_budget"):
@@ -224,9 +229,10 @@ def explain(
             return said("no_verdict", f"The scan gave no verdict: {left_out}.")
         admitted = session.get(YaraxJob, job.internal_id)
         ir = indexbackend.ALL
-        if not (matched or job.sweep_id or pin.blind):
-            # A shared sweep, or a worker whose filters change bytes,
-            # scans every file.
+        if not (matched or pin.blind):
+            # A worker whose filters change bytes scans every file. A
+            # shared sweep reads a file for a member only if the member's
+            # own query selects it (or its select failed: then all).
             ir = indexbackend.resolve_ursadb_ir(job, admitted)
         unscanned = _unscanned(session, job, work, row.id)
         ruleset = (
