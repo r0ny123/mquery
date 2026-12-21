@@ -1739,7 +1739,7 @@ def test_revocation_up_and_down(tmp_path):
         assert c.execute(
             text(
                 "select seq, plan_hash, engine_build_hash, translator_key,"
-                " index_salt, agent_group from huntrevocation"
+                " index_salt, agent_group from huntrevocation order by seq"
             )
         ).all() == [
             (3, "bad", "b", None, 1, "g"),
