@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mquery"
-version = "1.6.0"
+version = "2.0.0"
 description = "Search large file collections with YARA rules, narrowed by an n-gram index"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
