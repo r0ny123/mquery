@@ -1163,6 +1163,18 @@ def test_a_miss_revokes_the_salt_its_pass_selected_with(
     assert (report["status"], report["sampled"]) == ("complete", 2)
 
 
+def _wait_for_blocked(holder, thread):
+    """Until `thread` waits for a lock of the connection `holder`."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+    )
+    deadline = time.monotonic() + 10
+    while not holder.execute(waiting).scalar_one():
+        assert thread.is_alive() and time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 def test_a_miss_takes_the_closing_order_last(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
@@ -1185,15 +1197,7 @@ def test_a_miss_takes_the_closing_order_last(
             target=huntcanary._store, args=(db, audit, report)
         )
         store.start()
-        # The store waits for the row this connection holds.
-        waiting = text(
-            "SELECT count(*) FROM pg_stat_activity"
-            " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
-        )
-        deadline = time.monotonic() + 10
-        while not other.execute(waiting).scalar_one():
-            assert store.is_alive() and time.monotonic() < deadline
-            time.sleep(0.01)
+        _wait_for_blocked(other, store)
         other.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": indexbackend.CLOSE_LOCK},
@@ -1914,19 +1918,24 @@ def test_a_byte_changing_worker_takes_nothing_from_the_ledger(
     assert ledger(db, second) == []
 
 
+def _expire(db, job_id, claim):
+    """The lease of the claim runs out."""
+    with db.session() as session:
+        job = db._job_for_update(session, job_id)
+        step = session.exec(
+            select(JobDelivery).where(JobDelivery.token == claim.token)
+        ).one()
+        db._expire(session, job, step, db._clock(session))
+        session.commit()
+
+
 def _late_select(db, job_id, before, after, monkeypatch):
     """Run a search's first select twice: its lease runs out, a worker of
     the `before` kind takes it over and selects, then the first worker
     (of the `after` kind) runs late."""
     late = db.lease("default")
     assert late.part == indexbackend.SELECT_PART
-    with db.session() as session:
-        job = db._job_for_update(session, job_id)
-        step = session.exec(
-            select(JobDelivery).where(JobDelivery.token == late.token)
-        ).one()
-        db._expire(session, job, step, db._clock(session))
-        session.commit()
+    _expire(db, job_id, late)
     live = db.lease("default")
     assert live.part == indexbackend.SELECT_PART
     for claim, blind in ((live, before), (late, after)):
@@ -1986,6 +1995,101 @@ def test_a_late_plain_select_leaves_a_blind_stream_whole(
     assert (job.total_files, job.candidates_reused) == (6, 0)
     assert job.certificate["coverage_ok"]
     assert ursadb_hunt.matched(second) == set(paths[1::2])
+
+
+def test_a_late_staged_batch_does_not_enter_a_blind_stream(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Batches a select staged before it lost its lease are not part of
+    the stream of the worker that took its place."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    late = db.lease("default")
+    assert db.stage_batches(
+        job_id, late.token, 0, paths[:1], candidate_ids=ids[:1]
+    )
+    _expire(db, job_id, late)
+    monkeypatch.setattr(tasks.PluginManager, "changes_bytes", True)
+    hunt.drain()
+    job = db.get_job(job_id)
+    assert (job.status, job.error) == (JobStatus.done, None)
+    assert (job.total_files, hunt.matched(job_id)) == (2, set(paths[:1]))
+
+
+def test_a_select_under_another_salt_closes_no_range(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A worker of the release before an index fix selects a search the
+    new release took in: what it missed is not the new salt's answer."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    old, new = reuse.INDEX_SALT, reuse.INDEX_SALT + 1
+    monkeypatch.setattr(reuse, "INDEX_SALT", new)
+    missed = hunt.submit()
+    monkeypatch.setattr(reuse, "INDEX_SALT", old)
+    select_ids = fake_ursadb.select
+    fake_ursadb.select = lambda *args: ([], True)
+    hunt.drain()
+    assert hunt.matched(missed) == set()
+    monkeypatch.setattr(reuse, "INDEX_SALT", new)
+    fake_ursadb.select = select_ids
+    again = hunt.submit()
+    hunt.drain()
+    assert hunt.matched(again) == set(paths[:1])
+
+
+def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A search kept live between its end and its certificate forgets the
+    match of a retired file. A search pinned before that must not take
+    the file for one that did not match."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    first = hunt.submit()
+    hunt.drain()
+    second = hunt.submit()
+    db.retire_catalog_files(paths[:1])
+    db.keep_live(first, True)
+    dbmodule.Database._certify(db, ended)
+    hunt.drain()
+    assert hunt.matched(second) == set(paths[:1])
+
+
+def test_a_pass_that_waits_for_its_search_holds_no_retire_lock(
+    ursadb_hunt, fake_ursadb
+):
+    """A certificate holds the search's row and then waits for the catalog
+    lock, as does an add of a known raw path before the retire lock. A
+    pass that held the retire lock too soon closed the circle."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    hunt.drain()
+    with db.engine.connect() as other:
+        internal_id = other.execute(
+            text("SELECT internal_id FROM job WHERE id = :id FOR UPDATE"),
+            {"id": job_id},
+        ).scalar_one()
+        started = threading.Thread(
+            target=db._next_pass, args=(internal_id, True)
+        )
+        started.start()
+        _wait_for_blocked(other, started)
+        assert other.execute(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": indexbackend.RETIRE_LOCK},
+        ).scalar_one()
+        other.rollback()
+    started.join(10)
+    assert not started.is_alive()
 
 
 def test_ursadb_without_an_index_refuses_searches(ursadb_hunt):
