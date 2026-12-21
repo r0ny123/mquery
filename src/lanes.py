@@ -392,6 +392,13 @@ def route(
     blind = changes_bytes(
         load_plugins(parse_plugin_list(app_config.mquery.plugins))
     )
+    # A range a canary miss revoked is reused by no search.
+    own = (
+        HuntRange.plan_hash,
+        HuntRange.engine_build_hash,
+        HuntRange.translator_key,
+        HuntRange.index_salt,
+    )
     reusable = (
         ursadb.ledger is not None
         and ursadb.session.exec(
@@ -399,6 +406,7 @@ def route(
             .where(col(HuntRange.plan_hash) == ursadb.ledger[0])
             .where(col(HuntRange.engine_build_hash) == ursadb.ledger[1])
             .where(col(HuntRange.closed))
+            .where(~indexbackend.revoked(own, col(HuntRange.agent_group)))
             .limit(1)
         ).first()
     )

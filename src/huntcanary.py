@@ -16,7 +16,7 @@ from threading import Event
 from time import process_time
 from typing import Any, Callable, Iterator, NamedTuple
 
-from sqlalchemy import BigInteger, any_, func, literal, text, update
+from sqlalchemy import BigInteger, any_, func, insert, literal, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
@@ -26,10 +26,12 @@ from .db import Database
 from .lib import canaryplan, filerecord, indexbackend, samples, yarax
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile, IndexGeneration
+from .models.huntrange import HuntRevocation
 from .models.job import Job
 from .models.jobagent import JobAgent
 from .models.yarax import YaraxJob, YaraxRuleset
 from .plugins import load_plugins, parse_plugin_list
+from .reuse import INDEX_SALT
 
 
 CPU_SECONDS = 10
@@ -56,6 +58,8 @@ class Audit(NamedTuple):
     group: str
     # The pass audited: a search kept live has one certificate per pass.
     pinned_ns: int | None
+    # Its plan, engine build, translator and index salt, if it reuses.
+    key: tuple[Any, ...] | None = None
 
 
 def _count(segments: list[Any], ir: str) -> int:
@@ -509,11 +513,40 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
         if row is None:
             return None
         # A restart waits for this row's lock: the pin is the claimed pass's.
-        pinned_ns = session.exec(
-            select(Job.pinned_ns).where(Job.internal_id == row[0])
+        pinned_ns, plan = session.exec(
+            select(Job.pinned_ns, Job.reuse_key).where(
+                Job.internal_id == row[0]
+            )
         ).one()
+        admitted = session.get(YaraxJob, row[0])
+        key = None
+        if plan and admitted and admitted.engine_build_hash:
+            build = admitted.engine_build_hash
+            key = (plan, build, admitted.translator_key, INDEX_SALT)
         session.commit()
-        return Audit(row[0], group, pinned_ns), row[1]
+        return Audit(row[0], group, pinned_ns, key), row[1]
+
+
+def _revoke(session: Session, audit: Audit) -> None:
+    """No search that selects from now on reuses a range of the audited
+    pass's ledger on the group, and none of it closes any more."""
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": indexbackend.CLOSE_LOCK},
+    )
+    assert audit.key is not None
+    plan, build, translator, salt = audit.key
+    session.execute(
+        insert(HuntRevocation).values(
+            seq=indexbackend.last_place() + 1,
+            plan_hash=plan,
+            engine_build_hash=build,
+            translator_key=translator,
+            index_salt=salt,
+            agent_group=audit.group,
+            job_id=audit.job_id,
+        )
+    )
 
 
 def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
@@ -528,6 +561,8 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 miss,
             )
+            if audit.key is not None:
+                _revoke(session, audit)
         elif report.get("status") == "unavailable":
             logging.warning(
                 "Canary audit unavailable: job=%s group=%r: %s",
@@ -536,7 +571,9 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 report.get("reason"),
             )
         if job is None or job.pinned_ns != audit.pinned_ns:
-            return  # A later pass has a certificate and an audit of its own.
+            # A later pass has a certificate and an audit of its own.
+            session.commit()
+            return
         session.execute(
             update(JobAgent)
             .where(

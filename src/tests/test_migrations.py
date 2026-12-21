@@ -1676,3 +1676,45 @@ def test_file_tags_up_and_down(tmp_path, monkeypatch):
     alembic(tmp_path, "downgrade", "b5d2e8f1a3c7")
     assert "filetag" not in inspect(engine).get_table_names()
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_revocation_downgrade_drops_revoked_ledgers(tmp_path):
+    """The release before ignores revocations: going back to it drops
+    the ranges of revoked ledgers, with their match rows, and no other."""
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "head")
+    with engine.begin() as c:
+        for id, plan in ((1, "bad"), (2, "good")):
+            c.execute(
+                text(
+                    "insert into huntrange (id, plan_hash, engine_build_hash,"
+                    " agent_group, last_id, catalog_rows, pinned_ns, job_id,"
+                    " index_salt, closed, closed_seq) values"
+                    " (:id, :plan, 'b', 'g', 9, 9, 1, 1, 1, true, :id)"
+                ),
+                dict(id=id, plan=plan),
+            )
+            c.execute(
+                text(
+                    "insert into huntmatch values (:id, 5, '{r}', '{}', '{}')"
+                ),
+                dict(id=id),
+            )
+        c.execute(
+            text(
+                "insert into huntrevocation (seq, plan_hash,"
+                " engine_build_hash, index_salt, agent_group)"
+                " values (3, 'bad', 'b', 1, 'g')"
+            )
+        )
+    alembic(tmp_path, "downgrade", "a8c3e5f7b912")
+    assert not inspect(engine).has_table("huntrevocation")
+    with engine.connect() as c:
+        assert c.execute(text("select id from huntrange")).all() == [(2,)]
+        assert c.execute(text("select range_id from huntmatch")).all() == [
+            (2,)
+        ]
+    alembic(tmp_path, "upgrade", "head")
