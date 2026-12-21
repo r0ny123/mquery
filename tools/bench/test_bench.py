@@ -103,3 +103,42 @@ def test_run_keeps_a_rules_dir_it_did_not_make(tmp_path):
     assert run.returncode != 0
     assert "not the benchmark's" in run.stderr
     assert (out / "rules" / "mine.yar").exists()
+
+
+def test_run_replaces_only_its_own_rules_checkout(tmp_path):
+    # A marked checkout at another commit is replaced; one swapped in
+    # for it meanwhile (here: during the fetch) is put back untouched.
+    here = tmp_path / "tools" / "bench"
+    here.mkdir(parents=True)
+    shutil.copy(Path(bench.__file__).with_name("run.sh"), here)
+    (here / "fetch.py").write_text("")
+    out = tmp_path / "out"
+    (out / "rules" / ".git").mkdir(parents=True)
+    (out / "rules" / ".git" / "mquery-bench").touch()
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    # A git whose fetch swaps the user's own directory in (and fetches
+    # nothing: no network here).
+    real = shutil.which("git")
+    (bin / "git").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *" fetch "*)\n'
+        f'    rm -rf "{out}/rules"; mkdir -p "{out}/rules/.git"\n'
+        f'    echo mine > "{out}/rules/mine.yar"; exit 0;;\n'
+        '  *" checkout "*) exit 0;;\n'
+        "esac\n"
+        f'exec {real} "$@"\n'
+    )
+    (bin / "git").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin}:{os.environ['PATH']}")
+    env["GIT_ALLOW_PROTOCOL"] = "file"
+    run = subprocess.run(
+        ["bash", here / "run.sh", "--out", out],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 2 and "not the benchmark's" in run.stderr
+    assert (out / "rules" / "mine.yar").read_text() == "mine\n"
+    assert [p.name for p in out.iterdir()] == ["rules"]

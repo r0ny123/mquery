@@ -50,16 +50,30 @@ samples=${samples:-$out/samples}
 python3 -I "$here/fetch.py" "$samples" --count "$count"
 
 if [ "$(git -C "$out/rules" rev-parse HEAD 2>/dev/null)" != "$RULES_COMMIT" ]; then
-  # Only a checkout this script made is replaced.
-  if [ -e "$out/rules" ] && [ ! -e "$out/rules/.git/mquery-bench" ]; then
+  # Fetch into a fresh directory of our own, then swap it in. Only a
+  # checkout this script made is replaced: it is moved aside first and
+  # checked there, so nothing put in its place meanwhile is deleted.
+  if [ -e "$out/rules" ] && [ ! -f "$out/rules/.git/mquery-bench" ]; then
     echo "$out/rules is not the benchmark's: move it or pick another --out" >&2
     exit 2
   fi
-  rm -rf "$out/rules"
-  git init -q "$out/rules"
-  touch "$out/rules/.git/mquery-bench"
-  git -C "$out/rules" fetch -q --depth 1 "$RULES_REPO" "$RULES_COMMIT"
-  git -C "$out/rules" checkout -q FETCH_HEAD
+  new=$(mktemp -d "$out/.rules-new.XXXXXX")
+  git init -q "$new"
+  touch "$new/.git/mquery-bench"
+  git -C "$new" fetch -q --depth 1 "$RULES_REPO" "$RULES_COMMIT"
+  git -C "$new" checkout -q FETCH_HEAD
+  if [ -e "$out/rules" ]; then
+    old=$out/.rules-old.$$
+    mv "$out/rules" "$old"
+    if [ ! -f "$old/.git/mquery-bench" ]; then
+      mv "$old" "$out/rules"
+      rm -rf "$new"
+      echo "$out/rules is not the benchmark's: move it or pick another --out" >&2
+      exit 2
+    fi
+    rm -rf "$old"
+  fi
+  mv "$new" "$out/rules"
 fi
 
 if ! python3 -c 'import httpx, mquery_client' 2>/dev/null; then
