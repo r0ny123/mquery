@@ -30,7 +30,7 @@ from sqlalchemy import case, func, insert, not_, or_, text, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
-from sqlalchemy.orm import aliased, object_session
+from sqlalchemy.orm import aliased, defer, object_session
 from sqlmodel import (
     Session,
     create_engine,
@@ -317,6 +317,15 @@ class Claim(NamedTuple):
     tail_watermark: Optional[int] = None
     livehunt_version: Optional[int] = None
     ids: Optional[List[int]] = None
+
+
+_DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
+    Job.raw_yara,
+    Job.ursadb_query,
+    Job.certificate,
+    Job.estimate,
+)
+_DEFERRED_JOB_COLUMNS = tuple(defer(field) for field in _DEFERRED_JOB_FIELDS)
 
 
 class UserModelConfig:
@@ -851,7 +860,10 @@ class Database:
         under this lock and is on disk before its commit returns."""
         self._synchronous(session)
         return session.exec(
-            select(Job).where(Job.id == job_id).with_for_update()
+            select(Job)
+            .where(Job.id == job_id)
+            .options(*_DEFERRED_JOB_COLUMNS)
+            .with_for_update()
         ).one_or_none()
 
     def _synchronous(self, session: Session, on: bool = True) -> None:

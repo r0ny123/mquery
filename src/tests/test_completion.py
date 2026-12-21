@@ -10,7 +10,7 @@ from asyncio import run
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel, col, select, update
 
@@ -21,6 +21,7 @@ from .. import (
     lanes,
     metadata,
     metrics,
+    reuse,
     scanworker,
     tasks,
     translator,
@@ -1882,3 +1883,58 @@ def test_hunt_records_timeouts_once_under_the_current_lease(hunt, monkeypatch):
     assert accounting.scan_cpu_seconds < 1000
     step = next(step for step in hunt.steps(job_id) if step.part == 0)
     assert step.attempts == 2
+
+
+def test_hunt_batch_reads_skip_unused_large_columns(hunt):
+    """Lock and vouch reads skip large columns they do not use."""
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    select_claim = hunt.lease()
+    assert select_claim is not None
+    hunt.run(select_claim)
+    scan_claim = hunt.lease()
+    assert scan_claim is not None
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(hunt.db.engine, "before_cursor_execute", capture)
+    try:
+        statements.clear()
+        with hunt.db.session() as session:
+            locked = hunt.db._job_for_update(session, job_id)
+            assert locked is not None
+            unloaded_locked = inspect(locked).unloaded
+            assert {
+                "raw_yara",
+                "ursadb_query",
+                "certificate",
+                "estimate",
+            } <= unloaded_locked
+            assert not any("raw_yara" in s for s in statements)
+            assert not any("ursadb_query" in s for s in statements)
+            # Deferred columns remain readable inside the session.
+            assert "rule r" in locked.raw_yara
+
+        statements.clear()
+        with hunt.db.session() as session:
+            vouched = reuse.vouches(session, scan_claim.job)
+        assert vouched is True
+        assert not any("translation" in s for s in statements)
+        assert not any("diagnostics" in s for s in statements)
+        assert len(statements) == 2
+
+        # Mismatched engine build still returns False.
+        with hunt.db.session() as session:
+            from ..models.yarax import YaraxJob
+
+            admitted = session.get(YaraxJob, scan_claim.job.internal_id)
+            assert admitted is not None
+            admitted.engine_build_hash = "wrong-build"
+            session.add(admitted)
+            session.commit()
+        with hunt.db.session() as session:
+            assert reuse.vouches(session, scan_claim.job) is False
+    finally:
+        event.remove(hunt.db.engine, "before_cursor_execute", capture)
