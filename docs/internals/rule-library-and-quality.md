@@ -24,7 +24,7 @@ Both are new; the old design had neither. The library feeds [livehunt](livehunt.
 **Quality check**
 
 1. `POST /api/yara/quality` (or `mquery check`) runs the rule as hidden searches over `quality.goodware_group` and `quality.family_group`, in the interactive lane.
-2. It waits up to `quality.timeout` seconds and reports the goodware matches and the family files the rule missed, with up to 5 examples of each. Each part has a `complete` field. It is false when time ran out (the answer holds what was found so far), when a configured group does not exist, or when its search could not start. Family misses are listed only when the family search completed, since a file not scanned yet is not a miss. `mquery check` exits with status 2 when any part is incomplete.
+2. It waits for the searches up to `quality.timeout` seconds, then cancels any still running, and reports the goodware matches and the family files the rule missed, with up to 5 examples of each. Each part that ran has a `complete` field. It is false when time ran out (the answer holds what was found so far), when a configured group does not exist, or when its search could not start. Family misses are listed only when the family search completed, since a file not scanned yet is not a miss. A part with no group configured has only a text line and no `complete` field, so it does not count as incomplete. `mquery check` exits with status 2 when any part is incomplete, unless `--fail-on-hits` found goodware hits, which exits 1 first.
 3. At most 4 checks run at once per web process. For a user who may download files, the search behind a family miss is kept for an hour, so `GET /api/job/{id}/explain?file=...` can say which step left the file out.
 
 ```mermaid
@@ -41,7 +41,7 @@ flowchart LR
 
 ## Why it is safer
 
-The library never runs anything from a source: it reads blobs from git's object store with no checkout, no hooks and no user config, under a byte cap and a wall-clock timeout that kills a stalled git. The quality check runs as hidden searches in the interactive lane with a fixed budget, so a slow or broad rule cannot hold a web worker past `quality.timeout`. Both are new, so there is no before number; the limits are listed above and in [Configuration](../reference/configuration.md).
+The library never runs anything from a source: it reads blobs from git's object store with no checkout, no hooks and no user config, under a byte cap and a wall-clock timeout that kills a stalled git. The quality check runs as hidden searches in the interactive lane. `quality.timeout` is how long the request waits for them; after it the check cancels them, writes the summary and cleans up, which takes a little longer. The limits are listed above and in [Configuration](../reference/configuration.md).
 
 ## Configuration
 
@@ -68,7 +68,7 @@ The library never runs anything from a source: it reads blobs from git's object 
 - Concurrent import: `POST /api/library/import` answers 409 "Another import is running".
 - Another user's name: a non-admin import that names another user's rule set is refused with 409; a name taken between that check and the save is listed under `failed`.
 - Quality check busy: with 4 checks running in a web process, another gets 503 with `Retry-After: 10`.
-- Missing group: a configured goodware or family group that does not exist makes that part incomplete, and `mquery check` exits 2.
+- Missing group: a configured goodware or family group that does not exist makes that part incomplete, and `mquery check` exits 2 (or 1 if `--fail-on-hits` found goodware hits).
 
 ## Related
 

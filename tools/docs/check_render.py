@@ -2,20 +2,25 @@
 
 Run from the repository root with
 `uv run --no-project --no-config --with playwright python tools/docs/check_render.py`.
+It uses Chrome at /usr/bin/google-chrome when that exists, and Playwright's
+own Chromium otherwise (install it once with `playwright install chromium`).
 Use `--chrome PATH` to point at another Chromium executable.
 
 The theme draws each Mermaid block into a closed shadow root, both on a full
 page load and after an in-site click (instant navigation). So a block counts
-as rendered once its `pre.mermaid` source has been replaced, and every page
-with diagrams is checked both ways.
+as rendered once its `pre.mermaid` source has been replaced. The number of
+drawn diagrams must equal the number of Mermaid blocks in the built page, and
+every page with blocks is checked both ways.
 """
 
 import argparse
+import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import re
 import threading
 
 from playwright.sync_api import sync_playwright
@@ -53,6 +58,9 @@ def serve():
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
+
+DEFAULT_CHROME = "/usr/bin/google-chrome"
+MERMAID_BLOCK = re.compile(r'<pre class="mermaid"')
 
 GITHUB_LOOKUP = "https://api.github.com/repos/r0ny123/"
 
@@ -143,22 +151,30 @@ def check_instant(page, base, href, failures, console):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chrome", default="/usr/bin/google-chrome")
+    parser.add_argument(
+        "--chrome",
+        default=DEFAULT_CHROME if os.path.exists(DEFAULT_CHROME) else None,
+        help="Chromium executable (default: Chrome if installed, else Playwright's)",
+    )
     args = parser.parse_args()
     build()
-    pages, moved = [], []
+    pages, moved, expected = [], [], {}
     for path in sorted(SITE.rglob("*.html")):
         if path.name == "404.html":
             continue
         href = path.relative_to(SITE).as_posix()
         # Old addresses are small pages that send the reader on.
-        is_stub = "<title>Redirecting...</title>" in path.read_text()
+        text = path.read_text()
+        is_stub = "<title>Redirecting...</title>" in text
         (moved if is_stub else pages).append(href)
+        blocks = len(MERMAID_BLOCK.findall(text))
+        if blocks and not is_stub:
+            expected[href] = blocks
     if not pages:
         print("No built pages found", file=sys.stderr)
         return 1
     server, base = serve()
-    failures, diagrams = [], {}
+    failures = []
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chrome)
@@ -169,9 +185,12 @@ def main():
             console = listen(page)
             for href in pages:
                 count = check_page(page, base, href, failures, console)
-                if count:
-                    diagrams[href] = count
-            for href, count in diagrams.items():
+                want = expected.get(href, 0)
+                if count != want:
+                    failures.append(
+                        f"{href}: {count} of {want} diagrams drawn"
+                    )
+            for href, count in expected.items():
                 again = check_instant(page, base, href, failures, console)
                 if again != count:
                     failures.append(
@@ -194,7 +213,7 @@ def main():
         server.server_close()
     for item in failures:
         print("FAIL", item)
-    total = sum(diagrams.values())
+    total = sum(expected.values())
     print(
         f"Checked {len(pages)} pages, {total} Mermaid diagrams and {len(moved)} redirects,"
         f" {len(failures)} problems"

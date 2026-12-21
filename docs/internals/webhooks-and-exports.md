@@ -3,7 +3,7 @@
 This page explains how results leave mquery: webhooks POST new matches to a receiver through an outbox in Postgres, and exports turn a hunt's matches into a file. Read it before you change `src/webhooks.py` or the export code in `src/workbench.py`.
 
 !!! info "In short"
-    - Each livehunt step or kept-hunt pass with new matches writes outbox rows in the same transaction as the matches, up to 500 matches per row.
+    - A livehunt step writes its outbox rows in the same transaction as its matches. A hunt kept live writes them when a pass ends, for the matches of that pass. Each row holds up to 500 matches.
     - The daemon POSTs each row at least once, with the same `Idempotency-Key` on every try, signed with HMAC-SHA256 when a secret is set.
     - Exports are `csv`, `jsonl`, `stix` (a STIX 2.1 bundle) or `misp` (a MISP event); a third export while two run gets 429.
 
@@ -13,32 +13,34 @@ Both are new; the old design could only download matched files and hash lists. W
 
 ## How it works
 
-1. When a livehunt step or a kept-hunt pass records new matches, it writes outbox rows in the same transaction: one per 500 matches, each with a random key.
+1. A livehunt step writes outbox rows in the same transaction that records its new or changed matches. A hunt kept live records its matches batch by batch, and writes its rows when the pass ends, however it ended: the matches recorded since the last pass and the files that dropped out. Files a pass already posted are left out, so a pass that runs again from its floor does not post them twice. Each row holds up to 500 matches and has a random key.
 2. The daemon's sender claims a due row by moving its next try 60 seconds ahead, commits, and POSTs the body with `Idempotency-Key` set to the row's key.
 3. With `webhook.secret_file` set, `X-Mquery-Signature` is `sha256=` followed by the hex HMAC-SHA256 of the exact body bytes.
-4. The host must resolve to a public address, checked when the URL is set and again at each POST, and the POST connects to the address that was checked. Redirects are not followed and the response body is not read.
-5. A 4xx answer other than 408 and 429 is given up at once and shown as failed. Any other failure is tried again later, the wait doubling up to 120 seconds: a POST that times out after 10 seconds or cannot connect, an address that is not public, a redirect, a 5xx, 408 or 429. Rows behind it for the same URL wait as long. A row not sent within 7 days is given up and shown as failed; all rows are deleted after 14 days.
+4. The host must resolve to an allowed address, checked when the URL is set and again at each POST, and the POST connects to the address that was checked. Only public addresses are allowed unless `webhook.allow_private_networks` is on. Redirects are not followed and the response body is not read.
+5. A 4xx answer other than 408 and 429 is given up at once and shown as failed. Any other failure is tried again later, the wait doubling up to 120 seconds: a connect that takes over 10 seconds or fails, a POST with no full answer 10 seconds after connecting, an address that is not allowed, a redirect, a 5xx, 408 or 429. Rows behind it for the same URL wait as long. A row not sent within 7 days is given up and shown as failed; all rows are deleted after 14 days.
 
 ```mermaid
 flowchart LR
     M[Matches recorded] --> O[(Outbox row)]
     O --> C[Claim for 60 s]
-    C --> A{Public address?}
+    C --> A{Allowed address?}
     A -->|no| B[Wait up to 120 s]
-    A -->|yes| P[POST, 10 s timeout]
+    A -->|yes| P[Connect within 10 s, then POST within 10 s]
     P -->|2xx| S[Sent]
     P -->|4xx, not 408 or 429| F[Failed]
     P -->|other failure| B
-    B --> C
+    B --> E{Older than 7 days?}
+    E -->|no| C
+    E -->|yes| X[Expired unsent]
 ```
 
-*Notice that the outbox row is written with the matches, so a crash cannot record one without the other.*
+*Notice that every failure but a plain 4xx goes round again, until the row is sent or 7 days old.*
 
 A crash after the receiver took a POST but before the result was recorded sends it again after 60 seconds, with the same key. A receiver that ignores keys it has seen gets each match once.
 
 ## Why it is safer
 
-Before, there were no webhooks or exports, so there is no before number. The outbox makes delivery safe rather than fast: a match and its POST are committed together, a claim is a 60-second lease rather than a lock held across the network, and every try carries the same key. The address check at send time, the pinned connection and no redirects keep a receiver name from being turned against the private network.
+The outbox makes delivery safe rather than fast. A livehunt match and its POST are committed together, and a kept hunt's POSTs are written in the transaction that ends its pass. A claim is a 60-second lease rather than a lock held across the network, and every try carries the same key. The address check at send time, the pinned connection and no redirects keep a receiver name from being turned against the private network, unless private networks are allowed on purpose.
 
 ## Configuration
 
@@ -61,7 +63,7 @@ Sent, pending and failed rows are counted by [`mquery_webhook_posts`](../referen
 
 - Receiver down or slow: the row is tried again with a doubling wait up to 120 seconds, and the other rows for that URL wait with it.
 - Receiver refuses: a 4xx other than 408 and 429 gives the row up at once; it counts as `failed` in `mquery_webhook_posts`.
-- Address turns private: the POST is not made, the error is recorded and the row is retried like any other failure, until it is sent or expires.
+- Address turns private while private networks are not allowed: the POST is not made, the error is recorded and the row is retried like any other failure, until it is sent or expires.
 - Never delivered: a row not sent within 7 days is given up as "Expired unsent"; every row is deleted after 14 days.
 - Daemon crash mid-POST: the 60-second claim runs out and the row is sent again with the same `Idempotency-Key`.
 - Too many exports: a third export while two run gets 429.

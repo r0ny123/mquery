@@ -11,6 +11,8 @@ This page shows the parts of mquery and how they fit together. Read it first if 
 
 *Notice that every path between the web service and the workers goes through Postgres. The workers read segments and sample bytes, but they never coordinate with each other directly.*
 
+<a id="parts"></a>
+
 ## Components
 
 | Component | Runs as | What it does | More |
@@ -33,7 +35,19 @@ There is no separate message broker. A worker takes a step from Postgres with a 
 
 With lanes on, small hunts run in the interactive lane and broad ones wait in the shared sweep lane. A sweep reads the collection once for all the waiting rules, and only reads a file if at least one rule's index query selected it. Without lanes every hunt is in the batch lane, first come first served. The byte shares and the lane order are described in [Admission and lanes](../internals/admission-and-lanes.md).
 
+## How a search runs
+
+A hunt goes from the web service through Postgres to the workers and back; [How a search runs](how-a-search-runs.md) follows it step by step.
+
+## Why the index never hides a match
+
+The index only decides which files to skip, and it skips a file only when the file lacks a gram that every match of the rule must contain. YARA-X makes the final decision on the file bytes. A rule that gives the index nothing to work with would scan every file, so it is refused unless an admin sets `query_allow_slow` and the user forces the search.
+
+## Index generations
+
 The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. The newest three generations are kept, and an older one can be made current again, as described in [Roll back the index](../guides/add-samples.md#roll-back-the-index).
+
+## Worker groups
 
 A group name, `default` unless set, ties a catalog, an index and a set of workers together. Several groups let one instance search collections that live on different disks. The daemon and indexer only take work from their own group.
 

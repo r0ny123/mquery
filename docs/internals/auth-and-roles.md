@@ -56,7 +56,7 @@ flowchart LR
 
 ## Why it is safer
 
-The flow of a request did not change, so this page has a table rather than a diagram pair. What changed are the defaults: before, a server with authentication on and no `auth_default_roles` made every caller an admin. Now a caller gets only the roles its token carries, a caller without a token gets none, and a role name the server does not know is refused when the setting is saved, not when a request reads it. This is a security change, so there is no speed number.
+The flow of a request did not change; the defaults did. Before, a server with authentication on and no `auth_default_roles` made every caller an admin. Now, when `auth_default_roles` is unset, a caller gets only the roles its token carries, a caller without a token gets none, and a role name the server does not know is refused when the setting is saved, not when a request reads it.
 
 ## Configuration
 

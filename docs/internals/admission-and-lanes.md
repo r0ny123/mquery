@@ -13,14 +13,14 @@ Admission runs in the web service before a job exists (see [Web, UI, and HTTP AP
 
 ## Before and now
 
-![Two panels with the same layout. Before: the web process parsed a rule with yaramod and every hunt went into one first-in first-out queue that workers took in order. Now: YARA-X compiles the rule in a child process and the hunt is priced into one of three lanes, interactive, batch or sweep, with half of each daemon's workers reserved for interactive steps](../img/admission-before-after.svg)
+![Two panels with the same layout. Before: the web process parsed a rule with yaramod and every hunt went into one first-in first-out queue that workers took in order. Now: YARA-X compiles the rule in a child process and, with lanes on, the hunt is priced into one of three lanes, interactive, batch or sweep, with by default half of each daemon's workers reserved for interactive steps. Lanes are off by default](../img/admission-before-after.svg)
 
-*Notice that the single queue became three lanes, and some workers now wait only for cheap hunts.*
+*Notice that with lanes on, the single queue becomes three lanes and some workers wait only for cheap hunts.*
 
 | | Before | Now |
 | --- | --- | --- |
 | Rule check | yaramod parsed the rule in the web process | YARA-X compiles it in a child process with limits |
-| Order of work | one first-in first-out queue | three lanes, with workers reserved for the interactive one |
+| Order of work | one first-in first-out queue | with `lanes.enabled`, three lanes and workers reserved for the interactive one; with lanes off (the default), one batch lane and no reserved workers |
 | Broad hunts | each read its candidates on its own | broad hunts wait for one shared sweep |
 | Selective hunt behind one broad hunt, p50 | 0.70 s alone, 14.27 s behind (quiet box) | 0.114 s alone, 0.113 s behind, measured in a cloud container (estimate) |
 
@@ -28,7 +28,7 @@ The measurements are in [Performance](../concepts/performance.md#selective-hunts
 
 ## How it works
 
-1. YARA-X compiles the rule in a child process, limited by `yarax.compile_timeout` and `yarax.compile_memory`. At most `yarax.compile_concurrency` compiles run at once per web process. The translator builds the index query from the same parse (see [Rule translator](rule-translator.md)).
+1. YARA-X compiles the rule in a child process, limited by `yarax.compile_timeout` and `yarax.compile_memory`. At most `yarax.compile_concurrency` compiles run at once per web process. The translator then parses the rule again with the same YARA-X parser and builds the index query (see [Rule translator](rule-translator.md)).
 2. A rule YARA-X rejects gets 400, a compile that runs out of time gets 422, and a full compile pool gets 503 with `Retry-After: 30`.
 3. A rule the index cannot narrow at all needs a full scan. It is refused with 400 unless the server setting `query_allow_slow` is on and the request forces it.
 4. With lanes off, every hunt goes to the batch lane and the steps below are skipped.
@@ -52,7 +52,7 @@ flowchart LR
 
 *Notice that a hunt with a file limit never joins the sweep, however broad it is.*
 
-**Reserved workers.** `lanes.reserved_workers` of each daemon's workers take interactive steps only. The default, -1, means half of them rounded down; one worker always takes every lane, so a daemon with `--scale 1` reserves none.
+**Reserved workers.** `lanes.reserved_workers` of each daemon's workers take interactive steps only. The default, -1, means half of them rounded down; one worker always takes every lane, so a daemon with `--scale 1` reserves none. With lanes off, no worker is reserved.
 
 **Shared sweep.** Hunts in the sweep lane wait for a shared pass that reads each file once for all of them. The pass starts after `lanes.sweep_interval` seconds, or sooner once the waiting hunts would together read as much as the whole index. Each hunt keeps its own namespace in the combined rule set, and matches are split back by namespace. A hunt whose own scan times out on 3 files leaves the sweep and ends incomplete.
 
@@ -95,7 +95,7 @@ Every key is in [Configuration](../reference/configuration.md). Queued steps per
 - Compile runs too long: past `yarax.compile_timeout` the rule gets 422.
 - Compile runs out of memory or crashes: past `yarax.compile_memory` the child process dies. That is not a verdict on the rule, so the answer is 503 and the rule can be sent again.
 - Estimate does not finish: if the byte count does not finish within 2 seconds, the hunt goes to the batch lane.
-- Lane overrun: a hunt that scans more bytes than its lane's share moves down a lane while it runs.
+- Lane overrun: a hunt that scans more bytes than its lane's share moves down a lane while it runs. A hunt that cannot join a sweep, such as one kept live or one the sweep could not take, stays in the batch lane instead.
 - Sweep starved: a sweep step that has waited 60 seconds moves up to the batch lane.
 - Unnarrowable rule: refused with 400 unless `query_allow_slow` is on and the request forces it.
 

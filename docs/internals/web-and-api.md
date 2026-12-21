@@ -9,7 +9,7 @@ This page explains the web service: the FastAPI process that serves the React in
 
 ## What it does and where it sits
 
-The web service is the only way in. It reads and writes Postgres, and it never scans files. A submission becomes a job and its steps in the queue (see [Job pipeline and queue](job-pipeline-and-queue.md)); reads return what workers have recorded. Interactive documentation is served at `/docs`; the `stable` tag marks the supported endpoints. The full list is in the [API reference](../reference/api.md).
+The web service is the only way in. It reads and writes Postgres, and it does not scan files for hunts; only `GET /api/job/{id}/explain` scans the one file it explains, in a child process. A submission becomes a job and its steps in the queue (see [Job pipeline and queue](job-pipeline-and-queue.md)); reads return what workers have recorded. Interactive documentation is served at `/docs`; the `stable` tag marks the supported endpoints. The full list is in the [API reference](../reference/api.md).
 
 ## Before and now
 
@@ -59,7 +59,7 @@ Every response carries `X-Content-Type-Options`, `X-Frame-Options: DENY` and a s
 
 ## Why it is safer
 
-Before, a rule was parsed in the web process itself. Now every refusal happens before a job exists, and the compile runs in a child process with time and memory limits, so a rule that compiles forever or eats memory is killed with its child while the web service keeps serving. The scrub report behind `/api/health` is cached for 30 seconds, so a tight healthcheck costs a lookup. The web service does not scan files, so its speed is not what limits a hunt; see [Performance](../concepts/performance.md) for where hunt time goes.
+Before, a rule was parsed in the web process itself. Now every refusal happens before a job exists, and the compile runs in a child process with time and memory limits, so a rule that compiles forever or eats memory is killed with its child while the web service keeps serving. The scrub report behind `/api/health` is cached for 30 seconds, so a tight healthcheck costs a lookup. [Performance](../concepts/performance.md) shows where hunt time goes.
 
 ## Configuration
 

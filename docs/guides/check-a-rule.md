@@ -14,7 +14,7 @@ The check is also available from the API and the CLI:
 mquery check rule.yar --family my_family --fail-on-hits
 ```
 
-`POST /api/yara/quality` takes `raw_yara` and an optional `family_group`, which must be one of the configured family groups. `Client.check(rule, family_group=...)` does the same. A check waits at most `quality.timeout` seconds, 20 by default, and reports what its searches found by then. At most four checks run at once in a web process.
+`POST /api/yara/quality` takes `raw_yara` and an optional `family_group`, which must be one of the configured family groups. `Client.check(rule, family_group=...)` does the same. A check waits for its searches up to `quality.timeout` seconds, 20 by default, then cancels any still running and reports what they found by then. At most four checks run at once in a web process.
 
 ## Configure the sets
 
@@ -30,13 +30,13 @@ Empty groups turn that part of the check off. Keep these groups small; their sea
 
 ## Exit codes
 
-`mquery check` exits with:
+`mquery check` exits with the first code that applies:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | The check completed, with no goodware hits when `--fail-on-hits` is used. |
-| `1` | Goodware hits with `--fail-on-hits`, or a client error. |
-| `2` | A part of the check is incomplete: a search was still running when time ran out, a named group does not exist, or its search could not start. |
+| `1` | Goodware hits with `--fail-on-hits`, even if another part is incomplete, or a client error. |
+| `2` | A part of the check is incomplete: a search was still running when time ran out, a named group does not exist, or its search could not start. A part with no group configured is not incomplete. |
+| `0` | Anything else. |
 
 Add `--json` to print the full answer instead of the short text. The `--family` flag accepts comma-separated group names from `QUALITY_FAMILY_GROUP`.
 

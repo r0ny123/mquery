@@ -617,7 +617,7 @@ def translator_pair():
             270,
             200,
             "libyara" if old else "YARA-X compile",
-            "parses the rule again" if old else "shares the parse",
+            "parses the rule again" if old else "same parser",
             state=state,
             w=180,
         )
@@ -634,8 +634,9 @@ def translator_pair():
         "Rule translation before and now",
         "Before: yaramod parsed the rule for the index, Python code in "
         "yaraparse turned it into ursadb query text over four gram types, and "
-        "libyara parsed the same rule again to scan it. Now: yx2ursa reads the "
-        "tree of the YARA-X parser that the engine compiles with, and emits a "
+        "libyara parsed the same rule again to scan it. Now: yx2ursa reads a "
+        "tree from the YARA-X parser, the parser the engine compiles with, and "
+        "emits a "
         "query IR of literals, and, or, min-of and size bounds.",
         880,
         250,
@@ -646,7 +647,9 @@ def translator_pair():
 def index_client_pair():
     def build(old):
         state = "removed" if old else "new"
-        caller = Node(90, 75, "Worker", "select step")
+        caller = Node(
+            90, 75, "Worker", "select step" if old else "chunks of 100,000"
+        )
         link = Node(
             300,
             75,
@@ -676,7 +679,7 @@ def index_client_pair():
             530,
             200,
             "Iterator" if old else "Candidate ids",
-            "kept on the server" if old else "100,000 per chunk",
+            "kept on the server" if old else "one packed buffer",
             "data",
             state=state,
             w=210,
@@ -689,7 +692,7 @@ def index_client_pair():
             arrow(
                 result,
                 caller,
-                "pop 50" if old else "stream",
+                "pop 50" if old else "packed ids",
                 route="lb",
                 grey=old,
             ),
@@ -704,8 +707,9 @@ def index_client_pair():
         "kept an iterator on the server that the worker popped 50 ids at a "
         "time. Now: the worker calls the ursadb library in its own process "
         "through the Python binding with the GIL released, reads the segments "
-        "of one pinned generation, and streams ids back in chunks of 100,000, "
-        "with no state left on a server.",
+        "of one pinned generation, and gets the candidate ids back in one packed "
+        "buffer, which the worker splits into chunks of 100,000. No state is "
+        "left on a server.",
         890,
         250,
         build,
@@ -742,9 +746,9 @@ def admission_pair():
         "Before: the web process parsed a rule with yaramod and every hunt "
         "went into one first-in first-out queue that any worker took from in "
         "order. Now: YARA-X compiles the rule in a child process with limits "
-        "and the hunt is priced into one of three lanes, interactive, batch "
-        "or sweep, and half of each daemon's workers take interactive steps "
-        "only.",
+        "and, with lanes on, the hunt is priced into one of three lanes, "
+        "interactive, batch or sweep, and by default half of each daemon's "
+        "workers take interactive steps only. Lanes are off by default.",
         [
             ("Web", "submit", "compute", "Web", "submit", False),
             (
@@ -757,7 +761,7 @@ def admission_pair():
             ),
             (
                 "Three lanes",
-                "interactive, batch, sweep",
+                "when lanes are on",
                 "data",
                 "One queue",
                 "first in, first out",
@@ -765,7 +769,7 @@ def admission_pair():
             ),
             (
                 "Workers",
-                "half reserved",
+                "half reserved by default",
                 "compute",
                 "Workers",
                 "next step in order",

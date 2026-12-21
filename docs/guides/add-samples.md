@@ -12,6 +12,8 @@ flowchart TB
     M -.-> P
 ```
 
+*Notice that a file is searchable once a published generation holds it; merges only tidy up afterwards.*
+
 ## Register files where they are
 
 ```sh
@@ -98,7 +100,7 @@ By default the index records which files hold each 4-byte gram. A chunked index 
 - start the indexer with `--chunk-bytes 4096` (at least 1020), so that new segments are chunked, and
 - set `translator_near = true` in the `yarax` section (or `YARAX_TRANSLATOR_NEAR=true`), so that searches ask for grams within 256 bytes of each other.
 
-In our tests on held-out malware samples this cut the bytes scanned per search 4 to 5 times, for an index 1.1 to 1.25 times larger (measured in a cloud container, estimate; small or mixed corpora grow more, see [ursadb Limits](https://r0ny123.github.io/ursadb/reference/limits/#costs-to-plan-for)). On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
+In our tests on held-out malware samples this cut the candidate bytes of the signator rules 4 to 5 times, for an index 1.1 to 1.25 times larger; other public rule sets gained 1.05 to 1.7 times (measured in a cloud container, estimate; see [Performance](../concepts/performance.md#chunked-index); small or mixed corpora grow more, see [ursadb Limits](https://r0ny123.github.io/ursadb/reference/limits/#costs-to-plan-for)). On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
 
 ## Roll back the index
 

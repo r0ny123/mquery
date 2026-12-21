@@ -45,11 +45,11 @@ Explanations rescan one file in a child process. At most two run at once, each w
 
 ## Read the certificate
 
-Every finished hunt has a certificate. Expand **Hunt certificate** to see the pinned catalog scope, the compiled rule plan hash, the engine build, the candidate count and a digest of the candidate ids, the outcome counts, and whether the catalog coverage check passed. When the canary is enabled, its audit of index-excluded files is recorded here too.
+A hunt that ends `done` has a certificate; an incomplete, failed or cancelled one does not. Expand **Hunt certificate** to see the pinned catalog scope, the compiled rule plan hash, the engine build, the candidate count and a digest of the candidate ids, the outcome counts, and whether the catalog coverage check passed. When the canary is enabled, its audit of index-excluded files is recorded here too.
 
 ![An expanded hunt certificate with the scope, candidate digest, outcome counts and canary result](../img/hunt-certificate.png)
 
-A canary may end as `complete`, `partial` or `unavailable`, and as `miss` if it finds a match the index excluded. An audit that cannot run is retried three times. The certificate is evidence, not a separate result list.
+A canary may end as `complete`, `partial` or `unavailable`, and as `miss` if it finds a match the index excluded. An audit that reports `unavailable` is not retried; one that fails without a report is tried up to three times. The certificate is evidence, not a separate result list.
 
 ## Related
 

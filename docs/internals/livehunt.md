@@ -1,11 +1,11 @@
 # Livehunt
 
-This page explains the two standing searches: livehunt rule sets, which scan each file added to the catalog, and finished hunts kept live, which take another pass on each new index generation. Read it before you change `src/livehunt.py` or `src/reuse.py`.
+This page explains the two standing searches: livehunt rule sets, which scan each file added to the catalog, and finished hunts kept live, which take another pass when a new index generation has files past their last pass. Read it before you change `src/livehunt.py` or `src/reuse.py`.
 
 !!! info "In short"
     - All enabled livehunt rule sets compile into one versioned rule set, with a namespace per set. Each group has one standing job that follows the catalog by id.
     - An edit patches the changed rules onto the last full build, so it blocks a worker for about 0.13 s instead of several seconds.
-    - A hunt kept live reuses its earlier verdicts and scans only files added since it ran.
+    - A hunt kept live scans only catalog ids past its last pass; a separate hunt can reuse an earlier hunt's verdicts for stored samples.
 
 ## What it does and where it sits
 
@@ -23,8 +23,8 @@ Both features are new; the old design had neither. A livehunt job is an ordinary
 
 **Hunts kept live**
 
-1. `POST /api/job/{id}/live` turns keep-live on for a finished hunt. With it on, the hunt takes one pass over files added since it ran, then one on each generation the indexer publishes.
-2. Each pass reuses the earlier verdicts recorded for the same query plan and YARA-X build, and scans only the new files.
+1. `POST /api/job/{id}/live` turns keep-live on for a finished hunt. With it on, the hunt takes one pass over files added since it ran. After that, a new generation starts a pass only if its newest catalog id is past the hunt's floor.
+2. A pass scans only catalog ids above the floor, then moves the floor to the newest id it pinned. A pass that ends incomplete runs again from the previous floor. This is a position in the catalog, not reuse of verdicts: a file below the floor is not scanned again, stored sample or raw path.
 3. Each pass records new matches and the files whose matches went away because they were retired. `GET /api/job/{id}/diff` returns them, and a webhook POST is queued if one is set.
 
 ```mermaid
@@ -44,7 +44,7 @@ sequenceDiagram
 
 ## Why it is faster
 
-An edit patches only the changed rules onto the last full build, so a worker is not blocked while the whole set recompiles. A kept hunt reuses the verdicts it already has and scans only new files, so a pass reads a small part of what a fresh hunt would.
+An edit patches only the changed rules onto the last full build, so a worker is not blocked while the whole set recompiles. A kept hunt scans only files past its floor, so a pass reads a small part of what a fresh hunt would.
 
 | Measured | Result |
 | --- | --- |
@@ -65,7 +65,7 @@ All measured in a cloud container (estimate); see [Performance](../concepts/perf
 
 - **Follow catalog ids, not the index.** A rebuild or rollback of the index does not move a livehunt. The cost is that a new rule set does not search files already there; submit a normal hunt for those.
 - **One rule set for all sets.** One scanner and one pass per file serve every set. An edit therefore changes a shared object, and all groups move to the new version together.
-- **Reuse only what cannot change.** A kept hunt reuses a verdict only for a stored sample, which is written once, and only when the rules use modules whose answers depend on the file alone. A raw path can be written over, so it is always scanned again.
+- **Two mechanisms, kept apart.** A kept hunt moves forward through catalog ids, as above. A separate hunt can reuse the verdicts of an earlier one, but only for stored samples, which are written once, with the same plan, YARA-X build and verdict settings, and rules whose modules depend on the file alone. A file limit, a server YARA limit or a plugin turns that reuse off. A raw path can be written over, so a separate hunt always scans it again.
 
 ## Edge cases and failure modes
 

@@ -63,6 +63,13 @@ This page collects the measurements behind mquery's design. Each one gives the n
 - **Canaries:** on 4,051 Malpedia files the auditor found 13 of 13 planted faults with its relaxed sampling and 0 of 13 with uniform sampling.
 - **Metadata records:** rules with no strings, checked against stored file metadata, matched 2,136 true pairs with 0 missed and 0 extra over 26,534 files. They read far fewer bytes but were 1.4 to 2.2 times slower in wall time, so they are off by default.
 
+## Chunked index
+
+- **Method:** 2,000 held-out SOREL files (1.02 GB, files up to 500 KB compressed), indexed as plain segments and as chunked segments at 4 KB and 1,020-byte chunks. Each public rule file was translated with `near` spans of 256 bytes, run against the segments, and checked against one YARA-X pass over every file. Candidate bytes are the sizes of the selected files, summed over the rules. Measured in a cloud container (estimate).
+- **Signator rules:** 1,687 rules selected 4.23 times fewer candidate bytes at 4 KB chunks and 5.06 times fewer at 1,020 bytes. The index was 1.11 and 1.24 times larger. No true match was missed.
+- **Other rule sets:** protections-artifacts gained 1.6 to 1.7 times, signature-base and Yara-Rules (first 400 files) about 1.05 times: their extra candidates come from short or common strings that `near` cannot narrow.
+- **Unpacked malware families:** on 1,273 Malpedia files, signator rules selected 2.14 times fewer candidate bytes at 4 KB chunks.
+
 ## Livehunt and keep-live
 
 - **Rule edits:** recompiling a full rule set blocked a worker for 5.5 s at 11,000 rules and 7.9 s at 14,000. A delta compile of the changed rules takes 22 to 85 ms, and an edit now blocks a worker for 0.13 s instead of 8.8 s at 14,000 rules.

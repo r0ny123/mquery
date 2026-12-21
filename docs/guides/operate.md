@@ -17,5 +17,6 @@ Adding samples and rolling the index back are in [Add samples](add-samples.md).
 ## Related
 
 - [Architecture](../concepts/architecture.md)
+- [Index client](../internals/index-client.md)
 - [Compose files](../reference/compose.md)
 - [Configuration](../reference/configuration.md)

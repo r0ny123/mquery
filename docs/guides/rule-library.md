@@ -11,7 +11,7 @@ mquery library import rules/my_rule.yar --tag my_tag
 mquery library import rules/
 ```
 
-An empty rule set, one YARA-X rejects or one named like another user's rule set is listed as failed; the others are saved as one version. A user who is not an admin gets 409 for the whole import if a name already belongs to another user's rule set, and any import gets 409 while another one runs. The daemon then searches the corpus for each new or changed set. New files are covered by livehunt from then on.
+An empty rule set or one YARA-X rejects is listed as failed; the others are saved as one version. A user who is not an admin gets 409 for the whole import if a name already belongs to another user's rule set. If another user saves that name between this check and the save, only that set is listed as failed. An admin may update anyone's rule set. Any import gets 409 while another one runs. The daemon then searches the corpus for each new or changed set. New files are covered by livehunt from then on.
 
 ## Add a git source
 

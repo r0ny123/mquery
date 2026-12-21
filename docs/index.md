@@ -30,6 +30,8 @@ docker compose exec indexer sh -c \
 Then open <http://localhost>. [Install](get-started/install.md)
 explains each step.
 
+<a id="where-to-go-next"></a>
+
 ## Where next
 
 | If you want to... | Start here |

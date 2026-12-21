@@ -2,6 +2,11 @@
 
 mquery installs two programs: `mquery-daemon`, which runs the scan workers, and `mquery-indexer`, which adds samples to the catalog and builds the index. The web server has no program of its own; run it with `uvicorn mquery.app:app`. All of them read the settings described in [Configuration](configuration.md).
 
+!!! info "In short"
+    - `mquery-daemon` runs the scan workers of one group; `--scale` sets how many.
+    - `mquery-indexer` adds and retires samples, runs the indexer service and manages index generations (`run`, `rollback`, `gc`, `scrub`).
+    - In a compose deployment, run both inside their containers with `docker compose exec`.
+
 In a compose deployment, run them inside the containers, for example:
 
 ```sh

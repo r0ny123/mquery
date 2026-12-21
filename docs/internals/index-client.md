@@ -11,7 +11,7 @@ This page explains how mquery uses ursadb. Searches call ursadb in-process throu
 
 The index is a set of segment files. The indexer is the only writer. The web service prices hunts with it and the daemon's select steps read candidates from it. ursadb itself is documented in [its own docs](https://r0ny123.github.io/ursadb/).
 
-![Two panels with the same layout. Before: a worker sent a query over a ZMQ socket to the ursadb daemon, which selected into an iterator on the server that the worker popped 50 at a time. Now: the worker calls the ursadb library through its Python binding, which reads the pinned segments and streams candidate ids back](../img/index-client-before-after.svg)
+![Two panels with the same layout. Before: a worker sent a query over a ZMQ socket to the ursadb daemon, which selected into an iterator on the server that the worker popped 50 at a time. Now: the worker calls the ursadb library through its Python binding, which reads the pinned segments and returns the candidate ids in one packed buffer that the worker splits into chunks of 100,000](../img/index-client-before-after.svg)
 
 *Notice that the socket, the daemon and the server-side iterator are gone; the worker reads the segments itself.*
 
@@ -28,7 +28,7 @@ The index is a set of segment files. The indexer is the only writer. The web ser
 
 1. When a hunt starts, it pins each group's current generation and its watermark, the last catalog id the generation covers.
 2. The select step opens the pinned segments (with their [fast copies](../guides/fast-disk.md) when `mquery.ursadb_fast_dir` is set) and calls `select_ids` with the hunt's query and the time left before its deadline.
-3. Ids come back in chunks of 100,000 and are written as batches (see [Job pipeline and queue](job-pipeline-and-queue.md)).
+3. The ids come back in one packed buffer. The select step splits it into chunks of 100,000 ids and writes them as batches (see [Job pipeline and queue](job-pipeline-and-queue.md)).
 4. Catalog files above the watermark are not in any segment yet. The select step adds them all as candidates, so new files are scanned in full.
 5. Pricing for lanes uses `select_count` on the same segments within a 2-second limit (see [Admission and lanes](admission-and-lanes.md)).
 

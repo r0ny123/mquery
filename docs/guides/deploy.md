@@ -6,6 +6,8 @@ This page covers the choices for a production machine: disks, memory, a TLS prox
 
 The arrows show the heavy traffic. The web service also reads the index and the samples, for planning and downloads, and the indexer reads each new sample once.
 
+## Disks
+
 | Data | Variable | Disk | Size |
 | --- | --- | --- | --- |
 | Index | `URSADB_DIR` | Fastest you have (NVMe) | A fraction of the sample size, plus room to build the next segment |
@@ -13,6 +15,8 @@ The arrows show the heavy traffic. The web service also reads the index and the 
 | Samples | `SAMPLES_DIR` | Large, slow disks are fine | Your collection |
 
 Searches read the index at random and the samples once per candidate file, so the index and Postgres gain most from a fast disk. Keep `URSADB_DIR` on a local filesystem: the indexer locks it with `flock`, which NFS does not keep reliably. See [Performance](../concepts/performance.md).
+
+## Memory and cores
 
 `.env` sets a memory ceiling per container. They are limits, not reservations. These defaults fit a 16 GB machine:
 
@@ -26,6 +30,8 @@ Searches read the index at random and the samples once per candidate file, so th
 
 Set `MQUERY_WORKERS` to about one per core left after Postgres and the web server. Each worker holds one sample in memory at a time, so very large samples need a larger `DAEMON_MEMORY`.
 
+## Network and TLS
+
 The web service listens on `127.0.0.1:80` by default. To serve it to others, put a reverse proxy with TLS in front of it on the same machine and point it at that address, for example with Caddy:
 
 ```text
@@ -35,6 +41,8 @@ mquery.example.org {
 ```
 
 [Turn on authentication](enable-auth.md) before anyone else can reach it. Without it every visitor is an admin who can change settings. Only set `MQUERY_BIND=0.0.0.0` if the port is not reachable from untrusted networks.
+
+## Image versions
 
 Compose builds the image as `mquery:local`. To keep several versions side by side, build and run with a tag:
 
@@ -59,3 +67,4 @@ Set `MQUERY_TAG` in `.env` so every later command uses the same one. Going back 
 - [Turn on authentication](enable-auth.md)
 - [Compose files](../reference/compose.md)
 - [Architecture](../concepts/architecture.md)
+- [Scan workers](../internals/scan-workers.md)

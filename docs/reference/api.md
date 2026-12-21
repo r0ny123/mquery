@@ -62,7 +62,7 @@ manage but is not an admin may only change their own hunts.
 | --- | --- | --- |
 | `GET /api/library` | list | Rule sets, and git sources for an admin. |
 | `GET /api/library/{ID}/log` | list | Each version that changed a set, with the source diff. |
-| `POST /api/library/import` | manage | New and failed rule sets of the import. 409 if a name belongs to another user's rule set or another import is running. |
+| `POST /api/library/import` | manage | New and failed rule sets of the import. 409 if another import is running, or, for a non-admin, if a name belongs to another user's rule set; a name taken during the import is listed as failed instead. |
 | `POST /api/library/sources` | admin | The id of a new git source. |
 | `POST /api/library/sources/{ID}/sync` | admin | Asks the daemon to sync a source soon. |
 | `DELETE /api/library/sources/{ID}` | admin | Deletes a source and its rule sets. |

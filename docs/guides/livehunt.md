@@ -22,7 +22,7 @@ mquery live keep JOB
 mquery live keep JOB --off
 ```
 
-On switch-on the hunt takes one pass over new files, then another each time the indexer publishes a generation. Only files added since that hunt ran are scanned. A pass that ends incomplete is taken again from the same point. A sweep-lane hunt cannot be kept live, and neither can a hunt whose matches predate catalog ids: run it again first. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
+On switch-on the hunt takes one pass over new files, then another when the indexer publishes a generation with files past the last pass. Each pass scans only catalog ids above the last pass's end. A pass that ends incomplete is taken again from the same point. A sweep-lane hunt cannot be kept live, and neither can a hunt whose matches predate catalog ids: run it again first. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
 
 ![A finished hunt on its job page, with the Keep live button beside the progress bar](../img/live-hunt.png)
 
@@ -58,7 +58,7 @@ A pass that found two new files and lost none answers like this (paths shortened
 
 A webhook is a JSON POST per pass, with up to 500 matches each. It carries an `Idempotency-Key` header, and a receiver that remembers those keys gets each match once: delivery is at least once, so a crash can send the same POST again. When `webhook.secret_file` is set, `X-Mquery-Signature` holds `sha256=` and the hex HMAC-SHA256 of the exact body bytes. Without a secret there is no signature header.
 
-The POST has a 10 second deadline in all. HTTPS uses TLS 1.2 or later and redirects are not followed. Only public addresses are allowed: loopback, private, link-local and cloud metadata addresses are refused unless `webhook.allow_private_networks` is set. The same rule applies to library git sources. A webhook URL may be set only by an admin; the default URL comes from `webhook.url` and the default secret from `webhook.secret_file`.
+Connecting has a 10 second timeout, and the POST then has 10 seconds to get its answer. HTTPS uses TLS 1.2 or later and redirects are not followed. Only public addresses are allowed: loopback, private, link-local and cloud metadata addresses are refused unless `webhook.allow_private_networks` is set. The same rule applies to library git sources. A webhook URL may be set only by an admin; the default URL comes from `webhook.url` and the default secret from `webhook.secret_file`.
 
 The gauge `mquery_webhook_posts` counts the POSTs in the outbox by the label `state`: `sent`, `pending`, or `failed` for those it gave up on. See [Monitor](monitor.md).
 
