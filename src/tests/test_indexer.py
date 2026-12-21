@@ -957,37 +957,50 @@ def test_run_size_keeps_a_build_in_one_merge_pass(monkeypatch):
     def rows(*sizes):
         return [(i, f"f{i}", None, s, None) for i, s in enumerate(sizes)]
 
+    def size(batch, opts):
+        return indexer.run_mib(batch, opts, opts.workers)
+
+    def cap(opts):
+        return indexer.batch_cap(opts, opts.workers)
+
     four = Options(workers=4)
     # ursadb's default run size already fits: pass nothing.
-    assert indexer.run_mib(rows(gib, None), four) is None
-    assert indexer.run_mib(rows(15 * gib), four) is None
+    assert size(rows(gib, None), four) is None
+    assert size(rows(15 * gib), four) is None
     # 20 GiB of input is about 40 GiB of pairs: 240 runs of 171 MiB, and
     # room for the partial runs the workers spill.
-    assert indexer.run_mib(rows(10 * gib, 10 * gib), four) == 171
+    assert size(rows(10 * gib, 10 * gib), four) == 171
     # The largest run four workers can sort within the memory budget,
     # and the batch it keeps in one merge pass.
-    assert indexer.run_mib(rows(64 * gib), four) == 256
-    assert indexer.batch_cap(four) == 256 * 240 // 2
+    assert size(rows(64 * gib), four) == 256
+    assert cap(four) == 256 * 240 // 2
     # Eight workers can't afford bigger runs, so batches get smaller.
     eight = Options(workers=8)
-    assert indexer.run_mib(rows(64 * gib), eight) is None
-    assert indexer.batch_cap(eight) == 128 * 224 // 2
+    assert size(rows(64 * gib), eight) is None
+    assert cap(eight) == 128 * 224 // 2
     # More workers than 128 MiB runs fit: smaller runs, even for a
     # small batch.
-    assert indexer.run_mib(rows(gib), Options(workers=16)) == 64
-    assert indexer.batch_cap(Options(workers=16)) == 64 * 192 // 2
-    assert indexer.run_mib(rows(gib), Options(workers=32)) == 32
-    assert indexer.batch_cap(Options(workers=32)) == 32 * 128 // 2
+    assert size(rows(gib), Options(workers=16)) == 64
+    assert cap(Options(workers=16)) == 64 * 192 // 2
+    assert size(rows(gib), Options(workers=32)) == 32
+    assert cap(Options(workers=32)) == 32 * 128 // 2
+    # Past a 1 MiB run per worker, leave the command line as it was.
+    assert size(rows(gib), Options(workers=1024)) == 1
+    assert size(rows(gib), Options(workers=1025)) is None
+    assert cap(Options(workers=1025)) is None
     # A configured run size is kept, and leaves batches alone.
     fixed = replace(eight, run_mib=64)
-    assert indexer.run_mib(rows(64 * gib), fixed) == 64
-    assert indexer.batch_cap(fixed) is None
+    assert size(rows(64 * gib), fixed) == 64
+    assert cap(fixed) is None
     # Unset, workers are counted as ursadb does: CPUs this process may
     # run on, at most 8.
     monkeypatch.setattr(os, "cpu_count", lambda: 64)
     for cpus, workers in ((2, 2), (16, 8)):
         monkeypatch.setattr(
-            os, "sched_getaffinity", lambda _, n=cpus: set(range(n))
+            os,
+            "sched_getaffinity",
+            lambda _, n=cpus: set(range(n)),
+            raising=False,
         )
         assert indexer.build_workers(Options()) == workers
     assert indexer.build_workers(four) == 4
@@ -1009,9 +1022,11 @@ def test_a_batch_stops_before_its_cap():
         (4, None, None, {"--run-mib": "231", "--workers": "4"}, 3),
         (8, None, None, {"--workers": "8"}, 1),
         (16, None, None, {"--run-mib": "64", "--workers": "16"}, 1),
-        (None, None, 2, {"--run-mib": "223", "--workers": "2"}, 3),
+        (None, None, (2,), {"--run-mib": "223", "--workers": "2"}, 3),
+        # CPUs that change during a step don't change its plan.
+        (None, None, (2, 8), {"--run-mib": "223", "--workers": "2"}, 3),
         # A configured run size is passed as it was.
-        (None, 64, 2, {"--run-mib": "64"}, 3),
+        (None, 64, (2,), {"--run-mib": "64"}, 3),
     ],
 )
 def test_large_batches_are_built_in_one_merge_pass(
@@ -1029,8 +1044,12 @@ def test_large_batches_are_built_in_one_merge_pass(
         )
         session.commit()
     if cpus is not None:
+        counts = iter(cpus)
         monkeypatch.setattr(
-            os, "sched_getaffinity", lambda _: set(range(cpus))
+            os,
+            "sched_getaffinity",
+            lambda _: set(range(next(counts, cpus[-1]))),
+            raising=False,
         )
     real_make, builds = indexer._make_segment, []
 
