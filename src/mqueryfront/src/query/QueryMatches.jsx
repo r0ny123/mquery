@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import { Pagination } from "replace-js-pagination";
-import FilterIcon from "../components/FilterIcon";
 import QueryMatchesItem from "./QueryMatchesItem";
 import QueryWorkbench from "./QueryWorkbench";
+import { toggleRule } from "./ruleFilter";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import api, { api_url } from "../api";
 import {
@@ -68,7 +68,6 @@ const DownloadDropdown = (props) => {
 const QueryMatches = (props) => {
     const { matches, qhash, pagination, workbench } = props;
 
-    const [filters, setFilter] = useState([]);
     // Only what is on screen can be selected: a new page or filter
     // starts with nothing selected.
     const view = `${pagination.activePage} ${JSON.stringify(workbench.keep)}`;
@@ -82,61 +81,31 @@ const QueryMatches = (props) => {
                 : [...selected, id],
         );
 
-    const updateFilter = (name) => {
-        if (!filters.includes(name)) {
-            setFilter([...filters, name]);
-        } else {
-            setFilter(filters.filter((e) => e !== name));
-        }
-    };
+    // A rule badge filters through the workbench, so what is shown is
+    // what "all filtered" tags and exports.
+    const filterRule = (rule) =>
+        workbench.onFilter(toggleRule(workbench.keep, rule));
 
-    const matchesList = matches
-        .filter((match) => {
-            if (filters.length > 0) {
-                if (match.matches.some((v) => filters.includes(v))) {
-                    return match;
-                }
-            } else {
-                return match;
-            }
-            return null;
-        })
-        .map((match) => {
-            const downloadUrl = new URL(
-                `${api_url}/download`,
-                document.baseURI,
-            );
-            const params =
-                match.id !== undefined && match.id !== null
-                    ? { job_id: qhash, match_id: match.id }
-                    : { job_id: qhash, file_path: match.file };
-            downloadUrl.search = new URLSearchParams(params);
+    const matchesList = matches.map((match) => {
+        const downloadUrl = new URL(`${api_url}/download`, document.baseURI);
+        const params =
+            match.id !== undefined && match.id !== null
+                ? { job_id: qhash, match_id: match.id }
+                : { job_id: qhash, file_path: match.file };
+        downloadUrl.search = new URLSearchParams(params);
 
-            return (
-                <QueryMatchesItem
-                    key={match.id ?? match.file}
-                    match={match}
-                    qhash={qhash}
-                    download_url={downloadUrl.href}
-                    filters={filters}
-                    setFilter={setFilter}
-                    selected={selected.includes(match.id)}
-                    onSelect={() => toggle(match.id)}
-                    changeFilter={updateFilter}
-                />
-            );
-        });
-
-    const filtersHead = filters.map((v) => (
-        <button
-            type="button"
-            key={v}
-            className="badge rounded-pill bg-secondary ms-1 mt-1 border-0"
-            onClick={() => updateFilter(v)}
-        >
-            {v}
-        </button>
-    ));
+        return (
+            <QueryMatchesItem
+                key={match.id ?? match.file}
+                match={match}
+                qhash={qhash}
+                download_url={downloadUrl.href}
+                selected={selected.includes(match.id)}
+                onSelect={() => toggle(match.id)}
+                changeFilter={filterRule}
+            />
+        );
+    });
 
     return (
         <div className="mquery-scroll-matches">
@@ -157,12 +126,6 @@ const QueryMatches = (props) => {
                             <span className="d-inline-block ms-4">
                                 <DownloadDropdown qhash={qhash} />
                             </span>
-                            {filters.length > 0 && (
-                                <span className="border rounded p-1 pull-right text-secondary">
-                                    <FilterIcon tooltipMessage="filter" />
-                                    {filtersHead}
-                                </span>
-                            )}
                         </th>
                     </tr>
                 </thead>
