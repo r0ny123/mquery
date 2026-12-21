@@ -3,8 +3,6 @@ from typing import Any, Dict, Optional
 
 from .db import Database
 
-DEFAULT_CACHE_EXPIRE_TIME = 60 * 60 * 12
-
 Metadata = Dict[str, Any]
 MetadataPluginConfig = Dict[str, str]
 
@@ -34,10 +32,6 @@ class MetadataPlugin(ABC):
     # filter that fetches the file from somewhere else should refuse one
     # changed after that (see changed_since).
     pinned_ns: Optional[int] = None
-    # Can extract() results be cached? Currently unused.
-    cacheable: bool = False
-    # Overrides default cache expire time
-    cache_expire_time: int = DEFAULT_CACHE_EXPIRE_TIME
     # Configuration keys required by plugin with description as a value
     config_fields: Dict[str, str] = {}
     # can this plugin be used for prefiltering mwdb results?

@@ -131,21 +131,6 @@ class StatusSchema(BaseModel):
     status: str
 
 
-class UserSettingsSchema(BaseModel):
-    can_register: bool
-    plugin_name: str
-
-
-class UserInfoSchema(BaseModel):
-    id: int
-    name: str
-
-
-class UserAuthSchema(BaseModel):
-    username: str
-    password: str
-
-
 class AgentSchema(BaseModel):
     name: str
     alive: bool
