@@ -1481,7 +1481,7 @@ def test_a_skipped_file_keeps_the_rule_set_it_had(
     assert names == ["up/rules/a.yar"]
 
 
-def test_an_import_cannot_take_another_users_rule_set(lh_env):
+def test_an_import_cannot_take_another_users_rule_set(lh_env, monkeypatch):
     # Checked under the import's lock: bob's rule set may have appeared
     # after alice's request was let in.
     library.import_rules(lh_env.db, {"r": V.format(1)}, "bob", None, "bob")
@@ -1493,6 +1493,17 @@ def test_an_import_cannot_take_another_users_rule_set(lh_env):
     }
     (rule,) = livehunt.list_rules(lh_env.db)["rules"]
     assert (rule["owner"], rule["raw_yara"]) == ("bob", V.format(1))
+    # The API refuses the whole import while it can tell, so a caller
+    # never half-imports.
+    roles = [app.UserRole.can_manage_queries]
+    monkeypatch.setattr(app, "get_user_roles", lambda user: roles)
+    alice = app.User({"preferred_username": "alice"})
+    data = schema.LibraryImportSchema(rules={"r": V.format(2), "s": HIT})
+    with pytest.raises(HTTPException, match="another user"):
+        app.library_import(data, alice)
+    assert [r["name"] for r in livehunt.list_rules(lh_env.db)["rules"]] == [
+        "r"
+    ]
     # An admin imports over anyone's.
     report = library.import_rules(
         lh_env.db, {"r": V.format(2)}, "admin", None, None

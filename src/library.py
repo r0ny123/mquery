@@ -34,6 +34,7 @@ from threading import Event, Timer
 from typing import (
     Any,
     Callable,
+    Collection,
     Dict,
     Iterable,
     List,
@@ -183,7 +184,13 @@ def files(
         shas.seek(0)
         proc = _git(repo, ["cat-file", "--batch"], stdin=shas, stdout=-1)
         # A git that stalls is killed, and the reads below see it end.
-        deadline = Timer(app_config.library.fetch_timeout, proc.kill)
+        expired = Event()
+
+        def expire() -> None:
+            expired.set()
+            proc.kill()
+
+        deadline = Timer(app_config.library.fetch_timeout, expire)
         deadline.start()
         try:
             assert proc.stdout is not None
@@ -193,7 +200,7 @@ def files(
                 if head != [sha, b"blob", str(size).encode()] or (
                     len(body) != size + 1
                 ):
-                    if not deadline.is_alive():
+                    if expired.is_set():
                         raise SourceError(
                             "git went over library.fetch_timeout"
                         )
@@ -244,7 +251,7 @@ def save(
     tags: Optional[List[str]] = None,
     origin: Optional[LibrarySource] = None,
     owner: Optional[str] = None,
-    kept: Iterable[str] = (),
+    kept: Collection[str] = (),
 ) -> Dict[str, Any]:
     """Save rule set sources by name as one livehunt version, those whose
     source (or tags) changed. With `owner`, a name another user's rule set
@@ -268,7 +275,7 @@ def save(
         elif origin and old.get("source") != own:
             failed[name] = "A rule set of another source has this name"
             continue
-        elif owner and old["owner"] != owner:
+        elif owner is not None and old["owner"] != owner:
             failed[name] = "A rule set of another user has this name"
             continue
         else:
@@ -281,8 +288,9 @@ def save(
         changes.append(dict(change, source=own or {"import": actor}))
         names.append(name)
     for rule in current if origin else ():
-        gone = rule["name"] not in sources and rule["name"] not in kept
-        if rule.get("source") == own and gone:
+        if rule.get("source") != own or rule["name"] in kept:
+            continue
+        if rule["name"] not in sources:
             changes.append(dict(rule_id=rule["id"], delete=True))
             names.append(rule["name"])
     rejected: Dict[int, str] = {}
@@ -438,7 +446,7 @@ def _sync(db: Any, source_id: int) -> Dict[str, Any]:
             found, skipped = files(repo, commit, source.glob)
         named = {f"{source.name}/{p}": raw for p, raw in found.items()}
         # A file skipped now keeps the rule set it had: it is not gone.
-        kept = [f"{source.name}/{p}" for p in skipped]
+        kept = {f"{source.name}/{p}".strip() for p in skipped}
         report = save(db, named, source.owner, origin=source, kept=kept)
         report.update(commit=commit, skipped=skipped)
     except Exception as exc:

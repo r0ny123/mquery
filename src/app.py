@@ -1305,6 +1305,13 @@ def library_import(
     searches the corpus for each new or changed one."""
     admin = UserRole.can_manage_all_queries in get_user_roles(user)
     owner = None if admin else user.name
+    # Refused whole while it can be told now; save() checks again under
+    # the import's lock, for a rule set saved in between.
+    taken = {r["name"]: r["owner"] for r in livehunt.list_rules(db)["rules"]}
+    if owner is not None and any(
+        taken.get(name, owner) != owner for name in data.rules
+    ):
+        raise HTTPException(409, "A rule set of another user has this name")
     try:
         report = library.import_rules(
             db, data.rules, user.name, data.tags, owner
