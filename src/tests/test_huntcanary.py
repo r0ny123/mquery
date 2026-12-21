@@ -510,7 +510,11 @@ def test_switch_controls_pending_audits_on_finished_certificates(
     assert result["coverage_ok"]
     if enabled:
         assert result["canary"] == {
-            "g": {"status": "pending", "generation_id": 3}
+            "g": {
+                "status": "pending",
+                "generation_id": 3,
+                "index_salt": huntcertificate.INDEX_SALT,
+            }
         }
     else:
         assert "canary" not in result

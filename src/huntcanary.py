@@ -513,16 +513,23 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
         if row is None:
             return None
         # A restart waits for this row's lock: the pin is the claimed pass's.
-        pinned_ns, plan = session.exec(
-            select(Job.pinned_ns, Job.reuse_key).where(
+        pinned_ns, certificate = session.exec(
+            select(Job.pinned_ns, Job.certificate).where(
                 Job.internal_id == row[0]
             )
         ).one()
+        # The plan's ledger, whether or not the search reused it, under
+        # the salt the pass selected with (the running one before that
+        # was recorded).
+        entry = ((certificate or {}).get("canary") or {}).get(group)
+        salt = INDEX_SALT
+        if isinstance(entry, dict):
+            salt = entry.get("index_salt", INDEX_SALT)
         admitted = session.get(YaraxJob, row[0])
         key = None
-        if plan and admitted and admitted.engine_build_hash:
+        if admitted and admitted.plan_hash and admitted.engine_build_hash:
             build = admitted.engine_build_hash
-            key = (plan, build, admitted.translator_key, INDEX_SALT)
+            key = (admitted.plan_hash, build, admitted.translator_key, salt)
         session.commit()
         return Audit(row[0], group, pinned_ns, key), row[1]
 
@@ -561,8 +568,6 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 miss,
             )
-            if audit.key is not None:
-                _revoke(session, audit)
         elif report.get("status") == "unavailable":
             logging.warning(
                 "Canary audit unavailable: job=%s group=%r: %s",
@@ -570,32 +575,32 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 report.get("reason"),
             )
-        if job is None or job.pinned_ns != audit.pinned_ns:
-            # A later pass has a certificate and an audit of its own.
-            session.commit()
-            return
-        session.execute(
-            update(JobAgent)
-            .where(
-                col(JobAgent.job_id) == audit.job_id, _of_group(audit.group)
+        # A later pass has a certificate and an audit of its own.
+        if job is not None and job.pinned_ns == audit.pinned_ns:
+            session.execute(
+                update(JobAgent)
+                .where(
+                    col(JobAgent.job_id) == audit.job_id,
+                    _of_group(audit.group),
+                )
+                .values(canary_attempts=None)
             )
-            .values(canary_attempts=None)
-        )
-        certificate = (job.certificate if job else None) or {}
-        canary = dict(certificate.get("canary") or {})
-        previous = canary.get(audit.group)
-        # A lost database connection can release the advisory lock before
-        # a child finishes. A late reply cannot erase a miss.
-        if (
-            job is not None
-            and isinstance(previous, dict)
-            and (
+            certificate = job.certificate or {}
+            canary = dict(certificate.get("canary") or {})
+            previous = canary.get(audit.group)
+            # A lost database connection can release the advisory lock
+            # before a child finishes. A late reply cannot erase a miss.
+            if isinstance(previous, dict) and (
                 previous.get("status") == "pending"
                 or (miss is not None and previous.get("status") != "miss")
-            )
-        ):
-            canary[audit.group] = {**previous, **report}
-            job.certificate = dict(certificate, canary=canary)
+            ):
+                canary[audit.group] = {**previous, **report}
+                job.certificate = dict(certificate, canary=canary)
+            session.flush()
+        # Last, as a certificate takes it: the search's rows are locked
+        # before the closing order, which is held only until the commit.
+        if miss is not None and audit.key is not None:
+            _revoke(session, audit)
         session.commit()
 
 

@@ -68,7 +68,20 @@ class HuntRevocation(SQLModel, table=True):
     range of the plan, engine build, translator and salt on the group is
     reused by a search that began to select after it."""
 
-    seq: int = Field(sa_column=Column(BigInteger, primary_key=True))
+    __table_args__ = (
+        Index(
+            "ix_huntrevocation_ledger",
+            "plan_hash",
+            "engine_build_hash",
+            "agent_group",
+            "index_salt",
+            "seq",
+        ),
+    )
+
+    seq: int = Field(
+        sa_column=Column(BigInteger, primary_key=True, autoincrement=False)
+    )
     """Its place in the order ranges close in."""
     plan_hash: str
     engine_build_hash: str

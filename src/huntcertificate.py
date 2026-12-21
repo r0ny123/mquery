@@ -327,8 +327,13 @@ def _pending_canary(
             .where(col(JobAgent.id).in_([pin.id for pin in pins]))
             .values(canary_attempts=0)
         )
+    # The salt the pass selected with: a miss revokes its ledger.
     return {
-        pin.name: {"status": "pending", "generation_id": pin.generation_id}
+        pin.name: {
+            "status": "pending",
+            "generation_id": pin.generation_id,
+            "index_salt": INDEX_SALT,
+        }
         for pin in pins
     }
 

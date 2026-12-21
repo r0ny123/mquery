@@ -55,6 +55,7 @@ ursadb_or_skip = conftest.ursadb_or_skip
 Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 YaraxJob = importlib.import_module(f"{_pkg}.models.yarax").YaraxJob
+HuntRange = importlib.import_module(f"{_pkg}.models.huntrange").HuntRange
 CatalogFile = importlib.import_module(f"{_pkg}.models.generation").CatalogFile
 _jobdataset = importlib.import_module(f"{_pkg}.models.jobdataset")
 JobDataset, JobDelivery = _jobdataset.JobDataset, _jobdataset.JobDelivery
@@ -714,7 +715,11 @@ def test_completed_catalog_hunt_records_a_canary_miss(
     ursadb_hunt.drain()
     certificate = db.get_job_detail(job_id).certificate
     assert certificate["canary"] == {
-        "default": {"status": "pending", "generation_id": gen.id}
+        "default": {
+            "status": "pending",
+            "generation_id": gen.id,
+            "index_salt": reuse.INDEX_SALT,
+        }
     }
     assert certificate["outcome_counts"]["index_excluded"] == 1
     monkeypatch.setattr(
@@ -913,7 +918,8 @@ def _missing_index(hunt, fake_ursadb, monkeypatch):
     ids = add(
         [("f0", b"needlex")]
         + [(f"n{i}", b"needle %d" % i) for i in range(8)]
-        + [(f"o{i}", b"zzz%d" % i) for i in range(40)]
+        # 31 files the index leaves out: a draw of 32 takes every one.
+        + [(f"o{i}", b"zzz%d" % i) for i in range(23)]
     )
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
     return 'rule r { strings: $a = "needle" condition: $a }', broken, add
@@ -977,21 +983,34 @@ def test_a_canary_miss_hides_a_range_that_took_the_verdicts_over(
     rerun_finds_all(hunt, rule, broken)
 
 
+@pytest.mark.parametrize("before_record", [False, True])
 def test_a_search_selecting_before_a_miss_keeps_its_count_and_closes_nothing(
-    ursadb_hunt, fake_ursadb, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch, before_record
 ):
-    """A search that selected before the miss keeps the verdicts it
-    counted on, with a certificate that verifies, but closes no range;
-    one that selects after reads the miss. No two closes or misses
-    share a place in the closing order."""
+    """A search that selected before the miss, even one that takes the
+    matches over only after it, keeps the verdicts it counted on, with a
+    certificate that verifies, but closes no range; one that selects
+    after reads the miss. No two closes or misses share a place in the
+    closing order."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
     rule, broken, add = _missing_index(hunt, fake_ursadb, monkeypatch)
     bad = hunt.submit(rule)
     hunt.drain()
     add([("t0", b"zzz tail")])  # A batch to scan after the select.
     taker = hunt.submit(rule)
-    held = run_selects(hunt)
-    canary_miss(db, bad)
+    if before_record:
+        record = dbmodule.Database.record_select
+
+        def late(self, *args, **kwargs):
+            canary_miss(db, bad)
+            return record(self, *args, **kwargs)
+
+        monkeypatch.setattr(dbmodule.Database, "record_select", late)
+        held = run_selects(hunt)
+        monkeypatch.setattr(dbmodule.Database, "record_select", record)
+    else:
+        held = run_selects(hunt)
+        canary_miss(db, bad)
     tasks.run_claim(db, "default", held)
     hunt.drain()
     job = db.get_job(taker)
@@ -1021,11 +1040,23 @@ def test_a_search_selecting_before_a_miss_keeps_its_count_and_closes_nothing(
             select(Job.reuse_seq).where(Job.id == later)
         ).scalar_one()
     assert seq >= revoked and len(set(places)) == len(places)
+    hunt.drain()
+    # Another plan still closes its ranges, after the miss.
+    other = hunt.submit('rule o { strings: $a = "zzz" condition: $a }')
+    hunt.drain()
+    with db.session() as session:
+        closed = session.execute(
+            select(HuntRange.closed_seq)
+            .join(Job, col(Job.internal_id) == HuntRange.job_id)
+            .where(Job.id == other)
+        ).scalar_one()
+    assert closed > revoked
     rerun_finds_all(hunt, rule, broken)
 
 
+@pytest.mark.parametrize("bad_first", [True, False])
 def test_a_search_beside_a_missed_one_closes_nothing(
-    ursadb_hunt, fake_ursadb, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch, bad_first
 ):
     """A search of the plan that ran beside the missed one, reusing
     nothing, read the same wrong exclusions: its range is hidden too."""
@@ -1035,7 +1066,7 @@ def test_a_search_beside_a_missed_one_closes_nothing(
     first = run_selects(hunt)
     beside = hunt.submit(rule)
     second = run_selects(hunt)
-    for claim in (first, second):
+    for claim in (first, second) if bad_first else (second, first):
         tasks.run_claim(db, "default", claim)
     hunt.drain()
     assert db.get_job(beside).candidates_reused == 0
@@ -1058,7 +1089,8 @@ def test_a_pass_open_at_a_miss_closes_nothing(
     report = huntcanary._run(db, audit)
     assert report["status"] == "miss"
     add([("t0", b"zzz tail")])
-    keep_live(bad)  # Its next pass is open.
+    keep_live(bad)
+    assert [closed for _, closed, _ in ledger(db, bad)] == [True, False]
     huntcanary._store(db, audit, report)
     hunt.drain()
     assert ledger(db, bad) == first
@@ -1081,6 +1113,133 @@ def test_a_pass_after_a_miss_opens_no_range(
     hunt.drain()
     assert ledger(db, bad) == first
     rerun_finds_all(hunt, rule, broken)
+
+
+def test_a_full_run_miss_closes_the_plans_ledger(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A full run reuses nothing, but its index left out what the plan's
+    ranges did: its miss closes the ledger as well."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    rule, broken, _ = _missing_index(hunt, fake_ursadb, monkeypatch)
+    hunt.submit(rule)
+    hunt.drain()
+    with db.session() as session:  # Its own audit drew no lost file.
+        session.execute(text("UPDATE jobagent SET canary_attempts = NULL"))
+        session.commit()
+    full = hunt.submit(rule, full_run=True)
+    hunt.drain()
+    canary_miss(db, full)
+    rerun_finds_all(hunt, rule, broken)
+
+
+def test_a_miss_revokes_the_salt_its_pass_selected_with(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """An audit claimed after an index salt bump revokes the ledger of the
+    salt its pass ran with, not the new one."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    rule, _, _ = _missing_index(hunt, fake_ursadb, monkeypatch)
+    bad = hunt.submit(rule)
+    hunt.drain()
+    monkeypatch.setattr(huntcanary, "INDEX_SALT", reuse.INDEX_SALT + 1)
+    canary_miss(db, bad)
+    with db.session() as session:
+        salts = session.execute(
+            text("SELECT index_salt FROM huntrevocation")
+        ).all()
+    assert salts == [(reuse.INDEX_SALT,)]
+
+
+def test_a_miss_takes_the_closing_order_last(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A miss updates its search's rows before it takes the closing order,
+    as a certificate does: a transaction that holds the search's rows and
+    then waits for the closing order does not deadlock with it."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    rule, _, _ = _missing_index(hunt, fake_ursadb, monkeypatch)
+    bad = hunt.submit(rule)
+    hunt.drain()
+    audit, _ = huntcanary._claim(db, "default")
+    report = huntcanary._run(db, audit)
+    with db.engine.connect() as other:
+        other.execute(text("SET lock_timeout = '5s'"))
+        other.execute(
+            text("SELECT 1 FROM jobagent WHERE job_id = :job FOR UPDATE"),
+            {"job": audit.job_id},
+        )
+        store = threading.Thread(
+            target=huntcanary._store, args=(db, audit, report)
+        )
+        store.start()
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity"
+            " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            " AND datname = current_database()"
+        )
+        while not other.execute(waiting).scalar_one():
+            time.sleep(0.01)
+        other.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CLOSE_LOCK},
+        )
+        other.commit()
+    store.join()
+    canary = db.get_job_detail(bad).certificate["canary"]["default"]
+    assert canary["status"] == "miss"
+    with db.session() as session:
+        assert (
+            session.execute(
+                text("SELECT count(*) FROM huntrevocation")
+            ).scalar_one()
+            == 1
+        )
+
+
+def test_a_streamed_search_keeps_its_count_across_a_miss(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A search of every file counts what the ledger leaves it at its
+    select and reads it a window at a time: a miss between windows does
+    not change what it reads."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([(f"f{i}", b"x") for i in range(4)], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    hunt.submit(raw_yara=EVERY_FILE_RULE)
+    hunt.drain()
+    hunt.add_files([(f"t{i}", b"x") for i in range(3)], stored=True)
+    job_id = hunt.submit(raw_yara=EVERY_FILE_RULE)
+    tasks.run_claim(db, "default", db.lease("default"))
+    with db.session() as session:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CLOSE_LOCK},
+        )
+        session.execute(
+            text(
+                "INSERT INTO huntrevocation SELECT :seq, plan_hash,"
+                " engine_build_hash, translator_key, :salt, 'default'"
+                " FROM yaraxjob"
+                " JOIN job ON job.internal_id = yaraxjob.job_id"
+                " WHERE job.id = :id"
+            ),
+            dict(
+                seq=session.execute(
+                    select(indexbackend.last_place())
+                ).scalar_one()
+                + 1,
+                salt=reuse.INDEX_SALT,
+                id=job_id,
+            ),
+        )
+        session.commit()
+    hunt.drain()
+    job = db.get_job(job_id)
+    assert (job.status, job.candidates_reused) == (JobStatus.done, 4)
+    assert job.files_processed == 3
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
