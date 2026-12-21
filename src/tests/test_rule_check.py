@@ -594,3 +594,16 @@ def test_a_search_may_not_pass_for_a_check():
     with pytest.raises(HTTPException, match="reserved") as refused:
         app.query(data, app.User(None))
     assert refused.value.status_code == 400
+
+
+def test_a_set_that_cannot_be_searched_leaves_the_check_incomplete(
+    sets, monkeypatch
+):
+    # Configured, but no such group: unlike an unset one, the check did
+    # not run, and a CI gate on it must not pass.
+    monkeypatch.setenv("QUALITY_GOODWARE_GROUP", "gone")
+    app_config.quality.clear_cache()
+    assert quality_check()["goodware"] == {
+        "text": "False positives: no group gone.",
+        "complete": False,
+    }
