@@ -2909,6 +2909,23 @@ class Database:
                 b.start_id for b, _ in bindings
             ):
                 return
+            if session.exec(
+                select(Match.id)
+                .where(Match.job_id == internal_id)
+                .where(col(Match.catalog_file_id).is_(None))
+                .limit(1)
+            ).first():
+                # Kept live by a release before catalog ids (keep_live
+                # refuses it now): a pass could not drop its matches of
+                # retired files.
+                logging.warning(
+                    "Search %s is older than catalog ids, no longer live",
+                    job.id,
+                )
+                for binding, _ in bindings:
+                    binding.start_id = None
+                session.commit()
+                return
             scopes = {
                 b.id: indexbackend.pin(session, name, retain=True)
                 for b, name in bindings

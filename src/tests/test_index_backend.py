@@ -2719,6 +2719,25 @@ def test_a_search_older_than_catalog_ids_is_not_kept_live(
         keep_live(job_id)
 
 
+def test_a_search_kept_live_before_catalog_ids_stops_at_its_next_pass(
+    ursadb_hunt, fake_ursadb
+):
+    """Kept live by an older release, its matches can't be dropped when
+    their files retire: the next publish stops keeping it live."""
+    hunt = ursadb_hunt
+    job_id, _, publish = _kept_live_hunt(hunt)
+    with hunt.db.session() as session:
+        session.execute(text("UPDATE match SET catalog_file_id = NULL"))
+        session.commit()
+    job = publish([("new", b"HIT new")])
+    assert job.status == JobStatus.done
+    assert "new.zst" not in {Path(p).name for p in hunt.matched(job_id)}
+    with hunt.db.session() as session:
+        assert session.execute(
+            text("SELECT start_id FROM jobagent")
+        ).scalars().all() == [None]
+
+
 def test_a_pass_drops_retired_matches_and_keeps_its_lane(
     ursadb_hunt, fake_ursadb
 ):
