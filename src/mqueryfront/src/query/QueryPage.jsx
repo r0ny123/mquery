@@ -161,10 +161,17 @@ class QueryPageInner extends Component {
 
     async trackJob(checkCertificate = true) {
         // The canary can report after the hunt finishes.
+        const run = (this.trackRun = (this.trackRun ?? 0) + 1);
         const loaded = await this.loadMatches();
+        if (run !== this.trackRun) {
+            return; // A newer poll goes on instead.
+        }
         if (loaded === undefined) {
             // A filter or page change answered meanwhile: poll again.
-            this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
+            this.trackJobTimeout = setTimeout(
+                () => this.trackJob(checkCertificate),
+                1000,
+            );
             return;
         }
         const { job, matches } = loaded;

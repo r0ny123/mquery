@@ -324,3 +324,41 @@ test("matches shown are those of the latest filter", async () => {
     assert.deepEqual(page.state.matches, ["b"]);
     assert.equal(page.state.keep.rule, "b");
 });
+
+test("an overtaken poll of the job does not start a second one", async () => {
+    const asked = [];
+    const polls = [];
+    const timers = { setTimeout: (_, ms) => polls.push(ms), clearTimeout() {} };
+    const QueryPage = load(
+        "QueryPage",
+        {
+            "../api": {
+                get: () => new Promise((resolve) => asked.push(resolve)),
+                errorText: (error) => error.message,
+            },
+            "../utils": { isStatusFinished: () => false },
+            "./latest": latest,
+            "./QueryLayoutManager": "layout",
+            "../components/ErrorBoundary": "boundary",
+            "react-router": {
+                useParams: () => ({}),
+                useLocation: () => ({}),
+                useNavigate: () => () => {},
+            },
+        },
+        timers,
+    );
+    const { type: Page, props } = QueryPage();
+    const page = new Page(props);
+    page.setState = (state, then) => {
+        page.state = { ...page.state, ...state };
+        then?.();
+    };
+    const first = page.trackJob(); // Still loading when kept live:
+    const second = page.trackJob(); // a new poll starts.
+    const running = { data: { job: { status: "processing" } } };
+    asked[1](running);
+    asked[0](running);
+    await Promise.all([first, second]);
+    assert.deepEqual(polls, [1000]);
+});
