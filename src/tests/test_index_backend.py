@@ -2062,6 +2062,36 @@ def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
     assert hunt.matched(second) == set(paths[:1])
 
 
+def test_a_pass_that_waits_for_its_search_holds_no_retire_lock(
+    ursadb_hunt, fake_ursadb
+):
+    """A certificate holds the search's row and then waits for the catalog
+    lock, as does an add of a known raw path before the retire lock. A
+    pass that held the retire lock too soon closed the circle."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    hunt.drain()
+    with db.engine.connect() as other:
+        internal_id = other.execute(
+            text("SELECT internal_id FROM job WHERE id = :id FOR UPDATE"),
+            {"id": job_id},
+        ).scalar_one()
+        started = threading.Thread(
+            target=db._next_pass, args=(internal_id, True)
+        )
+        started.start()
+        _wait_for_blocked(other, started)
+        assert other.execute(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": indexbackend.RETIRE_LOCK},
+        ).scalar_one()
+        other.rollback()
+    started.join(10)
+    assert not started.is_alive()
+
+
 def test_ursadb_without_an_index_refuses_searches(ursadb_hunt):
     with pytest.raises(Exception, match="no ursadb index"):
         ursadb_hunt.submit()

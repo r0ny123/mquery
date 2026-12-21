@@ -3039,15 +3039,17 @@ class Database:
 
     def _next_pass(self, internal_id: int, force: bool) -> None:
         with self.session() as session:
-            session.execute(
-                text("SELECT pg_advisory_xact_lock_shared(:key)"),
-                {"key": indexbackend.RETIRE_LOCK},
-            )
             job = session.exec(
                 select(Job)
                 .where(Job.internal_id == internal_id)
                 .with_for_update()
             ).one()
+            # After the row: a certificate holds the row and waits for the
+            # catalog lock, whose holder may wait for this one.
+            session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(:key)"),
+                {"key": indexbackend.RETIRE_LOCK},
+            )
             bindings = session.exec(
                 select(JobAgent, AgentGroup.name)
                 .join(AgentGroup)
