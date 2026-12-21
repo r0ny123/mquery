@@ -314,13 +314,13 @@ class Claim(NamedTuple):
     ids: Optional[List[int]] = None
 
 
-# Large columns the locked job row loads only when read.
-_DEFERRED_JOB_COLUMNS = (
-    defer(col(Job.raw_yara)),
-    defer(col(Job.ursadb_query)),
-    defer(col(Job.certificate)),
-    defer(col(Job.estimate)),
+_DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
+    Job.raw_yara,
+    Job.ursadb_query,
+    Job.certificate,
+    Job.estimate,
 )
+_DEFERRED_JOB_COLUMNS = tuple(defer(field) for field in _DEFERRED_JOB_FIELDS)
 
 
 class UserModelConfig:
