@@ -1574,6 +1574,7 @@ class Database:
                 return False
             job, step, dataset = claimed
             now = self._clock(session)
+            self._drop_stale_batches(session, dataset, token)
             dataset.expected = expected
             binding = session.get_one(JobAgent, dataset.job_agent_id)
             dataset.stream_next = binding.reuse_floor or 0

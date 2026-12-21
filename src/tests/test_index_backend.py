@@ -1997,6 +1997,27 @@ def test_a_late_plain_select_leaves_a_blind_stream_whole(
     assert ursadb_hunt.matched(second) == set(paths[1::2])
 
 
+def test_a_late_staged_batch_does_not_enter_a_blind_stream(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Batches a select staged before it lost its lease are not part of
+    the stream of the worker that took its place."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    late = db.lease("default")
+    assert db.stage_batches(
+        job_id, late.token, 0, paths[:1], candidate_ids=ids[:1]
+    )
+    _expire(db, job_id, late)
+    monkeypatch.setattr(tasks.PluginManager, "changes_bytes", True)
+    hunt.drain()
+    job = db.get_job(job_id)
+    assert (job.status, job.error) == (JobStatus.done, None)
+    assert (job.total_files, hunt.matched(job_id)) == (2, set(paths[:1]))
+
+
 def test_a_select_under_another_salt_closes_no_range(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
