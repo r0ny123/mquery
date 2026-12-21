@@ -12,12 +12,13 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, col, select, update
 
 from .. import (
     app,
     db as dbmodule,
     jobqueue,
+    lanes,
     metadata,
     metrics,
     reuse,
@@ -29,6 +30,7 @@ from ..db import Database
 from ..jobqueue import StepTimeout
 from ..lib import indexbackend, yarax
 from ..metadata import CandidateChanged
+from ..models.generation import CatalogFile
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
 from ..schema import QueryRequestSchema
@@ -574,6 +576,152 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
         (50, 100),
         (100, 101),
     ]
+
+
+def sized_files(hunt, tmp_path, sizes):
+    """Samples of these byte sizes, each holding "candidate". A size of
+    None is a catalog row that has no size."""
+    unknown = []
+    for index, size in enumerate(sizes):
+        path = tmp_path / f"sized-{index}"
+        path.write_bytes(b"candidate".ljust(size or 1000, b"."))
+        hunt.datasets["a"].append(str(path))
+        if size is None:
+            unknown.append(str(path))
+    return unknown
+
+
+def submit_sized(hunt, tmp_path, sizes, lane=None):
+    unknown = sized_files(hunt, tmp_path, sizes)
+    job_id = hunt.submit(NARROW)
+    with hunt.db.session() as session:
+        if unknown:
+            session.execute(
+                update(CatalogFile)
+                .where(col(CatalogFile.path).in_(unknown))
+                .values(size=None)
+            )
+        if lane is not None:
+            session.execute(
+                text("UPDATE job SET lane = :lane WHERE id = :id"),
+                dict(lane=lane, id=job_id),
+            )
+        session.commit()
+    return job_id
+
+
+def spread_batches(hunt, job_id):
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    return [(b.part, b.start_offset, b.end_offset) for b in batches]
+
+
+def catalog_ids(hunt, paths):
+    with hunt.db.session() as session:
+        ids = dict(
+            session.exec(
+                select(CatalogFile.path, CatalogFile.id).where(
+                    col(CatalogFile.path).in_(paths)
+                )
+            ).all()
+        )
+    return [ids[path] for path in paths]
+
+
+def test_small_select_spreads_over_the_live_workers(
+    hunt, tmp_path, monkeypatch
+):
+    """A select of fewer batches than the group has workers is cut into
+    one batch for each, of about the same bytes, so they scan it
+    together."""
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1000)
+    hunt.db.report_workers("daemon", WORKER, 4)
+    job_id = submit_sized(hunt, tmp_path, [4000] + [500] * 8 + [1000] * 4)
+    hunt.run_one()  # The select.
+    names = hunt.datasets["a"]
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert [(b.part, b.start_offset, b.end_offset) for b in batches] == [
+        (0, 0, 1),
+        (1, 1, 7),
+        (2, 7, 11),
+        (3, 11, 13),
+    ]
+    for batch in batches:
+        assert batch.state == "queued"
+        assert batch.files == names[batch.start_offset : batch.end_offset]
+        assert batch.candidate_ids == catalog_ids(hunt, batch.files)
+    assert len({batch.token for batch in batches}) == 4
+    # A worker that loses its batch leaves it to another.
+    lost = hunt.lease()
+    hunt.db.watch_searches(hunt.lease_expiry())
+    hunt.drain()
+    assert hunt.db.heartbeat(lost.token) is False
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.total_files, job.files_processed) == (
+        JobStatus.done,
+        13,
+        13,
+    )
+    assert job.certificate["coverage_ok"]
+    assert sorted(hunt.scanned) == sorted(names)
+    assert len(hunt.db.get_job_matches(job_id).matches) == 13
+
+
+@pytest.mark.parametrize(
+    "workers, sizes, expected",
+    [
+        (None, [1000] * 4, [(0, 0, 4)]),  # no daemon has reported
+        (1, [1000] * 4, [(0, 0, 4)]),  # one worker
+        (4, [100] * 4, [(0, 0, 4)]),  # too few bytes to share
+        (4, [5000], [(0, 0, 1)]),
+        (4, [3000] * 2, [(0, 0, 1), (1, 1, 2)]),  # fewer files than workers
+        (2, [1000] * 60, [(0, 0, 50), (1, 50, 60)]),  # as many as workers
+        # A short tail goes with the batch before it: no batch is small.
+        (2, [15000, 500], [(0, 0, 2)]),
+        # Rows with no size weigh nothing.
+        (4, [2000, 2000, None, None], [(0, 0, 1), (1, 1, 4)]),
+        # A big file alone, the rest at most BATCH_SIZE a batch.
+        (4, [20000] + [100] * 60, [(0, 0, 1), (1, 1, 51), (2, 51, 61)]),
+        # When BATCH_SIZE would make more batches than workers, or small
+        # ones, the select keeps its plain batches.
+        (4, [2500] + [10] * 60, [(0, 0, 50), (1, 50, 61)]),
+        (4, [20] * 125, [(0, 0, 50), (1, 50, 100), (2, 100, 125)]),
+        (
+            4,
+            [20000, 20000] + [100] * 101,
+            [(0, 0, 50), (1, 50, 100), (2, 100, 103)],
+        ),
+    ],
+)
+def test_select_spreads_only_where_workers_and_bytes_allow(
+    hunt, tmp_path, monkeypatch, workers, sizes, expected
+):
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1000)
+    if workers is not None:
+        hunt.db.report_workers("daemon", WORKER, workers)
+    job_id = submit_sized(hunt, tmp_path, sizes)
+    hunt.drain()
+    assert spread_batches(hunt, job_id) == expected
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, len(sizes))
+
+
+@pytest.mark.parametrize(
+    "lane, expected",
+    [
+        ("interactive", [(0, 0, 1), (1, 1, 2), (2, 2, 3), (3, 3, 4)]),
+        ("batch", [(0, 0, 2), (1, 2, 4)]),
+    ],
+)
+def test_batch_lane_spreads_over_the_workers_it_may_use(
+    hunt, tmp_path, monkeypatch, lane, expected
+):
+    """With lanes, half of the workers take interactive steps only."""
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1000)
+    hunt.db.report_workers("daemon", WORKER, 4)
+    job_id = submit_sized(hunt, tmp_path, [1000] * 4, lane=lane)
+    monkeypatch.setattr(lanes, "enabled", lambda: True)
+    hunt.run_one()  # The select.
+    assert spread_batches(hunt, job_id) == expected
 
 
 def test_queued_steps_wait_for_a_worker(hunt):
