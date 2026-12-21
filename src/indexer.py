@@ -92,12 +92,8 @@ def checkpoint(stage: str) -> None:
 
 
 def resolve_ursadb_bin(ursadb_bin: Optional[str] = None) -> str:
-    """The `ursadb` CLI: the argument, else $MQUERY_URSADB_BIN, else on PATH.
-    The old $MQUERY_S2_BIN still works, with a warning."""
+    """The `ursadb` CLI: the argument, else $MQUERY_URSADB_BIN, else on PATH."""
     from_env = os.environ.get("MQUERY_URSADB_BIN")
-    if not from_env and os.environ.get("MQUERY_S2_BIN"):
-        logging.warning("MQUERY_S2_BIN is deprecated; use MQUERY_URSADB_BIN")
-        from_env = os.environ["MQUERY_S2_BIN"]
     found = ursadb_bin or from_env or shutil.which("ursadb")
     if not found:
         raise FileNotFoundError("Cannot find `ursadb`; pass --ursadb-bin")
@@ -1237,9 +1233,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--keep-generations", type=int, default=defaults.keep_generations
         )
     run_p.add_argument("--ursadb-bin", default=None)
-    run_p.add_argument(
-        "--s2-bin", dest="old_ursadb_bin", default=None, help=argparse.SUPPRESS
-    )
     run_p.add_argument("--batch-size", type=int, default=defaults.batch_size)
     run_p.add_argument(
         "--batch-mib",
@@ -1340,11 +1333,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for group, ids in place_files(Database(), roots, args.paths).items():
             print(f"group={group} added={len(ids)}")
     elif args.command == "run":
-        if args.old_ursadb_bin:
-            logging.warning("--s2-bin is deprecated; use --ursadb-bin")
         opts = Options(
             data_dir=args.data_dir,
-            ursadb_bin=args.ursadb_bin or args.old_ursadb_bin,
+            ursadb_bin=args.ursadb_bin,
             batch_size=args.batch_size,
             batch_mib=args.batch_mib,
             min_merge=args.min_merge,

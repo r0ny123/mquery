@@ -55,7 +55,6 @@ packages = [
 script-files = [
     "src/scripts/mquery-daemon",
     "src/scripts/mquery-indexer",
-    "src/scripts/mquery-s2-indexer",
 ]
 
 [tool.setuptools.package-data]

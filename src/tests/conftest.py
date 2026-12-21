@@ -16,10 +16,7 @@ from sqlalchemy import create_engine, text
 URL_VARIABLE = "MQUERY_TEST_DATABASE_URL"
 # The test image builds the ursadb engine in, so there a missing engine is a
 # failure, not a reason to skip.
-REQUIRE_URSADB = bool(
-    os.environ.get("MQUERY_REQUIRE_URSADB")
-    or os.environ.get("MQUERY_REQUIRE_S2")  # deprecated name
-)
+REQUIRE_URSADB = bool(os.environ.get("MQUERY_REQUIRE_URSADB"))
 
 
 def ursadb_or_skip():
