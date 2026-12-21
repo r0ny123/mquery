@@ -1003,6 +1003,14 @@ def test_run_size_keeps_a_build_in_one_merge_pass(monkeypatch):
             raising=False,
         )
         assert indexer.build_workers(Options()) == workers
+
+    def denied(_: int) -> set[int]:
+        raise PermissionError
+
+    # A sandbox that refuses the affinity call falls back to the count.
+    monkeypatch.setattr(os, "sched_getaffinity", denied, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 3)
+    assert indexer.build_workers(Options()) == 3
     assert indexer.build_workers(four) == 4
 
 

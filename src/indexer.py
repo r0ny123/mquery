@@ -342,9 +342,10 @@ def build_workers(opts: Options) -> int:
     this process may run on, at most 8."""
     if opts.workers is not None:
         return opts.workers
-    if hasattr(os, "sched_getaffinity"):
+    try:
         return min(len(os.sched_getaffinity(0)), 8)
-    return min(os.cpu_count() or 1, 8)
+    except (AttributeError, OSError):  # No affinity call, or not allowed.
+        return min(os.cpu_count() or 1, 8)
 
 
 def _run_budget(workers: int) -> Optional[Tuple[int, int]]:
