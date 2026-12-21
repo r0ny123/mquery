@@ -419,7 +419,7 @@ def test_canary_results_update_certificate_and_log_a_miss(caplog):
     session = db.session.return_value.__enter__.return_value
     session.get.return_value = job
     report = {"status": "miss", "miss": {"catalog_file_id": 1, "rule": "r"}}
-    huntcanary._store(db, huntcanary.Audit(1, "g"), report)
+    huntcanary._store(db, huntcanary.Audit(1, "g", None), report)
     state = inspect(job)
     assert state is not None and state.attrs.certificate.history.has_changes()
     assert job.certificate == {
@@ -429,7 +429,9 @@ def test_canary_results_update_certificate_and_log_a_miss(caplog):
             "other": {"status": "complete", "generation_id": 2},
         },
     }
-    huntcanary._store(db, huntcanary.Audit(1, "g"), {"status": "complete"})
+    huntcanary._store(
+        db, huntcanary.Audit(1, "g", None), {"status": "complete"}
+    )
     assert job.certificate["canary"]["g"]["status"] == "miss"
     assert any(
         r.levelname == "CRITICAL" and "job=public" in r.message
@@ -437,7 +439,7 @@ def test_canary_results_update_certificate_and_log_a_miss(caplog):
     )
     huntcanary._store(
         db,
-        huntcanary.Audit(1, "other"),
+        huntcanary.Audit(1, "other", None),
         {"status": "unavailable", "reason": "wall budget exhausted"},
     )
     assert any(
@@ -454,8 +456,24 @@ def test_an_audit_of_a_rebuilt_certificate_is_dropped():
         assert report["status"] == "unavailable"
         db = MagicMock()
         db.session.return_value.__enter__.return_value.get.return_value = job
-        huntcanary._store(db, huntcanary.Audit(1, "g"), report)
+        huntcanary._store(db, huntcanary.Audit(1, "g", None), report)
         assert job.certificate == certificate  # Nothing stored for it.
+
+
+def test_an_audit_of_an_earlier_pass_is_dropped():
+    # A search kept live passed again while the audit ran: the new pass's
+    # certificate waits for an audit of its own, with the same group.
+    pending = {"canary": {"g": {"status": "pending", "generation_id": 2}}}
+    job = job_row(pinned_ns=2, certificate=pending)
+    db = MagicMock()
+    session = db.session.return_value.__enter__.return_value
+    session.get.return_value = job
+    report = {"status": "complete", "sampled": 7}
+    huntcanary._store(db, huntcanary.Audit(1, "g", 1), report)
+    assert job.certificate == pending
+    session.execute.assert_not_called()  # Its attempts stay as they are.
+    huntcanary._store(db, huntcanary.Audit(1, "g", 2), report)
+    assert job.certificate["canary"]["g"]["status"] == "complete"
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -533,7 +551,7 @@ def test_audit_child_lowers_priority_and_sets_hard_cpu_limit(monkeypatch):
         huntcanary, "_run", lambda *args: {"status": "complete"}
     )
     connection = MagicMock()
-    huntcanary._child(connection, huntcanary.Audit(1, "g"))
+    huntcanary._child(connection, huntcanary.Audit(1, "g", None))
     cpu = huntcanary.CPU_SECONDS
     assert calls[:2] == [10, (huntcanary.resource.RLIMIT_CPU, (cpu, cpu))]
     assert connection.send.call_args.args[0]["status"] == "complete"

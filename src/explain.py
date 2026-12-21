@@ -62,7 +62,11 @@ def _matches(job: Job) -> Any:
 
 
 def _row(
-    session: Session, job: Job, pins: Dict[str, JobAgent], file: str
+    session: Session,
+    job: Job,
+    run: Job,
+    pins: Dict[str, JobAgent],
+    file: str,
 ) -> Tuple[Optional[CatalogFile], bool]:
     """The catalog row of the search's groups that `file` names (a
     catalog id, the sha256 of one of its matches, or a path), and if the
@@ -95,7 +99,7 @@ def _row(
     )
     alive = or_(
         col(CatalogFile.retired_ns).is_(None),
-        col(CatalogFile.retired_ns) > literal(job.pinned_ns, BigInteger),
+        col(CatalogFile.retired_ns) > literal(run.pinned_ns, BigInteger),
     )
     matched = select(Match.id).where(_matches(job)).exists()
     for i, which in enumerate([matched, alive, true()]):
@@ -187,17 +191,20 @@ def explain(
 
     with db.session() as session:
         job = session.exec(select(Job).where(Job.id == job_id)).one()
+        # A member of a shared sweep pinned nothing itself: the sweep ran it.
+        run = session.get(Job, job.sweep_id) if job.sweep_id else job
+        assert run is not None
         pins = {
             name: pin
             for pin, name in session.exec(
                 select(JobAgent, AgentGroup.name)
                 .join(AgentGroup)
-                .where(JobAgent.job_id == job.internal_id)
+                .where(JobAgent.job_id == run.internal_id)
             )
         }
         if not pins:
             return said("not_pinned", "The search has not pinned an index.")
-        row, matched = _row(session, job, pins, file)
+        row, matched = _row(session, job, run, pins, file)
         if row is None or row.id is None:
             return said("not_found", "The search's catalog has no such file.")
         pin = pins[row.agent_group]
@@ -205,9 +212,9 @@ def explain(
             return said(
                 "not_pinned", "The file joined the catalog after the pin."
             )
-        if _retired(job, row):
+        if _retired(run, row):
             return said("retired", "The file was retired before the pin.")
-        work = job.sweep_id or job.internal_id
+        work = run.internal_id
         left_out = None if matched else _left_out(session, work, row.path)
         if left_out == FILTERED:
             return said("gate", "A filter plugin left the file out.")

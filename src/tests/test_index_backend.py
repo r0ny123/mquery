@@ -2688,6 +2688,37 @@ def test_a_search_kept_live_outlives_failed_passes(ursadb_hunt, fake_ursadb):
         keep_live(job_id)
 
 
+def test_a_generation_published_during_a_failed_pass_is_searched(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A pass that fails for good catches up with a generation published
+    while it ran, as a done one does: no later publish may come."""
+    hunt = ursadb_hunt
+    job_id, _, publish = _kept_live_hunt(hunt)
+    with monkeypatch.context() as patch:
+        patch.setattr(hunt, "drain", lambda: None)  # The pass still runs.
+        publish([("lost", b"HIT")], stored=False, lost=1)
+    job = publish([("new", b"HIT new")])
+    assert job.status == JobStatus.incomplete  # "lost" has no verdict.
+    assert "new.zst" in {Path(p).name for p in hunt.matched(job_id)}
+
+
+def test_a_search_older_than_catalog_ids_is_not_kept_live(
+    ursadb_hunt, fake_ursadb
+):
+    hunt = ursadb_hunt
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    job_id = hunt.submit()
+    hunt.drain()
+    with hunt.db.session() as session:
+        session.execute(text("UPDATE match SET catalog_file_id = NULL"))
+        session.commit()
+    # Its matches could not be dropped when their files are retired.
+    with pytest.raises(app.HTTPException, match="older than catalog ids"):
+        keep_live(job_id)
+
+
 def test_a_pass_drops_retired_matches_and_keeps_its_lane(
     ursadb_hunt, fake_ursadb
 ):

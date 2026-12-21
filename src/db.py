@@ -444,6 +444,10 @@ class Database:
         # Certificates of the searches this session finished, after its commit.
         if finished := session.info.get("certify"):
             self._certify(finished)
+        # A pass that failed for good may have missed a generation
+        # published while it ran, as a done one may (see _certify).
+        if failed := session.info.get("catch_up"):
+            self._catch_up(failed)
 
     def _certify(self, job_ids: Iterable[int]) -> None:
         """Store the certificates of finished searches, a sweep's members
@@ -2026,6 +2030,8 @@ class Database:
         session = object_session(job)
         if job.diff_gone is not None and session is not None:
             webhooks.enqueue_pass(session, job, job.diff_gone)  # type: ignore
+        if job.status == JobStatus.incomplete and session is not None:
+            session.info.setdefault("catch_up", set()).add(job.internal_id)
 
     def _close_sweep(self, session: Session, sweep: Job, now: int) -> None:
         """The sweep is over: its members are too. A member is done only
@@ -2810,6 +2816,20 @@ class Database:
                 and self._kept_live(session, job)
             ):
                 raise ValueError("Only a done search can be kept live")
+            # A pass drops the matches of retired files by catalog id.
+            if (
+                live
+                and session.exec(
+                    select(Match.id)
+                    .where(Match.job_id == job.internal_id)
+                    .where(col(Match.catalog_file_id).is_(None))
+                    .limit(1)
+                ).first()
+            ):
+                raise ValueError(
+                    "A search older than catalog ids cannot be kept live, "
+                    "run it again"
+                )
             if webhook is not None:
                 job.webhook = webhook or None
             mark = update(JobAgent).where(

@@ -54,6 +54,8 @@ ID = Struct("<Q")
 class Audit(NamedTuple):
     job_id: int
     group: str
+    # The pass audited: a search kept live has one certificate per pass.
+    pinned_ns: int | None
 
 
 def _count(segments: list[Any], ir: str) -> int:
@@ -485,9 +487,9 @@ def _of_group(group: str) -> Any:
     )
 
 
-def _claim(db: Database, group: str) -> tuple[int, int] | None:
+def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
     """Count an attempt at the group's pending audit with the fewest
-    attempts, oldest first. Returns its job and attempt number."""
+    attempts, oldest first. Returns it and its attempt number."""
     with db.session() as session:
         pending = (
             select(JobAgent.id)
@@ -502,8 +504,14 @@ def _claim(db: Database, group: str) -> tuple[int, int] | None:
             .values(canary_attempts=col(JobAgent.canary_attempts) + 1)
             .returning(col(JobAgent.job_id), col(JobAgent.canary_attempts))
         ).first()
+        if row is None:
+            return None
+        # A restart waits for this row's lock: the pin is the claimed pass's.
+        pinned_ns = session.exec(
+            select(Job.pinned_ns).where(Job.internal_id == row[0])
+        ).one()
         session.commit()
-        return (row[0], row[1]) if row else None
+        return Audit(row[0], group, pinned_ns), row[1]
 
 
 def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
@@ -525,6 +533,8 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 report.get("reason"),
             )
+        if job is None or job.pinned_ns != audit.pinned_ns:
+            return  # A later pass has a certificate and an audit of its own.
         session.execute(
             update(JobAgent)
             .where(
@@ -562,8 +572,7 @@ def _tick(db: Database, group: str) -> None:
         try:
             if (claimed := _claim(db, group)) is None:
                 return
-            job_id, attempts = claimed
-            audit = Audit(job_id, group)
+            audit, attempts = claimed
             # An audit that keeps failing before it reports is given up.
             if attempts > MAX_ATTEMPTS:
                 report = dict(
