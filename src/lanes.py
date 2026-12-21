@@ -399,7 +399,6 @@ def route(
             .where(col(HuntRange.plan_hash) == ursadb.ledger[0])
             .where(col(HuntRange.engine_build_hash) == ursadb.ledger[1])
             .where(col(HuntRange.closed))
-            .where(col(HuntRange.revoked_seq).is_(None))
             .limit(1)
         ).first()
     )

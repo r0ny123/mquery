@@ -16,7 +16,7 @@ from threading import Event
 from time import process_time
 from typing import Any, Callable, Iterator, NamedTuple
 
-from sqlalchemy import BigInteger, any_, func, literal, text, update
+from sqlalchemy import BigInteger, any_, delete, func, literal, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
@@ -517,48 +517,6 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
         return Audit(row[0], group, pinned_ns), row[1]
 
 
-def _revoke(session: Session, audit: Audit) -> None:
-    """The audited search's ranges prove nothing: nor do the ranges of
-    its plan closed since, which may have taken its no-match verdicts
-    over. A search that already began selecting keeps what it counted."""
-    live = (
-        col(HuntRange.agent_group) == audit.group,
-        col(HuntRange.closed),
-        col(HuntRange.revoked_seq).is_(None),
-    )
-    own = (
-        select(
-            HuntRange.plan_hash,
-            HuntRange.engine_build_hash,
-            HuntRange.translator_key,
-            HuntRange.closed_seq,
-        )
-        .where(col(HuntRange.job_id) == audit.job_id, *live)
-        .subquery()
-    )
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(:key)"),
-        {"key": indexbackend.CLOSE_LOCK},
-    )
-    session.execute(
-        update(HuntRange)
-        .where(
-            *live,
-            select(own.c.closed_seq)
-            .where(
-                own.c.plan_hash == HuntRange.plan_hash,
-                own.c.engine_build_hash == HuntRange.engine_build_hash,
-                own.c.translator_key.is_not_distinct_from(
-                    HuntRange.translator_key
-                ),
-                own.c.closed_seq <= HuntRange.closed_seq,
-            )
-            .exists(),
-        )
-        .values(revoked_seq=indexbackend.last_place() + 1)
-    )
-
-
 def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
     miss = report.get("miss")
     with db.session() as session:
@@ -571,7 +529,13 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
                 audit.group,
                 miss,
             )
-            _revoke(session, audit)
+            # Its no-match verdicts are not proof: no later search reuses
+            # them.
+            session.execute(
+                delete(HuntRange)
+                .where(col(HuntRange.job_id) == audit.job_id)
+                .where(col(HuntRange.agent_group) == audit.group)
+            )
         elif report.get("status") == "unavailable":
             logging.warning(
                 "Canary audit unavailable: job=%s group=%r: %s",

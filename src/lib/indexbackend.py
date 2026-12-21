@@ -53,7 +53,6 @@ from sqlalchemy import (
     delete,
     func,
     literal,
-    or_,
     text,
     update,
 )
@@ -667,34 +666,16 @@ def retired_count(
     ).scalar_one()
 
 
-def last_place() -> Any:
-    """SQL: the last place taken in the closing order, by a close or a
-    revocation (0 for none). Read it under CLOSE_LOCK."""
-    return sa_select(
-        func.greatest(
-            func.coalesce(func.max(col(HuntRange.closed_seq)), 0),
-            func.coalesce(func.max(col(HuntRange.revoked_seq)), 0),
-        )
-    ).scalar_subquery()
-
-
 def answering(ledger: Tuple[Any, ...]) -> Any:
     """SQL condition: the range is a closed one of the `ledger` that
     covers the catalog file, a stored sample active at its pin."""
     from ..reuse import INDEX_SALT
 
     plan, build, translator = ledger[:3]
-    began = ledger[3] if len(ledger) > 3 else None
     seen = (
-        [
-            col(HuntRange.closed_seq) <= began,
-            or_(
-                col(HuntRange.revoked_seq).is_(None),
-                col(HuntRange.revoked_seq) > began,
-            ),
-        ]
-        if began is not None
-        else [col(HuntRange.revoked_seq).is_(None)]
+        [col(HuntRange.closed_seq) <= ledger[3]]
+        if len(ledger) > 3 and ledger[3] is not None
+        else []
     )
     return and_(
         col(HuntRange.closed),
@@ -1105,7 +1086,11 @@ def begin_select(
             update(Job)
             .where(col(Job.internal_id) == job.internal_id)
             .where(col(Job.reuse_seq).is_(None))
-            .values(reuse_seq=last_place())
+            .values(
+                reuse_seq=sa_select(
+                    func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
+                ).scalar_subquery()
+            )
         )
     session.commit()
     return True

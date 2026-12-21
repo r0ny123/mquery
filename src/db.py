@@ -598,7 +598,7 @@ class Database:
             {"key": indexbackend.CLOSE_LOCK},
         )
         place = session.execute(
-            sa_select(indexbackend.last_place())
+            sa_select(func.coalesce(func.max(col(HuntRange.closed_seq)), 0))
         ).scalar_one()
         for r in closing:
             place += 1
@@ -2754,7 +2754,6 @@ class Database:
             HuntRange.agent_group == group,
             HuntRange.last_id == floor,
             col(HuntRange.closed),
-            col(HuntRange.revoked_seq).is_(None),
             HuntRange.plan_hash == job.reuse_key,
             HuntRange.engine_build_hash == admitted.engine_build_hash,
             col(HuntRange.translator_key).is_not_distinct_from(

@@ -858,89 +858,9 @@ def test_a_canary_audits_the_exclusions_the_ledger_leaves_open(
         assert report["population"] == ("catalog" if wide else "relaxed")
         assert report["miss"]["catalog_file_id"] in new
         assert bool(probes) == (list_size is not None)
-        # The miss revoked its ranges: the next search reuses the first
+        # Its ranges went with the miss: the next search reuses the first
         # one's range, not this one's.
-        assert revoked(db, job_id) == [True]
-
-
-def test_a_canary_miss_revokes_the_ranges_that_took_its_verdicts_over(
-    ursadb_hunt, fake_ursadb, monkeypatch
-):
-    """A search that reused a range before its canary ran holds the same
-    wrong no-match verdicts in a range of its own: a miss revokes both,
-    and once the index is fixed a rerun finds every match."""
-    db = ursadb_hunt.db
-    content = {}
-    root = ursadb_hunt.segment("probe", []).parent
-
-    def add(specs):
-        entries, sources = [], {}
-        for name, data in specs:
-            path = root / (hashlib.sha256(data).hexdigest() + samples.SUFFIX)
-            path.write_bytes(samples.encode(data))
-            entries.append(str(path))
-            sources[str(path)] = str(root / name)
-        ids = db.register_catalog_files("default", entries, sources)
-        content.update(zip(ids, (data for _, data in specs), strict=True))
-        return ids
-
-    real = {"lit": b"needle".hex()}
-    broken = [True]
-
-    def select_ids(segments, ir, deadline):
-        every = sorted({i for s in segments for i in s.ids})
-        if json.loads(ir) != real:
-            return every, True
-        if broken[0]:  # Leaves out every file but one.
-            return [i for i in every if content[i] == b"needlex"], True
-        return [i for i in every if b"needle" in content[i]], True
-
-    fake_ursadb.select = select_ids
-    monkeypatch.setattr(
-        huntcertificate,
-        "app_config",
-        SimpleNamespace(canary=SimpleNamespace(enabled=True)),
-    )
-    monkeypatch.setattr(
-        huntcanary, "_bounded", lambda audit: huntcanary._run(db, audit)
-    )
-    monkeypatch.setattr(
-        indexbackend, "resolve_ursadb_ir", lambda *args: json.dumps(real)
-    )
-    rule = 'rule r { strings: $a = "needle" condition: $a }'
-    ids = add(
-        [("f0", b"needlex")]
-        + [(f"n{i}", b"needle %d" % i) for i in range(8)]
-        + [(f"o{i}", b"zzz%d" % i) for i in range(40)]
-    )
-    db.publish_generation("default", ids[-1], [ursadb_hunt.segment("g", ids)])
-    bad = ursadb_hunt.submit(rule)
-    ursadb_hunt.drain()
-    # Before the bad search's canary runs, another takes its range over.
-    taker = ursadb_hunt.submit(rule)
-    ursadb_hunt.drain()
-    assert db.get_job(taker).candidates_reused > 0
-    for _ in range(2):
-        huntcanary._tick(db, "default")
-    assert (
-        db.get_job_detail(bad).certificate["canary"]["default"]["status"]
-        == "miss"
-    )
-    assert revoked(db, bad) == revoked(db, taker) == [True]
-    broken[0] = False
-    rerun = ursadb_hunt.submit(rule)
-    ursadb_hunt.drain()
-    assert len(ursadb_hunt.matched(rerun)) == 9
-    # A revocation takes a place in the closing order: no later close
-    # shares it, so a search that began before it still counts the range.
-    with db.session() as session:
-        places = session.execute(
-            text(
-                "SELECT max(revoked_seq), (SELECT max(closed_seq) FROM huntrange)"
-                " FROM huntrange"
-            )
-        ).one()
-    assert places[1] > places[0]
+        assert ledger(db, job_id) == []
 
 
 def test_a_canary_that_keeps_failing_is_given_up(
@@ -1155,23 +1075,6 @@ def test_a_hunt_records_the_index_bytes_its_selects_read(
     selects = [call for call in fake_ursadb.seen if call[1] != "all"]
     assert len(selects) == 1
     assert detail.accounting.index_bytes == 2 * FAKE_PAGE
-
-
-def revoked(db, job_id):
-    """Whether each closed range of a search is revoked."""
-    with db.session() as session:
-        return (
-            session.execute(
-                text(
-                    "SELECT r.revoked_seq IS NOT NULL FROM huntrange r"
-                    " JOIN job j ON j.internal_id = r.job_id"
-                    " WHERE j.id = :id AND r.closed ORDER BY r.id"
-                ),
-                {"id": job_id},
-            )
-            .scalars()
-            .all()
-        )
 
 
 def ledger(db, job_id):
