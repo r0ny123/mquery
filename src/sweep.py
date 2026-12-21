@@ -162,7 +162,9 @@ class SharedScanner:
             # ones it rejects and leave them out.
             for member in searches:
                 try:
-                    yarax.compile_rules(member.raw_yara, options)
+                    yarax.compile_rules(
+                        member.raw_yara, options, serialize=False
+                    )
                 except yarax.RuleRejected as exc:
                     self.rejected[member.internal_id] = str(exc)
             self.members = [
@@ -191,7 +193,9 @@ class SharedScanner:
 
     def _alone(self, member: Member) -> yarax.FileScanner:
         if member.internal_id not in self.alone:
-            rules = yarax.compile_rules(member.raw_yara, self.options).rules
+            rules = yarax.compile_rules(
+                member.raw_yara, self.options, serialize=False
+            ).rules
             self.alone[member.internal_id] = self._scanner(rules)
         return self.alone[member.internal_id]
 
