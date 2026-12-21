@@ -18,6 +18,7 @@ def test_only_filters_that_keep_the_bytes_leave_the_index_usable():
     def manager(*active):
         found = plugins.PluginManager.__new__(plugins.PluginManager)
         found.active_plugins = list(active)
+        found.plugin_classes = [type(p) for p in active]
         return found
 
     gzip_plugin = archive.GzipPlugin(mock.MagicMock(), {})
@@ -27,6 +28,11 @@ def test_only_filters_that_keep_the_bytes_leave_the_index_usable():
     assert not manager().changes_bytes
     assert not manager(skip).changes_bytes
     assert manager(skip, gzip_plugin).changes_bytes
+    # One that failed to start here may run on another worker: the index
+    # can't narrow for its bytes either.
+    failed = manager(skip)
+    failed.plugin_classes.append(archive.GzipPlugin)
+    assert failed.changes_bytes
 
 
 def test_cleanup_removes_extracted_files(tmp_path):

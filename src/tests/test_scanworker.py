@@ -311,3 +311,25 @@ def test_worker_opens_each_file_once(tmp_path, monkeypatch):
     results = scanworker.settle(scanworker.scan_batch(state, job, files, {}))
     assert [outcome.kind for _, outcome, _ in results] == [yarax.MATCH] * 3
     assert opened == files
+
+
+def test_a_worker_compiles_rules_only_to_run_them(monkeypatch):
+    # The serialized rules are an identity for admission; a worker only
+    # scans, so it never pays for building them.
+    asked = []
+    compile_rules = yarax.compile_rules
+
+    def spy(source, options, serialize=True):
+        asked.append(serialize)
+        return compile_rules(source, options, serialize)
+
+    monkeypatch.setattr(yarax, "compile_rules", spy)
+    state = SimpleNamespace(
+        slot=SimpleNamespace(begin=lambda *args: None, end=lambda: None)
+    )
+    settings = scanworker.Settings(yarax.Options(), 60, 1 << 20)
+    scanner, _ = scanworker.load_scanner(
+        state, "rule r { condition: true }", settings
+    )
+    assert scanner.scan(b"x", {}).kind == yarax.MATCH
+    assert asked == [False]

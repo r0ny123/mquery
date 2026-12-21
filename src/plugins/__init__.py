@@ -84,8 +84,10 @@ class PluginManager:
 
     @property
     def changes_bytes(self) -> bool:
-        """Does a filter scan other bytes than the index read?"""
-        return changes_bytes(self.active_plugins)
+        """Does a filter scan other bytes than the index read? Asked of the
+        configured filters: one that failed to start here may run on
+        another worker."""
+        return changes_bytes(self.plugin_classes)
 
     def pin(self, pinned_ns: Optional[int]) -> None:
         """Tell the plugins when the search they work for was pinned."""

@@ -314,7 +314,9 @@ def load_scanner(
     state.slot.begin("", time.monotonic() + config.compile_timeout, "compile")
     try:
         with memory_limit(config.compile_memory):
-            rules = yarax.compile_rules(raw_yara, settings.options).rules
+            rules = yarax.compile_rules(
+                raw_yara, settings.options, serialize=False
+            ).rules
     finally:
         state.slot.end()
     scanner = yarax.FileScanner(
