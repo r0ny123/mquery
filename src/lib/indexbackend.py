@@ -65,7 +65,7 @@ from sqlmodel import Session, col, select
 from ..config import app_config
 from ..models.agentgroup import AgentGroup
 from ..models.generation import CatalogFile, IndexGeneration, VerifiedSegment
-from ..models.huntrange import HuntMatch, HuntRange
+from ..models.huntrange import HuntMatch, HuntRange, HuntRevocation
 from ..models.job import Job
 from ..models.jobagent import JobAgent
 from ..models.jobdataset import SELECT_PART, JobDataset
@@ -666,24 +666,54 @@ def retired_count(
     ).scalar_one()
 
 
-def answering(ledger: Tuple[Any, ...]) -> Any:
+def last_place() -> Any:
+    """SQL: the last place taken in the closing order, by a range or a
+    revocation."""
+    return func.greatest(
+        sa_select(
+            func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
+        ).scalar_subquery(),
+        sa_select(
+            func.coalesce(func.max(col(HuntRevocation.seq)), 0)
+        ).scalar_subquery(),
+    )
+
+
+def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:
+    """SQL condition: a canary miss revoked the plan, build, translator
+    and salt of `key` on the `group`, at a place up to `seq` if given."""
+    plan, build, translator, salt = key
+    found = sa_select(col(HuntRevocation.seq)).where(
+        col(HuntRevocation.plan_hash) == plan,
+        col(HuntRevocation.engine_build_hash) == build,
+        col(HuntRevocation.translator_key).is_not_distinct_from(translator),
+        col(HuntRevocation.index_salt) == salt,
+        col(HuntRevocation.agent_group) == group,
+    )
+    if seq is not None:
+        found = found.where(col(HuntRevocation.seq) <= seq)
+    return found.exists()
+
+
+def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
     """SQL condition: the range is a closed one of the `ledger` that
-    covers the catalog file, a stored sample active at its pin."""
+    covers the catalog file, a stored sample active at its pin, and no
+    miss the search could see revoked it. Of the index `salt`, by default
+    the running one."""
     from ..reuse import INDEX_SALT
 
+    salt = INDEX_SALT if salt is None else salt
     plan, build, translator = ledger[:3]
-    seen = (
-        [col(HuntRange.closed_seq) <= ledger[3]]
-        if len(ledger) > 3 and ledger[3] is not None
-        else []
-    )
+    seq = ledger[3] if len(ledger) > 3 else None
+    seen = [col(HuntRange.closed_seq) <= seq] if seq is not None else []
     return and_(
         col(HuntRange.closed),
         *seen,
+        ~revoked((plan, build, translator, salt), HuntRange.agent_group, seq),
         col(HuntRange.plan_hash) == plan,
         col(HuntRange.engine_build_hash) == build,
         col(HuntRange.translator_key).is_not_distinct_from(translator),
-        col(HuntRange.index_salt) == INDEX_SALT,
+        col(HuntRange.index_salt) == salt,
         col(HuntRange.agent_group) == CatalogFile.agent_group,
         col(CatalogFile.id) <= HuntRange.last_id,
         col(CatalogFile.source).is_not(None),
@@ -691,13 +721,15 @@ def answering(ledger: Tuple[Any, ...]) -> Any:
     )
 
 
-def answered(ledger: Ledger, matches: bool = False) -> Any:
+def answered(
+    ledger: Ledger, matches: bool = False, salt: Optional[int] = None
+) -> Any:
     """SQL condition: a closed range of the `ledger` has the file's
     verdict: a match row, or no row at all for no match. With `matches`,
     only a match."""
     if ledger is None:
         return literal(False)
-    found = sa_select(col(HuntRange.id)).where(answering(ledger))
+    found = sa_select(col(HuntRange.id)).where(answering(ledger, salt))
     if matches:
         found = found.where(
             sa_select(col(HuntMatch.range_id))
@@ -708,10 +740,12 @@ def answered(ledger: Ledger, matches: bool = False) -> Any:
     return found.exists()
 
 
-def to_scan(pinned_ns: Optional[int], ledger: Ledger = None) -> Any:
+def to_scan(
+    pinned_ns: Optional[int], ledger: Ledger = None, salt: Optional[int] = None
+) -> Any:
     """SQL condition: the file is active at the pin and the `ledger`
     has no outcome for it that a search can take over."""
-    return and_(~retired_at(pinned_ns), ~answered(ledger))
+    return and_(~retired_at(pinned_ns), ~answered(ledger, salt=salt))
 
 
 def _selected(
@@ -1074,9 +1108,9 @@ def begin_select(
         )
     ).scalar_one()
     if started is None:
-        # Only the first select reads the closing order. Closes are
-        # serialized and each commits its place before the next takes
-        # one, so every range numbered up to the committed maximum is
+        # Only the first select reads the closing order. Closes and
+        # revocations are serialized and each commits its place before the
+        # next takes one, so every place up to the committed maximum is
         # committed; the shared lock waits out a close in flight anyway.
         session.execute(
             text("SELECT pg_advisory_xact_lock_shared(:key)"),
@@ -1086,11 +1120,7 @@ def begin_select(
             update(Job)
             .where(col(Job.internal_id) == job.internal_id)
             .where(col(Job.reuse_seq).is_(None))
-            .values(
-                reuse_seq=sa_select(
-                    func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
-                ).scalar_subquery()
-            )
+            .values(reuse_seq=last_place())
         )
     session.commit()
     return True

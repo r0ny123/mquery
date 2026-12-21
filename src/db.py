@@ -569,7 +569,8 @@ class Database:
         flight, and keeps others out until the commit. Then the closing
         order is held, exclusively, until the caller commits: every range
         numbered at most its committed maximum is committed, which is what
-        a search's first select reads (see indexbackend.begin_select)."""
+        a search's first select reads (see indexbackend.begin_select). A
+        range whose ledger a canary miss revoked is dropped then too."""
         if not ranges:
             return
         session.execute(
@@ -598,9 +599,20 @@ class Database:
             {"key": indexbackend.CLOSE_LOCK},
         )
         place = session.execute(
-            sa_select(func.coalesce(func.max(col(HuntRange.closed_seq)), 0))
+            sa_select(indexbackend.last_place())
         ).scalar_one()
         for r in closing:
+            key = (
+                r.plan_hash,
+                r.engine_build_hash,
+                r.translator_key,
+                r.index_salt,
+            )
+            if session.execute(
+                sa_select(indexbackend.revoked(key, r.agent_group))
+            ).scalar_one():
+                session.delete(r)  # A canary miss revoked its ledger.
+                continue
             place += 1
             r.closed, r.closed_seq = True, place
         session.flush()
@@ -1618,6 +1630,7 @@ class Database:
             return
         found = session.exec(
             select(CatalogFile, HuntMatch)
+            .select_from(CatalogFile)
             .join(HuntRange, indexbackend.answering(ledger))
             .join(
                 HuntMatch,
@@ -2744,10 +2757,21 @@ class Database:
         """The range the search closes in the group when it is done. A
         pass above a `floor` gets one only if the search's range up to the
         floor is closed under the same plan, build and salt: it holds the
-        match rows below (see _fill_ranges)."""
+        match rows below (see _fill_ranges). None once a canary miss
+        revoked the ledger: it would not close (see _close_ranges)."""
         admitted = session.get(YaraxJob, job.internal_id)
         last = scope.tail_watermark
         if not (job.reuse_key and admitted and admitted.engine_build_hash):
+            return
+        key = (
+            job.reuse_key,
+            admitted.engine_build_hash,
+            admitted.translator_key,
+            reuse.INDEX_SALT,
+        )
+        if session.execute(
+            sa_select(indexbackend.revoked(key, group))
+        ).scalar_one():
             return
         below = select(HuntRange.id).where(
             HuntRange.job_id == job.internal_id,

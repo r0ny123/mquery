@@ -1676,3 +1676,83 @@ def test_file_tags_up_and_down(tmp_path, monkeypatch):
     alembic(tmp_path, "downgrade", "b5d2e8f1a3c7")
     assert "filetag" not in inspect(engine).get_table_names()
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_revocation_up_and_down(tmp_path):
+    """The upgrade revokes the ledgers of misses certificates recorded
+    before it, after every closed range, with no range of theirs too. The release before ignores
+    revocations: going back to it drops the ranges of revoked ledgers,
+    with their match rows, and no other."""
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "a8c3e5f7b912")
+    with engine.begin() as c:
+        rows = (
+            (1, "bad", "miss"),
+            (2, "good", "complete"),
+            (3, "lone", "miss"),
+        )
+        for id, plan, status in rows:
+            c.execute(
+                text(
+                    "insert into job (id, status, rule_name, rule_author, "
+                    "raw_yara, submitted, files_limit, reference, "
+                    "files_processed, files_matched, files_in_progress, "
+                    "total_files, files_errored, datasets_left, "
+                    "total_datasets, agents_left, attempt_no, certificate) "
+                    "values (:plan, 'done', 'r', 'a', '', 1, 0, '', "
+                    "0, 0, 0, 0, 0, 0, 0, 0, 1, "
+                    "json_build_object('canary', json_build_object("
+                    "'g', json_build_object('status', :status))))"
+                ),
+                dict(plan=plan, status=status),
+            )
+            c.execute(
+                text(
+                    "insert into yaraxjob (job_id, plan_hash, "
+                    "engine_build_hash) select internal_id, :plan, 'b' "
+                    "from job where id = :plan"
+                ),
+                dict(plan=plan),
+            )
+            if plan == "lone":  # A full run: no range.
+                continue
+            c.execute(
+                text(
+                    "insert into huntrange (id, plan_hash, engine_build_hash,"
+                    " agent_group, last_id, catalog_rows, pinned_ns, job_id,"
+                    " index_salt, closed, closed_seq) values"
+                    " (:id, :plan, 'b', 'g', 9, 9, 1, 1, 1, true, :id)"
+                ),
+                dict(id=id, plan=plan),
+            )
+            c.execute(
+                text(
+                    "insert into huntmatch values (:id, 5, '{r}', '{}', '{}')"
+                ),
+                dict(id=id),
+            )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        assert c.execute(
+            text(
+                "select seq, plan_hash, engine_build_hash, translator_key,"
+                " index_salt, agent_group from huntrevocation order by seq"
+            )
+        ).all() == [
+            (3, "bad", "b", None, 1, "g"),
+            (4, "lone", "b", None, 1, "g"),
+        ]
+    assert "ix_huntrevocation_ledger" in {
+        i["name"] for i in inspect(engine).get_indexes("huntrevocation")
+    }
+    alembic(tmp_path, "downgrade", "a8c3e5f7b912")
+    assert not inspect(engine).has_table("huntrevocation")
+    with engine.connect() as c:
+        assert c.execute(text("select id from huntrange")).all() == [(2,)]
+        assert c.execute(text("select range_id from huntmatch")).all() == [
+            (2,)
+        ]
+    alembic(tmp_path, "upgrade", "head")

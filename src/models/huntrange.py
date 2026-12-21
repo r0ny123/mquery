@@ -61,3 +61,32 @@ class HuntMatch(SQLModel, table=True):
     meta: Dict[str, Any] = Field(
         default={}, sa_column=Column(JSON, nullable=False)
     )
+
+
+class HuntRevocation(SQLModel, table=True):
+    """A canary miss: the index left out a file the plan matches, so no
+    range of the plan, engine build, translator and salt on the group is
+    reused by a search that began to select after it."""
+
+    __table_args__ = (
+        Index(
+            "ix_huntrevocation_ledger",
+            "plan_hash",
+            "engine_build_hash",
+            "agent_group",
+            "index_salt",
+            "seq",
+        ),
+    )
+
+    seq: int = Field(
+        sa_column=Column(BigInteger, primary_key=True, autoincrement=False)
+    )
+    """Its place in the order ranges close in."""
+    plan_hash: str
+    engine_build_hash: str
+    translator_key: Optional[str] = None
+    index_salt: int
+    agent_group: str
+    job_id: Optional[int] = None
+    """The search the canary audited."""

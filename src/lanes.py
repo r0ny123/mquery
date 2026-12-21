@@ -392,17 +392,24 @@ def route(
     blind = changes_bytes(
         load_plugins(parse_plugin_list(app_config.mquery.plugins))
     )
-    reusable = (
-        ursadb.ledger is not None
-        and ursadb.session.exec(
+    every = query.strip() == EVERY_FILE or blind
+    if every and ursadb.ledger is not None:
+        from .reuse import INDEX_SALT
+
+        # A closed range of the search's ledger in one of its groups.
+        key = (*ursadb.ledger[:3], INDEX_SALT)
+        every = not ursadb.session.exec(
             select(HuntRange.id)
-            .where(col(HuntRange.plan_hash) == ursadb.ledger[0])
-            .where(col(HuntRange.engine_build_hash) == ursadb.ledger[1])
+            .where(col(HuntRange.agent_group).in_(list(agents)))
+            .where(col(HuntRange.plan_hash) == key[0])
+            .where(col(HuntRange.engine_build_hash) == key[1])
+            .where(col(HuntRange.translator_key).is_not_distinct_from(key[2]))
+            .where(col(HuntRange.index_salt) == key[3])
             .where(col(HuntRange.closed))
+            .where(~indexbackend.revoked(key, HuntRange.agent_group))
             .limit(1)
         ).first()
-    )
-    if (query.strip() == EVERY_FILE or blind) and not reusable:
+    if every:
         lane: str = SWEEP
         reason = (
             "The index cannot narrow this rule down: every file is a candidate"

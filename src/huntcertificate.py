@@ -67,6 +67,16 @@ WITH pins AS (
                  AND r.index_salt = :salt AND r.agent_group = c.agent_group
                  AND c.id <= r.last_id AND c.source IS NOT NULL
                  AND NOT coalesce(c.retired_ns <= r.pinned_ns, false)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM huntrevocation v
+                     WHERE v.plan_hash = r.plan_hash
+                       AND v.engine_build_hash = r.engine_build_hash
+                       AND v.translator_key
+                           IS NOT DISTINCT FROM r.translator_key
+                       AND v.index_salt = r.index_salt
+                       AND v.agent_group = r.agent_group
+                       AND v.seq <= l.reuse_seq
+                 )
            ) AS inherited,
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL AS unindexed,
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL
@@ -317,8 +327,13 @@ def _pending_canary(
             .where(col(JobAgent.id).in_([pin.id for pin in pins]))
             .values(canary_attempts=0)
         )
+    # The salt the pass selected with: a miss revokes its ledger.
     return {
-        pin.name: {"status": "pending", "generation_id": pin.generation_id}
+        pin.name: {
+            "status": "pending",
+            "generation_id": pin.generation_id,
+            "index_salt": INDEX_SALT,
+        }
         for pin in pins
     }
 
