@@ -3166,6 +3166,72 @@ def test_a_member_that_leaves_out_unindexed_files_is_not_covered(
     assert certificate["candidate_digest"] is None
 
 
+def test_a_sweep_members_non_match_is_its_own(
+    ursadb_env, monkeypatch, tmp_path, sweep_lane
+):
+    """Why a member did not match a file the sweep read for another
+    member: its own index query, not that member's scan errors."""
+    explain = importlib.import_module(f"{_pkg}.explain")
+    JobDelivery = importlib.import_module(
+        f"{_pkg}.models.jobdataset"
+    ).JobDelivery
+
+    _union_corpus(ursadb_env, tmp_path)
+    jobs = _together(ursadb_env, monkeypatch, ("a", "b"))
+    db = ursadb_env.db
+    (match,) = [
+        m
+        for m in db.get_job_matches(jobs["a"], limit=100).matches
+        if Path(m["file"]).name == "ra"
+    ]
+    file = str(match["catalog_file_id"])
+    plugins = tasks.PluginManager("", db)
+    assert explain.explain(db, jobs["b"], file, plugins)["stage"] == "index"
+    with db.session() as session:
+        session.execute(
+            update(JobDelivery)
+            .where(col(JobDelivery.job_id) == db.get_job(jobs["a"]).sweep_id)
+            .values(exceptions=[[match["file"], "timeout:scan", jobs["a"]]])
+        )
+        session.commit()
+    assert explain.explain(db, jobs["b"], file, plugins)["stage"] == "index"
+
+
+@pytest.mark.parametrize("with_id", [False, True])
+def test_a_plain_searchs_scan_errors_explain_its_non_match(
+    ursadb_env, monkeypatch, tmp_path, with_id
+):
+    """A batch of a search alone names the file's catalog id after the
+    reason, not a member: the reason is the search's own."""
+    explain = importlib.import_module(f"{_pkg}.explain")
+    JobDelivery = importlib.import_module(
+        f"{_pkg}.models.jobdataset"
+    ).JobDelivery
+
+    _union_corpus(ursadb_env, tmp_path)
+    monkeypatch.setenv("LANES_ENABLED", "false")
+    config.app_config.lanes.clear_cache()
+    db = ursadb_env.db
+    job_id = ursadb_env.submit(UNION_RULES["a"])
+    ursadb_env.drain_jobs()
+    with db.session() as session:
+        rb_id, rb_path = session.exec(
+            select(CatalogFile.id, CatalogFile.path).where(
+                col(CatalogFile.path).endswith("/rb")
+            )
+        ).one()
+        of = [rb_id] if with_id else []
+        session.execute(
+            update(JobDelivery)
+            .where(col(JobDelivery.job_id) == db.get_job(job_id).internal_id)
+            .values(exceptions=[[rb_path, "timeout:scan", *of]])
+        )
+        session.commit()
+    plugins = tasks.PluginManager("", db)
+    found = explain.explain(db, job_id, str(rb_id), plugins)
+    assert found["stage"] == "no_verdict"
+
+
 def test_raw_file_changed_after_indexing_is_not_missed(ursadb_env):
     rule = 'rule r { strings: $a = "NEEDLE_RAW_REFRESH_0001" condition: $a }'
     ids, paths = ursadb_env.add_files(
