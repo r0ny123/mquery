@@ -65,7 +65,7 @@ Pack files are created with mode 0600, owned by uid 10001.
 - `compact-store DIR` rewrites packs that hold mostly [retired](#remove-a-sample) samples, and deletes the old packs.
 - `verify-store DIR` checks every packed sample against its name and the size the catalog has for it, and exits with status 1 on a failure.
 
-`migrate-store` and `compact-store` wait for index builds in progress, so they need the indexer's data directory (`--data-dir`, by default the one `run` uses); with a wrong one they fail with `No index group`. They refuse to start while a search is running (livehunts can keep going), so stop the workers or let searches finish first. Run them between backups: they change the store layout that a [backup](operate.md#backup-and-restore) expects.
+`migrate-store` and `compact-store` wait for index builds in progress, so they need the indexer's data directory (`--data-dir`, by default the one `run` uses); with a wrong one they fail with `No index group`. They refuse to start while a search is running (livehunts can keep going), so stop the workers or let searches finish first. Run them between backups: they change the store layout that a [backup](backup-and-restore.md) expects.
 
 ```sh
 docker compose exec indexer mquery-indexer verify-store /mnt/store
@@ -98,7 +98,7 @@ By default the index records which files hold each 4-byte gram. A chunked index 
 - start the indexer with `--chunk-bytes 4096` (at least 1020), so that new segments are chunked, and
 - set `translator_near = true` in the `yarax` section (or `YARAX_TRANSLATOR_NEAR=true`), so that searches ask for grams within 256 bytes of each other.
 
-In our tests on held-out malware samples this cut the bytes scanned per search 4 to 5 times, for an index 1.1 to 1.25 times larger. On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
+In our tests on held-out malware samples this cut the bytes scanned per search 4 to 5 times, for an index 1.1 to 1.25 times larger (measured in a cloud container, estimate; small or mixed corpora grow more, see [ursadb Limits](https://r0ny123.github.io/ursadb/reference/limits/#costs-to-plan-for)). On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
 
 ## Roll back the index
 

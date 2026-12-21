@@ -2,11 +2,10 @@
 
 This page compares mquery with the design it grew out of, [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery) with ursadb 1.x, part by part: what each part did before, what it does now, why the new way is faster or safer, and the number that shows it. "Before" always means that old design.
 
-> **In short**
->
-> - Four parts were replaced: the queue (Redis and rq became a Postgres table), the scan engine (libyara became YARA-X), the rule parser (yaramod became the YARA-X parser) and the index (a C++ daemon over ZMQ became a Rust library over immutable segments).
-> - Most of the speed came from removing fixed costs per batch and per call, not from a faster inner loop.
-> - Lanes, livehunt, certificates, the sample store and the rule library are new. They have no "before".
+!!! info "In short"
+    - Four parts were replaced: the queue (Redis and rq became a Postgres table), the scan engine (libyara became YARA-X), the rule parser (yaramod became the YARA-X parser) and the index (a C++ daemon over ZMQ became a Rust library over immutable segments).
+    - Most of the speed came from removing fixed costs per batch and per call, not from a faster inner loop.
+    - Lanes, livehunt, certificates, the sample store and the rule library are new. They have no "before".
 
 ![Two panels with the same layout. Before: yaramod parse, a Redis and rq FIFO list, rq workers forked per batch, libyara compiled per batch, a ZMQ client talking to a C++ ursadb daemon with iterators over db.ursa datasets. Now: YARA-X parse, a Postgres queue with leases and lanes, long-lived workers, YARA-X compiled once, an in-process ursadb binding reading pinned immutable segments, and the ursadb CLI used only by the indexer.](../img/before-after-system.svg)
 
@@ -23,12 +22,12 @@ Now the web service compiles the rule with YARA-X once, in a bounded child proce
 | Part | Before | Now | Why it matters | Evidence |
 | --- | --- | --- | --- | --- |
 | Queue | Redis list; rq forks a process per 50-file batch | Rows in a Postgres table, leased with `FOR UPDATE SKIP LOCKED` by long-lived workers | No fork, connection or compile per batch; a dead worker's step goes back to the queue | Same hunt, host and index: 20.81 s before, 4.21 s now |
-| Scan engine | libyara; rules compiled for every batch; GIL held | YARA-X; ruleset compiled once and cached; GIL released; one read per file | Much less CPU per file, and threads scan in parallel | Same rule and files: 1,190 us of CPU per file before, 55 us now |
+| Scan engine | libyara; rules compiled for every batch; GIL held | YARA-X; ruleset compiled once and cached; GIL released; one read per file | Much less CPU per file, and threads scan in parallel | Same rule, about 56,000 benign files, different hosts: 1,190 us of CPU per file before, 55 us now (estimate) |
 | Rule parser | yaramod builds the index query; libyara parses the rule again to scan | One YARA-X parse feeds both the scan and the translator | The index query follows exactly what the engine compiles | 0 false negatives in 43,766 true rule and file pairs |
-| Index | C++ daemon over ZMQ; four gram types per dataset, each with a 128 MiB table; iterators held on the server | Rust library called in the worker; immutable segments with g4, w4 and g3 grams and a sparse directory | No state copied per command, no iterator to leak, a smaller index | Index size 1.42 bytes per sample byte before, 0.82 to 0.86 now |
+| Index | C++ daemon over ZMQ; four gram types per dataset, each with a 128 MiB table; iterators held on the server | Rust library called in the worker; immutable segments with g4, w4 and g3 grams and a sparse directory | No state copied per command, no iterator to leak, a smaller index | 1.42 bytes per sample byte before; 1.19 measured at 3,900 files and 0.82 to 0.86 estimated at a million |
 | Index writes | `index` commands sent to the daemon, which merged datasets in place | `mquery-indexer` runs `ursadb build` and `compact`, then publishes a generation in one transaction | A hunt pins a generation, so the index cannot change under it, and a bad one can be rolled back | Design change |
 
-All numbers are explained on [Performance](performance.md). The hunt times come from the same host and the same old index, so they isolate the queue and worker change. The CPU per file compares the libyara rq agent with the YARA-X worker on the same 56,000 benign files and the same rule; the YARA-X figure leaves out the one commit per 50-file batch.
+All numbers are explained on [Performance](performance.md). The hunt times come from the same host and the same old index, so they isolate the queue and worker change. The CPU per file compares the libyara rq agent with the YARA-X worker on about 56,000 benign files and the same rule, on two different hosts; the YARA-X figure leaves out the one commit per 50-file batch.
 
 ## Why it is faster
 

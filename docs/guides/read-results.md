@@ -1,10 +1,10 @@
 # Read and explain results
 
-This page covers the matches table, its workbench, exports and the explanations of why a file matched or did not. Start a hunt first, as in [Run your first search](../getting-started/first-search.md).
+This page covers the matches table, its workbench, exports and the explanations of why a file matched or did not. Start a hunt first, as in [Run your first search](../get-started/first-search.md).
 
 ## Filter and tag matches
 
-Above the matches table, four menus narrow the view by size, file type, rule and tag. The counts in each menu come from all the matches the current filter keeps, so they change as you narrow. File types include `unknown`. The 50 most common values of each facet are counted.
+Above the matches table, four menus narrow the view by size, file type, rule and tag. The counts in each menu come from all the matches the current filter keeps, so they change as you narrow. File types include `unknown`. The 50 most common values of each facet are counted; a value you filter on stays in its menu without a count even when it is not among them. Clicking a rule label on a match sets the rule menu to that rule; clicking it again clears it. When you change filters or pages quickly, the table, the counts, tagging and exports all follow the latest filter.
 
 Select the checkboxes of matches on the current page and enter a tag name to tag them, or use **Tag all filtered**. A tag is stored on the catalog file, so other hunts that match the same file show it too. Only the user who set a tag can remove it. Matches that have no catalog file, as added by a live search, are left alone.
 

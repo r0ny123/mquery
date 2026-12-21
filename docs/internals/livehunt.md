@@ -42,7 +42,9 @@ sequenceDiagram
 
 *Notice that the livehunt follows catalog ids, not the index, so it sees a file as soon as it is registered.*
 
-## Evidence
+## Why it is faster
+
+An edit patches only the changed rules onto the last full build, so a worker is not blocked while the whole set recompiles. A kept hunt reuses the verdicts it already has and scans only new files, so a pass reads a small part of what a fresh hunt would.
 
 | Measured | Result |
 | --- | --- |
@@ -69,6 +71,8 @@ All measured in a cloud container (estimate); see [Performance](../concepts/perf
 
 - A step that keeps losing its worker: after three lost leases its files get a `lease_lost` error instead of holding the job up.
 - Cancelling a pass of a kept hunt turns keep-live off. A hunt in the sweep lane cannot be kept live.
+- A hunt whose matches predate catalog ids cannot be kept live (409, "run it again"), since a pass could not drop its matches of retired files. One kept live by an older release stops being live at its next pass, with a warning in the log.
+- A pass that ends incomplete is taken again from the same point, so a generation published while it ran is not skipped.
 - A webhook that is down does not block a pass; the POST waits in the outbox and is retried.
 
 ## Related

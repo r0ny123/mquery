@@ -58,7 +58,7 @@ Since the samples are mounted read-only, `mquery-indexer add --store` and `mquer
 | --- | --- | --- |
 | `postgres_password` | `${POSTGRES_PASSWORD_FILE:-./secrets/postgres_password}` | `postgres` (`POSTGRES_PASSWORD_FILE`), and the mquery services through `database.password_file` |
 
-The services read the file as uid 10001, so it must be readable by that user (see [Install](../getting-started/install.md)).
+The services read the file as uid 10001, so it must be readable by that user (see [Install](../get-started/install.md)).
 
 ## Health checks
 
@@ -117,4 +117,10 @@ To start Keycloak too:
 docker compose -f compose.yaml -f compose.dev.yaml --profile auth up --build --watch
 ```
 
-Backups: see [Back up and restore](../guides/operate.md#backup-and-restore).
+Backups: see [Back up and restore](../guides/backup-and-restore.md).
+
+## Related
+
+- [Deploy for production](../guides/deploy.md)
+- [Configuration](configuration.md)
+- [Back up and restore](../guides/backup-and-restore.md)

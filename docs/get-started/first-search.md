@@ -1,7 +1,9 @@
 # Run your first search
 
 This page takes you from an empty stack to a list of matching files. It uses
-the one-box Compose setup from [Install](../getting-started/install.md).
+the one-box Compose setup from [Install](install.md).
+
+![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](../img/interface.gif)
 
 ## Start the stack
 
@@ -78,6 +80,8 @@ match count and duration.
 
 ![Recent jobs with rule names, authors, progress, match counts and durations](../img/recent-jobs.png)
 
-The next pages cover [search controls](../guides/search.md), the
-[results workbench](../guides/read-results.md) and
-[live hunts](../guides/livehunt.md).
+## Related
+
+- [Search with rules](../guides/search.md)
+- [Read and explain results](../guides/read-results.md)
+- [Run live hunts](../guides/livehunt.md)

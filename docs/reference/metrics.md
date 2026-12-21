@@ -14,7 +14,7 @@ Access depends on two settings:
 | on | `false` | Requests with a bearer token of an admin. |
 | on | `true` | Anyone who can reach the web server. |
 
-A Prometheus server usually can't get a login token, so with authentication on set `MQUERY_METRICS_PUBLIC=true` on the `web` service and block `/metrics` at the reverse proxy for everyone else. See [Monitor](../guides/operate.md#metrics).
+A Prometheus server usually can't get a login token, so with authentication on set `MQUERY_METRICS_PUBLIC=true` on the `web` service and block `/metrics` at the reverse proxy for everyone else. See [Monitor](../guides/monitor.md#metrics).
 
 ```yaml
 scrape_configs:
@@ -46,3 +46,9 @@ Example query, the share of searches finished within 30 seconds:
 mquery_retained_hunts_within_seconds{phase="total",le="30"}
   / ignoring(le) mquery_retained_hunts_within_seconds{phase="total",le="+Inf"}
 ```
+
+## Related
+
+- [Monitor](../guides/monitor.md)
+- [Web, UI, and HTTP API](../internals/web-and-api.md)
+- [Configuration](configuration.md)

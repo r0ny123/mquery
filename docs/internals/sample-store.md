@@ -13,6 +13,10 @@ The store is a directory of pack files. The indexer writes it; the daemon's work
 
 ## Before and now
 
+![Two panels with the same layout. Before: the index returned file paths and a worker read the raw file wherever it lay. Now: the catalog holds the pack, offset and length of a sample, packs hold zstd frames in catalog id order, and the worker checks and decodes one frame](../img/sample-store-before-after.svg)
+
+*Notice that the worker no longer depends on where a file lies: it reads a checked frame by offset.*
+
 The old design had no store: mquery indexed and scanned files where they lay. An earlier version of the current design kept one `.zst` file per sample; such stores still read, and `migrate-store` moves them into packs.
 
 | | Files where they are | Sample store |
@@ -42,6 +46,10 @@ flowchart LR
 ```
 
 *Notice that the catalog row, not the pack, says where a sample is; that is why moving samples needs a quiet moment.*
+
+## Why it is smaller and safer
+
+Packs hold each sample as a zstd level 3 frame with a checksum, written in catalog id order. Compression saved 33.5% of disk on Malpedia and 51.9% on SOREL, for 6.9 to 9.1% more scan CPU to decode; stored and raw samples gave 0 differences in results. The frame checksum means a damaged sample is caught when it is read, and `verify-store` checks every one. See [Performance](../concepts/performance.md#storage).
 
 ## Configuration
 

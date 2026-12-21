@@ -1,7 +1,13 @@
 """Build, serve and open every mquery docs page, failing on render defects.
 
-Run from the repository root with `uv run --with playwright python tools/docs/check_render.py`.
+Run from the repository root with
+`uv run --no-project --no-config --with playwright python tools/docs/check_render.py`.
 Use `--chrome PATH` to point at another Chromium executable.
+
+The theme draws each Mermaid block into a closed shadow root, both on a full
+page load and after an in-site click (instant navigation). So a block counts
+as rendered once its `pre.mermaid` source has been replaced, and every page
+with diagrams is checked both ways.
 """
 
 import argparse
@@ -31,7 +37,10 @@ def free_port():
 
 def build():
     subprocess.run(
-        ["uvx", "zensical", "build", "--strict"], cwd=ROOT, check=True
+        ["uvx", "--no-config", "--python", "3.12", "zensical==0.1.5"]
+        + ["build", "--strict"],
+        cwd=ROOT,
+        check=True,
     )
 
 
@@ -47,8 +56,23 @@ def serve():
 
 GITHUB_LOOKUP = "https://api.github.com/repos/r0ny123/"
 
+# Wait until no Mermaid source is left to draw, then report what is on the page.
+WAIT_MERMAID = "() => document.querySelectorAll('pre.mermaid').length === 0"
+INSPECT = """() => {
+  const broken = [...document.images]
+    .filter(i => !i.complete || i.naturalWidth === 0)
+    .map(i => i.currentSrc || i.src);
+  const noAlt = [...document.images]
+    .filter(i => !i.hasAttribute('alt') || i.getAttribute('alt').trim() === '')
+    .map(i => i.currentSrc || i.src);
+  const unrendered = document.querySelectorAll('pre.mermaid').length;
+  const rendered = document.querySelectorAll('div.mermaid').length;
+  const bodyError = /Syntax error in text|mermaid version/i.test(document.body.innerText);
+  return { broken, noAlt, unrendered, rendered, bodyError };
+}"""
 
-def check_page(page, base, href, failures):
+
+def listen(page):
     console = []
     page.on(
         "console",
@@ -59,6 +83,38 @@ def check_page(page, base, href, failures):
         ),
     )
     page.on("pageerror", lambda err: console.append(f"pageerror: {err}"))
+    return console
+
+
+def inspect(page, where, failures, console):
+    try:
+        page.wait_for_function(WAIT_MERMAID, timeout=15000)
+    except Exception:
+        pass
+    result = page.evaluate(INSPECT)
+    if result["broken"]:
+        failures.append(
+            f"{where}: broken images: {', '.join(result['broken'])}"
+        )
+    if result["noAlt"]:
+        failures.append(
+            f"{where}: missing alt text: {', '.join(result['noAlt'])}"
+        )
+    if result["bodyError"]:
+        failures.append(f"{where}: Mermaid syntax error text on page")
+    if result["unrendered"]:
+        failures.append(
+            f"{where}: {result['unrendered']} Mermaid block(s) did not render"
+        )
+    for message in console:
+        if "favicon.ico" in message or GITHUB_LOOKUP in message:
+            continue
+        failures.append(f"{where}: console error: {message[:300]}")
+    console.clear()
+    return result["rendered"]
+
+
+def check_page(page, base, href, failures, console):
     response = page.goto(
         f"{base}/{href}", wait_until="networkidle", timeout=60000
     )
@@ -67,44 +123,22 @@ def check_page(page, base, href, failures):
         failures.append(
             f"{href}: HTTP {response.status if response else 'no response'}"
         )
-        return
-    result = page.evaluate(
-        """() => {
-          const broken = [...document.images]
-            .filter(i => !i.complete || i.naturalWidth === 0)
-            .map(i => i.currentSrc || i.src);
-          const noAlt = [...document.images]
-            .filter(i => !i.hasAttribute('alt') || i.getAttribute('alt').trim() === '')
-            .map(i => i.currentSrc || i.src);
-          const blocks = [...document.querySelectorAll('.mermaid')];
-          const mermaid = blocks
-            .filter(n => /syntax error/i.test(n.textContent || ''))
-            .map(n => (n.textContent || '').slice(0, 200));
-          const unrendered = blocks.filter(n => !n.querySelector('svg')).length;
-          const bodyError = /Syntax error in text|mermaid version/i.test(document.body.innerText);
-          return { broken, noAlt, mermaid, unrendered, bodyError };
-        }"""
+        return 0
+    return inspect(page, href, failures, console)
+
+
+def check_instant(page, base, href, failures, console):
+    """Reach the page by an in-site click, as a reader does."""
+    page.goto(f"{base}/index.html", wait_until="networkidle", timeout=60000)
+    target = f"{base}/{href}".removesuffix("index.html")
+    page.evaluate(
+        """url => { const a = document.createElement('a'); a.href = url;
+                    document.querySelector('.md-content').appendChild(a); a.click(); }""",
+        target,
     )
-    if result["broken"]:
-        failures.append(
-            f"{href}: broken images: {', '.join(result['broken'])}"
-        )
-    if result["noAlt"]:
-        failures.append(
-            f"{href}: missing alt text: {', '.join(result['noAlt'])}"
-        )
-    if result["mermaid"] or result["bodyError"]:
-        failures.append(
-            f"{href}: Mermaid syntax error: {result['mermaid'] or 'error text on page'}"
-        )
-    if result["unrendered"]:
-        failures.append(
-            f"{href}: {result['unrendered']} Mermaid block(s) did not render"
-        )
-    for message in console:
-        if "favicon.ico" in message or GITHUB_LOOKUP in message:
-            continue
-        failures.append(f"{href}: console error: {message[:300]}")
+    page.wait_for_url(target, timeout=30000)
+    page.wait_for_load_state("networkidle")
+    return inspect(page, f"{href} (in-site click)", failures, console)
 
 
 def main():
@@ -112,16 +146,19 @@ def main():
     parser.add_argument("--chrome", default="/usr/bin/google-chrome")
     args = parser.parse_args()
     build()
-    pages = sorted(
-        p.relative_to(SITE).as_posix()
-        for p in SITE.rglob("*.html")
-        if p.name != "404.html"
-    )
+    pages, moved = [], []
+    for path in sorted(SITE.rglob("*.html")):
+        if path.name == "404.html":
+            continue
+        href = path.relative_to(SITE).as_posix()
+        # Old addresses are small pages that send the reader on.
+        is_stub = "<title>Redirecting...</title>" in path.read_text()
+        (moved if is_stub else pages).append(href)
     if not pages:
         print("No built pages found", file=sys.stderr)
         return 1
     server, base = serve()
-    failures = []
+    failures, diagrams = [], {}
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chrome)
@@ -129,8 +166,27 @@ def main():
                 viewport={"width": 1280, "height": 900}, color_scheme="light"
             )
             page = context.new_page()
+            console = listen(page)
             for href in pages:
-                check_page(page, base, href, failures)
+                count = check_page(page, base, href, failures, console)
+                if count:
+                    diagrams[href] = count
+            for href, count in diagrams.items():
+                again = check_instant(page, base, href, failures, console)
+                if again != count:
+                    failures.append(
+                        f"{href}: {again} of {count} diagrams after an in-site click"
+                    )
+            for href in moved:
+                page.goto(
+                    f"{base}/{href}", wait_until="networkidle", timeout=60000
+                )
+                landed = page.url.removeprefix(f"{base}/").split("#")[0]
+                if landed + "index.html" not in pages and landed not in pages:
+                    failures.append(
+                        f"{href}: redirect lands on {landed or 'nothing'}"
+                    )
+                console.clear()
             context.close()
             browser.close()
     finally:
@@ -138,7 +194,11 @@ def main():
         server.server_close()
     for item in failures:
         print("FAIL", item)
-    print(f"Checked {len(pages)} pages, {len(failures)} problems")
+    total = sum(diagrams.values())
+    print(
+        f"Checked {len(pages)} pages, {total} Mermaid diagrams and {len(moved)} redirects,"
+        f" {len(failures)} problems"
+    )
     return 1 if failures else 0
 
 

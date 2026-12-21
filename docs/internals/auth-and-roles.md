@@ -54,6 +54,10 @@ flowchart LR
 
 *Notice that an anonymous caller never gets the default roles when authentication is on.*
 
+## Why it is safer
+
+The flow of a request did not change, so this page has a table rather than a diagram pair. What changed are the defaults: before, a server with authentication on and no `auth_default_roles` made every caller an admin. Now a caller gets only the roles its token carries, a caller without a token gets none, and a role name the server does not know is refused when the setting is saved, not when a request reads it. This is a security change, so there is no speed number.
+
 ## Configuration
 
 These keys live in the database and an admin edits them on the Config page; see [Configuration](../reference/configuration.md).
@@ -80,7 +84,7 @@ These keys live in the database and an admin edits them on the Config page; see 
 
 ## Related
 
-- [Operate: authentication](../guides/operate.md#authentication)
+- [Operate: authentication](../guides/enable-auth.md)
 - [Configuration](../reference/configuration.md)
 - [HTTP API](../reference/api.md)
 - [Webhooks and exports](webhooks-and-exports.md)

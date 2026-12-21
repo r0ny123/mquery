@@ -36,7 +36,7 @@ Empty groups turn that part of the check off. Keep these groups small; their sea
 | --- | --- |
 | `0` | The check completed, with no goodware hits when `--fail-on-hits` is used. |
 | `1` | Goodware hits with `--fail-on-hits`, or a client error. |
-| `2` | A search was still incomplete when the check ended. |
+| `2` | A part of the check is incomplete: a search was still running when time ran out, a named group does not exist, or its search could not start. |
 
 Add `--json` to print the full answer instead of the short text. The `--family` flag accepts comma-separated group names from `QUALITY_FAMILY_GROUP`.
 

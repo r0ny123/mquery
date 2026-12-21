@@ -9,14 +9,14 @@ The site is Zensical, configured in `zensical.toml` at the repository root, with
 | Folder | Purpose |
 |---|---|
 | `index.md` | What the product is, one picture, a short quickstart and links onward. |
-| `getting-started/` | Install and first search, as a tutorial. |
+| `get-started/` | Install and first search, as a tutorial. |
 | `guides/` | One task per page, answering "how do I ...?". |
 | `concepts/` | The mental model: architecture, one search, what changed, performance, glossary. |
 | `internals/` | One page per component, for contributors and curious users. |
 | `reference/` | Configuration, API, compose, CLI and metrics tables. |
 | `contributing/` | Develop and write docs. |
 
-These are the Diataxis sections: tutorial, how-to, explanation and reference. Navigation is listed explicitly in `zensical.toml`, with the sections in the order above.
+These are the Diataxis sections: tutorial, how-to, explanation and reference. Navigation is listed explicitly in `zensical.toml`, with the sections in the order above. When you move or rename a page, add its old path to the redirects in `zensical.toml`, so old links keep working.
 
 ## Page anatomy
 
@@ -43,7 +43,7 @@ Every internals page links to its rows in the reference section and to the perfo
 
 ## Mermaid rules
 
-Use plain `mermaid` fences with the default theme. Choose `flowchart LR`, `flowchart TB` or `sequenceDiagram`. Keep a diagram to about 12 nodes and split a larger one into two diagrams. The same component keeps the same name, shape and position everywhere. Give each diagram a one-line caption saying what to notice.
+Use plain `mermaid` fences with the default theme. Choose `flowchart LR`, `flowchart TB`, `sequenceDiagram` or `stateDiagram-v2`. The theme draws them with the Mermaid build pinned in `zensical.toml`. Keep a diagram to about 12 nodes and split a larger one into two diagrams. The same component keeps the same name, shape and position everywhere. Give each diagram a one-line caption saying what to notice.
 
 ## SVG rules
 
@@ -75,10 +75,10 @@ Run these from the repository root:
 ```sh
 uvx --no-config --python 3.12 zensical==0.1.5 serve
 uvx --no-config --python 3.12 zensical==0.1.5 build --strict
-uv run --with playwright python tools/docs/check_render.py
+uv run --no-project --no-config --with playwright python tools/docs/check_render.py
 ```
 
-The build must pass with no warnings; CI runs the same pinned build. `check_render.py` builds the site, serves it, opens every page in Chromium and fails on a Mermaid syntax error, a diagram that did not render, a broken image, an image without alt text or a console error. Pass `--chrome PATH` if Chromium is not at `/usr/bin/google-chrome`, or install one with `uv run --with playwright playwright install chromium`.
+The build must pass with no warnings; CI runs the same pinned build. `check_render.py` builds the site with the same pinned Zensical, serves it, opens every page in Chromium and fails on a Mermaid syntax error, a diagram that did not render, a broken image, an image without alt text, a console error or a redirect that lands nowhere. Pages with diagrams are opened twice, directly and by an in-site click, because the theme swaps pages without a full load. Pass `--chrome PATH` if Chromium is not at `/usr/bin/google-chrome`, or install one with `uv run --no-project --no-config --with playwright playwright install chromium`.
 
 Screenshots and the interface GIF are retaken with `tools/docs/screenshots.py` against a running stack; its docstring lists what the stack needs.
 

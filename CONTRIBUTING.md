@@ -1,7 +1,7 @@
 # Contributing
 
 Setup, tests and linting are in
-[docs/how-to/develop.md](docs/how-to/develop.md).
+[docs/contributing/develop.md](docs/contributing/develop.md).
 
 1. Fork the repository and branch off `dev`, for example `fix/upload-timeout`.
 2. Make the change, with a test in `src/tests/` where it makes sense.

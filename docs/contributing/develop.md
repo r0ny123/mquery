@@ -16,7 +16,7 @@ docker compose -f compose.yaml -f compose.dev.yaml up --build --watch
 - Add `--profile auth` for a local Keycloak on port 8080 (`admin` / `admin`).
 
 You still need the `secrets/postgres_password` file and `.env` from
-[Install](../getting-started/install.md).
+[Install](../get-started/install.md).
 
 ## Run without Docker
 
@@ -57,5 +57,13 @@ The docs site is built with [Zensical](https://zensical.org) from
 `docs/` and `zensical.toml`:
 
 ```sh
-uvx zensical==0.1.5 serve
+uvx --no-config --python 3.12 zensical==0.1.5 serve
 ```
+
+[Write docs](writing-docs.md) has the build and render checks.
+
+## Related
+
+- [Write docs](writing-docs.md)
+- [Architecture](../concepts/architecture.md)
+- [Configuration](../reference/configuration.md)

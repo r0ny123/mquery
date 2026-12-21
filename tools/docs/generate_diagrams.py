@@ -712,6 +712,108 @@ def index_client_pair():
     )
 
 
+def row_pair(name, title, desc, boxes, labels):
+    """A before/after pair of one row of boxes. boxes: (title, sub, kind,
+    before title, before sub, changed) each; labels: (before, now) for
+    each arrow."""
+
+    def build(old):
+        nodes = []
+        for i, (now_t, now_s, kind, old_t, old_s, changed) in enumerate(boxes):
+            state = ("removed" if old else "new") if changed else ""
+            title_, sub = (old_t, old_s) if old else (now_t, now_s)
+            nodes.append(
+                Node(120 + i * 250, 75, title_, sub, kind, w=220, state=state)
+            )
+        edges = [
+            arrow(a, b, pick[0] if old else pick[1], grey=old)
+            for a, b, pick in zip(nodes[:-1], nodes[1:], labels, strict=True)
+        ]
+        return nodes, edges
+
+    width = 120 + (len(boxes) - 1) * 250 + 150
+    pair(name, title, desc, width, 130, build)
+
+
+def admission_pair():
+    row_pair(
+        "admission-before-after",
+        "Admission and lanes before and now",
+        "Before: the web process parsed a rule with yaramod and every hunt "
+        "went into one first-in first-out queue that any worker took from in "
+        "order. Now: YARA-X compiles the rule in a child process with limits "
+        "and the hunt is priced into one of three lanes, interactive, batch "
+        "or sweep, and half of each daemon's workers take interactive steps "
+        "only.",
+        [
+            ("Web", "submit", "compute", "Web", "submit", False),
+            (
+                "YARA-X compile",
+                "child process, priced",
+                "compute",
+                "yaramod parse",
+                "in the web process",
+                True,
+            ),
+            (
+                "Three lanes",
+                "interactive, batch, sweep",
+                "data",
+                "One queue",
+                "first in, first out",
+                True,
+            ),
+            (
+                "Workers",
+                "half reserved",
+                "compute",
+                "Workers",
+                "next step in order",
+                True,
+            ),
+        ],
+        [("rule", "rule"), ("hunt", "hunt"), ("steps", "steps")],
+    )
+
+
+def store_pair():
+    row_pair(
+        "sample-store-before-after",
+        "Reading a sample before and now",
+        "Before: the index returned file paths and a worker read the raw "
+        "file wherever it lay. Now: the catalog holds the pack, offset and "
+        "length of a sample, packs hold zstd frames in catalog id order, and "
+        "the worker checks and decodes one frame.",
+        [
+            (
+                "Catalog",
+                "pack, offset, length",
+                "data",
+                "Index",
+                "returns file paths",
+                True,
+            ),
+            (
+                "Packs",
+                "zstd frames, id order",
+                "data",
+                "Files",
+                "raw, where they lie",
+                True,
+            ),
+            (
+                "Scan worker",
+                "checks, decodes a frame",
+                "compute",
+                "Scan worker",
+                "reads the file",
+                True,
+            ),
+        ],
+        [("path", "offset"), ("bytes", "frame")],
+    )
+
+
 def one_box():
     pg = Node(120, 60, "postgres", "queue, catalog", w=160)
     indexer = Node(330, 60, "indexer", "build, compact", w=160)
@@ -810,5 +912,7 @@ if __name__ == "__main__":
     scan_pair()
     translator_pair()
     index_client_pair()
+    admission_pair()
+    store_pair()
     one_box()
     charts()

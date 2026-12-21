@@ -6,30 +6,42 @@ This page follows one hunt from `POST /api/query` to the certificate written whe
 sequenceDiagram
     actor You
     participant API as Web and API
-    participant Admission as Admission and translator
-    participant DB as Postgres jobdelivery
-    participant Index as ursadb segments
+    participant DB as Postgres
     participant Worker as Scan worker
-    participant Canary as Canary auditor
+    participant Index as ursadb segments
 
     You->>API: POST /api/query with a YARA rule
-    API->>Admission: compile and translate in a bounded child
-    Admission-->>API: compiled ruleset, index query, warnings
-    API->>DB: create hunt, pin segment generation, choose lane
+    API->>API: compile and translate in a bounded child
+    API->>DB: create hunt, pin generation, choose lane
     Worker->>DB: lease the select step
-    Worker->>Index: select candidate ids on pinned segments
+    Worker->>Index: select candidate ids
     Index-->>Worker: candidate ids
-    Worker->>DB: write candidates in 50-file batches
+    Worker->>DB: write 50-file batches
     loop until no batch is left
         Worker->>DB: lease a batch
-        Worker->>Worker: read bytes and scan with YARA-X
-        Worker->>DB: record verdict, bytes and CPU time
+        Worker->>Worker: scan with YARA-X
+        Worker->>DB: record verdicts, bytes, CPU time
     end
-    Worker->>DB: finish the hunt and write its certificate
-    Canary->>DB: claim the audit
-    Canary->>Index: sample files the index left out
-    Canary-->>DB: audit result on the certificate
+    Worker->>DB: finish the hunt, write its certificate
 ```
+
+*Notice that the web service and the worker never talk to each other: every hand-off goes through Postgres.*
+
+With the canary on, a finished hunt that excluded files is then audited:
+
+```mermaid
+sequenceDiagram
+    participant DB as Postgres
+    participant Canary as Canary auditor
+    participant Index as ursadb segments
+
+    Canary->>DB: claim the audit of a finished hunt
+    Canary->>Index: sample files the index left out
+    Canary->>Canary: scan the sample with the hunt's rules
+    Canary->>DB: attach the result to the certificate
+```
+
+*Notice that the audit runs after the hunt and only reads files the hunt skipped.*
 
 ## The walk
 

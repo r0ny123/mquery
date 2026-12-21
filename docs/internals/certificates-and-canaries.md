@@ -4,7 +4,7 @@ This page explains the two records a finished hunt can carry. The certificate sa
 
 !!! info "In short"
     - A certificate holds counts and a sha256 digest of the candidate ids, not a list of them, and can be checked again later.
-    - With `canary.enabled`, a finished hunt that excluded files gets one audit: a sample of excluded files is scanned with a widened plan.
+    - With `canary.enabled`, a finished hunt that excluded files gets one audit, and a hunt kept live one per pass: a sample of excluded files is scanned with a widened plan.
     - An audit has a budget of 10 CPU seconds and 32 files; on 4,051 Malpedia files it found 13 of 13 planted faults.
 
 ## What it does and where it sits
@@ -22,7 +22,7 @@ Both are new; the old design recorded neither. The certificate is written when a
 
 **Canary**
 
-1. A hunt that finished with coverage verified and with files excluded by the index queues one audit, if `canary.enabled` is on.
+1. A hunt that finished with coverage verified and with files excluded by the index queues one audit, if `canary.enabled` is on. A hunt kept live has one certificate and one audit per pass. The result of an audit of an earlier pass is not attached once a later pass has started; a miss it found is still logged.
 2. The auditor widens the hunt's index plan: it admits every file the plan admits, plus files one gram, one branch of a threshold, a `near` or a size step away. A fault in the index or the translator is most likely to drop exactly those files.
 3. It draws up to 32 excluded files that the widened plan admits, reads at most 16 MiB of each and scans them with the hunt's rules, within 10 CPU seconds.
 4. The result is attached to the certificate: `complete`, `partial` when the budget ran out, `miss` when an excluded file matched, or `unavailable` with a reason.
@@ -40,9 +40,9 @@ flowchart LR
 
 *Notice that the canary only scans files the hunt skipped; it never repeats the hunt.*
 
-## Evidence
+## Why it is safer
 
-On 4,051 Malpedia files with planted index faults, the widened draw found 13 of 13 faults and a uniform draw over all excluded files found 0 of 13. See [Performance](../concepts/performance.md#livehunt-and-keep-live).
+A fault in the index or the translator shows up as a file the index left out that should have matched. A uniform sample of excluded files rarely contains such a file; the widened plan draws from the files one step from the plan's edge, where such faults land. On 4,051 Malpedia files with planted index faults, the widened draw found 13 of 13 faults and a uniform draw over all excluded files found 0 of 13. See [Performance](../concepts/performance.md#translation-and-correctness).
 
 ## Configuration
 

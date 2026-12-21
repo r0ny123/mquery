@@ -1,6 +1,6 @@
 # Search with rules
 
-This page covers the controls above the rule editor: quick search, the cost preview, speed warnings and the buttons that run or stop a hunt. It assumes you have an indexed catalog; start with [Run your first search](../getting-started/first-search.md).
+This page covers the controls above the rule editor: quick search, the cost preview, speed warnings and the buttons that run or stop a hunt. It assumes you have an indexed catalog; start with [Run your first search](../get-started/first-search.md).
 
 ## Write or generate a rule
 
@@ -31,7 +31,7 @@ Two things are warnings instead, and never stop a save or a search:
 
 A rule with no fixed bytes cannot be narrowed by the index. mquery refuses it with a message listing the slow rules unless the server has `query_allow_slow` set to `true` and you ask to force it. With permission, the **Query** button changes to **Force query (may be very slow!)**. The command line equivalent is `--force-slow-queries` on `mquery hunt` or `mquery quick`.
 
-A new hunt takes over the verdicts of an earlier hunt with the same rule plan instead of scanning the files again. Add `--full-run` to `mquery hunt` or `mquery quick` to scan every candidate again. The translation page explains when reuse is possible.
+A new hunt takes over the verdicts of an earlier hunt with the same rule plan instead of scanning the files again. Add `--full-run` to `mquery hunt` or `mquery quick` to scan every candidate again. Reuse covers only stored samples and rules whose modules depend on the file alone; [Livehunt](../internals/livehunt.md#design-decisions-and-trade-offs) explains why.
 
 While a hunt is running, the cancel button next to the timer stops it. You can also cancel from **Recent jobs** or with `DELETE /api/job/{JOB}`. The job ends as `cancelled`; matches already found stay.
 

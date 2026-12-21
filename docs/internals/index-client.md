@@ -27,12 +27,16 @@ The index is a set of segment files. The indexer is the only writer. The web ser
 ## How it works
 
 1. When a hunt starts, it pins each group's current generation and its watermark, the last catalog id the generation covers.
-2. The select step opens the pinned segments (with their [fast copies](../guides/operate.md#fast-disk) when `mquery.ursadb_fast_dir` is set) and calls `select_ids` with the hunt's query and the time left before its deadline.
+2. The select step opens the pinned segments (with their [fast copies](../guides/fast-disk.md) when `mquery.ursadb_fast_dir` is set) and calls `select_ids` with the hunt's query and the time left before its deadline.
 3. Ids come back in chunks of 100,000 and are written as batches (see [Job pipeline and queue](job-pipeline-and-queue.md)).
 4. Catalog files above the watermark are not in any segment yet. The select step adds them all as candidates, so new files are scanned in full.
 5. Pricing for lanes uses `select_count` on the same segments within a 2-second limit (see [Admission and lanes](admission-and-lanes.md)).
 
 Before a segment is used, its file is checked against the sha256 in the generation's manifest. The check is remembered per file and repeated only when the file at that path changes. A segment that failed its last scrub is refused.
+
+## Why it is faster and safer
+
+A search no longer goes through a socket to a shared daemon that copied its state per request and kept an iterator for it. The select step calls ursadb in its own process with the GIL released, and gets packed ids back: at 300,000 candidates that cut mquery's candidate rows from 105.49 MB to 30.33 MB, measured in a cloud container (estimate); see [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/#python-binding). In a whole hunt the index lookup is now about 1 to 5% of the time a user waits; the queue and polling took 51% and admission 27% in the same runs (see [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/#warm-queries)). Pinning a generation makes a search safer too: it reads one fixed set of checked segments, and a missing segment fails only the steps that need it.
 
 ## Configuration
 
@@ -57,6 +61,6 @@ Before a segment is used, its file is checked against the sha256 in the generati
 ## Related
 
 - [Add samples](../guides/add-samples.md)
-- [Operate: fast disk](../guides/operate.md#fast-disk)
+- [Operate: fast disk](../guides/fast-disk.md)
 - [Job pipeline and queue](job-pipeline-and-queue.md)
 - [Command line](../reference/cli.md)

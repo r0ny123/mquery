@@ -23,8 +23,6 @@ The translator runs during admission, in the same child process as the YARA-X co
 | Lowering | Python, to query text | Rust, to a small query tree, then text |
 | File size conditions | not used | sent to the index as size bounds |
 
-On 4,423 Malpedia files, 1,840 hunts found all 43,766 true file and rule pairs, with no false negative. Sending `filesize` bounds to the index cut candidate bytes 6.4 times. Both were measured in a cloud container (estimate); see [Performance](../concepts/performance.md#translation-and-correctness).
-
 ## How it works
 
 1. The lowering walks the rule's condition and builds a "must" query: anything that satisfies the rule also satisfies the query. `and` and `or` map to themselves; counts, `of` and `for ... of` become minimum-count nodes; anything it cannot constrain becomes "every file".
@@ -48,6 +46,10 @@ flowchart LR
 Expansions are bounded. Too many alternatives, too many `xor` keys or too large a tree become "every file" for that part. The lowering of conditions has no catch-all branch, so a new parser form fails the build until someone handles it.
 
 The query for a hunt can be read back through `GET /api/job/{id}/translation` (see [API reference](../reference/api.md)).
+
+## Why it is safer and faster
+
+The index query is built from the same parse that YARA-X compiles, so the query and the scan cannot read a rule differently, as yaramod and libyara could. On 4,423 Malpedia files, 1,840 hunts found all 43,766 true file and rule pairs, with no false negative. Sending `filesize` bounds to the index is new, and cut candidate bytes 6.4 times. Both were measured in a cloud container (estimate); see [Performance](../concepts/performance.md#translation-and-correctness).
 
 ## Configuration
 

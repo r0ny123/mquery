@@ -58,6 +58,10 @@ sequenceDiagram
 
 **Shared sweep.** A sweep batch holds up to 1 GiB or 4,096 files, getting smaller towards the end of the pass so the workers finish together. Files go to the sweep engine 64 at a time. Every hunt in the sweep has its own namespace in the combined rule set, and matches are split back by namespace. If the shared scan gives no verdict for a file, each hunt scans it on its own.
 
+## Why it is faster
+
+Most of the old worker's CPU went outside rule matching: each batch forked a process, opened a connection and compiled the rules again. The current scan process keeps the compiled rule set, reads memory-mapped files and releases the GIL while YARA-X scans, so its threads scan in parallel. CPU per benign file fell from 1,125 to 1,190 us (quiet box) to 55.2 us (cloud container, estimate); the two runs were on different hosts. The engine alone gives about 2.5 times: YARA-X scanned 1.08 GiB/s and libyara 0.44 GiB/s on the same files and rules. On 4 threads the patched build scanned 743 files/s against 174 for the stock build. See [Performance](../concepts/performance.md#scan-speed).
+
 ## Configuration
 
 | Key | Default | Meaning |

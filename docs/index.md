@@ -5,8 +5,6 @@ repository, and lists the files that match. It keeps an n-gram index of the
 collection, so a search only reads and scans the files that could match,
 not every file.
 
-![Writing a YARA rule in the mquery web UI, running it, and browsing the matches and recent jobs](img/interface.gif)
-
 ![mquery components: web UI and API, daemon workers, indexer, Postgres, the ursadb index and the sample storage](img/architecture.svg)
 
 You write a rule in the web UI, or send it to the HTTP API (interactive
@@ -29,16 +27,16 @@ docker compose exec indexer sh -c \
   'find /mnt/samples -type f -exec mquery-indexer add default {} +'
 ```
 
-Then open <http://localhost>. [Install](getting-started/install.md)
+Then open <http://localhost>. [Install](get-started/install.md)
 explains each step.
 
 ## Where next
 
 | If you want to... | Start here |
 | --- | --- |
-| Search a collection | [Run your first search](getting-started/first-search.md), then [Search with rules](guides/search.md) and [Read results](guides/read-results.md) |
+| Search a collection | [Run your first search](get-started/first-search.md), then [Search with rules](guides/search.md) and [Read results](guides/read-results.md) |
 | Keep rules running as files arrive | [Live hunts](guides/livehunt.md) and [keep-live](internals/livehunt.md) |
-| Add or maintain files | [Add samples](guides/add-samples.md) and [Operate the service](guides/operate.md) |
+| Add or maintain files | [Add samples](guides/add-samples.md) and [Operate a deployment](guides/operate.md) |
 | Understand the design | [Architecture](concepts/architecture.md), [How a search runs](concepts/how-a-search-runs.md) and [What changed](concepts/what-changed.md) |
 | Check the numbers | [Performance](concepts/performance.md) and the [glossary](concepts/glossary.md) |
 | Work on mquery | [Develop](contributing/develop.md) and [Write docs](contributing/writing-docs.md) |
@@ -46,3 +44,9 @@ explains each step.
 
 mquery is a fork of [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery).
 Its index, `ursadb`, lives in [r0ny123/ursadb](https://github.com/r0ny123/ursadb).
+
+## Related
+
+- [Architecture](concepts/architecture.md)
+- [Install](get-started/install.md)
+- [What changed](concepts/what-changed.md)

@@ -2,10 +2,10 @@
 
 This page shows the parts of mquery and how they fit together. Read it first if you want a map of the system before following one search through it.
 
-> **In short**
-> - The web service accepts rules and Postgres holds the queue, results and catalog.
-> - Daemon workers lease steps, ask the index for candidates and scan those files with YARA-X.
-> - The indexer writes new segments and publishes them as generations; a search pins one generation.
+!!! info "In short"
+    - The web service accepts rules and Postgres holds the queue, results and catalog.
+    - Daemon workers lease steps, ask the index for candidates and scan those files with YARA-X.
+    - The indexer writes new segments and publishes them as generations; a search pins one generation.
 
 ![The mquery components: web UI and API, Postgres queue and catalog, daemon scan workers, the indexer, immutable ursadb segments and the sample store, with arrows labelled by what flows between them](../img/architecture.svg)
 
@@ -26,8 +26,8 @@ This page shows the parts of mquery and how they fit together. Read it first if 
 | Livehunt | a standing job per group | Scans each newly added file with the saved livehunt rules | [Livehunt](../internals/livehunt.md) |
 | Certificates | written at job end | Records coverage counts and digests for a finished hunt | [Certificates and canaries](../internals/certificates-and-canaries.md) |
 | Auth and roles | web middleware | Decides who can submit, read and export | [Auth and roles](../internals/auth-and-roles.md) |
-| Rule library | web and API | Imports and versions rule sets and runs quality checks | [Rule library and quality](../internals/rule-library-and-quality.md) |
-| Webhooks and exports | web service | Sends notifications and writes result files | [Webhooks and exports](../internals/webhooks-and-exports.md) |
+| Rule library | web service (import, quality check), daemon (git sync, corpus search) | Imports and versions rule sets and runs quality checks | [Rule library and quality](../internals/rule-library-and-quality.md) |
+| Webhooks and exports | daemon (POSTs), web service (exports) | Sends notifications and writes result files | [Webhooks and exports](../internals/webhooks-and-exports.md) |
 
 There is no separate message broker. A worker takes a step from Postgres with a lease and keeps it alive with a heartbeat. The parent daemon returns the steps of a worker that dies, so a crash does not lose a job.
 

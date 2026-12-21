@@ -62,7 +62,7 @@ manage but is not an admin may only change their own hunts.
 | --- | --- | --- |
 | `GET /api/library` | list | Rule sets, and git sources for an admin. |
 | `GET /api/library/{ID}/log` | list | Each version that changed a set, with the source diff. |
-| `POST /api/library/import` | manage | New and failed rule sets of the import. |
+| `POST /api/library/import` | manage | New and failed rule sets of the import. 409 if a name belongs to another user's rule set or another import is running. |
 | `POST /api/library/sources` | admin | The id of a new git source. |
 | `POST /api/library/sources/{ID}/sync` | admin | Asks the daemon to sync a source soon. |
 | `DELETE /api/library/sources/{ID}` | admin | Deletes a source and its rule sets. |
@@ -74,4 +74,10 @@ manage but is not an admin may only change their own hunts.
 | `GET /api/server` | none | Version, authentication state, OpenID settings and the About HTML. |
 
 The health check and Prometheus metrics live at `/api/health` and
-`/metrics`; see [Monitor](../guides/operate.md#monitor).
+`/metrics`; see [Monitor](../guides/monitor.md).
+
+## Related
+
+- [Web, UI, and HTTP API](../internals/web-and-api.md)
+- [Auth and roles](../internals/auth-and-roles.md)
+- [Use the CLI and SDK](../guides/use-the-cli-and-sdk.md)

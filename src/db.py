@@ -92,7 +92,7 @@ MQUERY_PLUGIN_NAME = "Mquery"
 QUALITY_CHECK = "mquery:quality-check"
 
 
-# See docs/how-to/enable-auth.md for the permission model.
+# See docs/internals/auth-and-roles.md for the permission model.
 # Enum values are meaningless and may change. Make sure to not store them
 # anywhere (for storing/transfer use role names instead).
 class UserRole(Enum):

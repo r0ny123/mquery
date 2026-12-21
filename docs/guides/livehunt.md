@@ -11,7 +11,7 @@ mquery live add rules.yar --name my_rules
 mquery live ls
 ```
 
-A rule set starts after the newest catalog id of each group, so it sees new files rather than the ones that are already indexed. To search what is already there, submit a normal hunt. All enabled rule sets are compiled into one versioned ruleset. Editing a set publishes a new version; the namespaces are derived from it, so they are never reused.
+A rule set starts after the newest catalog id of each group, so it sees new files rather than the ones that are already indexed. To search what is already there, submit a normal hunt. All enabled rule sets are compiled into one versioned ruleset. Editing a set publishes a new version. Each set's namespace comes from its id, which is never reused.
 
 ## Keep a finished hunt live
 
@@ -22,7 +22,7 @@ mquery live keep JOB
 mquery live keep JOB --off
 ```
 
-On switch-on the hunt takes one pass over new files, then another on each generation it publishes. Only files added since that hunt ran are scanned. A sweep-lane hunt cannot be kept live. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
+On switch-on the hunt takes one pass over new files, then another each time the indexer publishes a generation. Only files added since that hunt ran are scanned. A pass that ends incomplete is taken again from the same point. A sweep-lane hunt cannot be kept live, and neither can a hunt whose matches predate catalog ids: run it again first. Cancelling a pass turns keep-live off. Passing `--webhook` sets a webhook for its passes; only an admin may set one.
 
 ![A finished hunt on its job page, with the Keep live button beside the progress bar](../img/live-hunt.png)
 
@@ -60,7 +60,7 @@ A webhook is a JSON POST per pass, with up to 500 matches each. It carries an `I
 
 The POST has a 10 second deadline in all. HTTPS uses TLS 1.2 or later and redirects are not followed. Only public addresses are allowed: loopback, private, link-local and cloud metadata addresses are refused unless `webhook.allow_private_networks` is set. The same rule applies to library git sources. A webhook URL may be set only by an admin; the default URL comes from `webhook.url` and the default secret from `webhook.secret_file`.
 
-The gauge `mquery_webhook_posts` counts the POSTs in the outbox by the label `state`: `sent`, `pending`, or `failed` for those it gave up on. See [Monitor](operate.md#monitor).
+The gauge `mquery_webhook_posts` counts the POSTs in the outbox by the label `state`: `sent`, `pending`, or `failed` for those it gave up on. See [Monitor](monitor.md).
 
 ## Related
 

@@ -25,7 +25,7 @@ hard_timeout = 300
 enabled = true
 ```
 
-Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax`, `lanes` and `quality` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
+Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax`, `lanes`, `canary`, `webhook`, `library` and `quality` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
 
 ## database
 
@@ -52,7 +52,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
 | `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
 | `scrub_days` | `MQUERY_SCRUB_DAYS` | integer | `30` | Days between full verifications of each index segment. The indexer scrubs by this period (`--scrub-days` overrides it there), and `/api/health` warns about segments overdue by twice this. |
-| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a hard disk](../guides/operate.md#fast-disk). |
+| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a hard disk](../guides/fast-disk.md). |
 
 ## yarax
 
@@ -144,7 +144,7 @@ These settings live in the database and are edited on the Config page of the web
 
 `auth_enabled` and `query_allow_slow` take the same boolean values as the environment settings (`true`, `1`, `yes`, `on`, or `false`, `0`, `no`, `off`). Any other value is refused when you save it.
 
-See [Authentication](../guides/operate.md#authentication) before turning on `auth_enabled`.
+See [Authentication](../guides/enable-auth.md) before turning on `auth_enabled`.
 
 Each active plugin can add its own keys, listed on the Config page under the plugin's class name once a daemon that loads the plugin has started. The bundled plugins use these:
 
@@ -154,3 +154,9 @@ Each active plugin can add its own keys, listed on the Config page under the plu
 | `CuckooAnalysisMetadata` | `path` |
 | `MalwarecageUploadsMetadata` | `mwdb_url`, `mwdb_api_url`, `mwdb_api_token` |
 | `ExampleTagPlugin` | `tag`, `tag_url` |
+
+## Related
+
+- [Deploy for production](../guides/deploy.md)
+- [Admission and lanes](../internals/admission-and-lanes.md)
+- [Compose files](compose.md)

@@ -9,7 +9,7 @@ This page explains the web service: the FastAPI process that serves the React in
 
 ## What it does and where it sits
 
-The web service is the only way in. It reads and writes Postgres, and it never scans files. A submission becomes a job and its steps in the queue (see [Job pipeline and queue](job-pipeline-and-queue.md)); reads return what workers have recorded. Interactive documentation for the stable endpoints is served at `/docs`, and the full list is in the [API reference](../reference/api.md).
+The web service is the only way in. It reads and writes Postgres, and it never scans files. A submission becomes a job and its steps in the queue (see [Job pipeline and queue](job-pipeline-and-queue.md)); reads return what workers have recorded. Interactive documentation is served at `/docs`; the `stable` tag marks the supported endpoints. The full list is in the [API reference](../reference/api.md).
 
 ## Before and now
 
@@ -49,8 +49,6 @@ flowchart LR
 
 *Notice that every refusal happens before anything is written to the queue.*
 
-A rule YARA-X rejects gets 400. A rule whose compile runs past `yarax.compile_timeout` gets 422. When every compile slot is busy the answer is 503 with `Retry-After: 30`. A third export while two run gets 429.
-
 Every response carries `X-Content-Type-Options`, `X-Frame-Options: DENY` and a same-origin referrer policy. The interface's HTML pages also get a content security policy that allows only the service itself and the OpenID server.
 
 ## Health and metrics
@@ -58,6 +56,10 @@ Every response carries `X-Content-Type-Options`, `X-Frame-Options: DENY` and a s
 `/api/health` answers without a login so a container healthcheck or load balancer can call it. It answers 200 `ok` while the database responds, adding a warning line when segments are overdue for a scrub. It answers 503 when the database is unreachable or a segment of a current generation failed its scrub. The scrub report is cached for 30 seconds, so a tight polling loop costs a lookup, not a stat of every segment.
 
 `/metrics` needs the `admin` role unless [`mquery.metrics_public`](../reference/configuration.md) is true. The values are cached for 5 seconds; see [Metrics](../reference/metrics.md).
+
+## Why it is safer
+
+Before, a rule was parsed in the web process itself. Now every refusal happens before a job exists, and the compile runs in a child process with time and memory limits, so a rule that compiles forever or eats memory is killed with its child while the web service keeps serving. The scrub report behind `/api/health` is cached for 30 seconds, so a tight healthcheck costs a lookup. The web service does not scan files, so its speed is not what limits a hunt; see [Performance](../concepts/performance.md) for where hunt time goes.
 
 ## Configuration
 
@@ -74,6 +76,15 @@ Who can call what is in [Auth and roles](auth-and-roles.md).
 - **One process for the interface and the API.** One port and one origin, no separate front-end host. A web restart interrupts both.
 - **Compile in a child process.** A rule that compiles forever or eats memory is killed with its child; the web service keeps serving.
 - **An open health endpoint.** A healthcheck has no identity to check. It returns counts only; which segments failed is for `mquery-indexer scrub --status`.
+
+## Edge cases and failure modes
+
+- Bad or expired token: 401. A caller without a needed role gets 401 if anonymous and 403 otherwise.
+- Body that does not fit the model: 422.
+- Rule YARA-X rejects: 400. A compile past `yarax.compile_timeout`: 422.
+- Every compile slot busy: 503 with `Retry-After: 30`.
+- A third export while two run: 429.
+- Database unreachable, or a segment of a current generation failed its scrub: `/api/health` answers 503.
 
 ## Related
 

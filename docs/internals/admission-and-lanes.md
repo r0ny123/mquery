@@ -13,6 +13,10 @@ Admission runs in the web service before a job exists (see [Web, UI, and HTTP AP
 
 ## Before and now
 
+![Two panels with the same layout. Before: the web process parsed a rule with yaramod and every hunt went into one first-in first-out queue that workers took in order. Now: YARA-X compiles the rule in a child process and the hunt is priced into one of three lanes, interactive, batch or sweep, with half of each daemon's workers reserved for interactive steps](../img/admission-before-after.svg)
+
+*Notice that the single queue became three lanes, and some workers now wait only for cheap hunts.*
+
 | | Before | Now |
 | --- | --- | --- |
 | Rule check | yaramod parsed the rule in the web process | YARA-X compiles it in a child process with limits |
@@ -56,6 +60,10 @@ flowchart LR
 
 **Cost line in the editor.** `POST /api/yara/check` prices a rule with the same model but a 0.15 second count limit, and shows an upper bound when the count does not finish.
 
+## Why it is faster
+
+A selective hunt used to wait behind every broad hunt queued before it. Now reserved workers take only interactive steps, so a cheap hunt finds a free worker even while broad hunts run. With lanes off, a selective hunt behind one broad hunt took 1.292 s p50 instead of 0.116 s alone; with two of four workers reserved it took 0.113 s. The price is broad throughput: four broad hunts at once took 7.41 s instead of 5.00 s. Measured in a cloud container (estimate); see [Performance](../concepts/performance.md#selective-hunts-beside-broad-ones).
+
 ## Configuration
 
 | Key | Default | Meaning |
@@ -80,6 +88,16 @@ Every key is in [Configuration](../reference/configuration.md). Queued steps per
 - **A rough, bounded estimate.** Pricing must not hold up a submission, so it stops at 2 seconds or at the batch boundary. A mispriced hunt is corrected while it runs, when it overruns its lane's budget.
 - **Strict reservation.** Reserved workers never take broad steps, even when idle. With 2 of 4 workers reserved, four broad hunts at once took 7.41 s instead of 5.00 s. Letting idle reserved workers take broad work was measured too, and left a selective hunt at 2.08 times its solo p95.
 - **Lanes off by default.** Pricing needs an index lookup on every submission, and a small install gains little from it.
+
+## Edge cases and failure modes
+
+- Compile pool full: with `yarax.compile_concurrency` compiles running, a new submission gets 503 with `Retry-After: 30`.
+- Compile runs too long: past `yarax.compile_timeout` the rule gets 422.
+- Compile runs out of memory or crashes: past `yarax.compile_memory` the child process dies. That is not a verdict on the rule, so the answer is 503 and the rule can be sent again.
+- Estimate does not finish: if the byte count does not finish within 2 seconds, the hunt goes to the batch lane.
+- Lane overrun: a hunt that scans more bytes than its lane's share moves down a lane while it runs.
+- Sweep starved: a sweep step that has waited 60 seconds moves up to the batch lane.
+- Unnarrowable rule: refused with 400 unless `query_allow_slow` is on and the request forces it.
 
 ## Related
 

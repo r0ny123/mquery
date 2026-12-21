@@ -27,11 +27,11 @@ docker compose exec indexer sh -c \
 ```
 
 Open <http://localhost>, paste a rule and search. The UI listens on
-`127.0.0.1` only until you [turn on authentication](docs/guides/operate.md).
+`127.0.0.1` only until you [turn on authentication](docs/guides/enable-auth.md).
 
 ## Documentation
 
-- [Install](docs/getting-started/install.md)
+- [Install](docs/get-started/install.md)
 - [Add and index samples](docs/guides/add-samples.md)
 - [Operate the service](docs/guides/operate.md): deployment, backup, upgrade, monitoring and fast disks
 - [Configuration](docs/reference/configuration.md), [compose](docs/reference/compose.md), [command line](docs/reference/cli.md), [metrics](docs/reference/metrics.md)

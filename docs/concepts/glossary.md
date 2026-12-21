@@ -24,7 +24,7 @@ Short definitions of the words used across the concepts and internals pages. Eac
   A finished hunt kept running on each new index generation. It reuses the earlier results and scans only what the new generation adds.
 - [Pack](../internals/sample-store.md):
   A file of the sample store that holds many compressed samples back to back, up to 1 GiB.
-- [Fast copy](../guides/operate.md#fast-disk):
+- [Fast copy](../guides/fast-disk.md):
   A copy of the small, often read parts of each index segment on a fast disk. The posting lists stay on the large disks.
 - [YARA-X](../internals/scan-workers.md):
   The matching engine. It compiles rules and makes the final decision on the bytes of each candidate file.

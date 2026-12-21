@@ -8,8 +8,8 @@ edit_uri = "edit/dev/docs/"
 nav = [
   { "Overview" = "index.md" },
   { "Get started" = [
-    "getting-started/install.md",
-    "getting-started/first-search.md",
+    "get-started/install.md",
+    "get-started/first-search.md",
   ] },
   { "Guides" = [
     "guides/search.md",
@@ -19,7 +19,16 @@ nav = [
     "guides/livehunt.md",
     "guides/add-samples.md",
     "guides/use-the-cli-and-sdk.md",
-    "guides/operate.md",
+    { "Operate" = [
+      "guides/operate.md",
+      "guides/deploy.md",
+      "guides/enable-auth.md",
+      "guides/monitor.md",
+      "guides/backup-and-restore.md",
+      "guides/upgrade.md",
+      "guides/fast-disk.md",
+      "guides/benchmark.md",
+    ] },
   ] },
   { "Concepts" = [
     "concepts/architecture.md",
@@ -60,10 +69,25 @@ nav = [
   ] },
 ]
 
+# The theme renders Mermaid on every page load, including in-site
+# navigation; it uses this pinned build instead of fetching its own.
 extra_javascript = [
-  "https://cdn.jsdelivr.net/npm/mermaid@12/dist/mermaid.min.js",
-  "javascripts/mermaid-init.js",
+  "https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js",
 ]
+
+# Pages that moved keep their old address.
+[project.plugins.redirects.redirect_maps]
+"getting-started/install.md" = "get-started/install.md"
+"explanation/architecture.md" = "concepts/architecture.md"
+"how-to/add-samples.md" = "guides/add-samples.md"
+"how-to/backup-and-restore.md" = "guides/backup-and-restore.md"
+"how-to/benchmark.md" = "guides/benchmark.md"
+"how-to/deploy.md" = "guides/deploy.md"
+"how-to/develop.md" = "contributing/develop.md"
+"how-to/enable-auth.md" = "guides/enable-auth.md"
+"how-to/fast-disk.md" = "guides/fast-disk.md"
+"how-to/monitor.md" = "guides/monitor.md"
+"how-to/upgrade.md" = "guides/upgrade.md"
 
 [project.theme]
 language = "en"
