@@ -114,17 +114,18 @@ def _row(
 
 
 def _left_out(
-    session: Session, work: int, path: str, member: str
+    session: Session, work: int, path: str, member: Optional[str]
 ) -> Optional[str]:
     """Why a batch of the search did not scan the file, if one said. A
-    shared sweep's no-verdict entries name the member they are for."""
+    shared sweep's entries name the `member` they are for; a search's own
+    name the file's catalog id."""
     for exceptions in session.exec(
         select(JobDelivery.exceptions)
         .where(JobDelivery.job_id == work)
         .where(col(JobDelivery.exceptions).is_not(None))
     ):
         for name, reason, *of in exceptions or []:
-            if name == path and of[:1] in ([], [member]):
+            if name == path and (member is None or of[:1] in ([], [member])):
                 return reason
     return None
 
@@ -219,7 +220,11 @@ def explain(
             return said("retired", "The file was retired before the pin.")
         work = run.internal_id
         left_out = (
-            None if matched else _left_out(session, work, row.path, job.id)
+            None
+            if matched
+            else _left_out(
+                session, work, row.path, job.id if job.sweep_id else None
+            )
         )
         if left_out == FILTERED:
             return said("gate", "A filter plugin left the file out.")
@@ -232,7 +237,7 @@ def explain(
         if not (matched or pin.blind):
             # A worker whose filters change bytes scans every file. A
             # shared sweep reads a file for a member only if the member's
-            # own query selects it (or its select failed: then all).
+            # own query selects it.
             ir = indexbackend.resolve_ursadb_ir(job, admitted)
         unscanned = _unscanned(session, job, work, row.id)
         ruleset = (
