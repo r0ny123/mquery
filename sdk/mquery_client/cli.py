@@ -3,6 +3,7 @@ library."""
 
 import argparse
 from collections.abc import Sequence
+import hashlib
 import json
 from math import isfinite
 import os
@@ -94,11 +95,37 @@ def _library(client: Client, args: argparse.Namespace) -> Any:
     return client.library_sync(args.source_id)
 
 
-def _matches(client: Client, job_id: str) -> int:
-    for match in client.matches(job_id):
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _save(client: Client, job_id: str, match: Any, folder: Path) -> None:
+    """Download the sample of `match`, named by its sha256, unless an
+    earlier match or run saved it."""
+    sha256 = match["meta"]["sha256"]["display_text"]
+    target = folder / sha256
+    if target.exists() and _sha256(target.read_bytes()) == sha256:
+        return
+    data = client.download(job_id, match["id"])
+    if _sha256(data) != sha256:
+        raise ValueError(f"Downloaded file of match {match['id']} changed")
+    part = folder / f"{sha256}.part"
+    part.write_bytes(data)
+    part.replace(target)
+
+
+def _matches(client: Client, args: argparse.Namespace) -> int:
+    if args.save:
+        args.save.mkdir(parents=True, exist_ok=True)
+    # Read the status first: a job that finishes while its matches are read
+    # may have found more of them after the last page.
+    get = client.wait if args.wait else client.job
+    status = get(args.job_id)["status"]
+    for match in client.matches(args.job_id):
         print(json.dumps(match), flush=True)
-    # Read the status last: a job finishing mid-way must not look incomplete.
-    return 0 if client.job(job_id)["status"] == "done" else 2
+        if args.save:
+            _save(client, args.job_id, match, args.save)
+    return 0 if status == "done" else 2
 
 
 def _check(client: Client, args: argparse.Namespace) -> int:
@@ -163,6 +190,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     matches = commands.add_parser("matches", help="list matches as JSON lines")
     matches.add_argument("job_id")
+    matches.add_argument(
+        "--wait", action="store_true", help="list them once the hunt is over"
+    )
+    matches.add_argument(
+        "--save", type=Path, metavar="DIR", help="also download the samples"
+    )
 
     why = commands.add_parser(
         "why", help="explain why a job matched a file, or did not"
@@ -242,7 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "check":
                 return _check(client, args)
             if args.command == "matches":
-                return _matches(client, args.job_id)
+                return _matches(client, args)
             if args.command == "why":
                 print(json.dumps(client.explain(args.job_id, args.file)))
                 return 0

@@ -3739,6 +3739,15 @@ def test_searches_while_a_raw_path_is_superseded(ursadb_env, monkeypatch):
     }
 
 
+def test_the_ursadb_bin_flag_reaches_the_indexer(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        indexer, "indexer_main", lambda group, opts, *rest: seen.append(opts)
+    )
+    indexer.main(["run", "--ursadb-bin", "/new/ursadb"])
+    assert [o.ursadb_bin for o in seen] == ["/new/ursadb"]
+
+
 def test_corpus_report_matches_the_catalog_and_the_disk(
     ursadb_env, monkeypatch, tmp_path
 ):
