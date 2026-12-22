@@ -2067,6 +2067,87 @@ def test_a_select_under_another_salt_closes_no_range(
     assert hunt.matched(again) == set(paths[:1])
 
 
+@pytest.mark.parametrize("retire", [False, True])
+def test_a_host_with_a_slow_clock_drops_no_pinned_file(
+    ursadb_hunt, fake_ursadb, monkeypatch, retire
+):
+    """The host that registers a raw path again, or retires it, may be
+    behind the one that took the search in: the search still scans the
+    row it pinned."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    now = dbmodule.time_ns()
+    monkeypatch.setattr(dbmodule, "time_ns", lambda: now + 10**9)
+    job_id = hunt.submit()
+    monkeypatch.setattr(dbmodule, "time_ns", lambda: now - 10**9)
+    if retire:
+        db.retire_catalog_files(paths)
+    else:
+        db.register_catalog_files("default", paths)
+    hunt.drain()
+    assert hunt.matched(job_id) == set(paths)
+
+
+@pytest.mark.parametrize("certified", [False, True])
+def test_gc_keeps_the_generation_of_a_pending_canary_audit(
+    ursadb_hunt, fake_ursadb, monkeypatch, tmp_path, certified
+):
+    """Generations are published while a search ends: the one it ran on
+    stays until its certificate is stored and the audit has run."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    canary_on = SimpleNamespace(canary=SimpleNamespace(enabled=True))
+    monkeypatch.setattr(huntcertificate, "app_config", canary_on)
+    monkeypatch.setattr(
+        indexbackend, "resolve_ursadb_ir", lambda *a: '{"lit": "484954"}'
+    )
+    monkeypatch.setattr(
+        huntcanary, "_bounded", lambda audit: huntcanary._run(db, audit)
+    )
+    ids, _ = hunt.add_files([("a", b"HIT")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    job_id = hunt.submit()
+    fake_ursadb.select = lambda segments, ir, deadline: (
+        [] if json.loads(ir) == {"lit": "484954"} else ids,
+        True,
+    )
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    hunt.drain()
+
+    def publish():
+        db.publish_generation("default", ids[-1], [hunt.segment("g2", ids)])
+        return indexer.gc_generations(db, "default", tmp_path, 1)
+
+    if not certified:
+        assert publish() == []
+    dbmodule.Database._certify(db, ended)
+    if certified:
+        assert publish() == []
+    huntcanary._tick(db, "default")
+    canary = db.get_job(job_id).certificate["canary"]["default"]
+    assert canary["status"] == "complete"
+    assert indexer.gc_generations(db, "default", tmp_path, 1) == [1]
+
+
+def test_gc_deletes_the_generation_of_a_search_left_uncertified(
+    ursadb_hunt, fake_ursadb, monkeypatch, tmp_path
+):
+    """A shared sweep never gets a certificate, and a worker can die before
+    it stores one: neither keeps the segments for long."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(db, "_certify", lambda job_ids: None)
+    ids, _ = hunt.add_files([("a", b"HIT")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    hunt.submit()
+    hunt.drain()
+    db.publish_generation("default", ids[-1], [hunt.segment("g2", ids)])
+    assert indexer.gc_generations(db, "default", tmp_path, 1) == []
+    clock = db._clock
+    monkeypatch.setattr(db, "_clock", lambda session: clock(session) + 700)
+    assert indexer.gc_generations(db, "default", tmp_path, 1) == [1]
+
+
 def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):

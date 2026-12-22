@@ -849,6 +849,18 @@ class Database:
             )
         ).scalar_one()
 
+    @staticmethod
+    def _scope_clock(session: Session) -> int:
+        """The database's clock in nanoseconds, for the times that scope a
+        search: its pin and the retirements it is compared with are
+        written by different hosts."""
+        return session.execute(
+            text(
+                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())"
+                " * 1000000000 AS BIGINT)"
+            )
+        ).scalar_one()
+
     def now(self) -> int:
         with self.session() as session:
             return self._clock(session)
@@ -934,7 +946,7 @@ class Database:
         else:
             job.status = JobStatus.done
             job.finished = int(time())
-            self._took(job)
+            self._took(session, job)
             self._post_pass(job)
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
@@ -2151,10 +2163,10 @@ class Database:
                 self._end_incomplete(member, reason, now)
 
     @staticmethod
-    def _took(job: Job) -> None:
+    def _took(session: Session, job: Job) -> None:
         """Keep how long the search took, next to its prediction."""
         if job.pinned_ns is not None:
-            job.wall_ns = time_ns() - job.pinned_ns
+            job.wall_ns = Database._scope_clock(session) - job.pinned_ns
 
     def _end_incomplete(self, job: Job, reason: str, now: int) -> None:
         """End the search for good, incomplete."""
@@ -2211,7 +2223,7 @@ class Database:
             else:
                 member.status = JobStatus.done
                 member.finished = now
-                self._took(member)
+                self._took(session, member)
                 session.info.setdefault("certify", set()).add(
                     member.internal_id
                 )
@@ -2699,7 +2711,7 @@ class Database:
                 text("SELECT pg_advisory_xact_lock_shared(:key)"),
                 {"key": indexbackend.RETIRE_LOCK},
             )
-            pinned_ns = time_ns()
+            pinned_ns = self._scope_clock(session)
             compiled = (
                 session.get(YaraxRuleset, yarax_ruleset)
                 if yarax_ruleset is not None
@@ -3129,7 +3141,7 @@ class Database:
                 ).one()
                 job.diff_gone, job.diff_sent = [], []
             job.diff_gone = [*(job.diff_gone or []), *gone]
-            pinned_ns = job.pinned_ns = time_ns()
+            pinned_ns = job.pinned_ns = self._scope_clock(session)
             job.reuse_seq = job.certificate = job.sweep_id = None
             job.files_retired = job.attempt_no = 0
             self._drop_ranges(session, job)
@@ -3564,7 +3576,10 @@ class Database:
         session.execute(
             update(CatalogFile)
             .where(*older)
-            .values(retired_ns=time_ns(), superseded_by=newer.id)
+            .values(
+                retired_ns=Database._scope_clock(session),
+                superseded_by=newer.id,
+            )
         )
 
     def retire_catalog_files(self, paths: List[str]) -> int:
@@ -3584,7 +3599,7 @@ class Database:
                         col(CatalogFile.source).in_(paths),
                     )
                 )
-                .values(retired_ns=time_ns())
+                .values(retired_ns=self._scope_clock(session))
             )
             session.commit()
             return rows.rowcount

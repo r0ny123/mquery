@@ -322,6 +322,7 @@ def test_a_decoding_error_does_not_block_the_rest_of_a_build(tmp_path):
     good = tmp_path / "good"
     good.write_bytes(b"good sample")
     db = MagicMock()
+    db._clock.return_value = 0
     session = db.session.return_value.__enter__.return_value
     batch = [
         (1, str(bad), str(tmp_path / "original"), 10, None),

@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import secrets
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from sqlalchemy import text
 from sqlmodel import Session, col, select
@@ -544,13 +544,14 @@ def settle(
     outcomes: Sequence[Tuple[int, str, Optional[str]]],
     now: int,
     job: int = 0,
-    matches: Sequence[Match] = (),
-    clean: Sequence[str] = (),
+    newest: Mapping[str, Tuple[int, Optional[Match], bool]] = {},
 ) -> None:
     """Record the final outcome of each file of a step under `version`,
-    the one it was leased with, update the matches kept under `job`, and
-    close the step: an open step is what holds the group's cursor back.
-    Call under the job lock."""
+    the one it was leased with, update the matches kept under `job` from
+    each path's `newest` row (see scan_batch), and close the step: an
+    open step is what holds the group's cursor back. A path whose later
+    row another step settled first keeps what that one left. Call under
+    the job lock."""
     from .db import match_rows
 
     rows = [{"cid": c, "outcome": k, "reason": r} for c, k, r in outcomes]
@@ -558,6 +559,18 @@ def settle(
         ADD_OUTCOMES_SQL,
         {"version": version, "now": now, "rows": json.dumps(rows)},
     )
+    late = set(
+        session.execute(
+            SETTLED_LATER_SQL,
+            {
+                "version": version,
+                "ids": [cid for cid, _, _ in newest.values()],
+            },
+        ).scalars()
+    )
+    kept = {n: row for n, row in newest.items() if row[0] not in late}
+    clean = [name for name, (_, _, gone) in kept.items() if gone]
+    matches = [match for _, match, _ in kept.values() if match is not None]
     if clean:
         session.execute(
             DELETE_MATCHES_SQL,
@@ -572,7 +585,7 @@ def settle(
     if matches:
         rows = session.execute(
             UPSERT_MATCHES_SQL,
-            {"job": job, "matches": match_rows(list(matches))},
+            {"job": job, "matches": match_rows(matches)},
         ).all()
         _notify(session, version, rows)
     session.delete(step)
@@ -645,6 +658,21 @@ UPSERT_MATCHES_SQL = text(
         IS DISTINCT FROM
         (EXCLUDED.meta::jsonb, EXCLUDED.matches, EXCLUDED.context::jsonb)
     RETURNING id, file, matches
+    """
+)
+
+# Of the catalog rows `ids`, those whose raw path has a later row with an
+# outcome under the version.
+SETTLED_LATER_SQL = text(
+    """
+    SELECT c.id FROM catalogfile c
+    WHERE c.id = ANY(:ids) AND EXISTS (
+        SELECT FROM catalogfile n
+        JOIN livehuntoutcome o ON o.catalog_file_id = n.id
+            AND o.ruleset_version = :version
+        WHERE n.path = c.path AND n.source IS NULL
+          AND n.agent_group = c.agent_group AND n.id > c.id
+    )
     """
 )
 
@@ -724,8 +752,6 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     finally:
         agent.plugins.cleanup()
 
-    clean = [name for name, (_, _, gone) in newest.items() if gone]
-    matches = [m for _, m, _ in newest.values() if m is not None]
     db = agent.db
     if not db.acknowledge_batch(
         claim.job.id,
@@ -739,8 +765,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
             outcomes,
             now,
             ver_job,
-            matches,
-            clean,
+            newest,
         ),
     ):
         logging.warning("Livehunt step %s: lease lost", claim.token)

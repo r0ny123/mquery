@@ -44,7 +44,7 @@ from typing import (
 )
 import urllib.parse
 
-from sqlalchemy import select as sa_select, text
+from sqlalchemy import and_, or_, select as sa_select, text
 from sqlmodel import col, delete, select, update
 
 from .config import app_config
@@ -54,7 +54,7 @@ from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import encodable, fs_path
 from .models.generation import CatalogFile, IndexGeneration, VerifiedSegment
-from .models.job import Job
+from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .util import setup_logging
 
@@ -63,6 +63,10 @@ PLACEMENT_LOCK = 0x6D71706C  # "mqpl"
 # exit or signal means the check did not run to the end.
 SCRUB_FAILED = 3
 RECHECK_LIMIT = 1000
+# How long a done search keeps its generation: for its certificate, stored
+# right after it ends (a shared sweep has none), and for its canary audits.
+CERTIFY_SECONDS = 600
+AUDIT_SECONDS = 86400
 
 
 @dataclass(frozen=True)
@@ -949,9 +953,12 @@ def gc_generations(
     db: Database, agent_group: str, segments_dir: Path, keep: int
 ) -> List[int]:
     """Delete the generations that are not current, among the newest
-    `keep`, or pinned by an unfinished search, then the files in
+    `keep`, or pinned by a search that needs it, then the files in
     `segments_dir` that no remaining generation lists. Callers hold the
     group lock. Gives the deleted generation numbers.
+
+    An unfinished search needs its generation, and so does a done one, for
+    a while, until its certificate is stored and its canary audits ran.
 
     A search pins the current generation in the transaction that adds its
     `JobAgent` row, whose foreign key on the generation is RESTRICT: if
@@ -971,12 +978,34 @@ def gc_generations(
         newest = sorted(gens, key=lambda g: g.generation, reverse=True)
         keep_ids = {g.id for g in newest[:keep]}
         keep_ids |= {g.id for g in gens if g.current}
-        unfinished_jobs = select(Job.internal_id).where(unfinished())
+        ended_ago = db._clock(session) - col(Job.finished)
+        needed = or_(
+            unfinished(),
+            and_(
+                col(Job.status) == JobStatus.done,
+                or_(
+                    and_(
+                        col(Job.certificate).is_(None),
+                        ended_ago < CERTIFY_SECONDS,
+                    ),
+                    and_(
+                        col(JobAgent.canary_attempts).is_not(None),
+                        ended_ago < AUDIT_SECONDS,
+                    ),
+                ),
+            ),
+        )
+        pins = (
+            select(JobAgent.id)
+            .join(Job, col(Job.internal_id) == JobAgent.job_id)
+            .where(col(JobAgent.generation_id).in_([g.id for g in gens]))
+            .where(needed)
+        )
         keep_ids |= set(
             session.exec(
-                select(JobAgent.generation_id)
-                .where(col(JobAgent.generation_id).in_([g.id for g in gens]))
-                .where(col(JobAgent.job_id).in_(unfinished_jobs))
+                select(JobAgent.generation_id).where(
+                    col(JobAgent.id).in_(pins)
+                )
             ).all()
         )
         doomed = [g for g in gens if g.id not in keep_ids]
@@ -992,7 +1021,7 @@ def gc_generations(
             session.execute(
                 update(JobAgent)
                 .where(col(JobAgent.generation_id).in_(doomed_ids))
-                .where(~col(JobAgent.job_id).in_(unfinished_jobs))
+                .where(~col(JobAgent.id).in_(pins))
                 .values(generation_id=None)
                 .execution_options(synchronize_session=False)
             )
