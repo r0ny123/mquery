@@ -2,6 +2,11 @@
 
 mquery installs two programs: `mquery-daemon`, which runs the scan workers, and `mquery-indexer`, which adds samples to the catalog and builds the index. The web server has no program of its own; run it with `uvicorn mquery.app:app`. All of them read the settings described in [Configuration](configuration.md).
 
+!!! info "In short"
+    - `mquery-daemon` runs the scan workers of one group; `--scale` sets how many.
+    - `mquery-indexer` adds and retires samples, runs the indexer service and manages index generations (`run`, `rollback`, `gc`, `scrub`).
+    - In a compose deployment, run both inside their containers with `docker compose exec`.
+
 In a compose deployment, run them inside the containers, for example:
 
 ```sh
@@ -28,8 +33,6 @@ mquery-daemon --scale 4
 ```
 
 ## mquery-indexer
-
-The program was called `mquery-s2-indexer` before. The old name still works, with a warning.
 
 Manages the catalog of samples and the ursadb index generations built from it. Each command works on one agent group.
 
@@ -119,13 +122,13 @@ usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
 | `group_id` | `default` | Agent group to index. |
 | `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. Each group gets a subdirectory. It must be on a local filesystem, since the group lock is an `flock`. |
 | `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. |
-| `--ursadb-bin URSADB_BIN` | `$MQUERY_URSADB_BIN`, else `ursadb` on `PATH` | Path of the `ursadb` program. The old `--s2-bin` still works, with a warning. |
+| `--ursadb-bin URSADB_BIN` | `$MQUERY_URSADB_BIN`, else `ursadb` on `PATH` | Path of the `ursadb` program. |
 | `--batch-size N` | `100000` | Most files in one batch. |
-| `--batch-mib N` | `32768` (32 GiB) | End a batch once its files hold this many MiB. At least 1. |
+| `--batch-mib N` | `32768` (32 GiB) | End a batch once its files hold this many MiB. At least 1. Unless `--run-mib` is set, a batch also stops before the file that would take it past a cap that depends on the build workers: about 30 GiB with 4, 14 GiB with 8 and 6 GiB with 16. A batch always holds at least one file. |
 | `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
-| `--run-mib N` | not passed | Passed to `ursadb build --run-mib`. |
-| `--workers N` | not passed | Passed to `ursadb build --workers`. |
-| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
+| `--run-mib N` | chosen per batch | Passed to `ursadb build --run-mib`. When it is not set, the indexer picks a run size from the batch's bytes so that the build merges in one pass (at most 2 GiB across the workers' runs and their sorting), and passes it only if it differs from the `ursadb` default of 128 MiB. |
+| `--workers N` | not passed | Passed to `ursadb build --workers`. Unset, the indexer counts workers as `ursadb` does, one per usable CPU and at most 8, and passes that count with every run size it picks. |
+| `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../guides/add-samples.md#index-chunks-for-closer-matches). |
 | `--poll-interval SECONDS` | `5.0` | Wait between checks for new files when there is nothing to do. After a failure the wait doubles, up to 300 seconds. |
 | `--scrub-days N` | `scrub_days` setting, `30` | Days between full verifications of each segment. |
 | `--scrub-interval SECONDS` | `600` | Least time between two scrubs. Each scrub verifies one segment. |
@@ -197,7 +200,7 @@ mquery-indexer scrub default --status
 ### migrate-store, compact-store, verify-store
 
 Look after a sample store written with `add --store`. See
-[Look after the store](../how-to/add-samples.md#look-after-the-store).
+[Look after the store](../guides/add-samples.md#look-after-the-store).
 
 ```text
 usage: mquery-indexer migrate-store [-h] [--data-dir DATA_DIR] store
@@ -214,3 +217,9 @@ usage: mquery-indexer verify-store [-h] store
 `--data-dir` (default `/var/lib/mquery/s2`) is the indexer's data directory:
 builds in progress there are waited for. Both commands that move samples
 refuse to start while a search other than a livehunt is running.
+
+## Related
+
+- [Add samples](../guides/add-samples.md)
+- [Sample store](../internals/sample-store.md)
+- [Index client](../internals/index-client.md)

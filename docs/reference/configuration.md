@@ -2,6 +2,11 @@
 
 This page lists every mquery setting: the ones read from environment variables or an ini file at startup, and the ones stored in the database and edited on the Config page of the web UI.
 
+!!! info "In short"
+    - Startup settings come from `SECTION_KEY` environment variables first, then `mquery.ini` files.
+    - A bad value in the `mquery`, `yarax`, `lanes`, `canary`, `webhook`, `library` or `quality` section stops the process at start.
+    - Settings stored in the database, such as authentication, are edited by an admin on the Config page.
+
 ## Where settings come from
 
 The web server, `mquery-daemon` and `mquery-indexer` read the same settings. Each setting belongs to a section and has a key. mquery looks for it in these places, in this order, and uses the first value it finds:
@@ -25,7 +30,7 @@ hard_timeout = 300
 enabled = true
 ```
 
-Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax`, `lanes` and `quality` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
+Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value, in any case. Anything else is an error. The `mquery`, `yarax`, `lanes`, `canary`, `webhook`, `library` and `quality` sections are read when a process starts, so a bad value there stops it at once. `database` and `queue` values are read when first used.
 
 ## database
 
@@ -52,7 +57,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
 | `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
 | `scrub_days` | `MQUERY_SCRUB_DAYS` | integer | `30` | Days between full verifications of each index segment. The indexer scrubs by this period (`--scrub-days` overrides it there), and `/api/health` warns about segments overdue by twice this. |
-| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a hard disk](../how-to/fast-disk.md). |
+| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a fast disk](../guides/fast-disk.md). |
 
 ## yarax
 
@@ -71,7 +76,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `compile_retry_after` | `YARAX_COMPILE_RETRY_AFTER` | integer, seconds | `600` | How long to remember that the translator gave no answer for a rule, so the same rule doesn't keep taking compile slots. |
 | `worker_memory` | `YARAX_WORKER_MEMORY` | integer, bytes | `0` | Address space limit of each worker's scan process. `0` means no limit. |
 | `translator_max_query` | `YARAX_TRANSLATOR_MAX_QUERY` | integer, bytes | `1048576` (1 MiB) | Longest index query the translator may produce. A rule whose query is longer gets no index plan, so it counts as a slow rule (see `query_allow_slow`). |
-| `translator_near` | `YARAX_TRANSLATOR_NEAR` | boolean or integer, bytes | `0` (off) | Ask the index for strings whose grams lie close together, so that chunked segments narrow searches further. `true` means 256 bytes, the window chunked segments are built with. A number sets the span; 2 to 7 are refused. Keep it at or below 256, or those strings fall back to whole-file matching. Only helps on segments built with `--chunk-bytes`. See [Index chunks](../how-to/add-samples.md#index-chunks-for-closer-matches). |
+| `translator_near` | `YARAX_TRANSLATOR_NEAR` | boolean or integer, bytes | `0` (off) | Ask the index for strings whose grams lie close together, so that chunked segments narrow searches further. `true` means 256 bytes, the window chunked segments are built with. A number sets the span; 2 to 7 are refused. Keep it at or below 256, or those strings fall back to whole-file matching. Only helps on segments built with `--chunk-bytes`. See [Index chunks](../guides/add-samples.md#index-chunks-for-closer-matches). |
 | `file_records` | `YARAX_FILE_RECORDS` | boolean | `false` | Keep a record of every file indexed from now on (YARA-X's `pe`, `elf`, `dotnet` and `macho` output, the first 4 KiB and the size), and answer a search from those records instead of reading files when its rules need nothing else. Records assume samples are never changed in place. Needs the yx2ursa package. |
 
 ## lanes
@@ -125,7 +130,7 @@ The endpoint takes `{"raw_yara": ..., "family_group": ...}` (`family_group` opti
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `MQUERY_URSADB_BIN` | `mquery-indexer run` | Path of the `ursadb` program, when `--ursadb-bin` is not given. Without either, `ursadb` is looked up on `PATH`. The old name `MQUERY_S2_BIN` still works, with a warning. |
+| `MQUERY_URSADB_BIN` | `mquery-indexer run` | Path of the `ursadb` program, when `--ursadb-bin` is not given. Without either, `ursadb` is looked up on `PATH`. |
 
 For the variables that `compose.yaml` reads, see [Compose](compose.md).
 
@@ -144,7 +149,7 @@ These settings live in the database and are edited on the Config page of the web
 
 `auth_enabled` and `query_allow_slow` take the same boolean values as the environment settings (`true`, `1`, `yes`, `on`, or `false`, `0`, `no`, `off`). Any other value is refused when you save it.
 
-See [Enable authentication](../how-to/enable-auth.md) before turning on `auth_enabled`.
+See [Authentication](../guides/enable-auth.md) before turning on `auth_enabled`.
 
 Each active plugin can add its own keys, listed on the Config page under the plugin's class name once a daemon that loads the plugin has started. The bundled plugins use these:
 
@@ -154,3 +159,9 @@ Each active plugin can add its own keys, listed on the Config page under the plu
 | `CuckooAnalysisMetadata` | `path` |
 | `MalwarecageUploadsMetadata` | `mwdb_url`, `mwdb_api_url`, `mwdb_api_token` |
 | `ExampleTagPlugin` | `tag`, `tag_url` |
+
+## Related
+
+- [Deploy for production](../guides/deploy.md)
+- [Admission and lanes](../internals/admission-and-lanes.md)
+- [Compose files](compose.md)
