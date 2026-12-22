@@ -49,7 +49,7 @@ The query for a hunt can be read back through `GET /api/job/{id}/translation` (s
 
 ## Why it is safer and faster
 
-The translator and the compile each parse the rule, but with the same YARA-X parser, and a version mismatch between the two means no plan. That removes the yaramod and libyara mismatch as a source of missed files; it does not prove the two can never disagree. On 4,423 Malpedia files, 1,840 hunts found all 43,766 true file and rule pairs, with no false negative. Sending `filesize` bounds to the index is new, and cut candidate bytes 6.4 times. Both were measured in a cloud container (estimate); see [Performance](../concepts/performance.md#translation-and-correctness).
+The translator and the compile each parse the rule, but with the same YARA-X parser, and a version mismatch between the two means no plan. That removes the yaramod and libyara mismatch as a source of missed files; it does not prove the two can never disagree. On 4,423 Malpedia files, the index kept all 43,766 true file and rule pairs of four rule packs, and 1,840 complete hunts missed no match. Sending `filesize` bounds to the index is new, and cut candidate bytes 6.4 times. Both were measured in a cloud container (estimate); see [Performance](../concepts/performance.md#translation-and-correctness).
 
 ## Configuration
 

@@ -20,8 +20,8 @@ This page collects the measurements behind mquery's design. Each one gives the n
 
 *Notice that the gain is largest on the many-file hunt, where the old design paid a fixed cost for every 50-file batch.*
 
-- **End-to-end hunt:** 20,000 files, four workers, 20.81 s before and 4.21 s now (4.9x). A broad hunt over Malpedia took 4.06 s before and 3.16 s now (1.29x). Same host and index for both, measured in a cloud container (estimate).
-- **Where the old time went:** one old agent scanned 56,355 benign files (3.83 GiB) in 79.24 s, 711 files/s, on the quiet box. Only about 41% of its CPU was libyara rule matching. The rest was per-batch overhead: a fork, a new database connection, five SQL round trips, a rule compile and a pop, about 1.15 ms per file against about 0.5 ms of scanning.
+- **End-to-end hunt:** 20,000 small synthetic files, four workers, 20.81 s before and 4.21 s with the new queue and workers (4.9x). A broad hunt over Malpedia took 4.06 s before and 3.16 s now (1.29x). Both runs used libyara and the old index on the same busy host, so this is the queue and worker change alone, measured in a cloud container (estimate).
+- **Where the old time went:** one old agent scanned 56,355 benign files (3.83 GiB) in 79.24 s, 711 files/s, on the quiet box. Only about 41% of its CPU was libyara rule matching. The rest was per-batch overhead: a fork, a new database connection, five SQL round trips, a rule compile and a pop, about 0.7 ms per file against about 0.5 ms of scanning.
 - **Dispatch alone:** a harness that only hands out 50-file batches to four workers measured 24 batches/s for Redis and rq, 448 for the leased Postgres table with synchronous commit, and 2,249 without it. mquery commits leases and heartbeats without waiting for the disk and results with it, so its rate lies between the two.
 - **Fault tolerance:** rq lost 15 of 20 batches when a worker host was killed. In a one-hour chaos run the leased queue served 764,705 batches (212.4/s) to 32 workers through 1,763 `kill -9` signals and 59 cancels, with 0 lost and 0 delivered twice, measured in a cloud container (estimate).
 - **Streaming candidates:** a sweep over one million files used to load every candidate path at once. Streaming them in ranges cut peak memory from 522.4 MB to 2.9 MB and time to the first batch from 12.97 s to 0.16 s, measured in a cloud container (estimate). Both runs are of the new design, before and after this change.
@@ -57,7 +57,7 @@ This page collects the measurements behind mquery's design. Each one gives the n
 
 ## Translation and correctness
 
-- **No missed files:** on 4,423 Malpedia files in 3 segments, 1,840 hunts found all 43,766 true file and rule pairs, 0 false negatives, measured in a cloud container (estimate).
+- **No missed files:** on 4,423 Malpedia files in 3 segments, the index kept all 43,766 true file and rule pairs of four rule packs. Separately, 1,840 complete hunts missed none of their 3,108 pairs. Measured in a cloud container (estimate).
 - **Coverage:** YARA-X parsed and translated 3,980 of 3,992 public rule files; the other 12 are rejected with an error.
 - **File size in the index query:** sending a rule's `filesize` condition to the index cut candidate bytes 6.4 times, took the broad hunts sent to the sweep lane from 10 to 0 and the p95 hunt time from 2.5 s to 1.4 s on a busy box, measured in a cloud container (estimate).
 - **Canaries:** on 4,051 Malpedia files the auditor found 13 of 13 planted faults with its relaxed sampling and 0 of 13 with uniform sampling.
@@ -74,7 +74,7 @@ This page collects the measurements behind mquery's design. Each one gives the n
 
 - **Rule edits:** recompiling a full rule set blocked a worker for 5.5 s at 11,000 rules and 7.9 s at 14,000. A delta compile of the changed rules takes 22 to 85 ms, and an edit now blocks a worker for 0.13 s instead of 8.8 s at 14,000 rules.
 - **Livehunt chaos:** 300 files, three workers, 20 `kill -9` signals, one Postgres restart and one rule edit gave 300 outcomes, 0 missing and 0 duplicates, measured in a cloud container (estimate).
-- **Keep-live:** rerunning a finished hunt on each new index generation gave 0 differences from a fresh hunt over 5 rounds, reading a median of 107 times fewer bytes and running 4.8 times faster, measured in a cloud container (estimate).
+- **Keep-live:** rerunning a finished hunt on each new index generation gave 0 differences from a fresh hunt over 5 rounds, reading a median of 107 times fewer bytes and running about 4 times faster, measured in a cloud container (estimate).
 
 ## Storage
 

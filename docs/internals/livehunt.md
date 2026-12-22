@@ -50,7 +50,7 @@ An edit patches only the changed rules onto the last full build, so a worker is 
 | --- | --- |
 | Rule edit at 14,000 rules | worker blocked 0.13 s instead of 8.8 s for a full compile |
 | Chaos: 300 files, 3 workers, 20 `kill -9`, a Postgres restart and a rule edit | 300 outcomes, 0 missing, 0 duplicates |
-| Keep-live over 5 rounds and a 200-file pass | 0 differences from a fresh hunt, median 107 times fewer bytes, 4.8 times faster |
+| Keep-live over 5 rounds and a 200-file pass | 0 differences from a fresh hunt, median 107 times fewer bytes, about 4 times faster |
 
 All measured in a cloud container (estimate); see [Performance](../concepts/performance.md#livehunt-and-keep-live).
 
