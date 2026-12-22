@@ -1541,3 +1541,30 @@ def test_a_git_that_stalls_fails_the_sync_in_time(
     error = "The sync failed: git went over library.fetch_timeout"
     assert upstream.sync() == {"error": error}
     assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("last", [b"HIT", b"clean"])
+def test_livehunt_a_late_step_leaves_the_newer_rows_match(
+    lh_env, monkeypatch, last
+):
+    """A step still holds a path's older row when another worker settles
+    the newer one: the match row stays as the newer row left it."""
+    first = b"clean" if last == b"HIT" else b"HIT"
+    create()
+    lh_env.add_files([("f.bin", first)])
+    agent = tasks.Agent("default", lh_env.db)
+    slow = lh_env.db.lease("default")
+    acknowledge = lh_env.db.acknowledge_batch
+
+    def acknowledge_last(*args, **kwargs):
+        monkeypatch.setattr(lh_env.db, "acknowledge_batch", acknowledge)
+        lh_env.add_files([("f.bin", last)])
+        newer = lh_env.db.lease("default")
+        livehunt.scan_batch(agent, newer, lambda *a: None)
+        return acknowledge(*args, **kwargs)
+
+    monkeypatch.setattr(lh_env.db, "acknowledge_batch", acknowledge_last)
+    livehunt.scan_batch(agent, slow, lambda *a: None)
+    found = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert len(found) == (last == b"HIT")
+    assert_sound(check_livehunt_invariant(lh_env.db))
