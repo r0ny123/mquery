@@ -1776,12 +1776,15 @@ class Database:
             for c, e in found
         ]
         if matches:
-            job.files_matched += len(
-                session.execute(
-                    ADD_MATCHES,
-                    dict(job=job.internal_id, matches=match_rows(matches)),
-                ).all()
+            added = session.execute(
+                ADD_MATCHES,
+                dict(job=job.internal_id, matches=match_rows(matches)),
+            ).all()
+            # In SQL: the ACKNOWLEDGE before a refill counted past `job`.
+            job.files_matched = (  # type: ignore
+                col(Job.files_matched) + len(added)
             )
+            session.flush()  # Before a refresh drops it.
 
     @staticmethod
     def _live_workers(
