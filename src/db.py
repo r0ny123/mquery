@@ -2478,6 +2478,7 @@ class Database:
         job.status = JobStatus.processing
         job.last_progress = now
         job.retry_at = job.finished = job.error = None
+        job.reuse_seq = None  # It selects anew, and may read a later miss.
         job.files_processed = job.files_filtered = 0
         job.files_errored = job.total_files = 0
         job.bytes_scanned = job.bytes_read = job.scan_timeouts = 0

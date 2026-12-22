@@ -983,6 +983,30 @@ def test_a_canary_miss_hides_a_range_that_took_the_verdicts_over(
     rerun_finds_all(hunt, rule, broken)
 
 
+def test_a_retry_after_a_miss_takes_nothing_over(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """A search that took the bad verdicts over fails, and the canary runs
+    before its retry: the retry selects anew, so it reads the miss."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    rule, broken, add = _missing_index(hunt, fake_ursadb, monkeypatch)
+    bad = hunt.submit(rule)
+    hunt.drain()
+    add([("t0", b"zzz tail")])  # A batch to scan after the select.
+    taker = hunt.submit(rule)
+    held = run_selects(hunt)
+    assert db.get_job(taker).candidates_reused > 0
+    db.fail_attempt(taker, held.token, "worker trouble")
+    canary_miss(db, bad)
+    broken[0] = False
+    db.watch_searches(db.get_job(taker).retry_at)
+    hunt.drain()
+    job = db.get_job(taker)
+    assert job.status == JobStatus.done and job.attempt_no == 2
+    assert len(hunt.matched(taker)) == 9
+    assert job.candidates_reused == 0
+
+
 @pytest.mark.parametrize("before_record", [False, True])
 def test_a_search_selecting_before_a_miss_keeps_its_count_and_closes_nothing(
     ursadb_hunt, fake_ursadb, monkeypatch, before_record
