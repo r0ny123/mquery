@@ -27,11 +27,11 @@ Now the web service compiles the rule with YARA-X in a bounded child process, an
 | Index | C++ daemon over ZMQ; four gram types per dataset, each with a 128 MiB table; iterators held on the server | Rust library called in the worker; immutable segments with g4, w4 and g3 grams and a sparse directory | No state copied per command, no iterator to leak, a smaller index | 1.42 bytes per sample byte before; 1.19 measured at 3,900 files and 0.82 to 0.86 estimated at a million ([ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/)) |
 | Index writes | `index` commands sent to the daemon, which merged datasets in place | `mquery-indexer` runs `ursadb build` and `compact`, then publishes a generation in one transaction | A hunt pins a generation, so the index cannot change under it, and a bad one can be rolled back | Design change |
 
-All numbers but the index size are explained on [Performance](performance.md); the index size is on [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/). The hunt times come from the same host and the same old index, so they isolate the queue and worker change. The CPU per file compares the libyara rq agent with the YARA-X worker on about 56,000 benign files and the same rule, on two different hosts; the YARA-X figure leaves out the one commit per 50-file batch.
+All numbers but the index size are explained on [Performance](performance.md); the index size is on [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/). The hunt times come from the same host, with libyara and the old index in both runs, so they isolate the queue and worker change. The CPU per file compares the libyara rq agent with the YARA-X worker on about 56,000 benign files and the same rule, on two different hosts; the YARA-X figure leaves out the one commit per 50-file batch.
 
 ## Why it is faster
 
-The old pipeline spent more time around the scan than in it. On a quiet box, a broad 1-rule hunt over 56,355 files spent about 59% of the agent's CPU outside libyara. That was about 1.15 ms per file of fixed cost, against about 0.5 ms per file of scanning: a fork, a new database engine and connection, five SQL round trips, a compile and an iterator pop, for every 50 files.
+The old pipeline spent more time around the scan than in it. On a quiet box, a broad 1-rule hunt over 56,355 files spent about 59% of the agent's CPU outside libyara. That was about 0.7 ms per file of fixed cost, against about 0.5 ms per file of scanning: a fork, a new database engine and connection, five SQL round trips, a compile and an iterator pop, for every 50 files.
 
 Each replacement removes one of those fixed costs:
 

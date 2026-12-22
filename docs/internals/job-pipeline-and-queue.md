@@ -60,7 +60,7 @@ Results are committed with synchronous commit on. Leases and heartbeats are comm
 
 ## Why it is faster
 
-Before, every 50-file batch paid for a fork, a new database connection, five SQL round trips, a rule compile and a pop: about 1.15 ms per file against about 0.5 ms of scanning (quiet box). Now a long-lived worker takes a row with one statement and records the batch in one transaction, so that overhead is gone. A 20,000-file hunt on four workers took 20.81 s before and 4.21 s now, 4.9 times faster, on the same host and index. A harness that only hands out batches measured 24 batches/s for Redis and rq against 448 to 2,249 for the leased table. Leases also make the queue safer: a one-hour chaos run with 1,763 `kill -9` signals lost no batch and delivered none twice. Measured in a cloud container (estimate); see [Performance](../concepts/performance.md#hunt-and-queue).
+Before, every 50-file batch paid for a fork, a new database connection, five SQL round trips, a rule compile and a pop: about 0.7 ms per file against about 0.5 ms of scanning (quiet box). Now a long-lived worker takes a row with one statement and records the batch in one transaction, so that overhead is gone. A 20,000-file hunt on four workers took 20.81 s before and 4.21 s now, 4.9 times faster, on the same host and index. A harness that only hands out batches measured 24 batches/s for Redis and rq against 448 to 2,249 for the leased table. Leases also make the queue safer: a one-hour chaos run with 1,763 `kill -9` signals lost no batch and delivered none twice. Measured in a cloud container (estimate); see [Performance](../concepts/performance.md#hunt-and-queue).
 
 ## Configuration
 
