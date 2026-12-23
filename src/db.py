@@ -769,8 +769,9 @@ class Database:
         ]
         held: Dict[int, int] = {}
         if running:
-            held = dict(
-                session.execute(
+            held = {
+                job_id: int(files)  # A sum of integers is a Decimal.
+                for job_id, files in session.execute(
                     select(  # type: ignore
                         JobDelivery.job_id, func.sum(JobDelivery.count)
                     )
@@ -778,9 +779,7 @@ class Database:
                     .where(JobDelivery.state == CLAIMED)
                     .group_by(col(JobDelivery.job_id))
                 )
-                .tuples()
-                .all()
-            )
+            }
         # A search in a shared sweep shows the sweep's progress.
         sweeps = {
             job.sweep_id
