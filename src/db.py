@@ -27,17 +27,23 @@ import secrets
 import string
 from enum import Enum, auto
 from sqlalchemy import (
+    ARRAY,
+    BigInteger,
+    String,
     bindparam,
     case,
+    cast,
     event,
     func,
     insert,
+    literal,
     not_,
     or_,
     text,
     update,
 )
 from sqlalchemy import select as sa_select
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
 from sqlalchemy.orm import defer, object_session
@@ -171,9 +177,11 @@ BATCH_WINDOW = 128
 ADMIT_FILES = 20 * BATCH_SIZE
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
-STREAM_REFILL = 16
-# A long full scan of small files takes up to this many in a batch, so that
-# leases and acknowledgements cost less than the scan.
+STREAM_REFILL = 4
+# A full scan of this many files or more is a long one. Its batches take up
+# to STREAM_BATCH_FILES small files, so that leases and acknowledgements
+# cost less than the scan.
+STREAM_LONG_FILES = 6400
 STREAM_BATCH_FILES = 400
 STREAM_BATCH_BYTES = 16 << 20
 # Once some are scanned, a batch takes the files that this many nanoseconds
@@ -250,13 +258,13 @@ def _split(
     limit: Optional[int],
     minimum: int = 1,
 ) -> List[Sequence[Any]]:
-    """`rows` (id, path, size) cut into batches of `sizes` files, each cut
+    """`rows` (id, size) cut into batches of `sizes` files, each cut
     short once it holds `minimum` files and `limit` bytes."""
     groups, start = [], 0
     for size in sizes:
         end, total = start, 0
         while end < min(len(rows), start + size):
-            total += rows[end][2] or 0
+            total += rows[end][1] or 0
             end += 1
             if limit is not None and total >= limit and end - start >= minimum:
                 break
@@ -265,6 +273,32 @@ def _split(
         groups.append(rows[start:end])
         start = end
     return groups
+
+
+def id_array(ids: Sequence[int]) -> str:
+    """`ids` as the text of a Postgres array, which it reads much faster
+    than an ARRAY of as many constants."""
+    return f"{{{','.join(map(str, ids))}}}"
+
+
+def any_id(ids: Sequence[int]) -> Any:
+    return func.any(cast(literal(id_array(ids), String), ARRAY(BigInteger)))
+
+
+def sources_and_stamps(
+    rows: Iterable[Tuple[int, str, Optional[str], Optional[str]]],
+    tail_watermark: Optional[int],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """What catalog `rows` (id, path, source, raw_stamp), in id order, say
+    of their files (see Database.sources_and_stamps)."""
+    sources: Dict[str, str] = {}
+    stamps: Dict[str, Optional[str]] = {}
+    for id, path, source, stamp in rows:
+        if source is not None:
+            sources[path] = source
+        elif tail_watermark is None or id <= tail_watermark:
+            stamps[path] = stamp
+    return sources, {p: s for p, s in stamps.items() if s is not None}
 
 
 def lease_seconds() -> int:
@@ -310,7 +344,9 @@ ADD_MATCHES_SQL = """
 ADD_MATCHES = text(ADD_MATCHES_SQL)
 
 
-def manifest_digest(files: List[str]) -> str:
+def manifest_digest(files: Iterable[str]) -> str:
+    """The digest of a batch's file names, or of its catalog ids when
+    those name its files."""
     return hashlib.sha256(encode_path("\n".join(files))).hexdigest()
 
 
@@ -360,6 +396,8 @@ class Claim(NamedTuple):
     tail_watermark: Optional[int] = None
     livehunt_version: Optional[int] = None
     ids: Optional[List[int]] = None
+    # The files' sources and stamps, when the lease read them.
+    known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None
 
 
 _DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
@@ -1188,6 +1226,21 @@ class Database:
                 .execution_options(populate_existing=True)
             ).one()
             step, job, dataset, binding = row
+            files, known = step.files, None
+            if files is None and step.part != SELECT_PART:
+                # Catalog rows are never deleted, nor their paths changed.
+                rows = session.exec(
+                    select(
+                        CatalogFile.id,
+                        CatalogFile.path,
+                        CatalogFile.source,
+                        CatalogFile.raw_stamp,
+                    )
+                    .where(CatalogFile.id == any_id(step.candidate_ids or []))
+                    .order_by(col(CatalogFile.id))
+                ).all()
+                files = [path for _, path, _, _ in rows]
+                known = sources_and_stamps(rows, binding.tail_watermark)
             claim = Claim(
                 job=job,
                 token=step.token,
@@ -1195,12 +1248,13 @@ class Database:
                 dataset_id=dataset.dataset_id,
                 part=step.part,
                 count=step.count,
-                files=step.files,
+                files=files,
                 manifest_sha256=step.manifest_sha256,
                 timeout=step.timeout,
                 generation_id=binding.generation_id,
                 tail_watermark=binding.tail_watermark,
                 ids=step.candidate_ids,
+                known=known,
             )
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
@@ -1797,7 +1851,7 @@ class Database:
         """Queue up to `batches` more batches of a select of every file,
         the next catalog files of its scope after `stream_next`, by the
         (agent_group, id) index, at a measured `file_ns` a file if any has
-        been scanned. Paths are read here, a window ahead of
+        been scanned. Ids are read here, a window ahead of
         the scan, never for the whole scope. When the scope is read
         through, the batches must hold exactly the files the select
         counted: a catalog that changed under the search ends it
@@ -1831,7 +1885,7 @@ class Database:
             limit = SWEEP_BATCH_BYTES
         elif (
             not follow
-            and expected >= STREAM_BATCH_FILES * STREAM_REFILL
+            and expected >= STREAM_LONG_FILES
             and not app_config.mquery.yara_limit
         ):
             # Beyond a refill, enough for every worker until the next one.
@@ -1846,16 +1900,26 @@ class Database:
             minimum = BATCH_SIZE  # What a batch of large files holds.
         cursor, wanted = dataset.stream_next or 0, sum(sizes)
         ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
-        found = session.exec(
-            select(CatalogFile.id, CatalogFile.path, CatalogFile.size)
+        files = (
+            select(CatalogFile.id, CatalogFile.size)
             .where(CatalogFile.agent_group == group)
             .where(col(CatalogFile.id) > cursor)
             .where(col(CatalogFile.id) <= end)
             .where(indexbackend.to_scan(job.pinned_ns, ledger))
             .order_by(col(CatalogFile.id))
             .limit(wanted)
-        ).all()
-        if minimum > 1 and any(size is None for _, _, size in found):
+            .subquery()
+        )
+        # One row of two arrays: much less to decode than a row a file.
+        id = files.c.id
+        listed = session.execute(
+            select(
+                func.array_agg(aggregate_order_by(id, id)),
+                func.array_agg(aggregate_order_by(files.c.size, id)),
+            )
+        ).one()
+        found = list(zip(*listed, strict=True)) if listed[0] else []
+        if minimum > 1 and any(size is None for _, size in found):
             sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
         start, over = cursor, not follow and position + len(found) > expected
         groups = [] if over else _split(found, sizes, limit, minimum)
@@ -1868,7 +1932,8 @@ class Database:
             cursor = end
         rows: List[Dict[str, Any]] = []
         for group_rows in groups:
-            names = [path for _, path, _ in group_rows]
+            count = len(group_rows)
+            ids = [id for id, _ in group_rows]
             rows.append(
                 dict(
                     dataset_id=dataset.id,
@@ -1877,26 +1942,33 @@ class Database:
                     part=part,
                     lane=lanes.PRIORITY[
                         lanes.BATCH
-                        if follow and len(names) == BATCH_SIZE
+                        if follow and count == BATCH_SIZE
                         else job.lane
                     ],
-                    count=len(names),
+                    count=count,
                     timeout=timeout,
                     state=QUEUED,
                     queued_at=now,
                     attempts=0,
                     start_offset=position,
-                    end_offset=position + len(names),
-                    manifest_sha256=manifest_digest(names),
-                    files=names,
-                    candidate_ids=[id for id, _, _ in group_rows],
+                    end_offset=position + count,
+                    # Its ids name the files (see lease).
+                    manifest_sha256=manifest_digest(map(str, ids)),
+                    ids=id_array(ids),
                     filtered=0,
                     matched=0,
                 )
             )
-            part, position = part + 1, position + len(names)
+            part, position = part + 1, position + count
         if rows:
-            session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
+            session.execute(
+                insert(JobDelivery.__table__).values(  # type: ignore
+                    candidate_ids=cast(
+                        bindparam("ids", type_=String), ARRAY(BigInteger)
+                    )
+                ),
+                rows,
+            )
             if not follow:  # The worker that asked for it takes it.
                 self._notify(session)
         self._reuse_matches(
@@ -3896,41 +3968,35 @@ class Database:
         agent_group: str,
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
-    ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Tuple[str, str]]]:
+    ) -> Tuple[
+        Dict[str, str], Dict[str, str], Optional[Dict[str, Tuple[str, str]]]
+    ]:
         """What a scan of `paths` needs of the group's catalog: the stored
         samples with the paths they were added from (as stored_sources),
         each raw file's latest registered stamp up to `tail_watermark`,
         when it has one, and the hashes of a few files, with the stamps
         they had (see save_digests). The `ids` of the paths, when known,
         find them faster."""
-        sources: Dict[str, str] = {}
-        stamps: Dict[str, Optional[str]] = {}
-        name = CatalogFile.path if ids is None else CatalogFile.id
-        names: Any = (
-            None if ids is None else dict(zip(ids, paths, strict=True))
-        )
         with self.session() as session:
-            for id, key, source, stamp in session.exec(
-                select(
-                    CatalogFile.id,
-                    name,
-                    CatalogFile.source,
-                    CatalogFile.raw_stamp,
-                )
-                .where(CatalogFile.agent_group == agent_group)
-                .where(
-                    col(CatalogFile.path).in_(paths)
-                    if ids is None
-                    else col(CatalogFile.id) == func.any(ids)
-                )
-                .order_by(col(CatalogFile.id))
-            ):
-                path = key if names is None else names[id]
-                if source is not None:
-                    sources[path] = source
-                elif tail_watermark is None or id <= tail_watermark:
-                    stamps[path] = stamp
-            digests: Dict[str, Tuple[str, str]] = {}
+            sources, stamps = sources_and_stamps(
+                session.exec(
+                    select(
+                        CatalogFile.id,
+                        CatalogFile.path,
+                        CatalogFile.source,
+                        CatalogFile.raw_stamp,
+                    )
+                    .where(CatalogFile.agent_group == agent_group)
+                    .where(
+                        col(CatalogFile.path).in_(paths)
+                        if ids is None
+                        else CatalogFile.id == any_id(ids)
+                    )
+                    .order_by(col(CatalogFile.id))
+                ),
+                tail_watermark,
+            )
+            digests: Optional[Dict[str, Tuple[str, str]]] = None
             if len(paths) <= BATCH_SIZE:  # More are small files, or many.
                 digests = {
                     path: (stamp, sha256)
@@ -3945,8 +4011,7 @@ class Database:
                         )
                     )
                 }
-        known = {p: s for p, s in stamps.items() if s is not None}
-        return sources, known, digests
+        return sources, stamps, digests
 
     def save_digests(self, digests: Dict[str, Tuple[str, str]]) -> None:
         """Remember the stamp and sha256 of files read as a whole, so that

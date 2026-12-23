@@ -928,6 +928,7 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_BYTES", 3 * len(b"candidate"))
     hunt.files("a", 13)
     job_id = hunt.submit()
@@ -972,6 +973,7 @@ def test_batches_of_a_long_stream_grow_with_the_measured_speed(
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 1000 * ms)
     monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
     hunt.files("a", 100)
@@ -991,6 +993,7 @@ def test_long_stream_queues_enough_for_every_worker(
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
     monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 3)
     hunt.files("a", 50)
     job_id = hunt.submit()
@@ -1000,7 +1003,7 @@ def test_long_stream_queues_enough_for_every_worker(
             session.commit()
     hunt.run_one()
     parts = [s for s in hunt.steps(job_id) if s.part >= 0]
-    assert [len(s.files) for s in parts] == [files] * 8
+    assert [s.count for s in parts] == [files] * 8
 
 
 def test_later_search_gets_workers_before_an_earlier_one_drains(
@@ -1453,8 +1456,8 @@ def test_credited_range_is_bound_to_the_names_it_covered(hunt):
         (50, 51),
     ]
     assert [step.manifest_sha256 for step in batches] == [
-        tasks.manifest_digest(hunt.datasets["a"][:50]),
-        tasks.manifest_digest(hunt.datasets["a"][50:]),
+        tasks.manifest_digest(map(str, catalog_ids(hunt, names)))
+        for names in (hunt.datasets["a"][:50], hunt.datasets["a"][50:])
     ]
 
 
@@ -1471,13 +1474,13 @@ def test_filtered_count_is_checked_when_a_batch_is_recorded(hunt):
 
 
 def test_batch_whose_names_changed_is_not_scanned(hunt):
-    """A worker scans the names its batch row holds, and only if they
-    are the ones the select staged."""
+    """A worker scans the files its batch row lists, and only if they
+    are the ones the select queued."""
     hunt.files("a", 2)
     job_id = hunt.submit()
     hunt.run_one()
     claim = hunt.lease()
-    hunt.run(claim._replace(files=list(reversed(claim.files))))
+    hunt.run(claim._replace(ids=list(reversed(claim.ids))))
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete"
     assert "names differ" in job.error

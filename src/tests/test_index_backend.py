@@ -3092,7 +3092,7 @@ def test_every_file_is_streamed_and_covered_once(
         batches = session.exec(
             select(JobDelivery).where(JobDelivery.part >= 0)
         ).all()
-        assert [b.files for b in batches] == [active[:2], active[2:4]]
+        assert [b.count for b in batches] == [2, 2]
     lost = db.lease("default")  # Its worker is gone.
     assert lost is not None and lost.files == active[:2]
     # A later retirement must not change the file count of this stream.

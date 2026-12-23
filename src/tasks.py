@@ -1,6 +1,6 @@
 import os
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
@@ -195,17 +195,23 @@ class Agent:
         next_file: Callable[[], None],
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
+        known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None,
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
+        if known is None or len(files) <= BATCH_SIZE:  # With the hashes.
+            *known, digests = self.db.sources_and_stamps(
+                files, self.group_id, tail_watermark, ids
+            )
+        else:
+            digests = None
         return scanworker.run(
             scanworker.ScanJob(
                 job.id,
                 job.raw_yara,
                 job_pin(job),
-                *self.db.sources_and_stamps(
-                    files, self.group_id, tail_watermark, ids
-                ),
+                *known,
+                digests,
             ),
             files,
             self.records(job, files),
@@ -324,8 +330,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     files = claim.files
     if claim.part == SELECT_PART or files is None:
         raise RuntimeError("Scan step has no queued candidates")
+    listed = files if claim.known is None else map(str, claim.ids or [])
     if len(files) != claim.count or (
-        manifest_digest(files) != claim.manifest_sha256
+        manifest_digest(listed) != claim.manifest_sha256
     ):
         raise RuntimeError("Batch names differ from the queued ones")
     if claim.job.shared_sweep:
@@ -344,6 +351,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         lambda: keep(budget),
         claim.tail_watermark,
         claim.ids or None,
+        claim.known,
     )
     scan_ns = monotonic_ns() - started
     complete = [name for name, _, _ in results] == files
