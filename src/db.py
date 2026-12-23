@@ -1336,8 +1336,8 @@ class Database:
             .with_for_update(of=JobDelivery)
             # Long lists, which few callers look at.
             .options(
-                defer(col(JobDelivery.files)),
-                defer(col(JobDelivery.candidate_ids)),
+                defer(JobDelivery.files),  # type: ignore
+                defer(JobDelivery.candidate_ids),  # type: ignore
             )
         ).one_or_none()
         if row is None:
@@ -3896,12 +3896,13 @@ class Database:
         agent_group: str,
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
-    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+    ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, Tuple[str, str]]]:
         """What a scan of `paths` needs of the group's catalog: the stored
         samples with the paths they were added from (as stored_sources),
-        and each raw file's latest registered stamp up to
-        `tail_watermark`, when it has one. The `ids` of the paths, when
-        known, find them faster."""
+        each raw file's latest registered stamp up to `tail_watermark`,
+        when it has one, and the hashes of a few files, with the stamps
+        they had (see save_digests). The `ids` of the paths, when known,
+        find them faster."""
         sources: Dict[str, str] = {}
         stamps: Dict[str, Optional[str]] = {}
         name = CatalogFile.path if ids is None else CatalogFile.id
@@ -3929,7 +3930,47 @@ class Database:
                     sources[path] = source
                 elif tail_watermark is None or id <= tail_watermark:
                     stamps[path] = stamp
-        return sources, {p: s for p, s in stamps.items() if s is not None}
+            digests: Dict[str, Tuple[str, str]] = {}
+            if len(paths) <= BATCH_SIZE:  # More are small files, or many.
+                digests = {
+                    path: (stamp, sha256)
+                    for path, stamp, sha256 in session.exec(
+                        select(
+                            YaraxFilePath.path,
+                            YaraxFilePath.stamp,
+                            YaraxFilePath.sha256,
+                        ).where(
+                            col(YaraxFilePath.path)
+                            == func.any([p for p in paths if encodable(p)])
+                        )
+                    )
+                }
+        known = {p: s for p, s in stamps.items() if s is not None}
+        return sources, known, digests
+
+    def save_digests(self, digests: Dict[str, Tuple[str, str]]) -> None:
+        """Remember the stamp and sha256 of files read as a whole, so that
+        the next search they match need not hash them again."""
+        rows = [
+            dict(path=path, stamp=stamp, sha256=sha256)
+            for path, (stamp, sha256) in sorted(digests.items())
+            if encodable(path)
+        ]
+        if not rows:
+            return
+        with self.session() as session:
+            self._synchronous(session, on=False)
+            new = pg_insert(YaraxFilePath.__table__)  # type: ignore
+            session.execute(
+                new.on_conflict_do_update(
+                    index_elements=["path"],
+                    set_=dict(
+                        stamp=new.excluded.stamp, sha256=new.excluded.sha256
+                    ),
+                ),
+                rows,
+            )
+            session.commit()
 
     @staticmethod
     def catalog_mismatch(

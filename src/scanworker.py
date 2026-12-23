@@ -34,6 +34,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
+from functools import partial
 from json.encoder import encode_basestring_ascii
 from multiprocessing.sharedctypes import RawArray, RawValue
 from typing import (
@@ -45,6 +46,7 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
+    Union,
 )
 
 from . import admission
@@ -53,7 +55,7 @@ from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
 from .lib.paths import decode_path, encode_path
-from .metadata import CandidateChanged
+from .metadata import CandidateChanged, changed_since
 from .plugins import PluginManager
 from .util import setup_logging
 
@@ -76,6 +78,8 @@ class ScanJob(NamedTuple):
     stored: Dict[str, str] = {}
     # The batch's raw files' registered stamps, when known.
     raw_stamps: Dict[str, str] = {}
+    # Stamps and hashes of some of its files, from an earlier search.
+    digests: Dict[str, Tuple[str, str]] = {}
 
 
 class Found(NamedTuple):
@@ -94,9 +98,11 @@ Result = Tuple[str, Optional[yarax.Outcome], Optional[Dict[str, Any]]]
 
 
 class ScanResults(List[Result]):
-    """A batch's outcomes, and the scan process CPU time they took."""
+    """A batch's outcomes, the scan process CPU time they took, and the
+    stamps and hashes of files hashed for the first time."""
 
     cpu_ns = 0
+    hashed: Dict[str, Tuple[str, str]] = {}
 
 
 class InFlight(NamedTuple):
@@ -292,6 +298,7 @@ class ProcessState:
         self.cache = Cache(app_config.yarax.rules_cache)
         self.slot = slot or Slot()
         self.journal = journal or Journal()
+        self.hashed: Dict[str, Tuple[str, str]] = {}
 
 
 @contextmanager
@@ -392,8 +399,10 @@ def scan(
     settings: Settings,
     deadline: float,
     stored: bool = False,
+    sha256: Optional[Callable[[Union[bytes, memoryview]], str]] = None,
 ) -> Tuple[yarax.Outcome, Optional[str]]:
-    """Scan the open file and hash the bytes of a match."""
+    """Scan the open file and hash the bytes of a match, with `sha256`
+    when given."""
     state.slot.stage("read")
     try:
         with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
@@ -409,11 +418,38 @@ def scan(
             outcome = scanner.scan(data, externals, deadline)
             digest = None
             if outcome.kind == yarax.MATCH:
-                digest = yarax.digest(fd, info, data)
+                digest = (
+                    sha256(data) if sha256 else yarax.digest(fd, info, data)
+                )
                 outcome = outcome._replace(file_type=yarax.file_type(data))
             return outcome._replace(disk=info.st_size), digest
     except yarax.ReadFailed as failed:
         return failed.outcome, None
+
+
+def match_digest(
+    state: ProcessState,
+    job: ScanJob,
+    name: str,
+    fd: int,
+    info: os.stat_result,
+    data: Union[bytes, memoryview],
+) -> str:
+    """The sha256 of a match's bytes. To hash a large file takes longer
+    than to scan it, so the hash is kept with the file's stamp, for the
+    next search it matches while it has that stamp."""
+    stamp = filerecord.stamp(info)
+    known = job.digests.get(name)
+    if known is not None and known[0] == stamp:
+        return known[1]
+    digest = yarax.digest(fd, info, data)
+    if (
+        len(data) > yarax.SMALL_FILE
+        # One just written could change again under the same stamp.
+        and not changed_since(info.st_ctime_ns, time.time_ns())
+    ):
+        state.hashed[name] = stamp, digest
+    return digest
 
 
 def verify_file(
@@ -463,6 +499,9 @@ def verify_file(
                     settings,
                     deadline,
                     source is not None,
+                    partial(match_digest, state, job, name, fd, info)
+                    if fetched == name
+                    else None,
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
@@ -489,7 +528,9 @@ def verify_file(
         state.slot.end()
 
 
-Reply = Tuple[List[Result], Optional[Tuple[str, str]]]
+Reply = Tuple[
+    List[Result], Optional[Tuple[str, str]], Dict[str, Tuple[str, str]]
+]
 
 
 def scan_batch(
@@ -504,6 +545,7 @@ def scan_batch(
     started = time.process_time_ns()
     settings = Settings.now()
     results: List[Result] = []
+    state.hashed = {}
     state.slot.batch(True)
     try:
         try:
@@ -512,7 +554,7 @@ def scan_batch(
                 lambda: load_scanner(state, job.raw_yara, settings),
             )
         except yarax.RuleRejected as exc:
-            return results, ("rejected", str(exc)[:500])
+            return results, ("rejected", str(exc)[:500]), {}
         state.journal.start(files)
         state.plugins.pin(job.pin)
         try:
@@ -522,14 +564,14 @@ def scan_batch(
                         state, job, loaded, name, settings, records
                     )
                 except CandidateChanged as exc:
-                    return results, ("changed", str(exc))
+                    return results, ("changed", str(exc)), {}
                 results.append((name, outcome, meta))
                 state.journal.add(results[-1])
                 state.slot.cpu_ns.value = time.process_time_ns() - started
         finally:
             state.plugins.cleanup()
             state.journal.finish()
-        return results, None
+        return results, None, state.hashed
     finally:
         state.slot.cpu_ns.value = time.process_time_ns() - started
         state.slot.batch(False)
@@ -537,7 +579,7 @@ def scan_batch(
 
 def settle(reply: Reply) -> List[Result]:
     """The results of a batch, or the error that ends the attempt."""
-    results, error = reply
+    results, error, _ = reply
     if error is None:
         return results
     kind, message = error
@@ -641,6 +683,7 @@ class ScanProcess:
                     )
                     self.stop()
                 results.extend(settle(reply))
+                results.hashed = reply[2]
                 return results
             self.stop()
             results.extend(lost)

@@ -2,8 +2,10 @@
 outside, and what it settles when the process is lost. The process
 itself is exercised in test_completion."""
 
+import hashlib
 import mmap
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -155,7 +157,9 @@ def test_process_is_replaced_after_an_engine_fault(
     child = process.process = Child()
     outcome = yarax.Outcome(yarax.ERROR if reason else yarax.NO_MATCH, reason)
     monkeypatch.setattr(
-        process, "_wait", lambda *args: (([("a", outcome, None)], None), [])
+        process,
+        "_wait",
+        lambda *args: (([("a", outcome, None)], None, {}), []),
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
@@ -283,6 +287,49 @@ def test_worker_reports_small_file_that_grows_while_read(
             with yarax.scan_open(fd, os.fstat(fd)):
                 pass
     assert failed.value.outcome.reason == "changed_while_reading"
+
+
+def test_a_large_match_is_hashed_once_while_its_stamp_holds(
+    tmp_path, monkeypatch
+):
+    hashed = []
+    real = yarax.digest
+    monkeypatch.setattr(
+        yarax, "digest", lambda *args: hashed.append(1) or real(*args)
+    )
+    large, small = tmp_path / "large", tmp_path / "small"
+    large.write_bytes(b"needle" + bytes(yarax.SMALL_FILE))
+    small.write_bytes(b"needle")
+    files = [str(large), str(small)]
+    now = time.time_ns() - 3600 * 10**9
+    monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    no_config = SimpleNamespace(get_plugin_config=lambda name: {})
+    state = scanworker.ProcessState(None, PluginManager("", no_config))
+
+    def scan(digests):
+        job = scanworker.ScanJob(
+            "query",
+            'rule marker { strings: $a = "needle" condition: $a }',
+            0,
+            digests=digests,
+        )
+        results, error, new = scanworker.scan_batch(state, job, files, {})
+        assert error is None
+        shown = [meta["sha256"]["display_text"] for _, _, meta in results]
+        assert shown == [
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (large, small)
+        ]
+        return new
+
+    assert scan({}) == {}  # Written after "now": it may change yet.
+    now += 7200 * 10**9
+    known = scan({})
+    assert list(known) == [str(large)]
+    hashed.clear()
+    assert scan(known) == {} and len(hashed) == 1  # the small one
+    large.write_bytes(b"needle!" + bytes(yarax.SMALL_FILE))
+    assert list(scan(known)) == [str(large)]
 
 
 def test_worker_opens_each_file_once(tmp_path, monkeypatch):

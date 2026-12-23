@@ -394,6 +394,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         vouched=complete
         and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )
+    agent.db.save_digests(results.hashed)
 
 
 def run_claim(db: Database, group: str, claim: Claim) -> None:
