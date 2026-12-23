@@ -4,7 +4,9 @@ itself is exercised in test_completion."""
 
 import hashlib
 import mmap
+import multiprocessing
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -366,6 +368,34 @@ def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
         assert scan(one, known) == (digest, {})
         assert scan(other, known)[0] == unlike
     assert scan({}, None)[1] == {}  # Not asked for: none kept.
+
+
+def test_a_process_started_early_reads_its_settings_at_the_first_batch(
+    monkeypatch, tmp_path
+):
+    made = threading.Event()
+
+    def refuse(*args):  # This process must not offer itself to the OOM killer.
+        raise OSError
+
+    monkeypatch.setattr(scanworker, "open", refuse, raising=False)
+    monkeypatch.setattr(scanworker, "setup_logging", lambda: None)
+    monkeypatch.setattr(scanworker, "Database", lambda: None)
+    monkeypatch.setattr(
+        scanworker, "ProcessState", lambda *args, **kwargs: made.set() or 1
+    )
+    monkeypatch.setattr(scanworker, "scan_batch", lambda state, job: job)
+    monkeypatch.setattr(scanworker.resource, "setrlimit", lambda *args: None)
+    conn, child = multiprocessing.Pipe()
+    main = threading.Thread(
+        target=scanworker._main, args=(child, None, str(tmp_path / "journal"))
+    )
+    main.start()
+    assert not made.wait(0.2)
+    conn.send(("batch",))
+    assert conn.recv() == "batch" and made.is_set()
+    conn.close()
+    main.join()
 
 
 def test_worker_opens_each_file_once(tmp_path, monkeypatch):

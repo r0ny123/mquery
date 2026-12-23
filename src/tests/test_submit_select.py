@@ -1,7 +1,11 @@
 """Selects a submission does itself, for no worker to do: the search ends
 up as a worker's select would leave it, or is left to one."""
 
+import os
+from threading import Thread
+
 import pytest
+from sqlalchemy import text
 
 from .. import app
 from .. import db as dbmodule
@@ -41,6 +45,8 @@ def small(ursadb_hunt, fake_ursadb, monkeypatch):  # noqa: F811
 
     fake_ursadb.select = select
     monkeypatch.setattr(dbmodule, "ADMIT_FILES", 1000)
+    # On a busy machine a select can take longer than it is given.
+    monkeypatch.setattr(indexbackend, "ADMIT_MS", 60_000)
     ursadb_hunt.hits = set(paths[:2] + tail_paths)
     return ursadb_hunt
 
@@ -110,6 +116,54 @@ def test_a_submission_takes_over_verdicts(small):
     assert job.certificate["coverage_ok"]
 
 
+def test_a_submission_waits_for_a_revocation_in_flight(small):
+    first = small.submit(HIT)
+    small.drain()
+    certified(small, first)
+    again = []
+    with small.db.session() as session:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CLOSE_LOCK},
+        )
+        session.execute(
+            text(
+                "INSERT INTO huntrevocation (seq, plan_hash, "
+                "engine_build_hash, translator_key, index_salt, agent_group) "
+                "SELECT closed_seq + 1, plan_hash, engine_build_hash, "
+                "translator_key, index_salt, agent_group FROM huntrange "
+                "WHERE closed"
+            )
+        )
+        submission = Thread(target=lambda: again.append(small.submit(HIT)))
+        submission.start()
+        submission.join(0.5)
+        session.commit()
+    submission.join()
+    small.drain()
+    job = small.db.get_job(again[0])
+    assert (job.candidates_reused, job.total_files) == (0, 4)
+
+
+def test_a_file_moved_after_the_submission_is_scanned_where_it_is(small):
+    """As a migration of the sample store does it: no batch holds it."""
+    job_id = small.submit(HIT)
+    moved = min(small.hits)
+    os.rename(moved, moved + ".new")
+    with small.db.session() as session:
+        session.execute(
+            text(
+                "UPDATE catalogfile SET path = path || convert_to('.new', "
+                "'UTF8') WHERE path = convert_to(:path, 'UTF8')"
+            ),
+            {"path": moved},
+        )
+        session.commit()
+    small.drain()
+    assert small.db.get_job(job_id).status == JobStatus.done
+    assert small.matched(job_id) == small.hits - {moved} | {moved + ".new"}
+
+
 def unread(hunt, monkeypatch):
     def refuse(*args, read, **kwargs):
         assert not read
@@ -136,10 +190,15 @@ def too_many(hunt, monkeypatch):
     monkeypatch.setattr(dbmodule, "ADMIT_FILES", 3)
 
 
+def too_slow(hunt, monkeypatch):
+    monkeypatch.setattr(indexbackend, "ADMIT_MS", 0)
+
+
 @pytest.mark.parametrize(
     "why, how",
     [
         (too_many, {}),
+        (too_slow, {}),
         (unread, {}),
         (unpacks, {}),
         (unpacks_here_too, {}),

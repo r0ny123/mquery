@@ -22,6 +22,8 @@ from .models.yarax import YaraxJob, YaraxRuleset
 # Files of a shared sweep's batch that a member's own select leaves out,
 # in the member's outcome counts.
 INDEX_EXCLUDED = "index_excluded"
+# Candidate ids the database packs into one value for their digest.
+DIGEST_IDS = 1 << 16
 
 
 def _json_hash(value: Any) -> str:
@@ -172,12 +174,13 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
                 if count == id_count == sum(tally.values()):
                     covered_batches[member] += 1
 
-    # As candidate_digest has it: no list of the ids leaves the database.
-    selected, valid, required_seen, inherited_seen, digest = (
-        connection.execute(
-            text(
-                SCOPE
-                + """
+    # The bytes of candidate_digest, some at a time.
+    selected = valid = required_seen = inherited_seen = 0
+    digest = sha256()
+    with connection.execute(
+        text(
+            SCOPE
+            + """
             , chosen AS (
                 SELECT DISTINCT ON (n.id) n.id, s.id IS NOT NULL AS valid,
                        s.mandatory AND NOT s.inherited AS required, s.inherited
@@ -192,22 +195,27 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
             SELECT count(*), count(*) FILTER (WHERE valid),
                    count(*) FILTER (WHERE required),
                    count(*) FILTER (WHERE inherited),
-                   encode(sha256(coalesce(
-                       string_agg(int8send(id), '' ORDER BY id), ''
-                   )), 'hex')
-            FROM chosen
+                   string_agg(int8send(id), '' ORDER BY id)
+            FROM (SELECT *, (row_number() OVER (ORDER BY id) - 1) / :packed
+                      AS part FROM chosen) AS parts
+            GROUP BY part ORDER BY part
             """
-            ),
-            params,
-        ).one()
-    )
+        ).execution_options(yield_per=1),
+        dict(params, packed=DIGEST_IDS),
+    ) as rows:
+        for count, in_scope, required_ids, reused, ids in rows:
+            selected += count
+            valid += in_scope
+            required_seen += required_ids
+            inherited_seen += reused
+            digest.update(ids)
     # An id counts once even if two batches hold it.
     inherited -= inherited_seen
     return ScopeEvidence(
         dict(
             fields,
             candidate_count=selected,
-            candidate_digest=digest,
+            candidate_digest=digest.hexdigest(),
         ),
         counts,
         covered_batches,

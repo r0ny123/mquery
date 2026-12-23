@@ -199,12 +199,11 @@ class Agent:
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
-        if known is None or len(files) <= BATCH_SIZE:  # With the hashes.
-            stored, stamps, digests = self.db.sources_and_stamps(
-                files, self.group_id, tail_watermark, ids
-            )
-        else:
-            (stored, stamps), digests = known, None
+        stored, stamps = known or self.db.sources_and_stamps(
+            files, self.group_id, tail_watermark, ids
+        )
+        # Not for a big batch: its files are small, or many.
+        digests = self.db.digests(files) if len(files) <= BATCH_SIZE else None
         return scanworker.run(
             scanworker.ScanJob(
                 job.id,

@@ -1230,7 +1230,7 @@ class Database:
             files, known = step.files, None
             if files is None and step.part != SELECT_PART:
                 # In id order, as the batch lists them. Catalog rows are never
-                # deleted, nor their paths changed.
+                # deleted, and a store migration waits for queued batches.
                 rows = session.exec(
                     select(
                         CatalogFile.id,
@@ -1501,11 +1501,13 @@ class Database:
         token: str,
         part: int,
         start: int,
-        names: List[str],
+        names: Optional[List[str]],
         ids: Optional[List[int]],
         now: int,
     ) -> Dict[str, Any]:
-        """A batch row of a select, staged at position `start`."""
+        """A batch row of a select, staged at position `start`. Without
+        `names` its ids name the files (see lease)."""
+        listed = list(map(str, ids or [])) if names is None else names
         job, step, dataset = claimed
         return dict(
             dataset_id=dataset.id,
@@ -1514,15 +1516,15 @@ class Database:
             part=part,
             # The job's lane: the select may have aged.
             lane=lanes.PRIORITY[job.lane],
-            count=len(names),
+            count=len(listed),
             token=f"{token}:{part}",
             timeout=step.timeout,
             state=STAGED,
             queued_at=now,
             attempts=0,
             start_offset=start,
-            end_offset=start + len(names),
-            manifest_sha256=manifest_digest(names),
+            end_offset=start + len(listed),
+            manifest_sha256=manifest_digest(listed),
             files=names,
             candidate_ids=ids,
             filtered=0,
@@ -1755,7 +1757,7 @@ class Database:
                 f"admitted-{dataset.id}",
                 part,
                 start,
-                found.names[start:end],
+                None,
                 found.ids[start:end],
                 now,
             )
@@ -3061,8 +3063,11 @@ class Database:
             found: Dict[str, indexbackend.Selected] = {}
             if later and lane != lanes.SWEEP and self._narrowed(agents):
                 if ledger is not None:
-                    # What begin_select reads: closes are serialized, so
-                    # all up to the committed maximum are committed.
+                    # As begin_select reads it.
+                    session.execute(
+                        text("SELECT pg_advisory_xact_lock_shared(:key)"),
+                        {"key": indexbackend.CLOSE_LOCK},
+                    )
                     reuse_seq = session.execute(
                         sa_select(indexbackend.last_place())
                     ).scalar_one()
@@ -3970,17 +3975,14 @@ class Database:
         agent_group: str,
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
-    ) -> Tuple[
-        Dict[str, str], Dict[str, str], Optional[Dict[str, Tuple[str, str]]]
-    ]:
+    ) -> Tuple[Dict[str, str], Dict[str, str]]:
         """What a scan of `paths` needs of the group's catalog: the stored
         samples with the paths they were added from (as stored_sources),
-        each raw file's latest registered stamp up to `tail_watermark`,
-        when it has one, and the hashes of a few files, with the stamps
-        they had (see save_digests). The `ids` of the paths, when known,
-        find them faster."""
+        and each raw file's latest registered stamp up to
+        `tail_watermark`, when it has one. The `ids` of the paths, when
+        known, find them faster."""
         with self.session() as session:
-            sources, stamps = sources_and_stamps(
+            return sources_and_stamps(
                 session.exec(
                     select(
                         CatalogFile.id,
@@ -3998,22 +4000,21 @@ class Database:
                 ),
                 tail_watermark,
             )
-            digests: Optional[Dict[str, Tuple[str, str]]] = None
-            if len(paths) <= BATCH_SIZE:  # More are small files, or many.
-                digests = {
-                    path: (stamp, sha256)
-                    for path, stamp, sha256 in session.exec(
-                        select(
-                            YaraxFilePath.path,
-                            YaraxFilePath.stamp,
-                            YaraxFilePath.sha256,
-                        ).where(
-                            col(YaraxFilePath.path)
-                            == func.any([p for p in paths if encodable(p)])
-                        )
-                    )
-                }
-        return sources, stamps, digests
+
+    def digests(self, paths: List[str]) -> Dict[str, Tuple[str, str]]:
+        """The stamps and hashes save_digests kept of `paths`."""
+        with self.session() as session:
+            rows = session.exec(
+                select(
+                    YaraxFilePath.path,
+                    YaraxFilePath.stamp,
+                    YaraxFilePath.sha256,
+                ).where(
+                    col(YaraxFilePath.path)
+                    == func.any([p for p in paths if encodable(p)])
+                )
+            )
+            return {path: (stamp, sha256) for path, stamp, sha256 in rows}
 
     def save_digests(self, digests: Dict[str, Tuple[str, str]]) -> None:
         """Remember the stamp and sha256 of files read as a whole, so that

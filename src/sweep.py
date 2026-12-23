@@ -860,7 +860,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     # search.
     exceptions: List[List[str]] = []
     names = [files[i] for i in todo]
-    stored, raw_stamps, _ = agent.db.sources_and_stamps(
+    stored, raw_stamps = agent.db.sources_and_stamps(
         names, agent.group_id, claim.tail_watermark
     )
 

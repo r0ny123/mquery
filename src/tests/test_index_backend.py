@@ -610,6 +610,7 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
     )
     fake_ursadb.select = lambda *args: ([ids[0]], True)
     job_id = ursadb_hunt.submit(full_run=True)
+    monkeypatch.setattr(huntcertificate, "DIGEST_IDS", 1)
     assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
     ursadb_hunt.drain()
     detail = app.job_info(job_id)
