@@ -190,7 +190,7 @@ class ScopeEvidence(NamedTuple):
 
 
 def catalog_evidence(
-    session: Session, work: Job
+    session: Session, work: Job, scope: str = COUNTED_SCOPE
 ) -> tuple[dict[str, Any], int, int, int]:
     """The catalog side of the certificate, read as of the scope pin:
     its fields, the inherited, the required and the active unindexed
@@ -206,7 +206,7 @@ def catalog_evidence(
     ).all()
     catalog, raw, retired, inherited, required, unindexed = connection.execute(
         text(
-            COUNTED_SCOPE
+            scope
             + """
             SELECT coalesce(sum(n) FILTER (WHERE NOT retired), 0)::bigint,
                    coalesce(sum(n) FILTER (WHERE NOT retired AND raw),
@@ -433,8 +433,8 @@ def _pending_canary(
 
 
 def verify(session: Session, job_id: str) -> bool:
-    """Replay the catalog scope of a finished job and check the stored
-    counts against it. The candidate IDs are not kept once the certificate
+    """Replay the catalog scope of a finished job, row by row, and check
+    the stored counts against it. The candidate IDs are not kept once the certificate
     is stored (only their digest), so those are not replayed. A sweep
     member the index narrowed has no digest: its own IDs are not kept."""
     job = session.exec(select(Job).where(Job.id == job_id)).one_or_none()
@@ -444,7 +444,7 @@ def verify(session: Session, job_id: str) -> bool:
     if work is None:
         return False
     cert = job.certificate
-    fields, *_ = catalog_evidence(session, work)
+    fields, *_ = catalog_evidence(session, work, SCOPE)
     counts = cert["outcome_counts"]
     reused, excluded = counts["reused"], counts["index_excluded"]
     return (

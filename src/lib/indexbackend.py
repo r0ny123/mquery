@@ -667,7 +667,7 @@ ROWS_UP_TO = """
     ) AS k ON true
     CROSS JOIN LATERAL (
         SELECT count(*) AS files, count(source) AS stored FROM catalogfile
-        WHERE agent_group = {group} AND id > coalesce(k.last_id, 0)
+        WHERE agent_group = {group} AND id > coalesce(k.last_id, -1)
           AND id <= {last}
     ) AS t
 """
@@ -1346,7 +1346,7 @@ def select_dataset(
                 claim.tail_watermark,
                 ir,
                 job.pinned_ns,
-                CatalogFile.path,
+                CatalogFile.size,
                 progress,
                 remaining_ms,
                 ledger,
@@ -1355,15 +1355,15 @@ def select_dataset(
                 with_ids=True,
                 floor=floor,
             )
-            expected = 0
+            expected = parts = 0
             while chunk := list(islice(candidates, pop_size)):
-                ids = [id for id, _ in chunk]
-                names = [name for _, name in chunk]
                 staging_started = monotonic_ns()
-                if not agent.db.stage_batches(
-                    job.id, claim.token, expected, names, candidate_ids=ids
-                ):
+                staged = agent.db.stage_batches(
+                    job.id, claim.token, parts, expected, chunk
+                )
+                if not staged:
                     return
+                parts += staged
                 expected += len(chunk)
                 renew()
                 staging_ns += monotonic_ns() - staging_started

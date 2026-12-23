@@ -8,6 +8,7 @@ from sqlalchemy.exc import DBAPIError, NoResultFound
 
 from .db import (
     BATCH_SIZE,
+    STREAM_LONG_FILES,
     FILTERED,
     Claim,
     Database,
@@ -318,8 +319,9 @@ def search_step(db: Database, group: str, claim: Claim):
         raise
 
 
-# Candidates a select queues at a time.
-POP_SIZE = 20 * BATCH_SIZE
+# Candidates a select queues at a time: enough that the first ones tell a
+# long select from others.
+POP_SIZE = STREAM_LONG_FILES
 
 
 def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:

@@ -2034,9 +2034,7 @@ def test_a_late_staged_batch_does_not_enter_a_blind_stream(
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
     job_id = hunt.submit()
     late = db.lease("default")
-    assert db.stage_batches(
-        job_id, late.token, 0, paths[:1], candidate_ids=ids[:1]
-    )
+    assert db.stage_batches(job_id, late.token, 0, 0, [(ids[0], 5)]) == 1
     _expire(db, job_id, late)
     monkeypatch.setattr(tasks.PluginManager, "changes_bytes", True)
     hunt.drain()
@@ -2617,9 +2615,9 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         events.append(("look up", ids))
         return result
 
-    def stage(*args, candidate_ids):
-        events.append(("stage", args[-2], args[-1], candidate_ids))
-        return True
+    def stage(job, token, part, start, files):
+        events.append(("stage", part, start, files))
+        return 1
 
     session.exec.side_effect = lookup
     # The closing order the search began at, and a worker that keeps bytes.
@@ -2628,11 +2626,11 @@ def test_narrow_select_stages_before_the_next_id_chunk(
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [
         ("look up", [1, 2, 3]),
-        ("stage", 0, ["raw", "unindexed"], [1, 2]),
+        ("stage", 0, 0, [(1, "raw"), (2, "unindexed")]),
         ("look up", [4, 5, 6]),
-        ("stage", 2, ["active", "active again"], [4, 6]),
+        ("stage", 1, 2, [(4, "active"), (6, "active again")]),
         ("look up", [7]),
-        ("stage", 4, ["tail"], [7]),
+        ("stage", 2, 4, [(7, "tail")]),
     ]
     agent.db.record_select.assert_called_once_with(
         job.id, "t", 5, ANY, 0, 1, [3]
@@ -3030,9 +3028,9 @@ def test_ursadb_routing_keeps_admission_candidates_and_matches(
     batches = []
     stage = db.stage_batches
 
-    def record_batch(job_id, token, position, files, **kwargs):
-        batches.append(list(files))
-        return stage(job_id, token, position, files, **kwargs)
+    def record_batch(job_id, token, part, start, files):
+        batches.append([id for id, _ in files])
+        return stage(job_id, token, part, start, files)
 
     monkeypatch.setattr(db, "stage_batches", record_batch)
     monkeypatch.setenv("LANES_ENABLED", "false")
@@ -3054,7 +3052,7 @@ def test_ursadb_routing_keeps_admission_candidates_and_matches(
     assert job.estimate["corpus_bytes"] == 10_006
     assert job.byte_budget == 10
     assert len(selected) == 3 and selected[0] == selected[1] == selected[2]
-    assert batches == [[paths[0], tail_paths[0]]] * 2
+    assert batches == [[ids[0], tail[0]]] * 2
     assert (
         ursadb_lanes.matched(baseline)
         == ursadb_lanes.matched(routed)
