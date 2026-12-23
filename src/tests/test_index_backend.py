@@ -215,15 +215,15 @@ def fake_ursadb(monkeypatch):
 def test_parse_manifest():
     base, delta = SegmentSpec("/b", "a" * 64), SegmentSpec("/d", "b" * 64)
     good = {
-        "version": 1,
+        "version": 2,
         "base_segments": [base._asdict()],
         "delta_segments": [delta._asdict()],
     }
     assert indexbackend.parse_manifest(good) == [base, delta]
     for bad in [
         "not-a-dict",
-        {**good, "version": 2},
-        {"version": 1, "base_segments": []},
+        {**good, "version": 1},
+        {"version": 2, "base_segments": []},
         {**good, "base_segments": [{"path": "", "sha256": "a" * 64}]},
         {**good, "base_segments": [{"path": "/x", "sha256": "bad"}]},
         {**good, "delta_segments": ["/x"]},
@@ -343,7 +343,7 @@ def test_admission_and_worker_share_one_open(fake_ursadb, tmp_path):
         file_count=1,
         not_indexed=[],
         manifest={
-            "version": 1,
+            "version": 2,
             "base_segments": [entry],
             "delta_segments": [],
         },
@@ -2603,7 +2603,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
         agent_group="default",
         generation=1,
         watermark=2,
-        manifest={"version": 1, "base_segments": [], "delta_segments": []},
+        manifest={"version": 2, "base_segments": [], "delta_segments": []},
         file_count=0,
         not_indexed=[2],
     )
@@ -2667,7 +2667,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         agent_group="default",
         generation=1,
         watermark=6,
-        manifest={"version": 1, "base_segments": [], "delta_segments": []},
+        manifest={"version": 2, "base_segments": [], "delta_segments": []},
         file_count=5,
         not_indexed=[2],
     )

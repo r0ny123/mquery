@@ -1647,6 +1647,37 @@ def test_kill9_drill_across_all_stages(ursadb_env, tmp_path):
         assert ursadb.select([s.path for s in current], ir) == ([cid], True)
 
 
+def test_pieces_of_another_build_are_dropped(ursadb_env, tmp_path):
+    """As a killed build leaves them when an input has changed since."""
+    ids, paths = ursadb_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
+    _, staging = indexer.group_dirs(ursadb_env.data_dir, "default")
+    scratch = staging / f"s2-build-delta-0-{ids[-1]}.s2seg"
+    scratch.mkdir()
+    manifest = tmp_path / "manifest"
+    indexer._write_manifest(manifest, [(ids[0], paths[0])])
+    _build(ursadb_env.ursadb_bin, tmp_path / "piece", manifest)
+    shutil.copy(tmp_path / "piece", scratch / "0.piece")
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+
+
+def test_a_damaged_page_fails_the_search(ursadb_env):
+    ursadb_env.add_files([("a", b"NEEDLE_1 " * 50), ("b", b"other " * 50)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    (spec,) = indexer._retained_specs(ursadb_env.db, "default")
+    data = bytearray(Path(spec.path).read_bytes())
+    data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
+    os.chmod(spec.path, 0o600)
+    Path(spec.path).write_bytes(data)
+    job = ursadb_env.submit(
+        'rule a { strings: $a = "NEEDLE_1" condition: $a }'
+    )
+    ursadb_env.drain_jobs()
+    found = ursadb_env.db.get_job(job)
+    assert found.status == JobStatus.incomplete
+    assert "checksum" in found.error
+
+
 def test_orphaned_ursadb_child_keeps_the_group_locked(ursadb_env, tmp_path):
     _random_files(ursadb_env, 4)
     started = tmp_path / "started"
@@ -1918,7 +1949,7 @@ def test_pin_does_not_wait_for_a_publish(ursadb_env):
                 " watermark, manifest, file_count, current) VALUES"
                 " ('default', 2, :w, :m, 1, true)"
             ),
-            {"w": gen1.watermark, "m": '{"version": 1}'},
+            {"w": gen1.watermark, "m": '{"version": 2}'},
         )
         with ursadb_env.db.session() as session:
             session.execute(text("SET LOCAL lock_timeout = '2s'"))

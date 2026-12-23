@@ -73,7 +73,7 @@ URSADB = "s2"
 EVERY_FILE = "{}"
 # The IR of a search that selects every file.
 ALL = json.dumps("all")
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 # ursadb-core's capability bit of a segment built from only part of gram space.
 CAP_SLICE = 16
 # ursadb-core's capability bit of a chunked segment.
@@ -216,10 +216,13 @@ def verify_segment(
 
 
 def parse_manifest(raw: Any) -> List[SegmentSpec]:
-    """The segments of a manifest: {"version": 1, "base_segments": [...],
+    """The segments of a manifest: {"version": 2, "base_segments": [...],
     "delta_segments": [...]}, each a {"path", "sha256", "size"} object."""
     if not isinstance(raw, dict) or raw.get("version") != MANIFEST_VERSION:
-        raise BackendError("Unsupported generation manifest")
+        raise BackendError(
+            "This index was built by a development version of mquery 2.0,"
+            " which this version cannot read"
+        )
     specs = []
     for field in ("base_segments", "delta_segments"):
         items = raw.get(field)

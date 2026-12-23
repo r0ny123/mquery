@@ -16,6 +16,7 @@ depends_on = None
 def upgrade() -> None:
     op.execute("SET lock_timeout = '10s'")
     op.drop_table("verifiedsegment")
+    op.execute("RESET lock_timeout")
 
 
 def downgrade() -> None:

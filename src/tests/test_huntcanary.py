@@ -309,7 +309,7 @@ def indexed(tmp_path):
         id=3,
         generation=1,
         manifest={
-            "version": 1,
+            "version": 2,
             "base_segments": [spec._asdict()],
             "delta_segments": [],
         },

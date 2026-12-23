@@ -317,7 +317,16 @@ def _make_segment(
     built = not staged.exists()
     if built:
         cmd = [exe, args[0], str(staged), *args[1:]]
-        _run_ursadb([*cmd, "--scratch", str(staging_dir)], lock_fd)
+        cmd += ["--scratch", str(staging_dir)]
+        try:
+            _run_ursadb(cmd, lock_fd)
+        except _UrsadbCommandError as exc:
+            # What a killed run left is of no use once an input or an
+            # option changed.
+            if "belongs to another build" not in exc.detail:
+                raise
+            _remove(staging_dir / f"s2-{args[0]}-{staged.name}")
+            _run_ursadb(cmd, lock_fd)
     # One filesystem: the rename is atomic and leaves the file unchanged.
     placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
     os.rename(fs_path(str(staged)), fs_path(str(placed)))
@@ -1016,12 +1025,12 @@ def _real_paths(paths: Sequence[str]) -> Iterator[str]:
     folders: Dict[str, str] = {}
     for path in paths:
         folder, name = os.path.split(path)
-        if name in ("", ".", "..") or os.path.islink(path):
-            yield os.path.realpath(path)
-            continue
         if folder not in folders:
             folders[folder] = os.path.realpath(folder)
-        yield os.path.join(folders[folder], name)
+        real = os.path.join(folders[folder], name)
+        if name in ("", ".", "..") or os.path.islink(real):
+            real = os.path.realpath(real)
+        yield real
 
 
 def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
