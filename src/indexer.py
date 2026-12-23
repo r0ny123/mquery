@@ -818,6 +818,8 @@ def rollback_generation(
         tgt_id, manifest = tgt.id, tgt.manifest
     # Verify before taking row locks, which would stall searches.
     specs = indexbackend.parse_manifest(manifest)
+    # Refuses, as a search would, one that failed its scrub.
+    indexbackend.open_segments(specs)
     for spec in specs:
         failure = verify_for_scrub(spec)
         if failure is not None:

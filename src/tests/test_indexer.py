@@ -1769,6 +1769,16 @@ def test_rollback_drill(ursadb_env):
         }
         assert gen_pin == gens[2]
 
+    # Never to a segment that searches refuse.
+    with ursadb_env.db.session() as session:
+        old = session.get(IndexGeneration, gens[1])
+        (spec,) = indexbackend.parse_manifest(old.manifest)
+    stamp = indexbackend._stamp(indexbackend._identity(spec.path))
+    indexbackend.write_scrub_receipt(spec.path, (stamp, "bad page"))
+    with pytest.raises(BackendError, match="failed its scrub"):
+        indexer.rollback_generation(ursadb_env.db, "default")
+    indexbackend.write_scrub_receipt(spec.path, None)
+
     t0 = time.monotonic()
     rolled = indexer.rollback_generation(ursadb_env.db, "default")
     assert time.monotonic() - t0 < 15.0

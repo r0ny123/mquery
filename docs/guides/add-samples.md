@@ -78,7 +78,7 @@ docker compose exec indexer mquery-indexer verify-store /mnt/store
 docker compose logs -f indexer
 ```
 
-The indexer builds a segment from each batch of new files (up to 100,000 files, 32 GiB, or less when the build workers could not merge more in one pass; see [`--batch-mib`](../reference/cli.md#run)), merges segments of a similar size 32 at a time (small ones 4 at a time), and publishes each result as a new index generation. `Published default generation N` means the files in it are searchable. A running search keeps the generation it started with.
+The indexer builds a segment from each batch of new files (up to 100,000 files or 32 GiB; see [`--batch-mib`](../reference/cli.md#run)), merges segments of a similar size 32 at a time (small ones 4 at a time), and publishes each result as a new index generation. `Published default generation N` means the files in it are searchable. A running search keeps the generation it started with.
 
 If the build cannot read a file, the indexer logs it, leaves it out of the segment and carries on with the rest of the batch. Such a file is still scanned on every search, so it cannot be missed, and if YARA-X cannot read it either, the search counts it as an errored file.
 
