@@ -27,7 +27,6 @@ import os
 from pathlib import Path
 import shutil
 import stat
-from struct import Struct, error as StructError
 import subprocess
 import sys
 from time import sleep, time, time_ns
@@ -79,7 +78,8 @@ class Options:
     # Merge this many segments of the same size class at once.
     min_merge: int = 32
     keep_generations: int = 3
-    run_mib: Optional[int] = None
+    # Memory a build works in. Leaves the indexer room in a 4 GiB container.
+    memory_mib: int = 3072
     workers: Optional[int] = None
     # Build chunked segments, chunks of about this many bytes (None: off).
     chunk_bytes: Optional[int] = None
@@ -279,109 +279,16 @@ def compaction_inputs(
     return []
 
 
-def _compaction_kind(
-    entry: Tuple[SegmentSpec, Any],
-) -> Optional[Tuple[int, int, int, int]]:
-    spec, segment = entry
-    if not segment.capabilities & indexbackend.CAP_UNITS:
-        return None
-    # The ursadb v1 header gives the section count and table. The units
-    # section (9) starts with the window, min, average and max chunk sizes.
-    header = Struct("<8sHH20x")
-    section = Struct("<I4xQQ")
-    params = Struct("<4I")
-    try:
-        with open(fs_path(spec.path), "rb") as handle:
-            magic, version, count = header.unpack(handle.read(header.size))
-            if (magic, version) == (b"URS2SEG\0", 1):
-                table = handle.read(section.size * count)
-                for section_id, offset, size in section.iter_unpack(table):
-                    if section_id == 9 and size >= params.size:
-                        handle.seek(offset)
-                        return params.unpack(handle.read(params.size))
-    except (OSError, StructError, OverflowError) as exc:
-        raise BackendError(
-            f"Cannot read chunk parameters for {spec.path!r}"
-        ) from exc
-    raise BackendError(f"Cannot read chunk parameters for {spec.path!r}")
-
-
-def bounded(
-    batch: Sequence[Any], mib: Optional[int], cap: Optional[int] = None
-) -> List[Any]:
+def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
     """The first rows of `batch`, (id, path, source, size) rows, up to
-    the one that brings it to `mib` MiB and short of the one that would
-    take it past `cap` MiB; at least one. Sizes not known count as
+    the one that brings it to `mib` MiB. Sizes not known count as
     nothing."""
     total = 0
     for n, row in enumerate(batch):
         total += row[3] or 0
-        if cap is not None and n and total > cap << 20:
-            return list(batch[:n])
         if mib is not None and total >= mib << 20:
             return list(batch[: n + 1])
     return list(batch)
-
-
-# Best effort at keeping `ursadb build` to one merge pass: it merges this
-# many runs at once (its --fan-in default), and runs past that in extra
-# merge passes on one thread, up to half again the time.
-FAN_IN = 256
-DEFAULT_RUN_MIB = 128
-# Buffered bytes of (gram, file) pairs per input byte: about 1.8 measured
-# on executables. Random or packed data can take 7.5; its batches fall
-# back to the extra merge passes, slower but the same index.
-PAIR_DENSITY = 2
-# For the workers' runs and as much again to sort them, within the
-# indexer's default 4 GiB.
-BUILD_MEMORY_MIB = 2048
-
-
-def build_workers(opts: Options) -> int:
-    """`opts.workers`, else as ursadb counts its workers: one per CPU
-    this process may run on, at most 8."""
-    if opts.workers is not None:
-        return opts.workers
-    try:
-        return min(len(os.sched_getaffinity(0)), 8)
-    except (AttributeError, OSError):  # No affinity call, or not allowed.
-        return min(os.cpu_count() or 1, 8)
-
-
-def _run_budget(workers: int) -> Optional[Tuple[int, int]]:
-    """The largest run in MiB the workers can sort within the memory
-    budget, and the full runs to plan for in one merge pass; None if
-    not even 1 MiB runs fit. The rest is left for the partial runs a
-    worker spills when it runs out of files or takes over others': 3
-    to 5 per worker measured, though nothing bounds them."""
-    if not 0 < workers <= BUILD_MEMORY_MIB // 2:
-        return None
-    largest = BUILD_MEMORY_MIB // (2 * workers)
-    return largest, max(FAN_IN - 4 * workers, FAN_IN // 2)
-
-
-def batch_cap(opts: Options, workers: int) -> Optional[int]:
-    """With no run size set, the MiB of input the largest affordable
-    runs should build in one merge pass."""
-    budget = _run_budget(workers)
-    if opts.run_mib is not None or budget is None:
-        return None
-    return budget[0] * budget[1] // PAIR_DENSITY
-
-
-def run_mib(
-    batch: Sequence[Any], opts: Options, workers: int
-) -> Optional[int]:
-    """The run size for building `batch`: `opts.run_mib`, else the
-    smallest affordable one that should keep it to one merge pass, or
-    None while ursadb's default does."""
-    budget = _run_budget(workers)
-    if opts.run_mib is not None or budget is None:
-        return opts.run_mib
-    largest, runs = budget
-    pairs = sum(row[3] or 0 for row in batch) * PAIR_DENSITY
-    mib = min(max(-(-pairs // (runs << 20)), DEFAULT_RUN_MIB), largest)
-    return None if mib == DEFAULT_RUN_MIB else mib
 
 
 def _make_segment(
@@ -441,7 +348,6 @@ def _build_batch(
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
     opts: Options,
-    workers: int,
 ) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
@@ -473,12 +379,9 @@ def _build_batch(
         manifest = staging / f"{build_key}.manifest"
         _write_manifest(manifest, list(inputs.items()), stored)
         args = ["build", str(manifest)]
-        run = run_mib(batch, opts, workers)
-        # A run size chosen here was chosen for these workers.
-        chosen = opts.run_mib is None and run is not None
         for flag, value in (
-            ("--run-mib", run),
-            ("--workers", workers if chosen else opts.workers),
+            ("--memory-mib", opts.memory_mib),
+            ("--workers", opts.workers),
             ("--chunk-bytes", opts.chunk_bytes),
         ):
             if value is not None:
@@ -608,7 +511,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
         opened = indexbackend.open_segments(specs, db.engine)
         merge = []
         for _, run in groupby(
-            zip(specs, opened, strict=True), key=_compaction_kind
+            zip(specs, opened, strict=True),
+            key=lambda entry: entry[1].chunking,
         ):
             merge = compaction_inputs(
                 [spec for spec, _ in run], opts.min_merge
@@ -632,9 +536,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        # One count for sizing and building, should CPUs change meanwhile.
-        workers = build_workers(opts)
-        batch = bounded(batch, opts.batch_mib, batch_cap(opts, workers))
+        batch = bounded(batch, opts.batch_mib)
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
@@ -663,7 +565,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             watermark, kept = batch[-1][0], specs
             key = f"delta-{prev}-{watermark}"
             placed, built, skipped = _build_batch(
-                exe, key, batch, dirs, listed, opts, workers
+                exe, key, batch, dirs, listed, opts
             )
         if placed is not None:
             _make_fast_copy(exe, placed, dirs[2])
@@ -1304,7 +1206,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="end a batch once its files hold this many MiB",
     )
     run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
-    run_p.add_argument("--run-mib", type=int, default=None)
+    run_p.add_argument(
+        "--memory-mib",
+        type=positive_int,
+        default=defaults.memory_mib,
+        help="memory in MiB a build may work in",
+    )
     run_p.add_argument("--workers", type=int, default=None)
     run_p.add_argument(
         "--chunk-bytes",
@@ -1408,7 +1315,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             batch_mib=args.batch_mib,
             min_merge=args.min_merge,
             keep_generations=args.keep_generations,
-            run_mib=args.run_mib,
+            memory_mib=args.memory_mib,
             workers=args.workers,
             chunk_bytes=args.chunk_bytes,
             scrub_days=args.scrub_days,

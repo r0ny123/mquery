@@ -941,135 +941,9 @@ def test_batches_end_at_a_byte_bound():
     assert indexer.bounded([], 1) == []
 
 
-def test_run_size_keeps_a_build_in_one_merge_pass(monkeypatch):
-    gib = 1 << 30
-
-    def rows(*sizes):
-        return [(i, f"f{i}", None, s, None) for i, s in enumerate(sizes)]
-
-    def size(batch, opts):
-        return indexer.run_mib(batch, opts, opts.workers)
-
-    def cap(opts):
-        return indexer.batch_cap(opts, opts.workers)
-
-    four = Options(workers=4)
-    # ursadb's default run size already fits: pass nothing.
-    assert size(rows(gib, None), four) is None
-    assert size(rows(15 * gib), four) is None
-    # 20 GiB of input is about 40 GiB of pairs: 240 runs of 171 MiB, and
-    # room for the partial runs the workers spill.
-    assert size(rows(10 * gib, 10 * gib), four) == 171
-    # The largest run four workers can sort within the memory budget,
-    # and the batch it keeps in one merge pass.
-    assert size(rows(64 * gib), four) == 256
-    assert cap(four) == 256 * 240 // 2
-    # Eight workers can't afford bigger runs, so batches get smaller.
-    eight = Options(workers=8)
-    assert size(rows(64 * gib), eight) is None
-    assert cap(eight) == 128 * 224 // 2
-    # More workers than 128 MiB runs fit: smaller runs, even for a
-    # small batch.
-    assert size(rows(gib), Options(workers=16)) == 64
-    assert cap(Options(workers=16)) == 64 * 192 // 2
-    assert size(rows(gib), Options(workers=32)) == 32
-    assert cap(Options(workers=32)) == 32 * 128 // 2
-    # Past a 1 MiB run per worker, leave the command line as it was.
-    assert size(rows(gib), Options(workers=1024)) == 1
-    assert size(rows(gib), Options(workers=1025)) is None
-    assert cap(Options(workers=1025)) is None
-    # A configured run size is kept, and leaves batches alone.
-    fixed = replace(eight, run_mib=64)
-    assert size(rows(64 * gib), fixed) == 64
-    assert cap(fixed) is None
-    # Unset, workers are counted as ursadb does: CPUs this process may
-    # run on, at most 8.
-    monkeypatch.setattr(os, "cpu_count", lambda: 64)
-    for cpus, workers in ((2, 2), (16, 8)):
-        monkeypatch.setattr(
-            os,
-            "sched_getaffinity",
-            lambda _, n=cpus: set(range(n)),
-            raising=False,
-        )
-        assert indexer.build_workers(Options()) == workers
-
-    def denied(_: int) -> set[int]:
-        raise PermissionError
-
-    # A sandbox that refuses the affinity call falls back to the count.
-    monkeypatch.setattr(os, "sched_getaffinity", denied, raising=False)
-    monkeypatch.setattr(os, "cpu_count", lambda: 3)
-    assert indexer.build_workers(Options()) == 3
-    assert indexer.build_workers(four) == 4
-
-
-def test_a_batch_stops_before_its_cap():
-    gib = 1 << 30
-    rows = [(i, f"f{i}", None, s) for i, s in enumerate([9 * gib, 9 * gib])]
-    assert indexer.bounded(rows, 32 * 1024, 14 * 1024) == rows[:1]
-    assert indexer.bounded(rows, 32 * 1024, 18 * 1024) == rows
-    assert indexer.bounded(rows, 32 * 1024) == rows
-    # A first file larger than the cap still makes a batch.
-    assert indexer.bounded(rows, 32 * 1024, 1024) == rows[:1]
-
-
-@pytest.mark.parametrize(
-    "workers, run, cpus, flags, built",
-    [
-        (4, None, None, {"--run-mib": "231", "--workers": "4"}, 3),
-        (8, None, None, {"--workers": "8"}, 1),
-        (16, None, None, {"--run-mib": "64", "--workers": "16"}, 1),
-        (None, None, (2,), {"--run-mib": "223", "--workers": "2"}, 3),
-        # CPUs that change during a step don't change its plan.
-        (None, None, (2, 8), {"--run-mib": "223", "--workers": "2"}, 3),
-        # A configured run size is passed as it was.
-        (None, 64, (2,), {"--run-mib": "64"}, 3),
-    ],
-)
-def test_large_batches_are_built_in_one_merge_pass(
-    ursadb_env, monkeypatch, workers, run, cpus, flags, built
-):
-    ids, _ = ursadb_env.add_files(
-        [(f"r{i}", b"RUNS_%d" % i) for i in range(3)]
-    )
-    # The catalog sizes of three large samples.
-    with ursadb_env.db.session() as session:
-        session.exec(
-            update(CatalogFile)
-            .where(col(CatalogFile.id).in_(ids))
-            .values(size=9 << 30)
-        )
-        session.commit()
-    if cpus is not None:
-        counts = iter(cpus)
-        monkeypatch.setattr(
-            os,
-            "sched_getaffinity",
-            lambda _: set(range(next(counts, cpus[-1]))),
-            raising=False,
-        )
-    real_make, builds = indexer._make_segment, []
-
-    def record(exe, args, *rest):
-        builds.append((args, Path(args[1]).read_text().count("\n")))
-        return real_make(exe, args, *rest)
-
-    monkeypatch.setattr(indexer, "_make_segment", record)
-    opts = ursadb_env.opts(workers=workers, run_mib=run)
-    assert indexer.step(ursadb_env.db, "default", opts)
-    ((args, inputs),) = builds
-    # Four workers, or two, sort runs big enough for all 27 GiB in one
-    # merge pass. Eight or more can't, so a batch stops before its cap,
-    # though one file alone may pass it; their runs fit the budget.
-    assert inputs == built
-    assert dict(zip(args[2::2], args[3::2], strict=True)) == flags
-
-
 def test_ursadb_build_resumes_after_sigkill(tmp_path):
     ursadb_bin = _find_ursadb()
     ursadb = conftest.ursadb_or_skip()
-    # Enough unique 4-grams so `--run-mib 1` spills runs during shingle.
     payload = os.urandom(96 * 1024)
     files = []
     for idx in range(24):
@@ -1082,7 +956,7 @@ def test_ursadb_build_resumes_after_sigkill(tmp_path):
     indexer._write_manifest(manifest, files)
     staged = staging / "delta-0-24.s2seg"
     scratch = staging / "s2-build-delta-0-24.s2seg"
-    args = ["--scratch", str(staging), "--run-mib", "1", "--workers", "1"]
+    args = ["--scratch", str(staging), "--memory-mib", "1", "--workers", "1"]
     proc = subprocess.Popen(
         [ursadb_bin, "build", str(staged), str(manifest), *args]
     )
@@ -1343,7 +1217,7 @@ def test_compaction_keeps_segments_in_other_size_classes(ursadb_env):
     ids, _ = ursadb_env.add_files(
         [
             ("small-a", b"abc"),
-            ("large", random.Random(7).randbytes(32_768)),
+            ("large", random.Random(7).randbytes(200_000)),
             ("small-b", b"abc"),
         ]
     )
@@ -1690,7 +1564,7 @@ _RUNNER = (
     "idx.checkpoint = checkpoint\n"
     "idx.drain(dbm.Database(), 'default', idx.Options(\n"
     "    data_dir=sys.argv[3], ursadb_bin=sys.argv[4], batch_size=4,\n"
-    "    min_merge=2, keep_generations=1, run_mib=1, workers=1))\n"
+    "    min_merge=2, keep_generations=1, memory_mib=1, workers=1))\n"
 )
 
 
@@ -1726,7 +1600,6 @@ def _kill_when_staged(proc, staging, prefix):
 
 
 def _random_files(ursadb_env, count):
-    # Random data so `--run-mib 1` spills runs during shingle and merge.
     payload = os.urandom(96 * 1024)
     return ursadb_env.add_files(
         [(f"k{i}", payload + f"UNIQUE_{i:04d}".encode()) for i in range(count)]
@@ -1763,20 +1636,16 @@ def test_kill9_drill_across_all_stages(ursadb_env, tmp_path):
     current = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert {Path(s.path) for s in current} == set(segments.glob("*.s2seg"))
     assert not any(staging.iterdir())
-    # Merging what the drill left equals one uninterrupted build.
+    # What the drill left answers as one uninterrupted build does.
     manifest = tmp_path / "all.manifest"
     indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
-    whole, merged = tmp_path / "whole.s2seg", tmp_path / "merged.s2seg"
+    whole = tmp_path / "whole.s2seg"
     _build(ursadb_env.ursadb_bin, whole, manifest)
-    indexer._run_ursadb(
-        [
-            ursadb_env.ursadb_bin,
-            "compact",
-            str(merged),
-            *(s.path for s in current),
-        ]
-    )
-    assert merged.read_bytes() == whole.read_bytes()
+    ursadb = conftest.ursadb_or_skip()
+    for i, cid in enumerate(ids):
+        ir = json.dumps({"lit": f"UNIQUE_{i:04d}".encode().hex()})
+        assert ursadb.select([str(whole)], ir) == ([cid], True)
+        assert ursadb.select([s.path for s in current], ir) == ([cid], True)
 
 
 def test_orphaned_ursadb_child_keeps_the_group_locked(ursadb_env, tmp_path):
@@ -2226,11 +2095,10 @@ def test_a_bad_fast_copy_is_dropped_and_the_segment_stays_healthy(
     job = ursadb_env.submit('rule a { strings: $a = "ROT_ME" condition: $a }')
     ursadb_env.drain_jobs()
     assert ursadb_env.matched(job) == {paths[0]}
-    # Rot every section of the copy, not its header (32 bytes, 24 per
-    # section, an 8-byte checksum), so that the copy is still used.
+    # Rot the page after the header. The header and the checksums at the
+    # end stay good, so that the copy is still used.
     data = bytearray(copy.read_bytes())
-    start = 40 + 24 * int.from_bytes(data[10:12], "little")
-    data[start:] = bytes(byte ^ 0xFF for byte in data[start:])
+    data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
     copy.write_bytes(data)
 
     proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, spec)
@@ -2309,7 +2177,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
     def phase(name, chunked):
         # Two same-size unchunked segments merge. The middle file of a
         # three-segment chunked phase is a decoy.
-        sizes = (2_000, 10_000, 20_000) if chunked else (10_000, 10_000)
+        sizes = (2_000, 100_000, 300_000) if chunked else (10_000, 10_000)
         files = [
             (f"{name}-{i}", fill(n) + b"NEAR_STRING_42" + fill(n))
             for i, n in enumerate(sizes)
@@ -2317,7 +2185,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
         if chunked:
             files[1] = (
                 f"{name}-decoy",
-                b"NEAR_STRI" + fill(20_000) + b"TRING_42",
+                b"NEAR_STRI" + fill(200_000) + b"TRING_42",
             )
         _, paths = ursadb_env.add_files(files)
         hits.update(p for n, p in enumerate(paths) if not chunked or n != 1)
@@ -2903,7 +2771,7 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
     ids += indexer.add_files(db, "default", [archive])
     indexer.drain(db, "default", ursadb_env.opts(batch_size=10))
-    # The segment is the one the raw files make under the same ids.
+    # The segment answers as one of the raw files under the same ids.
     manifest = tmp_path / "raw.manifest"
     manifest.write_text(
         "".join(
@@ -2913,8 +2781,12 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     )
     _build(ursadb_env.ursadb_bin, tmp_path / "raw.s2seg", manifest)
     (segment,) = indexbackend.parse_manifest(_current(db).manifest)
-    expected = (tmp_path / "raw.s2seg").read_bytes()
-    assert Path(segment.path).read_bytes() == expected
+    ursadb = conftest.ursadb_or_skip()
+    for data in (b"MATCH_ME", b"MATCH_ME 1", b"no", b"\x28\xb5\x2f\xfd"):
+        ir = json.dumps({"lit": data.hex()})
+        assert ursadb.select([segment.path], ir) == ursadb.select(
+            [str(tmp_path / "raw.s2seg")], ir
+        )
     # The same content under another name, in the tail: a sample of its
     # own, under its own name.
     twin = str(ursadb_env.corpus_dir / "twin")

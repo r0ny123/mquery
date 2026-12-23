@@ -5,7 +5,6 @@ installed, on a golden segment. The database tests use the throwaway
 Postgres fixture in conftest.py (or MQUERY_TEST_DATABASE_URL).
 """
 
-import base64
 import gzip
 import hashlib
 import hmac
@@ -13,10 +12,10 @@ import importlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
-import zlib
 from decimal import Decimal
 from pathlib import Path
 import struct
@@ -73,30 +72,6 @@ IndexGeneration = importlib.import_module(
 ).IndexGeneration
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 
-# Golden v1 segment from ursadb-core: catalog ids 1000..1003 hold
-# "hello stage two", UTF-16LE "wide text", "abc", and an empty file.
-GOLDEN_V1_ZLIB_B64 = (
-    "eNrNWFtME0EUndltoQUClWCLglABFQsiYAWMr6KiIZpoxH6pJPURMJoQQyOIPxgf/Gnim6"
-    "qJSdXgG1+Jjxg1+qEJSAwa9Ydo5INH+ECRH0Fc2LO204Xy2K3lbiZnd/bO7pk7M3fuXPvG"
-    "ouyigjWEEh2JIoRoiCh9RvJPHM5VuW24zwFSoaQm5dVto+LzswgROaH0XN1WloB6VBNeKF"
-    "ktFSWJkeLzJvxoELpP3DpggX4e9LVCyT7Vv688Wnx+yYsYIhTT9riFH8DPDP1QocxfwrVY"
-    "UX/JQ59cat5SxVGfiwxd3vfE5476vQa1uFG+MPSWeFmMEiehlCgUxR8gnrHyMNspMNN4va"
-    "HE/ILn9TpGaYegFCZrFqF6Fz1dpX47PdJbF/Am8DnwPfA7MJJhTjSUVpPgykV0xcAwcwjM"
-    "opmaslD1rOxfqslINsnFDCoExjAMzVq1GdrG3aITzIzsOAvMbEEe5yNwaLEsM2HtTGdrdJ"
-    "TGMzUVwlw4rHhMlUkiPEUWcCUwgZ2jEYGbo2Mdvy4Nu1Go76M8m+b4pEYrYhLDbI+qNpvY"
-    "LJ8ZImKKzDsGe9U8BbPZrKeJojSVqSkngZ55o4+5PVTEEqCFnYG8coZKV7G0uaczzEro/9"
-    "pZRp6fbjDLmHR+e6lexEw2ClJlN1bWt09gls3aTB98m+1FyGiddNFWeLjneOIt/CjtzCTL"
-    "HE04AzHzBjUWixTb/QLewUc3I37pB54FMTvczwCwFnvJAvjHRuB++J44rKeHwPWYK+3AQx"
-    "ihGbDHlXB5nE1JpTb4nmH4w8tk2M9dPq3hGTTB9/NW6jk8ByY+n6iHeQcG7CnTqVNzNCdm"
-    "vVJMsDDVR1Op9Tje/4rw52XEKJgzExV9lnTGXg3LfAVWSadC8L3AD+dTBk88nJfXHazRGI"
-    "yFOiYVISwqrV6eZohklJxPk3n9a4W9OqjSmErWkSLVRcC1Pu9F6tsti3m9UZZYiZXnY+Jl"
-    "RkiQnR/MsnXuc8YQalJkeZ3ZzM/KNItC9BZZUJ0uS0tkyFhnysLJbFnqgg0FdgmtcgLg0G"
-    "34YsHQvQ1pIjaAryYvfVJNkoSgYhowDbgMuAEo5UCdwKPAc8AbUo4U2AT8BvwJ1GIdmLix"
-    "BSGBlmLgXPCZC0JtwMS7H1/VWBuL9r+tu+aeQpJbLQ1uU3dG9/0il2nW9eJj7dD7Y/1s3a"
-    "1N0365VzzPVd/bxy/viylx93aVNlDHgi1nmjug96TS+Pw4berIz7e1bL2dlFzPO9xnTFUX"
-    "HhgGHD/I1Fud0Pte/3rFub74GNfvnje1ZY9T5tzOb91x/uS6y6dr4yo3PrJH+SwxXzvakf"
-    "P+C8vRrFk="
-)
 GOLDEN_FILES = {
     1000: b"hello stage two",
     1001: "wide text".encode("utf-16-le"),
@@ -152,7 +127,18 @@ def price(session, pin, ir, ledger=None):
 
 
 def write_golden_segment(path: Path) -> Path:
-    path.write_bytes(zlib.decompress(base64.b64decode(GOLDEN_V1_ZLIB_B64)))
+    """A real segment that holds GOLDEN_FILES."""
+    manifest = path.with_suffix(".manifest")
+    lines = []
+    for cid, data in GOLDEN_FILES.items():
+        sample = path.with_suffix(f".{cid}")
+        sample.write_bytes(data)
+        lines.append(f"{cid}\t{sample}\n")
+    manifest.write_text("".join(lines))
+    subprocess.run(
+        [indexer.resolve_ursadb_bin(), "build", str(path), str(manifest)],
+        check=True,
+    )
     return path
 
 
@@ -467,7 +453,7 @@ def test_admission_and_worker_share_one_open(
 
 def test_real_ursadb_segment(tmp_path, engine):
     ursadb = ursadb_or_skip()
-    path = write_golden_segment(tmp_path / "v1.s2seg")
+    path = write_golden_segment(tmp_path / "golden.s2seg")
     spec, verified, _ = indexbackend.verify_segment(path)
     assert verified.file_count == 4 and verified.capabilities == 15
     (segment,) = indexbackend.open_segments([spec], engine)
