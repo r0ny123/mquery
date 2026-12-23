@@ -1102,15 +1102,30 @@ def job_diff(
     tags=["stable"],
     dependencies=[Depends(can_list_queries)],
 )
-def job_statuses(user: User = Depends(current_user)) -> JobsSchema:
-    """Returns statuses of all the jobs in the system. May take some time (> 1s)
-    when there are a lot of them.
+def job_statuses(
+    limit: Optional[int] = Query(None, ge=1, le=1000),
+    offset: int = Query(0, ge=0, lt=2**63),
+    rule_name: Optional[str] = Query(None),
+    rule_author: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    user: User = Depends(current_user),
+) -> JobsSchema:
+    """Returns statuses of all the jobs in the system, newest first. May take
+    some time (> 1s) when there are a lot of them. With a `limit`, returns a
+    page of them, from `offset` on: those with the other parameters' values.
     """
     username_filter: Optional[str] = user.name
     if UserRole.can_list_all_queries in get_user_roles(user):
         username_filter = None
-    jobs = db.get_valid_jobs(username_filter)
-    return JobsSchema(jobs=jobs)
+    if limit is None:
+        return JobsSchema(jobs=db.get_valid_jobs(username_filter))
+    jobs, total, values = db.get_jobs_page(
+        username_filter,
+        limit,
+        offset,
+        dict(rule_name=rule_name, rule_author=rule_author, status=status),
+    )
+    return JobsSchema(jobs=jobs, total=total, values=values)
 
 
 @app.delete(

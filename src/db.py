@@ -888,20 +888,75 @@ class Database:
             )
             session.commit()
 
+    @staticmethod
+    def _listed(username_filter: Optional[str]) -> List[Any]:
+        """Conditions of the jobs that lists show."""
+        where = [
+            not_(col(Job.shared_sweep)),
+            not_(col(Job.livehunt)),
+            col(Job.reference) != QUALITY_CHECK,
+        ]
+        if username_filter:
+            where.append(col(Job.rule_author) == username_filter)
+        return where
+
     def get_valid_jobs(self, username_filter: Optional[str]) -> List[Job]:
         """Retrieves valid (accessible) jobs from the database."""
         with self.session() as session:
             query = (
                 select(Job)
-                .where(not_(col(Job.shared_sweep)), not_(col(Job.livehunt)))
-                .where(Job.reference != QUALITY_CHECK)
+                .where(*self._listed(username_filter))
                 .order_by(col(Job.submitted).desc())
             )
-            if username_filter:
-                query = query.where(Job.rule_author == username_filter)
             jobs = list(session.exec(query).all())
             self._with_progress(session, jobs)
             return jobs
+
+    def get_jobs_page(
+        self,
+        username_filter: Optional[str],
+        limit: int,
+        offset: int,
+        only: Dict[str, Optional[str]],
+    ) -> Tuple[List[Job], int, Dict[str, List[str]]]:
+        """Some of the valid jobs, newest first: those whose columns have
+        the values of `only`, if set. Also how many of those there are, and
+        the values those columns have among all valid jobs."""
+        listed = self._listed(username_filter)
+        columns = {name: cast(getattr(Job, name), String) for name in only}
+        where = listed + [
+            columns[name] == value
+            for name, value in only.items()
+            if value is not None
+        ]
+        with self.session() as session:
+            jobs = list(
+                session.exec(
+                    select(Job)
+                    .where(*where)
+                    .order_by(
+                        col(Job.submitted).desc(), col(Job.internal_id).desc()
+                    )
+                    .offset(offset)
+                    .limit(limit)
+                ).all()
+            )
+            self._with_progress(session, jobs)
+            total = session.execute(
+                sa_select(func.count()).select_from(Job).where(*where)
+            ).scalar_one()
+            values = {
+                name: list(
+                    session.execute(
+                        sa_select(column)
+                        .where(*listed)
+                        .group_by(column)
+                        .order_by(column)
+                    ).scalars()
+                )
+                for name, column in columns.items()
+            }
+            return jobs, total, values
 
     def remove_query(self, job: JobId) -> None:
         """Delete the job, linked match and job agent from the database."""

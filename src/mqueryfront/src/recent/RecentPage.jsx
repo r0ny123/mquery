@@ -3,16 +3,23 @@ import SearchJobs from "./SearchJobs";
 import ErrorBoundary from "../components/ErrorBoundary";
 import api from "../api";
 
+const ITEMS_PER_PAGE = 10;
+const COLUMNS = [
+    { title: "Job name", attributeName: "rule_name" },
+    { title: "Author", attributeName: "rule_author" },
+    { title: "Status/Progress", attributeName: "status" },
+];
+
 class RecentPage extends Component {
     constructor(props) {
         super(props);
 
         this.state = {
             jobs: [],
+            total: 0,
+            values: {},
             filter: null,
-            head: [],
             activePage: 1,
-            itemsPerPage: 10,
             error: null,
         };
 
@@ -23,138 +30,78 @@ class RecentPage extends Component {
     }
 
     componentDidMount() {
-        api.get("/job")
-            .then((response) => {
-                const { jobs } = response.data;
+        this.load(1, null);
+    }
 
-                this.setState({ jobs: jobs, head: this.getHead(jobs) });
-            })
-            .catch((error) => {
-                this.setState({ error: error });
-            });
+    // Only the last page asked for is shown, and what the user does next
+    // starts from it, shown or not yet.
+    async load(activePage, filter) {
+        const request = (this.request = { activePage, filter });
+        const params = {
+            limit: ITEMS_PER_PAGE,
+            offset: (activePage - 1) * ITEMS_PER_PAGE,
+        };
+        if (filter) params[filter.name] = filter.value;
+        try {
+            const { data } = await api.get("/job", params);
+            if (request !== this.request) return;
+            const lastPage = Math.ceil(data.total / ITEMS_PER_PAGE) || 1;
+            if (activePage > lastPage) {
+                // The last job of the last page was removed.
+                this.load(lastPage, filter);
+                return;
+            }
+            this.setState({ ...data, activePage, filter, error: null });
+        } catch (error) {
+            if (request === this.request) this.setState({ error: error });
+        }
+    }
+
+    reload() {
+        return this.load(this.request.activePage, this.request.filter);
     }
 
     handlePageChange(pageNumber) {
-        this.setState({ activePage: pageNumber });
+        this.load(pageNumber, this.request.filter);
     }
 
     handleCancelJob(id) {
-        const { jobs } = this.state;
-        const index = jobs.findIndex((obj) => obj.id === id);
-
-        if (index >= 0) {
-            const newJobs = [...jobs];
-            newJobs[index].status = "cancelled";
-
-            api.delete(`/job/${id}`).then(() => {
-                this.setState({ jobs: newJobs, head: this.getHead(newJobs) });
-            });
-        }
+        api.delete(`/job/${id}`).then(() => this.reload());
     }
 
     handleRemove(id) {
-        const { jobs } = this.state;
-        const index = jobs.findIndex((obj) => obj.id === id);
-
-        if (index >= 0) {
-            const newJobs = [...jobs.slice(0, index), ...jobs.slice(index + 1)];
-
-            api.delete(`/query/${id}`).then(() => {
-                this.setState({ jobs: newJobs, head: this.getHead(newJobs) });
-            });
-        }
+        api.delete(`/query/${id}`).then(() => this.reload());
     }
 
     handleFilter(name, value, index) {
-        const { filter } = this.state;
+        const { filter } = this.request;
 
-        if (index > 0) {
-            this.setState({
-                filter: { name: name, value: value },
-                activePage: 1,
-            });
-        } else {
-            if (filter && filter.name === name)
-                this.setState({ filter: null, activePage: 1 });
-        }
+        // The first value of a column is "All".
+        if (index > 0) this.load(1, { name, value });
+        else if (filter && filter.name === name) this.load(1, null);
     }
 
-    getHead(jobs) {
+    getHead() {
+        const columns = COLUMNS.map((column) => ({
+            ...column,
+            valueList: [
+                "All",
+                ...(this.state.values[column.attributeName] || []),
+            ],
+        }));
         return [
-            {
-                title: "Job name",
-                attributeName: "rule_name",
-                valueList: this.getDistinctList(jobs, "rule_name"),
-            },
-            {
-                title: "Author",
-                attributeName: "rule_author",
-                valueList: this.getDistinctList(jobs, "rule_author"),
-            },
-            {
-                title: "Status/Progress",
-                attributeName: "status",
-                valueList: this.getDistinctList(jobs, "status"),
-            },
-            {
-                title: "Actions",
-                attributeName: "",
-                valueList: null,
-            },
+            ...columns,
+            { title: "Actions", attributeName: "", valueList: null },
         ];
     }
 
-    getDistinctList(
-        arrayOfObjects,
-        attributeName,
-        sortNumerically = false,
-        allElement = "All",
-    ) {
-        let returnList = null;
-
-        if (arrayOfObjects) {
-            returnList = arrayOfObjects
-                .map((item) => item[attributeName])
-                .filter((value, index, self) => self.indexOf(value) === index);
-
-            if (sortNumerically) returnList.sort((a, b) => a - b);
-            else returnList.sort();
-
-            returnList.unshift(allElement);
-        }
-
-        return returnList;
-    }
-
-    getJobsPage(jobs, activePage, itemsPerPage) {
-        const indexOfLastJob = activePage * itemsPerPage;
-        const indexOfFistJob = indexOfLastJob - itemsPerPage;
-        return jobs.slice(indexOfFistJob, indexOfLastJob);
-    }
-
     render() {
-        const { jobs, head, filter, itemsPerPage } = this.state;
-        let { activePage } = this.state;
-
-        let jobsFiltered = jobs;
-        if (filter) {
-            const { name, value } = filter;
-            jobsFiltered = jobs.filter((el) => el[name] === value);
-        }
-        const jobCount = jobsFiltered.length;
-
-        let jobsPage = this.getJobsPage(jobsFiltered, activePage, itemsPerPage);
-
-        // prevent from displaying empty table
-        if (jobsPage.length === 0 && activePage > 1) {
-            activePage--;
-            jobsPage = this.getJobsPage(jobsFiltered, activePage, itemsPerPage);
-        }
+        const { jobs, total, filter, activePage } = this.state;
 
         const pagination = {
             activePage: activePage,
-            itemsCountPerPage: itemsPerPage,
-            totalItemsCount: jobCount,
+            itemsCountPerPage: ITEMS_PER_PAGE,
+            totalItemsCount: total,
             pageRangeDisplayed: 5,
             onChange: this.handlePageChange,
         };
@@ -162,9 +109,9 @@ class RecentPage extends Component {
         return (
             <ErrorBoundary error={this.state.error}>
                 <SearchJobs
-                    jobs={jobsPage}
+                    jobs={jobs}
                     filter={filter}
-                    head={head}
+                    head={this.getHead()}
                     onFilter={this.handleFilter}
                     onRemove={this.handleRemove}
                     onCancel={this.handleCancelJob}
