@@ -560,8 +560,8 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
     hunt.db.watch_searches(hunt.lease_expiry())
     # The lost worker carries on with its iterator: too late, it stages
     # nothing more.
-    rest = hunt.datasets["a"][50:100]
-    assert not hunt.db.stage_batches(job_id, lost.token, 50, rest)
+    rest = [(id, 9) for id in range(51, 101)]
+    assert not hunt.db.stage_batches(job_id, lost.token, 1, 50, rest)
     assert [step.state for step in hunt.steps(job_id)] == ["queued", "staged"]
     hunt.drain()
     job = hunt.db.get_job(job_id)
@@ -577,6 +577,25 @@ def test_lost_select_is_read_again_from_the_start(hunt, monkeypatch):
         (0, 50),
         (50, 100),
         (100, 101),
+    ]
+
+
+def test_a_long_select_has_larger_batches(hunt, monkeypatch):
+    monkeypatch.setattr(tasks, "POP_SIZE", 100)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 100)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 70)
+    hunt.files("a", 230)
+    job_id = hunt.submit(NARROW)
+    hunt.drain()
+    assert hunt.db.get_job(job_id).status == JobStatus.done
+    assert hunt.scanned == hunt.datasets["a"]
+    batches = [step for step in hunt.steps(job_id) if step.part >= 0]
+    assert [(b.part, b.start_offset, b.end_offset) for b in batches] == [
+        (0, 0, 70),
+        (1, 70, 100),
+        (2, 100, 170),
+        (3, 170, 200),
+        (4, 200, 230),
     ]
 
 
@@ -649,8 +668,9 @@ def test_small_select_spreads_over_the_live_workers(
     ]
     for batch in batches:
         assert batch.state == "queued"
-        assert batch.files == names[batch.start_offset : batch.end_offset]
-        assert batch.candidate_ids == catalog_ids(hunt, batch.files)
+        assert batch.candidate_ids == catalog_ids(
+            hunt, names[batch.start_offset : batch.end_offset]
+        )
     assert len({batch.token for batch in batches}) == 4
     # A worker that loses its batch leaves it to another.
     lost = hunt.lease()

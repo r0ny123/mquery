@@ -52,6 +52,15 @@ class CatalogFile(SQLModel, table=True):
             postgresql_include=["size", "retired_ns", "superseded_by"],
         ),
         Index(
+            "ix_catalogfile_retired_stored",
+            "agent_group",
+            "id",
+            postgresql_where=text(
+                "retired_ns IS NOT NULL AND source IS NOT NULL"
+            ),
+            postgresql_include=["retired_ns"],
+        ),
+        Index(
             "ix_catalogfile_added",
             "added_ns",
             postgresql_where=text("added_ns IS NOT NULL"),
@@ -84,6 +93,19 @@ class CatalogFile(SQLModel, table=True):
     superseded_by: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
+
+
+class CatalogCount(SQLModel, table=True):
+    """How many catalog rows a group has up to an id, and how many of them
+    are stored samples: kept every few thousand rows as they are added, so
+    a search never counts the whole catalog."""
+
+    agent_group: str = Field(primary_key=True)
+    last_id: int = Field(
+        sa_column=Column(BigInteger, primary_key=True, autoincrement=False)
+    )
+    files: int = Field(sa_column=Column(BigInteger, nullable=False))
+    stored: int = Field(sa_column=Column(BigInteger, nullable=False))
 
 
 class IndexGeneration(SQLModel, table=True):

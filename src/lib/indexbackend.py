@@ -652,6 +652,54 @@ def covered_rows(
     return session.connection().execute(COVERED_ROWS, params).scalar_one()
 
 
+# Catalog ids between two kept counts, at least.
+COUNT_STEP = 4096
+# SQL: `files` and `stored` samples among the catalog rows of a group up to
+# an id, from the last count kept below it.
+ROWS_UP_TO = """
+    SELECT coalesce(k.files, 0) + t.files AS files,
+           coalesce(k.stored, 0) + t.stored AS stored
+    FROM (SELECT 1) AS one
+    LEFT JOIN LATERAL (
+        SELECT * FROM catalogcount
+        WHERE agent_group = {group} AND last_id <= {last}
+        ORDER BY last_id DESC LIMIT 1
+    ) AS k ON true
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS files, count(source) AS stored FROM catalogfile
+        WHERE agent_group = {group} AND id > coalesce(k.last_id, -1)
+          AND id <= {last}
+    ) AS t
+"""
+_ROWS_UP_TO = text(
+    "SELECT files FROM ("
+    + ROWS_UP_TO.format(group=":group", last=":last")
+    + ") AS counted"
+)
+_KEEP_COUNT = text(
+    "INSERT INTO catalogcount (agent_group, last_id, files, stored)"
+    " SELECT :group, :last, files, stored FROM ("
+    + ROWS_UP_TO.format(group=":group", last=":last")
+    + ") AS counted WHERE :last - (SELECT coalesce(max(last_id), 0)"
+    " FROM catalogcount WHERE agent_group = :group) >= :step"
+)
+
+
+def rows_up_to(session: Session, group: str, last: int) -> int:
+    """How many catalog rows the group has up to the id `last`."""
+    params = dict(group=group, last=last)
+    return session.connection().execute(_ROWS_UP_TO, params).scalar_one()
+
+
+def keep_count(session: Session, group: str, last: int) -> None:
+    """Keep the count of the group's catalog rows up to `last`, its newest,
+    unless one was kept shortly before. Call while holding the catalog lock
+    exclusively: rows are never deleted and ids commit in order, so what is
+    counted then stays true."""
+    params = dict(group=group, last=last, step=COUNT_STEP)
+    session.connection().execute(_KEEP_COUNT, params)
+
+
 def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
     retired = col(table.retired_ns)
     if pinned_ns is None:
@@ -1298,7 +1346,7 @@ def select_dataset(
                 claim.tail_watermark,
                 ir,
                 job.pinned_ns,
-                CatalogFile.path,
+                CatalogFile.size,
                 progress,
                 remaining_ms,
                 ledger,
@@ -1307,15 +1355,15 @@ def select_dataset(
                 with_ids=True,
                 floor=floor,
             )
-            expected = 0
+            expected = parts = 0
             while chunk := list(islice(candidates, pop_size)):
-                ids = [id for id, _ in chunk]
-                names = [name for _, name in chunk]
                 staging_started = monotonic_ns()
-                if not agent.db.stage_batches(
-                    job.id, claim.token, expected, names, candidate_ids=ids
-                ):
+                staged = agent.db.stage_batches(
+                    job.id, claim.token, parts, expected, chunk
+                )
+                if not staged:
                     return
+                parts += staged
                 expected += len(chunk)
                 renew()
                 staging_ns += monotonic_ns() - staging_started

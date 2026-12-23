@@ -58,6 +58,9 @@ def _slow(ruleset: YaraxRuleset) -> Tuple[str, ...]:
 
 
 BUSY = "too many YARA-X compiles are running"
+# Seconds a submission waits for its turn to compile, which mostly takes
+# milliseconds. It holds a request thread meanwhile.
+SLOT_WAIT = 2.0
 
 # Rules the translator recently gave no answer for: key -> (until, message).
 _unavailable_until: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
@@ -94,8 +97,9 @@ def compile_bounded(
     """Compile a rule as a search or a livehunt save does, storing
     nothing: in a child process, within compile_timeout, in one of
     `slots` (the compile slots unless told otherwise)."""
+    wait = 0 if slots else SLOT_WAIT
     slots = slots or compile_slots()
-    if not slots.acquire(blocking=False):
+    if not slots.acquire(timeout=wait):
         raise yarax.CompileUnavailable(BUSY)
     try:
         return yarax.compile_isolated(
@@ -373,7 +377,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
             known.id, known.error, None, translation, tkey, slow=_slow(known)
         )
     slots = compile_slots()
-    if not slots.acquire(blocking=False):
+    if not slots.acquire(timeout=SLOT_WAIT):
         return Admission(unavailable=BUSY)
     try:
         compiled = yarax.compile_isolated(
@@ -495,8 +499,9 @@ def translate_known(
     memo = _translation_memo(key, wanted)
     if memo in _unavailable_until:
         return yarax.Translation(error=_unavailable_until[memo][1])
+    wait = 0 if slots else SLOT_WAIT
     slots = slots or compile_slots()
-    if not slots.acquire(blocking=False):
+    if not slots.acquire(timeout=wait):
         return None
     try:
         translation = yarax.translate_isolated(

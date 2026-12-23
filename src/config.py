@@ -129,8 +129,8 @@ class YaraxConfig(Config):
     # that child may use; a rule that needs more is treated as rejected.
     compile_timeout = key(cast=int, required=False, default=30)
     compile_memory = key(cast=int, required=False, default=2 << 30)
-    # Compiles allowed to run at once in one web process. When they are
-    # all busy a new submission gets a "try again" answer.
+    # Compiles allowed to run at once in one web process. When they
+    # stay busy, a new submission gets a "try again" answer.
     compile_concurrency = key(cast=int, required=False, default=2)
     # Seconds to remember that the translator gave no answer for a rule,
     # so a rule it always times out on doesn't keep taking the slots.

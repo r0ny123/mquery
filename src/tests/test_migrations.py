@@ -1756,3 +1756,36 @@ def test_revocation_up_and_down(tmp_path):
             (2,)
         ]
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_catalog_counts_up_and_down(tmp_path):
+    """The upgrade counts the catalog there is, per group."""
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+    alembic(tmp_path, "upgrade", "c9d4f2a6b318")
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "insert into catalogfile (id, agent_group, path, source)"
+                " select n, case when n % 3 = 0 then 'b' else 'a' end, '',"
+                " case when n % 2 = 0 then ''::bytea end"
+                " from generate_series(1, 9000) n"
+            )
+        )
+    alembic(tmp_path, "upgrade", "head")
+    with engine.connect() as c:
+        assert c.execute(
+            text("select * from catalogcount order by agent_group, last_id")
+        ).all() == [
+            ("a", 4094, 2730, 1365),
+            ("a", 8191, 5461, 2730),
+            ("a", 8999, 6000, 3000),
+            ("b", 4095, 1365, 682),
+            ("b", 8190, 2730, 1365),
+            ("b", 9000, 3000, 1500),
+        ]
+    alembic(tmp_path, "downgrade", "c9d4f2a6b318")
+    assert not inspect(engine).has_table("catalogcount")
+    alembic(tmp_path, "upgrade", "head")

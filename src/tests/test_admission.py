@@ -4,6 +4,7 @@ child, and a rule it rejects or can't answer for is not run."""
 import importlib
 import json
 import os
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -215,7 +216,16 @@ def test_compiler_that_cannot_be_started_is_unavailable(env, monkeypatch):
     assert "could not start" in admission.admit(env.db, RULE).unavailable
 
 
+def test_a_submission_waits_for_a_compile_to_end(env, monkeypatch):
+    configure(monkeypatch, compile_concurrency=1)
+    slots = admission.compile_slots()
+    assert slots.acquire(blocking=False)
+    threading.Timer(0.2, slots.release).start()
+    assert admission.admit(env.db, RULE).ruleset_id is not None
+
+
 def test_compiles_in_flight_are_bounded(env, monkeypatch):
+    monkeypatch.setattr(admission, "SLOT_WAIT", 0)
     configure(monkeypatch, compile_concurrency=1)
     slots = admission.compile_slots()
     assert slots.acquire(blocking=False)
@@ -232,6 +242,7 @@ def test_compiles_in_flight_are_bounded(env, monkeypatch):
     finally:
         slots.release()
     monkeypatch.undo()
+    monkeypatch.setattr(admission, "SLOT_WAIT", 0)
     configure(monkeypatch, compile_concurrency=1, compile_retry_after=0)
     assert admission.admit(env.db, RULE).ruleset_id is not None
     # The slot is given back after a compile, even a failing one.

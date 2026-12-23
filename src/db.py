@@ -5,7 +5,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
 from functools import cached_property, lru_cache
-from itertools import zip_longest
+from itertools import repeat, zip_longest
 from typing import (
     Any,
     Callable,
@@ -255,7 +255,7 @@ def stream_batch_files(
 
 def _split(
     rows: Sequence[Any],
-    sizes: List[int],
+    sizes: Iterable[int],
     limit: Optional[int],
     minimum: int = 1,
 ) -> List[Sequence[Any]]:
@@ -690,12 +690,7 @@ class Database:
         closing = []
         for r in ranges:
             if (
-                session.execute(
-                    sa_select(func.count()).where(
-                        col(CatalogFile.agent_group) == r.agent_group,
-                        col(CatalogFile.id) <= r.last_id,
-                    )
-                ).scalar_one()
+                indexbackend.rows_up_to(session, r.agent_group, r.last_id)
                 == r.catalog_rows
             ):
                 closing.append(r)
@@ -774,8 +769,9 @@ class Database:
         ]
         held: Dict[int, int] = {}
         if running:
-            held = dict(
-                session.execute(
+            held = {
+                job_id: int(files)  # A sum of integers is a Decimal.
+                for job_id, files in session.execute(
                     select(  # type: ignore
                         JobDelivery.job_id, func.sum(JobDelivery.count)
                     )
@@ -783,9 +779,7 @@ class Database:
                     .where(JobDelivery.state == CLAIMED)
                     .group_by(col(JobDelivery.job_id))
                 )
-                .tuples()
-                .all()
-            )
+            }
         # A search in a shared sweep shows the sweep's progress.
         sweeps = {
             job.sweep_id
@@ -1447,53 +1441,50 @@ class Database:
         self,
         job_id: JobId,
         token: str,
+        part: int,
         start: int,
-        files: List[str],
-        *,
-        candidate_ids: Optional[List[int]] = None,
-    ) -> bool:
-        """Write candidates a select has read from its iterator, from
-        position `start` on, as batch rows. They are not work yet: the
-        select makes them so when it has read them all. Rows a lost
-        earlier lease of the select wrote are dropped with the first
+        files: Sequence[Tuple[int, Optional[int]]],
+    ) -> int:
+        """Write candidates (catalog id and size) a select has read from its
+        iterator, from position `start` on, as batch rows from `part` on, and
+        give their number: none when the select lost its lease. They are not
+        work yet: the select makes them so when it has read them all. Rows a
+        lost earlier lease of the select wrote are dropped with the first
         chunk.
 
         Each chunk renews the select's deadline: a long candidate list is
         read in many steps of the timeout each, as long as every chunk
         comes in time."""
-        if start % BATCH_SIZE:
-            raise RuntimeError("Batches must start on a batch boundary")
         if not files:
             raise RuntimeError("Invalid batch range")
+        end = start + len(files)
+        size, limit = BATCH_SIZE, None
+        if (
+            end >= STREAM_LONG_FILES
+            and not app_config.mquery.yara_limit
+            and all(bytes is not None for _, bytes in files)
+        ):  # As a long full scan's first ones.
+            size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
+        batches = _split(files, repeat(size), limit, BATCH_SIZE)
         with self.session() as session:
-            claimed = self._claimed_select(
-                session, job_id, token, start + len(files)
-            )
+            claimed = self._claimed_select(session, job_id, token, end)
             if claimed is None:
-                return False
+                return 0
             job, step, dataset = claimed
             if start == 0:
                 self._drop_stale_batches(session, dataset, token)
             now = self._clock(session)
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
-            rows = [
-                self._staged_row(
-                    claimed,
-                    token,
-                    (start + offset) // BATCH_SIZE,
-                    start + offset,
-                    files[offset : offset + BATCH_SIZE],
-                    candidate_ids[offset : offset + BATCH_SIZE]
-                    if candidate_ids is not None
-                    else None,
-                    now,
-                )
-                for offset in range(0, len(files), BATCH_SIZE)
-            ]
+            rows: List[Dict[str, Any]] = []
+            for batch in batches:
+                ids = [id for id, _ in batch]
+                row = self._staged_row(claimed, token, part, start, ids, now)
+                rows.append(row)
+                part, start = part + 1, row["end_offset"]
             session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
             session.commit()
-        return True
+        return len(rows)
 
     @staticmethod
     def _staged_row(
@@ -1501,13 +1492,11 @@ class Database:
         token: str,
         part: int,
         start: int,
-        names: Optional[List[str]],
-        ids: Optional[List[int]],
+        ids: List[int],
         now: int,
     ) -> Dict[str, Any]:
-        """A batch row of a select, staged at position `start`. Without
-        `names` its ids name the files (see lease)."""
-        listed = list(map(str, ids or [])) if names is None else names
+        """A batch row of a select, staged at position `start`. Its ids
+        name the files (see lease)."""
         job, step, dataset = claimed
         return dict(
             dataset_id=dataset.id,
@@ -1516,16 +1505,15 @@ class Database:
             part=part,
             # The job's lane: the select may have aged.
             lane=lanes.PRIORITY[job.lane],
-            count=len(listed),
+            count=len(ids),
             token=f"{token}:{part}",
             timeout=step.timeout,
             state=STAGED,
             queued_at=now,
             attempts=0,
             start_offset=start,
-            end_offset=start + len(listed),
-            manifest_sha256=manifest_digest(listed),
-            files=names,
+            end_offset=start + len(ids),
+            manifest_sha256=manifest_digest(map(str, ids)),
             candidate_ids=ids,
             filtered=0,
             matched=0,
@@ -1547,14 +1535,11 @@ class Database:
         if not workers:
             return
         staged = session.exec(
-            select(JobDelivery.files, JobDelivery.candidate_ids)
+            select(JobDelivery.candidate_ids)
             .where(mine)
             .order_by(col(JobDelivery.part))
         ).all()
-        names = [name for files, _ in staged for name in files or []]
-        ids = [id for _, found in staged for id in found or []]
-        if len(ids) != len(names):
-            return  # No catalog ids to weigh the files by.
+        ids = [id for found in staged for id in found or []]
         spans = self._spans(session, ids, workers)
         if spans is None:
             return
@@ -1569,7 +1554,6 @@ class Database:
                 token,
                 part,
                 start,
-                names[start:end],
                 ids[start:end],
                 now,
             )
@@ -1674,16 +1658,16 @@ class Database:
                 JobDelivery.state == STAGED,
                 col(JobDelivery.token).like(token + ":%"),
             )
-            staged, staged_files, last_end = session.execute(
+            staged, last_part, staged_files, last_end = session.execute(
                 select(  # type: ignore
                     func.count(),
+                    func.coalesce(func.max(JobDelivery.part), -1),
                     func.coalesce(func.sum(JobDelivery.count), 0),
                     func.coalesce(func.max(JobDelivery.end_offset), 0),
                 ).where(mine)
             ).one()
-            batches = -(-expected // BATCH_SIZE)
             if (staged, staged_files, last_end) != (
-                batches,
+                last_part + 1,
                 expected,
                 expected,
             ):
@@ -1757,7 +1741,6 @@ class Database:
                 f"admitted-{dataset.id}",
                 part,
                 start,
-                None,
                 found.ids[start:end],
                 now,
             )
@@ -3871,6 +3854,7 @@ class Database:
                     rows,
                 )
             )
+            indexbackend.keep_count(session, agent_group, max(ids))
             raw = {
                 id: row["path"]
                 for id, row in zip(ids, rows, strict=True)

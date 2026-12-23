@@ -39,7 +39,7 @@ def candidate_digest(ids: Iterable[int]) -> str:
     return digest.hexdigest()
 
 
-SCOPE = """
+_SCOPE = """
 WITH pins AS (
     SELECT b.id, b.agent_id, a.name, b.tail_watermark, b.reuse_floor,
            b.raw_rechecked_ns, b.generation_id, g.watermark, g.manifest,
@@ -58,7 +58,7 @@ WITH pins AS (
     SELECT p.id AS pin_id, n.id
     FROM pins p CROSS JOIN LATERAL unnest(p.not_indexed) AS n(id)
 ), scope AS (
-    SELECT c.id, p.agent_id, c.source IS NULL AS raw,
+    SELECT c.id, c.n, p.agent_id, c.source IS NULL AS raw,
            coalesce(c.retired_ns <= :pin, c.retired_ns IS NOT NULL) AS retired,
            c.id <= coalesce(p.reuse_floor, 0) OR
            NOT coalesce(p.blind, false) AND EXISTS (
@@ -83,11 +83,99 @@ WITH pins AS (
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL AS unindexed,
            c.id > coalesce(p.watermark, 0) OR o.id IS NOT NULL
                OR p.stream_floor IS NOT NULL AS mandatory
-    FROM pins p JOIN catalogfile c
+    FROM pins p JOIN ({rows}) AS c
       ON c.agent_group = p.name AND c.id <= p.tail_watermark
-    LEFT JOIN omitted o ON o.pin_id = p.id AND o.id = c.id
+    LEFT JOIN omitted o ON o.pin_id = p.id AND o.id = c.id AND NOT c.plain
 )
 """
+# The catalog rows of a scope, one by one.
+EACH = """
+    SELECT id, agent_group, source, retired_ns, 1 AS n, false AS plain
+    FROM catalogfile
+"""
+# The same rows, counted. A row is judged by its id, by whether it is a
+# stored sample, by when it was retired and by whether the index left it
+# out. The few retired since the pin or left out stand for themselves
+# (`odd`). Of those retired before it (`gone`) only their number matters.
+# The rest are judged alike between two of the ids a judgement compares
+# with, so the last id of each such stretch stands for all of it.
+ALIKE = f"""
+    WITH cuts AS (
+        SELECT p.id AS pin_id, p.name, p.tail_watermark, p.not_indexed,
+               (SELECT array_agg(DISTINCT least(x.id, p.tail_watermark)
+                                 ORDER BY least(x.id, p.tail_watermark))
+                FROM (
+                    SELECT unnest(ARRAY[p.tail_watermark, p.watermark,
+                                        p.reuse_floor])
+                    UNION SELECT r.last_id FROM huntrange r
+                    JOIN ledger l USING (plan_hash, engine_build_hash)
+                    WHERE r.closed AND r.agent_group = p.name
+                ) AS x(id) WHERE x.id > 0) AS ids
+        FROM pins p
+    ), since AS MATERIALIZED (  -- Read from the index alone.
+        SELECT u.pin_id, c.id FROM cuts u JOIN catalogfile c
+          ON c.agent_group = u.name AND c.id <= u.tail_watermark
+        WHERE c.retired_ns IS NOT NULL AND c.retired_ns > :pin
+    ), odd AS (
+        SELECT u.pin_id, c.id, c.agent_group, c.source, c.retired_ns,
+               width_bucket(c.id - 1, u.ids) + 1 AS part
+        FROM (
+            SELECT * FROM since
+            UNION
+            SELECT u.pin_id, o.id
+            FROM cuts u CROSS JOIN LATERAL unnest(u.not_indexed) AS o(id)
+        ) AS o JOIN cuts u USING (pin_id)
+        JOIN catalogfile c
+          ON c.id = o.id AND c.agent_group = u.name
+         AND c.id <= u.tail_watermark
+        WHERE NOT coalesce(c.retired_ns <= :pin, c.retired_ns IS NOT NULL)
+    ), gone AS (
+        SELECT pin_id, part, sum(file) AS files, sum(stored) AS stored
+        FROM (
+            SELECT u.pin_id, width_bucket(c.id - 1, u.ids) + 1 AS part,
+                   1 AS file, 0 AS stored
+            FROM cuts u JOIN catalogfile c
+              ON c.agent_group = u.name AND c.id <= u.tail_watermark
+            WHERE c.retired_ns IS NOT NULL
+              AND coalesce(c.retired_ns <= :pin, true)
+            UNION ALL
+            SELECT u.pin_id, width_bucket(c.id - 1, u.ids) + 1, 0, 1
+            FROM cuts u JOIN catalogfile c
+              ON c.agent_group = u.name AND c.id <= u.tail_watermark
+            WHERE c.retired_ns IS NOT NULL AND c.source IS NOT NULL
+              AND coalesce(c.retired_ns <= :pin, true)
+        ) AS one GROUP BY pin_id, part
+    ), apart AS (
+        SELECT pin_id, part, sum(files) AS files, sum(stored) AS stored
+        FROM (
+            SELECT * FROM gone
+            UNION ALL
+            SELECT pin_id, part, count(*), count(source)
+            FROM odd GROUP BY pin_id, part
+        ) AS two GROUP BY pin_id, part
+    ), stretches AS (
+        SELECT u.pin_id, u.name, m.part, m.id,
+               t.files - lag(t.files, 1, 0::bigint) OVER w AS files,
+               t.stored - lag(t.stored, 1, 0::bigint) OVER w AS stored
+        FROM cuts u
+        CROSS JOIN LATERAL unnest(u.ids) WITH ORDINALITY AS m(id, part)
+        CROSS JOIN LATERAL ({indexbackend.ROWS_UP_TO.format(group="u.name", last="m.id")}) AS t
+        WINDOW w AS (PARTITION BY u.pin_id ORDER BY m.part)
+    )
+    SELECT id, agent_group, source, retired_ns, 1 AS n, false AS plain
+    FROM odd
+    UNION ALL
+    SELECT s.id, s.name, k.source, k.retired_ns, k.n, true
+    FROM stretches s LEFT JOIN gone g USING (pin_id, part)
+    LEFT JOIN apart a USING (pin_id, part)
+    CROSS JOIN LATERAL (VALUES
+        (NULL::bytea, 0, g.files),
+        ('', NULL, s.stored - coalesce(a.stored, 0)),
+        (NULL, NULL, s.files - s.stored - coalesce(a.files - a.stored, 0))
+    ) AS k(source, retired_ns, n)
+"""
+SCOPE = _SCOPE.format(rows=EACH)
+COUNTED_SCOPE = _SCOPE.format(rows=ALIKE)
 
 
 class ScopeEvidence(NamedTuple):
@@ -102,7 +190,7 @@ class ScopeEvidence(NamedTuple):
 
 
 def catalog_evidence(
-    session: Session, work: Job
+    session: Session, work: Job, scope: str = COUNTED_SCOPE
 ) -> tuple[dict[str, Any], int, int, int]:
     """The catalog side of the certificate, read as of the scope pin:
     its fields, the inherited, the required and the active unindexed
@@ -118,16 +206,18 @@ def catalog_evidence(
     ).all()
     catalog, raw, retired, inherited, required, unindexed = connection.execute(
         text(
-            SCOPE
+            scope
             + """
-            SELECT count(*) FILTER (WHERE NOT retired),
-                   count(*) FILTER (WHERE raw AND NOT retired),
-                   count(*) FILTER (WHERE retired),
-                   count(*) FILTER (WHERE inherited AND NOT retired),
-                   count(*) FILTER (WHERE mandatory AND NOT retired
-                                    AND NOT inherited),
-                   count(*) FILTER (WHERE unindexed AND NOT retired
-                                    AND NOT inherited)
+            SELECT coalesce(sum(n) FILTER (WHERE NOT retired), 0)::bigint,
+                   coalesce(sum(n) FILTER (WHERE NOT retired AND raw),
+                            0)::bigint,
+                   coalesce(sum(n) FILTER (WHERE retired), 0)::bigint,
+                   coalesce(sum(n) FILTER (WHERE NOT retired AND inherited),
+                            0)::bigint,
+                   coalesce(sum(n) FILTER (WHERE NOT retired AND mandatory
+                                           AND NOT inherited), 0)::bigint,
+                   coalesce(sum(n) FILTER (WHERE NOT retired AND unindexed
+                                           AND NOT inherited), 0)::bigint
             FROM scope
             """
         ),
@@ -343,8 +433,8 @@ def _pending_canary(
 
 
 def verify(session: Session, job_id: str) -> bool:
-    """Replay the catalog scope of a finished job and check the stored
-    counts against it. The candidate IDs are not kept once the certificate
+    """Replay the catalog scope of a finished job, row by row, and check
+    the stored counts against it. The candidate IDs are not kept once the certificate
     is stored (only their digest), so those are not replayed. A sweep
     member the index narrowed has no digest: its own IDs are not kept."""
     job = session.exec(select(Job).where(Job.id == job_id)).one_or_none()
@@ -354,7 +444,7 @@ def verify(session: Session, job_id: str) -> bool:
     if work is None:
         return False
     cert = job.certificate
-    fields, *_ = catalog_evidence(session, work)
+    fields, *_ = catalog_evidence(session, work, SCOPE)
     counts = cert["outcome_counts"]
     reused, excluded = counts["reused"], counts["index_excluded"]
     return (
