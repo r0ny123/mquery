@@ -3624,7 +3624,7 @@ def test_recheck_stamps_a_raw_row_registered_without_one(ursadb_env):
     path.write_bytes(b"L" * 100)
     assert indexer.recheck_raw(ursadb_env.db, "default", watermark, 1000) == 1
     assert _catalog_rows(ursadb_env.db)[0] == (first, True, watermark + 1)
-    assert ursadb_env.db.raw_stamps([str(path)], "default")
+    assert ursadb_env.db.sources_and_stamps([str(path)], "default")[1]
 
 
 def test_superseding_a_raw_row_is_one_commit(ursadb_env, monkeypatch):

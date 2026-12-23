@@ -146,6 +146,7 @@ class QueryPageInner extends Component {
         // Load initial job information and start tracking results
         const response = await api.get(`/job/${this.queryHash}`);
         this.facetsFinal = false;
+        this.pollDelay = 50;
         this.setState(
             {
                 ...INITIAL_STATE,
@@ -184,7 +185,13 @@ class QueryPageInner extends Component {
             this.loadFacets();
         }
         if (!finished) {
-            this.trackJobTimeout = setTimeout(() => this.trackJob(), 1000);
+            // Most searches end within a moment: look often at first, then
+            // back off to once a second.
+            this.pollDelay = Math.min(1000, (this.pollDelay ?? 50) * 1.5);
+            this.trackJobTimeout = setTimeout(
+                () => this.trackJob(),
+                this.pollDelay,
+            );
         } else if (
             Object.values(job.certificate?.canary ?? {}).some(
                 (audit) => audit.status === "pending",

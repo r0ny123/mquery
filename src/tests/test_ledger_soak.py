@@ -121,6 +121,11 @@ class Soak:
         ).items():
             monkeypatch.setattr(dbmodule, name, size)
         monkeypatch.setattr(tasks, "POP_SIZE", 4)
+        self.setattr = monkeypatch.setattr
+        self.select_small = indexbackend.select_small
+        monkeypatch.setattr(indexbackend, "select_small", self._select_small)
+        now = SimpleNamespace(submit=lambda call, *args: call(*args))
+        monkeypatch.setattr(app, "certifier", now)
 
     # The product's surroundings.
 
@@ -271,6 +276,11 @@ class Soak:
         if blind:
             return
         ledger = (*key, group, reuse.INDEX_SALT)
+        inherited = self._inherited(ledger, self.began[search][1], seq)
+        self.selecting = (claim.job.id, group), pin, inherited
+
+    def _inherited(self, ledger, revoked, seq):
+        """What the closed ranges of a ledger lost."""
         inherited = set()
         for id, its_pin, closed, *its_ledger in self._rows(
             "SELECT j.id, r.pinned_ns, r.closed_seq, r.plan_hash,"
@@ -280,11 +290,33 @@ class Soak:
         ):
             if (
                 tuple(its_ledger) == ledger
-                and ledger not in self.began[search][1]
+                and ledger not in revoked
                 and (seq is None or closed <= seq)
             ):
-                inherited |= self.lost[id, group].get(its_pin, set())
-        self.selecting = (claim.job.id, group), pin, inherited
+                inherited |= self.lost[id, ledger[3]].get(its_pin, set())
+        return inherited
+
+    def _select_small(self, session, group, scope, ir, pin, ledger, most):
+        """The submission's own select. Its search has no id yet."""
+        inherited = set()
+        if ledger is not None:
+            *key, seq = ledger
+            ledger = (*key, group, reuse.INDEX_SALT)
+            inherited = self._inherited(ledger, self._revoked(), seq)
+            ledger = (*key, seq)
+        self.selecting, slow = ((None, group), pin, inherited), self.slow
+        self.slow = None  # Its steps would wait for the submission's locks.
+        try:
+            found = self.select_small(
+                session, group, scope, ir, pin, ledger, most
+            )
+        finally:
+            self.selecting, self.slow = None, slow
+        if found is None:
+            self.lost.pop((None, group), None)
+        else:
+            self.counts["admitted"] += 1
+        return found
 
     def _run(self, group, claim, blind=False):
         self.blind = blind
@@ -400,12 +432,19 @@ class Soak:
             if needle
             else "condition: filesize > 0"
         )
+        # Every other search that is small enough selects as it is submitted.
+        self.setattr(dbmodule, "ADMIT_FILES", b // 5 % 2 * 9 - 1)
+        revoked = self._revoked()
         self.jobs.append(
             self.hunt.submit(
                 f"rule r{rule} {{ {meta}{body} }}", full_run=b % 7 == 0
             )
         )
         self.scopes[self.jobs[-1]] = self._active()
+        for group in GROUPS:
+            if (lost := self.lost.pop((None, group), None)) is not None:
+                self.lost[self.jobs[-1], group] = lost
+                self.began[self.jobs[-1], *lost] = 1, revoked
 
     def _lease(self, a):
         for group in (GROUPS[a % 2], GROUPS[(a + 1) % 2]):
@@ -751,3 +790,4 @@ def test_searches_find_what_the_model_has(soak):
     # The runs did reach what they are for.
     assert soak.counts["reused"] and soak.counts["revoked"]
     assert soak.counts["excused"] and soak.counts["killed"]
+    assert soak.counts["admitted"]

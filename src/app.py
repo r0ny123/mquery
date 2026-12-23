@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import os
 import re
@@ -111,6 +112,10 @@ async def lifespan(app: FastAPI):
 
 
 db = Database()
+# Certifies the searches a submission finished itself, after its answer.
+# Not a BackgroundTask: those hold up the connection's next request. Python
+# finishes what is queued here before it exits.
+certifier = ThreadPoolExecutor(1)
 app = FastAPI(lifespan=lifespan)
 
 
@@ -140,8 +145,12 @@ def with_plugins() -> Iterable[PluginManager]:
 
 
 class User:
-    def __init__(self, token: Optional[Dict]) -> None:
+    def __init__(
+        self, token: Optional[Dict], auth_enabled: Optional[bool] = None
+    ) -> None:
         self.__token = token
+        # As the request began, for its role check. None: not looked up.
+        self.auth_enabled = auth_enabled
 
     @property
     def is_anonymous(self) -> bool:
@@ -168,11 +177,8 @@ class User:
 # and froze every other request until they returned.
 def current_user(authorization: Optional[str] = Header(None)) -> User:
     auth_enabled = db.config.auth_enabled
-    if not auth_enabled:
-        return User(None)
-
-    if not authorization:
-        return User(None)
+    if not auth_enabled or not authorization:
+        return User(None, auth_enabled)
 
     # 401 error object, that will force the user to re-authenticate.
     unauthorized = HTTPException(
@@ -203,7 +209,7 @@ def current_user(authorization: Optional[str] = Header(None)) -> User:
         # Invalid token means invalid signature, issuer, or just expired.
         raise unauthorized
 
-    return User(token_json)
+    return User(token_json, auth_enabled)
 
 
 def content_security_policy() -> str:
@@ -268,9 +274,11 @@ class RoleChecker:
         self.need_permissions = need_permissions
 
     def __call__(self, user: User = Depends(current_user)):
-        auth_enabled = db.config.auth_enabled
+        auth_enabled = user.auth_enabled
+        if auth_enabled is None:
+            auth_enabled = db.config.auth_enabled
         if not auth_enabled:
-            return User(None)
+            return User(None, False)
 
         all_roles = get_user_roles(user)
         if not any(role in self.need_permissions for role in all_roles):
@@ -685,6 +693,7 @@ def query(
             reuse_results=not data.full_run,
             started_ns=started,
             translate_ns=translate_ns,
+            later=certifier.submit,
         )
     except SearchTopologyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -732,8 +741,9 @@ def _rule_names(plan: translator.Plan, raw_yara: str) -> List[str]:
 
 def _refuse_slow(plan: translator.Plan, force: bool) -> None:
     slow_rules = plan.slow_rules()
-    allow_slow = db.config.query_allow_slow
-    if slow_rules and not (allow_slow and force):
+    if slow_rules and not (
+        (allow_slow := db.config.query_allow_slow) and force
+    ):
         if allow_slow:
             # Warning: "You can force a slow query" literal is used to
             # pattern match on the error message in the frontend.

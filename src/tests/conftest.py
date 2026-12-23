@@ -119,6 +119,15 @@ def forget_corpus_totals():
     importlib.import_module("..costestimate", __package__).forget()
 
 
+@pytest.fixture(autouse=True)
+def workers_select(monkeypatch):
+    """Workers do every select, as they do big ones: tests look at a
+    search between its submission and its select. Those of the selects a
+    submission does itself set ADMIT_FILES."""
+    db = importlib.import_module("..db", __package__)
+    monkeypatch.setattr(db, "ADMIT_FILES", -1)
+
+
 def reset_database(engine):
     """An empty database for the models to be created in."""
     with engine.begin() as connection:

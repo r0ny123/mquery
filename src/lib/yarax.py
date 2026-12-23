@@ -613,12 +613,13 @@ def translate_rules(
 
 _compiler_lock = threading.Lock()
 _spare: Optional[subprocess.Popen[bytes]] = None
+_warm = False
 
 
 def _start_spare() -> Optional[subprocess.Popen[bytes]]:
     try:
         return subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__)],
+            [sys.executable, os.path.abspath(__file__), "warm"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -630,18 +631,26 @@ def _start_spare() -> Optional[subprocess.Popen[bytes]]:
         return None
 
 
-@contextmanager
-def warm_compiler() -> Generator[None, None, None]:
-    """Keep one fresh interpreter waiting on stdin in the web server.
-    Only imports happen ahead of time. No child sees two requests."""
+def _replace_spare() -> None:
     global _spare
     with _compiler_lock:
-        _spare = _start_spare()
+        if _warm and _spare is None:
+            _spare = _start_spare()
+
+
+@contextmanager
+def warm_compiler() -> Generator[None, None, None]:
+    """Keep one fresh interpreter waiting on stdin in the web server. It
+    has its imports and one compile of a fixed rule behind it, which pays
+    for the engine's own setup. No child sees two requests."""
+    global _spare, _warm
+    _warm = True
+    _replace_spare()
     try:
         yield
     finally:
         with _compiler_lock:
-            child, _spare = _spare, None
+            child, _spare, _warm = _spare, None, False
         if child is not None:
             with child:
                 child.kill()
@@ -656,10 +665,10 @@ def _run_child(
     data = json.dumps(request).encode("utf-8")
     try:
         with _compiler_lock:
-            ready = _spare
-            if ready is not None:
-                _spare = _start_spare()
+            ready, _spare = _spare, None
         if ready is not None:
+            # Starting the next one takes as long as a compile.
+            threading.Thread(target=_replace_spare).start()
             with ready:
                 if ready.poll() is None:
                     try:
@@ -1478,4 +1487,11 @@ def explain_isolated(
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["warm"]:
+        # The translator is only loaded: one that hangs on a rule must not
+        # cost the compile.
+        compile_rules("rule warm { condition: true }")
+        translator_build()
     _compile_child()
+    sys.stdout.flush()
+    os._exit(0)  # The parent waits for the exit: skip the teardown.

@@ -584,7 +584,7 @@ class ScanProcess:
                 pass
             self.journal = ""
 
-    def _start(self) -> None:
+    def start(self) -> None:
         context = multiprocessing.get_context("spawn")
         self.conn, child = context.Pipe()
         # A fresh slot: the old one may still be written to by a process
@@ -613,7 +613,7 @@ class ScanProcess:
         while rest:
             if self.process is None or not self.process.is_alive():
                 self.stop()
-                self._start()
+                self.start()
             self.slot.cpu_ns.value = 0
             try:
                 reply, lost = self._wait(job, rest, records, next_file)
@@ -723,6 +723,11 @@ def run(
 ) -> ScanResults:
     """Scan a batch of a search in the worker's scan process."""
     return _process.run(job, files, records, next_file)
+
+
+def start() -> None:
+    """Start the worker's scan process ahead of its first batch."""
+    _process.start()
 
 
 def check_config() -> None:

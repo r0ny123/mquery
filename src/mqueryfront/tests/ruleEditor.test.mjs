@@ -360,5 +360,5 @@ test("an overtaken poll of the job does not start a second one", async () => {
     asked[1](running);
     asked[0](running);
     await Promise.all([first, second]);
-    assert.deepEqual(polls, [1000]);
+    assert.deepEqual(polls, [75]);
 });

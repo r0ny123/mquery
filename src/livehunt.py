@@ -489,6 +489,11 @@ def ensure(
     """The group's livehunt dataset and binding if the catalog has ids
     past its cursor. Starts the standing job of a group that came after
     the last rule edit."""
+    version = session.execute(
+        text("SELECT max(version) FROM livehuntversion")
+    ).scalar_one()
+    if version is None:
+        return None  # Livehunt has never had a rule.
     new = (
         select(CatalogFile.id)
         .where(CatalogFile.agent_group == group)
@@ -508,10 +513,7 @@ def ensure(
     agent = session.exec(
         select(AgentGroup).where(AgentGroup.name == group)
     ).one_or_none()
-    version = session.execute(
-        text("SELECT max(version) FROM livehuntversion")
-    ).scalar_one()
-    if agent is not None and version is not None:
+    if agent is not None:
         _lock(session)
         _ensure_group(session, agent, version)
 

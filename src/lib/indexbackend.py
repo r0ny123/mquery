@@ -85,6 +85,8 @@ CAP_SLICE = 16
 CAP_UNITS = 32
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
+# Milliseconds a submission spends on finding its own candidates.
+ADMIT_MS = 100
 # Reads of the current generation an admission makes before giving up.
 PIN_ATTEMPTS = 3
 # Catalog inserts and generation publishes hold this transaction lock, so
@@ -115,6 +117,10 @@ Ledger = Optional[
 # Held by a closing range from taking its place in the order until it
 # commits, and by a search while it reads where that order has got to.
 CLOSE_LOCK = 0x5332CA7B
+
+
+class TooMany(Exception):
+    """A select found more candidates than its caller asked for."""
 
 
 class PinnedScope(NamedTuple):
@@ -757,11 +763,13 @@ def _selected(
     estimate: bool = False,
     index_read: Callable[[int], None] = lambda size: None,
     floor: int = 0,
+    read: bool = True,
 ) -> Tuple[int, Optional[bytes], List[int]]:
     """The watermark, packed candidate ids and ids omitted from the index.
     None in place of the buffer means every id up to the watermark. An
     estimate skips the buffer on zero matches and requires verified
-    segments. The bytes of index read go to `index_read`. With a `floor`,
+    segments, as does one that may not `read` a segment through to check
+    it. The bytes of index read go to `index_read`. With a `floor`,
     the segments of a generation that ends at or below it are left out:
     they hold no id above it."""
     if generation_id is None:
@@ -784,7 +792,7 @@ def _selected(
         [s for s in parse_manifest(gen.manifest) if s not in old],
         session.get_bind(),
         remaining_ms=remaining_ms,
-        read=not estimate,
+        read=read and not estimate,
     )
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
@@ -852,12 +860,15 @@ def candidate_rows(
     *,
     with_ids: bool = False,
     floor: int = 0,
+    most: Optional[int] = None,
 ) -> Iterator[Any]:
     """Yield one catalog column for each candidate in the pinned scope
     above `floor` that the `ledger` does not answer. The bytes of index
     the select read go to `index_read`, and the number of candidates the
     ledger answers, with the IDs of those that matched, to `reused`.
-    With `with_ids`, yield the catalog ID alongside the value.
+    With `with_ids`, yield the catalog ID alongside the value. With
+    `most`, the select may not read segments through, and TooMany is
+    raised when it finds more candidates than that.
     """
     watermark, ids, omitted = _selected(
         session,
@@ -867,8 +878,11 @@ def candidate_rows(
         remaining_ms,
         index_read=index_read,
         floor=floor,
+        read=most is None,
     )
     assert ids is not None, "a search of every file is counted, not listed"
+    if most is not None and len(ids) // 8 + len(omitted) > most:
+        raise TooMany
     files = (
         select(  # type: ignore
             CatalogFile.id,
@@ -1065,6 +1079,87 @@ def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
             seq if seq is not None else 0,
         )
     return None
+
+
+class Selected(NamedTuple):
+    """The candidates of a group, found while the search is submitted."""
+
+    ids: List[int]
+    names: List[str]
+    lookup_ns: int
+    index_bytes: int
+    reused: int
+    matched: List[int]
+
+
+def select_small(
+    session: Session,
+    group: str,
+    scope: PinnedScope,
+    ir: str,
+    pinned_ns: int,
+    ledger: Ledger,
+    most: int,
+) -> Optional[Selected]:
+    """The candidates select_dataset would list, if there are at most
+    `most` of them and they are found within ADMIT_MS. None leaves the
+    select to a worker, whatever the reason."""
+    started = monotonic_ns()
+    if scope.tail_watermark is None or ir == ALL:
+        return None
+    index_bytes: List[int] = []
+    reused: List[int] = []
+    matched: List[int] = []
+
+    def remaining_ms() -> int:
+        ms = ADMIT_MS - (monotonic_ns() - started) // 1_000_000
+        if ms <= 0:
+            raise TooMany
+        return ms
+
+    try:
+        with session.begin_nested() as attempt:
+            set_statement_timeout(session, ADMIT_MS)
+            rows = list(
+                islice(
+                    candidate_rows(
+                        session,
+                        group,
+                        scope.generation_id,
+                        scope.tail_watermark,
+                        ir,
+                        pinned_ns,
+                        CatalogFile.path,
+                        remaining_ms=remaining_ms,
+                        ledger=ledger,
+                        index_read=index_bytes.append,
+                        reused=lambda count, ids: (
+                            reused.append(count),
+                            matched.extend(ids),
+                        ),
+                        with_ids=True,
+                        most=most,
+                    ),
+                    most + 1,
+                )
+            )
+            attempt.rollback()  # Restores the statement timeout.
+    except TooMany:
+        return None
+    except Exception as exc:
+        # Out of time, most often: the worker says so if it is an error.
+        logging.info("Leaving a select to a worker: %s", type(exc).__name__)
+        return None
+    if len(rows) > most:
+        return None
+    return Selected(
+        [id for id, _ in rows],
+        [name for _, name in rows],
+        monotonic_ns() - started,
+        sum(index_bytes),
+        sum(reused),
+        matched,
+    )
 
 
 def begin_select(
