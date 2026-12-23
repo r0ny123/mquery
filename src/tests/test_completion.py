@@ -106,6 +106,8 @@ def hunt(database_url, monkeypatch, tmp_path):
     # Samples are written right before the search is submitted, which the
     # slack for rounded timestamps would take for "changed".
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
+    # The batches the tests count.
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 50)
     real_clock = Database._clock
     monkeypatch.setattr(
         Database,

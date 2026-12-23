@@ -167,14 +167,15 @@ def unfinished():
 FILTERED = "filtered"
 MAX_SEARCH_ATTEMPTS = 3
 SEARCH_RETRY_DELAY = 5
-BATCH_SIZE = 50
+BATCH_SIZE = 100
 # Batches of one dataset in the queue at a time. The rest wait behind
 # them, so a search submitted later gets workers before an earlier,
 # bigger one has drained.
 BATCH_WINDOW = 128
-# Most candidates a submission lists itself, for no worker to select. Fewer
-# batches than BATCH_WINDOW, so all of them are queued.
-ADMIT_FILES = 20 * BATCH_SIZE
+# Most candidates a submission lists itself, for no worker to select: a
+# select by a worker costs 0.1 s of queueing. Fewer batches than
+# BATCH_WINDOW, so all of them are queued.
+ADMIT_FILES = 50 * BATCH_SIZE
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 4
@@ -1228,7 +1229,8 @@ class Database:
             step, job, dataset, binding = row
             files, known = step.files, None
             if files is None and step.part != SELECT_PART:
-                # Catalog rows are never deleted, nor their paths changed.
+                # In id order, as the batch lists them. Catalog rows are never
+                # deleted, nor their paths changed.
                 rows = session.exec(
                     select(
                         CatalogFile.id,
