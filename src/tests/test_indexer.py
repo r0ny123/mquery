@@ -35,7 +35,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import yara_x
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlmodel import Session, SQLModel, col, delete, select, update
 
 _src = Path(__file__).resolve().parents[1]
@@ -2804,6 +2804,7 @@ def test_add_command_skips_a_registered_raw_file(
     assert capsys.readouterr().out == "group=default added=0\n"
     session.add_all.assert_not_called()
 
+    session.exec.return_value = []
     indexer.main([*args, "--force"])
     assert capsys.readouterr().out == "group=default added=1\n"
 
@@ -3693,6 +3694,41 @@ def test_a_superseded_raw_row_is_no_retirement(ursadb_env):
     job = ursadb_env.db.get_job(second)
     assert (job.status, job.files_retired) == (JobStatus.done, 0)
     assert ursadb_env.matched(second) == set(paths)
+
+
+def test_jit_is_off_unless_asked_for(pg_database_url):
+    engine = dbmodule.Database().engine
+    assert event.contains(engine, "connect", dbmodule._jit_off)
+    for options, jit in ("", "off"), ("-c jit=on", "on"):
+        engine = create_engine(
+            pg_database_url, connect_args={"options": options}
+        )
+        event.listen(engine, "connect", dbmodule._jit_off)
+        with engine.connect() as connection:
+            assert connection.scalar(text("SHOW jit")) == jit
+        engine.dispose()
+
+
+def test_adding_files_stays_fast_before_postgres_has_statistics(ursadb_env):
+    """A new table has none until autovacuum looks at it. The check for
+    older rows then compared each row with each file added."""
+    db = ursadb_env.db
+    with db.session() as session:
+        session.execute(
+            text(
+                "INSERT INTO catalogfile (agent_group, path) SELECT 'default',"
+                " convert_to('/gone/' || n, 'UTF8')"
+                " FROM generate_series(1, 50000) n"
+            )
+        )
+        session.commit()
+    started = time.monotonic()
+    db.register_catalog_files("default", [f"/new/{n}" for n in range(3000)])
+    old = [f"/gone/{n}" for n in range(1, 11)]
+    ids = db.register_catalog_files("default", old)
+    assert time.monotonic() - started < 20
+    rows = {id: newer for id, retired, newer in _catalog_rows(db) if retired}
+    assert list(rows.values()) == ids
 
 
 def test_searches_while_a_raw_path_is_superseded(ursadb_env, monkeypatch):
