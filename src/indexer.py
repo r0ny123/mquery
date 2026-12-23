@@ -966,8 +966,7 @@ def gc_generations(
     return deleted
 
 
-# Files registered in one transaction. Postgres takes at most 65,535
-# parameters in a query.
+# Files registered in one transaction.
 ADD_BATCH = 10_000
 
 
@@ -985,7 +984,7 @@ def add_files(
     new rows. For raw files, skip unchanged paths unless forced."""
     for path in paths:
         _check_manifest_path(path)
-    raw = list(dict.fromkeys(os.path.realpath(path) for path in paths))
+    raw = list(dict.fromkeys(_real_paths(paths)))
     for path in raw:
         _check_input(path, probe_open=True)
     if store_dir is None:
@@ -1008,6 +1007,19 @@ def add_files(
         return ids
     _check_manifest_path(store_dir)
     return samplestore.store_samples(db, agent_group, raw, store_dir)
+
+
+def _real_paths(paths: Sequence[str]) -> Iterator[str]:
+    """The realpath of each, resolving a folder once for its files."""
+    folders: Dict[str, str] = {}
+    for path in paths:
+        folder, name = os.path.split(path)
+        if name in ("", ".", "..") or os.path.islink(path):
+            yield os.path.realpath(path)
+            continue
+        if folder not in folders:
+            folders[folder] = os.path.realpath(folder)
+        yield os.path.join(folders[folder], name)
 
 
 def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
