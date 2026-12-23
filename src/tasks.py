@@ -92,27 +92,6 @@ def opened_once(path: str, stored: bool = False):
 
 
 @contextmanager
-def candidate(
-    plugins: PluginManager,
-    pin: int,
-    name: str,
-    raw_stamp: Optional[str] = None,
-    stored: bool = False,
-):
-    """Fetch a candidate through the filter plugins and open it once.
-    Gives (path, fd, fstat of fd), or None when a plugin left
-    the file out. Raises CandidateChanged when the file is not what the
-    search was pinned to (at `pin`, see job_pin), or changes while the
-    caller reads it."""
-    path = plugins.filter(name)
-    if path is None:
-        yield None
-        return
-    with open_candidate(pin, name, path, raw_stamp, stored) as opened:
-        yield opened
-
-
-@contextmanager
 def open_candidate(
     pin: int,
     name: str,
@@ -120,7 +99,10 @@ def open_candidate(
     raw_stamp: Optional[str] = None,
     stored: bool = False,
 ):
-    """Open a candidate resolved by the filters and verify its identity."""
+    """Open a candidate the filters resolved to `path`. Gives (path, fd,
+    fstat of fd). Raises CandidateChanged when the file is not what the
+    search was pinned to (at `pin`, see job_pin), or changes while the
+    caller reads it."""
     raw_name = fs_path(name)
     if path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
@@ -212,6 +194,7 @@ class Agent:
         files: List[str],
         next_file: Callable[[], None],
         tail_watermark: Optional[int] = None,
+        ids: Optional[List[int]] = None,
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
@@ -221,7 +204,7 @@ class Agent:
                 job.raw_yara,
                 job_pin(job),
                 *self.db.sources_and_stamps(
-                    files, self.group_id, tail_watermark
+                    files, self.group_id, tail_watermark, ids
                 ),
             ),
             files,
@@ -356,7 +339,11 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
 
     started = monotonic_ns()
     results = agent.execute_yara(
-        job, files, lambda: keep(budget), claim.tail_watermark
+        job,
+        files,
+        lambda: keep(budget),
+        claim.tail_watermark,
+        claim.ids or None,
     )
     scan_ns = monotonic_ns() - started
     complete = [name for name, _, _ in results] == files
@@ -389,10 +376,6 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
                         catalog_file_id=cid,
                     )
                 )
-    vouched = True
-    if job.reuse_key:
-        with agent.db.session() as session:
-            vouched = reuse.vouches(session, job)
     agent.db.acknowledge_batch(
         job.id,
         claim.token,
@@ -408,7 +391,8 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         outcome_counts={str(job.internal_id): dict(outcomes)}
         if complete
         else None,
-        vouched=vouched and complete,
+        vouched=complete
+        and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )
 
 

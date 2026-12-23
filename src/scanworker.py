@@ -34,6 +34,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
+from json.encoder import encode_basestring_ascii
 from multiprocessing.sharedctypes import RawArray, RawValue
 from typing import (
     Any,
@@ -189,13 +190,13 @@ class Journal:
                 self._data = mmap.mmap(handle.fileno(), 0)
         self._end = 0
         self._data[0] = 0
-        self._write(files)
+        self._write(json.dumps(files))
 
-    def _write(self, line: object) -> None:
+    def _write(self, line: str) -> None:
         data = self._data
         if data is None:
             return
-        payload = (json.dumps(line) + "\n\0").encode("ascii")
+        payload = (line + "\n\0").encode("ascii")
         end = self._end + len(payload)
         if end >= len(data):
             data.resize(max(len(data) * 2, end + 1))
@@ -206,7 +207,16 @@ class Journal:
         self._end = end
 
     def add(self, result: Result) -> None:
-        self._write(result)
+        name, outcome, _ = result
+        if outcome is not None and outcome.kind == yarax.NO_MATCH:
+            # Nearly every file of a full scan: skip the general encoder.
+            fields = f'"{outcome.kind}", "", [], null, {outcome.size}'
+            self._write(
+                f"[{encode_basestring_ascii(name)},"
+                f" [{fields}, {outcome.disk}], null]"
+            )
+        else:
+            self._write(json.dumps(result))
 
     def finish(self) -> None:
         if self._data is not None:
@@ -418,7 +428,7 @@ def verify_file(
     plugin left it out), with the metadata of a match. Raises
     CandidateChanged when the file is not the one the search was pinned
     to."""
-    from .tasks import candidate, match_metadata
+    from .tasks import match_metadata, open_candidate
 
     scanner, modules = loaded
     deadline = time.monotonic() + settings.hard_timeout
@@ -427,12 +437,12 @@ def verify_file(
         source = job.stored.get(name)
         file_pin = 0 if source is not None else job.pin
         raw_stamp = None if source is not None else job.raw_stamps.get(name)
-        with candidate(
-            state.plugins, file_pin, name, raw_stamp, source is not None
-        ) as opened:
-            if opened is None:
-                return None, None
-            path, fd, info = opened
+        fetched = state.plugins.filter(name)
+        if fetched is None:
+            return None, None
+        with open_candidate(
+            file_pin, name, fetched, raw_stamp, source is not None
+        ) as (path, fd, info):
             outcome, digest = None, None
             found = records.get(name)
             if modules is not None and found is not None and source is None:

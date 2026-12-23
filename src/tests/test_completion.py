@@ -954,6 +954,36 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
     ]
 
 
+def test_batches_of_a_long_stream_grow_with_the_measured_speed(
+    hunt, monkeypatch
+):
+    ms = 10**6
+    sizes = dbmodule.stream_batch_files
+    assert sizes(10**6, 4, 3, 0) == [400] * 3  # not measured yet
+    assert sizes(10**6, 4, 3, 10 * ms) == [400] * 3  # a cold disk
+    assert sizes(10**6, 4, 2, 0.05 * ms) == [2000] * 2  # 0.1 s of work
+    assert sizes(10**6, 4, 1, 0.001 * ms) == [dbmodule.SWEEP_BATCH_FILES]
+    # Smaller towards the end, which the workers so reach together.
+    assert sizes(8000, 4, 9, 0.05 * ms) == [
+        *(1000, 875, 765, 670, 586, 513),
+        *(448, 400, 400),
+    ]
+
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 1000 * ms)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
+    hunt.files("a", 100)
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_matched) == (JobStatus.done, 100)
+    assert hunt.scanned == hunt.datasets["a"]
+    counts = [step.count for step in hunt.steps(job_id) if step.part >= 0]
+    assert counts[:4] == [4] * 4 and max(counts) > 20
+
+
 @pytest.mark.parametrize("sized, files", [(True, 4), (False, 2)])
 def test_long_stream_queues_enough_for_every_worker(
     hunt, monkeypatch, sized, files
