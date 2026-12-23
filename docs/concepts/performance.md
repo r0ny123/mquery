@@ -3,6 +3,7 @@
 This page collects the measurements behind mquery's design. Each one gives the number, what was measured and where, so you can judge how far it carries.
 
 !!! info "In short"
+    - On the same machine and 2,000 malware files, 2.0 answered a first search 2 to 3 times faster than 1.6, with the same matches. On 40,000 small files, a first search that the index narrows takes about as long as before.
     - The leased Postgres queue made a 20,000-file hunt about 4.9 times faster than Redis and rq on the same host.
     - A worker spends about 55 us of CPU per benign file instead of about 1,190 us, measured on two different hosts.
     - Reserved workers keep a selective hunt near its solo time while broad hunts run. Most numbers come from a 4-vCPU cloud container and are estimates.
@@ -20,7 +21,20 @@ This page collects the measurements behind mquery's design. Each one gives the n
 
 *Notice that the gain is largest on the many-file hunt, where the old design paid a fixed cost for every 50-file batch.*
 
-- **End-to-end hunt:** 20,000 small synthetic files, four workers, 20.81 s before and 4.21 s with the new queue and workers (4.9x). A broad hunt over Malpedia took 4.06 s before and 3.16 s now (1.29x). Both runs used libyara and the old index on the same busy host, so this is the queue and worker change alone, measured in a cloud container (estimate).
+- **1.6 against 2.0:** both complete systems ran on one 4-vCPU cloud container (estimate) with four workers each, on two sets of files: 2,000 Malpedia files (2.16 GiB) and 40,000 files of at most 1 MiB from a Linux install (0.54 GiB). The files had been read once beforehand. Fifty signator rules and two broader ones went through the web API three times in each of two separate runs. Every search matched the same files, by content, in both.
+
+    | Median search time | Malware, 1.6 | Malware, 2.0 | Small files, 1.6 | Small files, 2.0 |
+    | --- | --- | --- | --- | --- |
+    | A signator rule, first search | 0.89 s | 0.28 s | 0.31 s | 0.32 s |
+    | A signator rule, searched again | 0.70 s | 0.11 s | 0.18 s | 0.10 s |
+    | A common DOS header string, first search | 3.1 s | 1.0 s | 0.28 s | 0.27 s |
+    | The same string, searched again | 2.9 s | 0.9 s | 0.26 s | 0.15 s |
+    | `MZ` at offset 0, first search, reads every file | 4.2 s | 2.1 s | 13.7 s | 8.5 s |
+
+    The string matches 1,428 of the malware files and 10 of the small ones. On the small files the index leaves nothing to scan for the signator rules, so checking the rule takes most of a first search and 2.0 gains nothing.
+- **Where 2.0's time goes:** a signator rule's first 0.28 s on the malware is about 0.16 s of checking and compiling the rule and 0.04 s of index lookup. Scanning takes about 5 ms, because the index leaves 87 candidates over all 50 rules, where 1.6's leaves 339. A repeat skips the compile.
+- **With mquery's own sample store:** the first search of the DOS header string took 1.8 s, because the store decompresses every file it reads. Repeats took 0.4 s, because a repeated search of stored files reuses the earlier results instead of scanning again.
+- **Queue and workers alone:** 20,000 small synthetic files, four workers, 20.81 s before and 4.21 s with the new queue and workers (4.9x). A broad hunt over Malpedia took 4.06 s before and 3.16 s now (1.29x). Both runs used libyara and the old index on the same busy host, so this is the queue and worker change alone, measured in a cloud container (estimate).
 - **Where the old time went:** one old agent scanned 56,355 benign files (3.83 GiB) in 79.24 s, 711 files/s, on the quiet box. Only about 41% of its CPU was libyara rule matching. The rest was per-batch overhead: a fork, a new database connection, five SQL round trips, a rule compile and a pop, about 0.7 ms per file against about 0.5 ms of scanning.
 - **Dispatch alone:** a harness that only hands out 50-file batches to four workers measured 24 batches/s for Redis and rq, 448 for the leased Postgres table with synchronous commit, and 2,249 without it. mquery commits leases and heartbeats without waiting for the disk and results with it, so its rate lies between the two.
 - **Fault tolerance:** rq lost 15 of 20 batches when a worker host was killed. In a one-hour chaos run the leased queue served 764,705 batches (212.4/s) to 32 workers through 1,763 `kill -9` signals and 59 cancels, with 0 lost and 0 delivered twice, measured in a cloud container (estimate).
