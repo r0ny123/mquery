@@ -25,7 +25,7 @@ from unittest.mock import ANY, MagicMock
 import pytest
 from sqlalchemy import and_, create_engine, event, text, update
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, SQLModel, col, select
+from sqlmodel import SQLModel, col, select
 
 _src = Path(__file__).resolve().parents[1]
 if str(_src.parent) not in sys.path:
@@ -149,6 +149,7 @@ class FakeSegment:
         self.ids = json.loads(Path(path).read_text())
         self.file_count = len(self.ids)
         self.capabilities = 0
+        self.digest = hashlib.sha256(Path(path).read_bytes()).digest()
 
     def verify(self):
         pass
@@ -277,144 +278,65 @@ def test_resolve_ursadb_ir():
     assert indexbackend.resolve_ursadb_ir(every, yx) == '"all"'
 
 
-@pytest.fixture
-def engine(database_url):
-    """A database with only the record of verified segment files."""
-    engine = create_engine(database_url)
-    conftest.reset_database(engine)
-    SQLModel.metadata.create_all(
-        engine, [SQLModel.metadata.tables["verifiedsegment"]]
-    )
-    yield engine
-    engine.dispose()
-
-
-def _count_opens(fake_ursadb, monkeypatch):
-    """Record each ursadb open and each time a segment is read through."""
-    opened, hashed = [], []
-    real_hash = indexbackend.file_sha256
+def _count_opens(fake_ursadb):
+    """Record each ursadb open."""
+    opened = []
 
     def counting_open(path):
         opened.append(path)
         return FakeSegment(path)
 
-    def counting_hash(path, *args, **kwargs):
-        hashed.append(path)
-        return real_hash(path, *args, **kwargs)
-
     fake_ursadb.open = counting_open
-    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
-    return opened, hashed
+    return opened
 
 
-def test_open_segments_reads_through_only_a_file_that_changed(
-    fake_ursadb, tmp_path, monkeypatch, engine
+def test_open_segments_refuses_a_file_other_than_the_published(
+    fake_ursadb, tmp_path
 ):
     with pytest.raises(BackendError, match="Cannot read segment"):
         indexbackend.open_segments(
-            [SegmentSpec(str(tmp_path / "missing"), "0" * 64)], engine
+            [SegmentSpec(str(tmp_path / "missing"), "0" * 64)]
         )
     path = tmp_path / "seg"
     path.write_text("[1, 2]")
-    spec, _, _ = indexbackend.verify_segment(path)
-    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
+    spec, _ = indexbackend.verify_segment(path)
+    opened = _count_opens(fake_ursadb)
     with pytest.raises(BackendError, match="size mismatch"):
-        indexbackend.open_segments([spec._replace(size=1)], engine)
+        indexbackend.open_segments([spec._replace(size=1)])
 
     def put(content):
         new = tmp_path / "new"
         new.write_bytes(content)
         os.replace(new, path)
 
-    def cold_open():
-        # As a process that has not opened the segment yet.
-        indexbackend._OPEN.clear()
-        return indexbackend.open_segments([spec], engine)
-
-    # A file nothing remembers is read through once, by one process.
-    (segment,) = cold_open()
-    assert indexbackend.open_segments([spec], engine) == [segment]
-    cold_open()
-    assert len(opened) == 2 and len(hashed) == 1
+    # Opened once per process while the file stays the same.
+    (segment,) = indexbackend.open_segments([spec])
+    assert indexbackend.open_segments([spec]) == [segment]
+    assert len(opened) == 1
 
     # Another file of the same size at the path is refused, every time.
     put(b"[1, 3]")
     for _ in range(2):
-        with pytest.raises(BackendError, match="sha256 mismatch"):
-            indexbackend.open_segments([spec], engine)
-    assert len(opened) == 2 and len(hashed) == 3
+        with pytest.raises(BackendError, match="digest mismatch"):
+            indexbackend.open_segments([spec])
 
-    # The published bytes back, as a new file or with a new mtime, are
-    # read through once again.
+    # The published bytes back, as a new file, are opened again.
     put(b"[1, 2]")
-    (segment,) = indexbackend.open_segments([spec], engine)
-    assert segment.ids == [1, 2]
-    cold_open()
-    assert len(opened) == 4 and len(hashed) == 4
-    os.utime(path, ns=(1, 1))
-    indexbackend.open_segments([spec], engine)
-    cold_open()
-    assert len(opened) == 6 and len(hashed) == 5
-
-    # A rollback reads it through whatever is remembered.
-    indexbackend.check_segment(engine, spec, reread=True)
-    assert len(hashed) == 6
+    (segment,) = indexbackend.open_segments([spec])
+    assert segment.ids == [1, 2] and len(opened) == 4
 
     path.unlink()
-    indexbackend.open_segments([], engine)
+    indexbackend.open_segments([])
     assert str(path) not in indexbackend._OPEN
 
 
-def test_a_check_keeps_to_its_deadline(
-    fake_ursadb, tmp_path, monkeypatch, engine
-):
-    path = tmp_path / "seg"
-    path.write_text("[1, 2]")
-    spec, _, _ = indexbackend.verify_segment(path)
-    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
-
-    # It does not wait past it for a process that reads the file.
-    with Session(engine) as reader:
-        reader.execute(
-            text("SELECT pg_advisory_xact_lock(:key, hashtext(:path))"),
-            {"key": indexbackend.VERIFY_LOCK, "path": spec.path},
-        )
-        started = time.monotonic()
-        with pytest.raises(BackendError, match="still being verified"):
-            indexbackend.open_segments(
-                [spec], engine, remaining_ms=lambda: 100
-            )
-        assert time.monotonic() - started < 2
-
-    # Nor does it read on once its own time is up.
-    budget = iter([1000])
-
-    def remaining_ms():
-        for ms in budget:
-            return ms
-        raise BackendError("No time left")
-
-    with pytest.raises(BackendError, match="No time left"):
-        indexbackend.open_segments([spec], engine, remaining_ms=remaining_ms)
-    assert len(hashed) == 1
-
-    # Neither left the file verified, or open.
-    with pytest.raises(BackendError, match="not verified yet"):
-        indexbackend.open_segments([spec], engine, read=False)
-    assert not opened and len(hashed) == 1
-
-
-def test_admission_and_worker_share_one_open(
-    fake_ursadb, tmp_path, monkeypatch, engine
-):
+def test_admission_and_worker_share_one_open(fake_ursadb, tmp_path):
     path = tmp_path / "base"
     path.write_text("[1]")
-    spec, _, _ = indexbackend.verify_segment(path)
-    indexbackend.check_segment(engine, spec)
+    spec, _ = indexbackend.verify_segment(path)
     entry = spec._asdict()
-    opened, hashed = _count_opens(fake_ursadb, monkeypatch)
+    opened = _count_opens(fake_ursadb)
     session = MagicMock()
-    session.get_bind.return_value = engine
     session.get.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
@@ -448,41 +370,40 @@ def test_admission_and_worker_share_one_open(
     )
     indexbackend.select_dataset(agent, claim, lambda: None, 10)
     agent.db.open_stream.assert_called_once_with(claim.job.id, "t", 1, ANY, 0)
-    assert opened == [str(path)] and not hashed
+    assert opened == [str(path)]
 
 
-def test_real_ursadb_segment(tmp_path, engine):
+def test_real_ursadb_segment(tmp_path):
     ursadb = ursadb_or_skip()
     path = write_golden_segment(tmp_path / "golden.s2seg")
-    spec, verified, _ = indexbackend.verify_segment(path)
+    spec, verified = indexbackend.verify_segment(path)
     assert verified.file_count == 4 and verified.capabilities == 15
-    (segment,) = indexbackend.open_segments([spec], engine)
+    (segment,) = indexbackend.open_segments([spec])
     assert ursadb.select([segment], '{"lit":"68656c6c"}') == ([1000], True)
     ids, complete, touched = ursadb.select(
         [segment], '{"lit":"68656c6c"}', with_bytes=True
     )
     assert (ids, complete) == ([1000], True) and touched > 0
 
+    # A damaged file still opens, but no answer comes from a damaged page.
     data = bytearray(path.read_bytes())
-    data[64] ^= 0xFF
+    data[4096:] = bytes(byte ^ 0xFF for byte in data[4096:-4096])
+    data += path.read_bytes()[-4096:]
     path.write_bytes(bytes(data))
-    with pytest.raises(BackendError, match="sha256 mismatch"):
-        indexbackend.check_segment(engine, spec, reread=True)
-    # A publish verifies the contents, whatever their sha256.
+    (segment,) = indexbackend.open_segments([spec])
+    with pytest.raises(ValueError, match="checksum"):
+        ursadb.select([segment], '{"lit":"68656c6c"}')
     with pytest.raises(BackendError, match="verify"):
         indexbackend.verify_segment(path)
 
-    # A file that grew past the manifest size fails immediately and
-    # file_sha256 stops at the recorded size limit.
+    # A file that grew past the manifest size fails immediately.
     original = write_golden_segment(tmp_path / "grow.s2seg")
-    grown, _, _ = indexbackend.verify_segment(original)
+    grown, _ = indexbackend.verify_segment(original)
     assert grown.size == original.stat().st_size
-    assert indexbackend.file_sha256(original, limit=grown.size) == grown.sha256
     with open(original, "ab") as fh:
         fh.write(b"trailing")
-    assert indexbackend.file_sha256(original, limit=grown.size) == grown.sha256
     with pytest.raises(BackendError, match="size mismatch"):
-        indexbackend.open_segments([grown], engine)
+        indexbackend.open_segments([grown])
 
 
 @pytest.fixture
@@ -2534,7 +2455,6 @@ def test_a_segment_replaced_after_publishing_fails_the_search(
     )
     seg = ursadb_hunt.segment("seg", ids)
     ursadb_hunt.db.publish_generation("default", ids[1], [seg])
-    _, hashed = _count_opens(fake_ursadb, monkeypatch)
 
     def search():
         # By a process that has not opened the segment yet.
@@ -2543,9 +2463,7 @@ def test_a_segment_replaced_after_publishing_fails_the_search(
         ursadb_hunt.drain()
         return job_id
 
-    # Publishing read the file through: a search does not.
     assert ursadb_hunt.matched(search()) == {str(sample)}
-    assert not hashed
 
     # As long and as valid as the published one, without the sample.
     new = ursadb_hunt.segment("new", [ids[1], ids[1]])
@@ -2554,74 +2472,7 @@ def test_a_segment_replaced_after_publishing_fails_the_search(
     job_id = search()
     job = ursadb_hunt.db.get_job(job_id)
     assert job.status == JobStatus.incomplete
-    assert "sha256 mismatch" in job.error
-
-
-def test_an_estimate_leaves_reading_a_segment_through_to_the_worker(
-    ursadb_hunt, fake_ursadb, monkeypatch
-):
-    ids, (sample,) = ursadb_hunt.add_files([("sample", b"HIT")])
-    ursadb_hunt.db.publish_generation(
-        "default", ids[0], [ursadb_hunt.segment("seg", ids)]
-    )
-    # As after an upgrade, or in a process that finds the file changed.
-    with ursadb_hunt.db.session() as session:
-        session.execute(text("DELETE FROM verifiedsegment"))
-        session.commit()
-    indexbackend._OPEN.clear()
-    _, hashed = _count_opens(fake_ursadb, monkeypatch)
-    with ursadb_hunt.db.session() as session:
-        pin = indexbackend.pin(session, "default")
-        with pytest.raises(BackendError, match="not verified yet"):
-            indexbackend.candidate_bytes(
-                session,
-                "default",
-                pin.generation_id,
-                pin.tail_watermark,
-                '{"lit":"484954"}',
-                None,
-                lambda: 2000,
-            )
-    assert not hashed
-
-    job_id = ursadb_hunt.submit()
-    ursadb_hunt.drain()
-    assert ursadb_hunt.matched(job_id) == {str(sample)}
-    assert len(hashed) == 1
-
-
-def test_publish_and_a_check_can_record_a_segment_at_once(
-    ursadb_hunt, fake_ursadb
-):
-    ids, _ = ursadb_hunt.add_files([("sample", b"HIT")])
-    seg = ursadb_hunt.segment("seg", ids)
-    raced = []
-
-    def record_first(conn, cursor, statement, params, context, many):
-        # What a search that checked the file would commit just now.
-        if statement.startswith("INSERT INTO verifiedsegment") and not raced:
-            raced.append(statement)
-            other = ursadb_hunt.db.engine.raw_connection()
-            other.cursor().execute(
-                "INSERT INTO verifiedsegment VALUES (%s, 'other', 'other')",
-                (str(seg),),
-            )
-            other.commit()
-            other.close()
-
-    event.listen(ursadb_hunt.db.engine, "before_cursor_execute", record_first)
-    try:
-        gen = ursadb_hunt.db.publish_generation("default", ids[0], [seg])
-    finally:
-        event.remove(
-            ursadb_hunt.db.engine, "before_cursor_execute", record_first
-        )
-    assert raced
-    (spec,) = indexbackend.parse_manifest(gen.manifest)
-    with ursadb_hunt.db.session() as session:
-        assert session.execute(
-            text("SELECT path, sha256 FROM verifiedsegment")
-        ).all() == [(spec.path, spec.sha256)]
+    assert "digest mismatch" in job.error
 
 
 def test_real_ursadb_end_to_end(ursadb_hunt, tmp_path, monkeypatch):

@@ -4142,8 +4142,8 @@ class Database:
         built_segment: Optional[Path] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
-        segment is verified here, once; searches trust it after that for
-        as long as its file stays the one that was verified.
+        segment is verified here; searches then only check its digest and
+        the pages they read.
         The segments and `not_indexed` must cover the group's catalog ids
         up to `watermark` exactly once. Refuses a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
@@ -4151,7 +4151,7 @@ class Database:
         verification before a full idle scrub. With `expected` (a
         generation id, or 0 for none), refuses
         unless that generation is still current, and trusts a segment
-        given as the same SegmentSpec as in its manifest without hashing
+        given as the same SegmentSpec as in its manifest without verifying
         it again.
 
         Without `expected` (an import or a recovery), every id is checked
@@ -4171,7 +4171,7 @@ class Database:
                     specs = indexbackend.parse_manifest(prior.manifest)
                     trusted = {s: 0 for s in specs if s.size is not None}
         manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
-        segments, fresh, verified, held = [], [], [], 0
+        segments, fresh, held = [], [], 0
         for field, items in (
             ("base_segments", base_segments),
             ("delta_segments", delta_segments),
@@ -4181,15 +4181,14 @@ class Database:
                 if isinstance(item, SegmentSpec) and item in trusted:
                     trusted[item] += 1
                     spec = item
-                    segment = indexbackend.open_segment(item, self.engine)
+                    segment = indexbackend.open_segment(item)
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
-                    spec, segment, stamp = indexbackend.verify_segment(
+                    spec, segment = indexbackend.verify_segment(
                         path, checksums_only=path == built_segment
                     )
                     fresh.append(segment)
-                    verified.append((spec, stamp))
                 manifest[field].append(spec._asdict())
                 segments.append(segment)
                 held += segment.file_count
@@ -4202,9 +4201,7 @@ class Database:
                 for spec in indexbackend.parse_manifest(prior.manifest)
                 if not trusted.get(spec)
             ]
-            opened = [
-                indexbackend.open_segment(spec, self.engine) for spec in gone
-            ]
+            opened = [indexbackend.open_segment(spec) for spec in gone]
             replaced, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(opened, '"all"')
             )
@@ -4302,8 +4299,6 @@ class Database:
                 raw_rechecked_ns=current.raw_rechecked_ns if current else None,
             )
             session.add(gen)
-            for spec, stamp in verified:
-                indexbackend.remember(session, spec, stamp)
             session.commit()
             session.refresh(gen)
         self._catch_up(group=agent_group)

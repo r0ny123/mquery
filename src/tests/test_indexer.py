@@ -102,7 +102,7 @@ def check_inventory(db, group="default"):
         if current is not None:
             watermark = current.watermark
             specs = indexbackend.parse_manifest(current.manifest)
-            segments = indexbackend.open_segments(specs, db.engine)
+            segments = indexbackend.open_segments(specs)
             ids, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(segments, '"all"')
             )
@@ -501,7 +501,7 @@ def test_compacts_compatible_segment_runs(
         segment = tmp_path / f"sample-{cid}.s2seg"
         extra = ("--chunk-bytes", str(chunk_size)) if chunk_size else ()
         _build(ursadb_bin, segment, manifest_path, "--workers", "1", *extra)
-        spec, _, _ = indexbackend.verify_segment(segment)
+        spec, _ = indexbackend.verify_segment(segment)
         specs.append(spec)
 
     manifest = {
@@ -517,7 +517,6 @@ def test_compacts_compatible_segment_runs(
         [manifest],
     ]
     session.execute.return_value.all.return_value = []
-    monkeypatch.setattr(indexbackend, "check_segment", lambda *a, **kw: None)
     monkeypatch.setattr(indexer, "gc_generations", MagicMock())
     compact = MagicMock(wraps=indexer._run_ursadb)
     monkeypatch.setattr(indexer, "_run_ursadb", compact)
@@ -696,7 +695,7 @@ def test_a_failed_scrub_fails_closed_and_shows(scrub_env, monkeypatch, caplog):
     state = indexbackend.scrub_state(spec.path)
     assert state.failure.endswith("bad directory")
     with pytest.raises(BackendError, match="failed its scrub"):
-        indexbackend.open_segment(spec, MagicMock())
+        indexbackend.open_segment(spec)
     # A replaced file is not held to the failure of the old one.
     assert state.stamp == indexbackend._stamp(
         indexbackend._identity(spec.path)
@@ -820,7 +819,7 @@ def test_scrub_verify_command_checks_a_real_segment(ursadb_env, capsys):
     with pytest.raises(SystemExit) as stop:
         indexer.main(["scrub-verify", spec.path, "--sha256", "0" * 64])
     assert stop.value.code == indexer.SCRUB_FAILED
-    assert "sha256 mismatch" in capsys.readouterr().err
+    assert "digest mismatch" in capsys.readouterr().err
 
 
 class _Proc:
@@ -872,7 +871,7 @@ def test_the_real_scrub_child_passes_fails_and_is_killed(
     proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, bad)
     assert proc.returncode == indexer.SCRUB_FAILED
     state = indexbackend.scrub_state(spec.path)
-    assert "sha256 mismatch" in state.failure
+    assert "digest mismatch" in state.failure
     assert state.stamp == indexbackend._stamp(
         indexbackend._identity(spec.path)
     )
@@ -1186,21 +1185,21 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
     ursadb_env.add_files(
         [(f"s{i}", f"PAYLOAD_{i:03d}".encode()) for i in range(18)]
     )
-    hashed = []
-    real_hash = indexbackend.file_sha256
+    verified = []
+    real_verify = indexbackend.verify_segment
 
-    def counting_hash(path, *args, **kwargs):
-        hashed.append(Path(path).name)
-        return real_hash(path, *args, **kwargs)
+    def counting_verify(path, **kwargs):
+        verified.append(path)
+        return real_verify(path, **kwargs)
 
-    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
+    monkeypatch.setattr(indexbackend, "verify_segment", counting_verify)
     opts = ursadb_env.opts(batch_size=2, min_merge=2, keep_generations=50)
     while True:
-        before = len(hashed)
+        before = len(verified)
         if not indexer.step(ursadb_env.db, "default", opts):
             break
-        # Publishing hashes the new segment once, never the kept ones.
-        assert len(hashed) == before + 1
+        # Publishing verifies the new segment once, never the kept ones.
+        assert len(verified) == before + 1
         report = check_inventory(ursadb_env.db)
         assert report["segment_files"] + report["tail_files"] == 18
     with ursadb_env.db.session() as session:
@@ -1712,33 +1711,6 @@ def test_staging_leftovers_and_finished_output_are_reused(
     assert specs[-1].path == str(placed)
 
 
-def test_the_indexer_reads_through_what_no_search_should_wait_for(
-    ursadb_env, monkeypatch
-):
-    ursadb_env.add_files([(f"v{i}", f"VERIFY_{i}".encode()) for i in range(2)])
-    opts = ursadb_env.opts(batch_size=1, min_merge=100)
-    indexer.drain(ursadb_env.db, "default", opts)
-    # As after an upgrade: nothing remembers the files, and no process
-    # has them open.
-    with ursadb_env.db.session() as session:
-        session.execute(delete(generation.VerifiedSegment))
-        session.commit()
-    indexbackend._OPEN.clear()
-    hashed = []
-    real_hash = indexbackend.file_sha256
-
-    def counting_hash(path, *args, **kwargs):
-        hashed.append(path)
-        return real_hash(path, *args, **kwargs)
-
-    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
-    assert not indexer.step(ursadb_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
-    assert hashed == [spec.path for spec in specs]
-    indexbackend._OPEN.clear()
-    indexbackend.open_segments(specs, ursadb_env.db.engine, read=False)
-
-
 def test_a_compaction_whose_input_changed_is_not_published(
     ursadb_env, monkeypatch
 ):
@@ -1976,10 +1948,6 @@ def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(ursadb_env):
     deleted = indexer.gc_generations(ursadb_env.db, "default", segments, 2)
     assert 1 in deleted
     assert all(not p.exists() for p in gen1_paths)
-    # Only the segment files that are left are remembered as verified.
-    with ursadb_env.db.session() as session:
-        remembered = session.exec(select(generation.VerifiedSegment.path))
-        assert {Path(p) for p in remembered} == set(segments.iterdir())
 
 
 def test_gc_with_the_data_dir_spelled_differently(ursadb_env, tmp_path):
@@ -2146,7 +2114,7 @@ def test_near_on_chunked_segments(ursadb_env, monkeypatch):
             specs = indexbackend.parse_manifest(
                 _current(ursadb_env.db).manifest
             )
-            segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
+            segments = indexbackend.open_segments(specs)
             assert len(segments) == count
             assert all(
                 s.capabilities & indexbackend.CAP_UNITS for s in segments
@@ -2196,7 +2164,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
 
     def kinds():
         specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
-        segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
+        segments = indexbackend.open_segments(specs)
         return [
             bool(s.capabilities & indexbackend.CAP_UNITS) for s in segments
         ]

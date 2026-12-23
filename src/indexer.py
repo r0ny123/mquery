@@ -52,7 +52,7 @@ from . import samplestore
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import encodable, fs_path
-from .models.generation import CatalogFile, IndexGeneration, VerifiedSegment
+from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .util import setup_logging
@@ -506,9 +506,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 )
                 for spec in indexbackend.parse_manifest(manifest)
             }
-        # A segment whose file changed is read through here, where no
-        # search waits for it.
-        opened = indexbackend.open_segments(specs, db.engine)
+        opened = indexbackend.open_segments(specs)
         merge = []
         for _, run in groupby(
             zip(specs, opened, strict=True),
@@ -545,7 +543,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
             key = f"compact-{prev}-{digest.hexdigest()[:12]}"
             _clean_staging(dirs[1], key)
-            inputs = indexbackend.open_segments(merge, db.engine)
+            inputs = indexbackend.open_segments(merge)
             ids, _ = indexbackend.call_ursadb(
                 "select", lambda m: m.select(inputs, '"all"')
             )
@@ -555,7 +553,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             placed, built = _make_segment(exe, args, key, ids, dirs, listed)
             # Check that compact opened the same inputs we verified.
             try:
-                same = indexbackend.open_segments(merge, db.engine) == inputs
+                same = indexbackend.open_segments(merge) == inputs
             except BackendError:
                 same = False
             if not same:
@@ -636,9 +634,9 @@ def verify_for_scrub(spec: SegmentSpec) -> Optional[str]:
     Needs no lock: a segment is never changed after it is published.
     Gives the failure, None when it passed."""
     try:
-        checked, _, _ = indexbackend.verify_segment(spec.path)
+        checked, _ = indexbackend.verify_segment(spec.path)
         if checked.sha256 != spec.sha256:
-            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+            raise BackendError(f"Segment {spec.path!r} digest mismatch")
     except (BackendError, OSError) as exc:
         return str(exc) or type(exc).__name__
     return None
@@ -821,8 +819,9 @@ def rollback_generation(
     # Verify before taking row locks, which would stall searches.
     specs = indexbackend.parse_manifest(manifest)
     for spec in specs:
-        indexbackend.check_segment(db.engine, spec, reread=True)
-    indexbackend.open_segments(specs, db.engine)
+        failure = verify_for_scrub(spec)
+        if failure is not None:
+            raise BackendError(failure)
     with db.session() as session:
         # Same lock order as gc_generations.
         gens = session.exec(
@@ -964,18 +963,6 @@ def gc_generations(
                 path.unlink(missing_ok=True)
     except OSError as exc:
         logging.warning("Not sweeping %s: %s", fast, exc)
-    with db.session() as session:
-        session.execute(
-            delete(VerifiedSegment)
-            .where(
-                col(VerifiedSegment.path).startswith(
-                    f"{segments_dir}/", autoescape=True
-                )
-            )
-            .where(col(VerifiedSegment.path).not_in([s.path for s in kept]))
-            .execution_options(synchronize_session=False)
-        )
-        session.commit()
     return deleted
 
 

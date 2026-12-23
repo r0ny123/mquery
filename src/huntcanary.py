@@ -135,15 +135,6 @@ def _faults(
     return faults
 
 
-def _segments(session: Session, gen: IndexGeneration) -> list[Any]:
-    # Hunts and the scrub verify segments. The canary never rehashes them.
-    return indexbackend.open_segments(
-        indexbackend.parse_manifest(gen.manifest),
-        session.get_bind(),
-        read=False,
-    )
-
-
 def _read(file: CatalogFile) -> tuple[bytes, str | None] | None:
     config = app_config.yarax
     limit = min(config.max_file_size or MAX_FILE_BYTES, MAX_FILE_BYTES)
@@ -365,7 +356,9 @@ def _hunt(
     try:
         population, drawn, short = _draw(
             session,
-            _segments(session, gen),
+            indexbackend.open_segments(
+                indexbackend.parse_manifest(gen.manifest)
+            ),
             indexbackend.resolve_ursadb_ir(job, admitted),
             group,
             min(gen.watermark, binding.tail_watermark),

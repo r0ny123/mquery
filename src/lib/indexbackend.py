@@ -2,11 +2,9 @@
 in-process with ursadb, plus a direct scan of the catalog files above the
 generation's watermark (the tail).
 
-A segment's contents are checked against its manifest digest when it is
-published, and again whenever the file at its path is not the one that
-was checked: replaced, restored from a backup, written over. The
-database remembers which file that was, so nothing is read through
-while the files stay as they are.
+A segment is read through once, when it is published. Every later open
+checks that its digest is the one in the manifest, and ursadb checks each
+page it reads against checksums that digest covers.
 
 Soundness rule: any binding error, deadline, manifest defect or checksum
 failure raises `BackendError`, which fails the step; a search without a
@@ -16,7 +14,6 @@ promises.
 
 from array import array
 from bisect import bisect_left
-import hashlib
 from heapq import merge
 import importlib
 from itertools import chain, groupby, islice, zip_longest
@@ -58,13 +55,11 @@ from sqlalchemy import (
 )
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
 from ..config import app_config
 from ..models.agentgroup import AgentGroup
-from ..models.generation import CatalogFile, IndexGeneration, VerifiedSegment
+from ..models.generation import CatalogFile, IndexGeneration
 from ..models.huntrange import HuntMatch, HuntRange, HuntRevocation
 from ..models.job import Job
 from ..models.jobagent import JobAgent
@@ -95,9 +90,6 @@ PIN_ATTEMPTS = 3
 CATALOG_LOCK = 0x5332CA7A
 # Serialize retirements with the search pins that decide when they apply.
 RETIRE_LOCK = 0x53325245
-# With a segment's path: held while its file is read through, so the
-# processes that find it changed read it once between them.
-VERIFY_LOCK = 0x53325646
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPEN_LOCK = threading.Lock()
 # Segment path -> (stat identity, sha256, open segment).
@@ -184,53 +176,16 @@ def open_segment_file(module: Any, path: str | Path) -> Any:
     return module.open(str(path), fast_dir=str(fast))
 
 
-def file_sha256(
-    path: str | Path,
-    limit: Optional[int] = None,
-    remaining_ms: Callable[[], Any] = lambda: None,
-) -> str:
-    """The sha256 of a file. When `limit` is given, hashing stops at
-    `limit` bytes, which the file must have. `remaining_ms` is called
-    all along, and ends the read by raising when time is up."""
-    digest = hashlib.sha256()
-    total = 0
-    with open(fs_path(os.fspath(path)), "rb") as handle:
-        while True:
-            step = 1 << 20
-            if limit is not None:
-                step = min(step, limit - total)
-                if step <= 0:
-                    break
-            remaining_ms()
-            chunk = handle.read(step)
-            if not chunk:
-                break
-            digest.update(chunk)
-            total += len(chunk)
-    if limit is not None and total != limit:
-        raise BackendError(
-            f"Segment {str(path)!r} ended at {total} bytes, expected {limit}"
-        )
-    return digest.hexdigest()
-
-
 def verify_segment(
     path: str | Path,
     *,
     checksums_only: bool = False,
-) -> Tuple[SegmentSpec, Any, str]:
-    """Check a segment's contents through. Gives its manifest entry, the
-    open segment and the stamp of the file that was verified, to
-    `remember` when the segment is published. Refuses a slice, which
+) -> Tuple[SegmentSpec, Any]:
+    """Check a segment's contents through. Gives its manifest entry and
+    the open segment. Refuses a slice, which
     cannot answer every query. A freshly built segment can skip decoding
     its postings and directories until the idle scrub."""
     identity = _identity(str(path))
-    try:
-        digest = file_sha256(path, limit=identity[2])
-    except OSError as exc:
-        raise BackendError(
-            f"Cannot read segment {str(path)!r}: {exc}"
-        ) from exc
 
     def check(segment: Any) -> Any:
         if segment.capabilities & CAP_SLICE:
@@ -257,8 +212,7 @@ def verify_segment(
     segment = call_ursadb(f"verify of {path}", check_with_copy)
     if _identity(str(path)) != identity:
         raise BackendError(f"Segment {str(path)!r} changed while verified")
-    spec = SegmentSpec(str(path), digest, identity[2])
-    return spec, segment, _stamp(identity)
+    return SegmentSpec(str(path), segment.digest.hex(), identity[2]), segment
 
 
 def parse_manifest(raw: Any) -> List[SegmentSpec]:
@@ -429,88 +383,17 @@ def scrub_report(
     return ScrubReport(segments=total, failed=failed, overdue=overdue)
 
 
-def remember(session: Session, spec: SegmentSpec, stamp: str) -> None:
-    """Record the file a segment was verified as, over any record of
-    its path, one written at the same moment included."""
-    values = {"sha256": spec.sha256, "stamp": stamp}
-    session.execute(
-        pg_insert(VerifiedSegment.__table__)  # type: ignore
-        .values(path=spec.path, **values)
-        .on_conflict_do_update(index_elements=["path"], set_=values)
-    )
-
-
-def check_segment(
-    bind: Any,
-    spec: SegmentSpec,
-    reread: bool = False,
-    remaining_ms: Callable[[], Optional[int]] = lambda: None,
-    read: bool = True,
-) -> None:
-    """Make sure a segment's file has the digest of its manifest entry.
-    The file is read through only if it is not the one that was read
-    last, or with `reread`. A process that asks meanwhile waits for the
-    answer instead of reading the file too, as long as `remaining_ms`
-    allows; the read ends when that runs out as well. With `read` false
-    the file is never read: one that would need it fails the check."""
+def open_segment(spec: SegmentSpec) -> Any:
+    """Open a segment of a published generation, once per process while
+    its file stays the same. Its digest must be the manifest's. That digest
+    covers the checksum of every page, which ursadb checks as it first
+    reads the page, so the file need not be read through."""
     identity = _identity(spec.path)
     if spec.size is not None and identity[2] != spec.size:
         raise BackendError(
             f"Segment {spec.path!r} size mismatch"
             f" (expected {spec.size}, got {identity[2]})"
         )
-    stamp = _stamp(identity)
-    with Session(bind) as session:
-        try:
-            ms = remaining_ms()
-            if ms is not None:
-                session.execute(
-                    text("SET LOCAL lock_timeout = :ms"), {"ms": ms}
-                )
-            # One that may not read the file has no reason to wait.
-            lock = (
-                "pg_advisory_xact_lock"
-                if read
-                else "pg_try_advisory_xact_lock"
-            )
-            got = session.execute(
-                text(f"SELECT {lock}(:key, hashtext(:path))"),
-                {"key": VERIFY_LOCK, "path": spec.path},
-            ).scalar()
-        except OperationalError as exc:
-            raise BackendError(
-                f"Segment {spec.path!r} is still being verified: {exc}"
-            ) from exc
-        if got is False:
-            raise BackendError(
-                f"Segment {spec.path!r} is still being verified"
-            )
-        seen = session.get(VerifiedSegment, spec.path)
-        same = seen is not None and seen.stamp == stamp
-        if same and seen.sha256 == spec.sha256 and not reread:
-            return
-        if not read:
-            raise BackendError(f"Segment {spec.path!r} is not verified yet")
-        try:
-            digest = file_sha256(spec.path, spec.size, remaining_ms)
-        except OSError as exc:
-            raise BackendError(
-                f"Cannot read segment {spec.path!r}: {exc}"
-            ) from exc
-        if digest != spec.sha256:
-            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
-        if _identity(spec.path) != identity:
-            raise BackendError(f"Segment {spec.path!r} changed while read")
-        remember(session, spec, stamp)
-        session.commit()
-
-
-def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
-    """Open a segment of a published generation, once per process while
-    its file stays the same. Publishing verified its contents, so they
-    are checked again (see `check_segment`, which gets `check`) only if
-    the file is not the one that was verified."""
-    identity = _identity(spec.path)
     receipt = scrub_receipt(spec.path)
     try:
         if (
@@ -530,20 +413,19 @@ def open_segment(spec: SegmentSpec, bind: Any, **check: Any) -> Any:
         cached = _OPEN.get(spec.path)
     if cached is not None and cached[:2] == (opened_as, spec.sha256):
         return cached[2]
-    check_segment(bind, spec, **check)
     segment = call_ursadb(
         f"open of {spec.path}", lambda m: open_segment_file(m, spec.path)
     )
     if _identity(spec.path) != identity:
         raise BackendError(f"Segment {spec.path!r} changed while opened")
+    if segment.digest.hex() != spec.sha256:
+        raise BackendError(f"Segment {spec.path!r} digest mismatch")
     with _OPEN_LOCK:
         _OPEN[spec.path] = (opened_as, spec.sha256, segment)
     return segment
 
 
-def open_segments(
-    specs: List[SegmentSpec], bind: Any, **check: Any
-) -> List[Any]:
+def open_segments(specs: List[SegmentSpec]) -> List[Any]:
     """Open a generation's segments. Open segments whose file is gone or
     changed are dropped first, so a deleted generation does not keep its
     disk."""
@@ -555,7 +437,7 @@ def open_segments(
             except BackendError:
                 pass
             del _OPEN[path]
-    return [open_segment(spec, bind, **check) for spec in specs]
+    return [open_segment(spec) for spec in specs]
 
 
 def query_ir(query: Optional[str], translation: Any) -> str:
@@ -818,13 +700,10 @@ def _selected(
     estimate: bool = False,
     index_read: Callable[[int], None] = lambda size: None,
     floor: int = 0,
-    read: bool = True,
 ) -> Tuple[int, Optional[bytes], List[int]]:
     """The watermark, packed candidate ids and ids omitted from the index.
     None in place of the buffer means every id up to the watermark. An
-    estimate skips the buffer on zero matches and requires verified
-    segments, as does one that may not `read` a segment through to check
-    it. The bytes of index read go to `index_read`. With a `floor`,
+    estimate skips the buffer on zero matches. The bytes of index read go to `index_read`. With a `floor`,
     the segments of a generation that ends at or below it are left out:
     they hold no id above it."""
     if generation_id is None:
@@ -844,10 +723,7 @@ def _selected(
     )
     old = set(parse_manifest(below)) if below else set()
     segments = open_segments(
-        [s for s in parse_manifest(gen.manifest) if s not in old],
-        session.get_bind(),
-        remaining_ms=remaining_ms,
-        read=read and not estimate,
+        [s for s in parse_manifest(gen.manifest) if s not in old]
     )
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
@@ -922,8 +798,7 @@ def candidate_rows(
     the select read go to `index_read`, and the number of candidates the
     ledger answers, with the IDs of those that matched, to `reused`.
     With `with_ids`, yield the catalog ID alongside the value. With
-    `most`, the select may not read segments through, and TooMany is
-    raised when it finds more candidates than that.
+    `most`, TooMany is raised when the select finds more candidates.
     """
     watermark, ids, omitted = _selected(
         session,
@@ -933,7 +808,6 @@ def candidate_rows(
         remaining_ms,
         index_read=index_read,
         floor=floor,
-        read=most is None,
     )
     assert ids is not None, "a search of every file is counted, not listed"
     if most is not None and len(ids) // 8 + len(omitted) > most:
@@ -1076,8 +950,7 @@ def candidate_bytes(
     enough: Callable[[int], bool] = lambda total: False,
 ) -> int:
     """The total size of the files `candidate_rows` would list, summed in
-    the database, or as much of it as it took for `enough` to hold. An
-    estimate has no time to read a segment through: it fails instead."""
+    the database, or as much of it as it took for `enough` to hold."""
     watermark, ids, omitted = _selected(
         session, group, generation_id, ir, remaining_ms, estimate=True
     )
