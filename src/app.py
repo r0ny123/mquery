@@ -106,7 +106,8 @@ async def lifespan(app: FastAPI):
             "will need a full scan",
             problem,
         )
-    yield
+    with yarax.warm_compiler():
+        yield
 
 
 db = Database()
