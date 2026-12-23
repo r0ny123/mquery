@@ -8,6 +8,10 @@ from .models.agentgroup import AgentGroupView
 
 class JobsSchema(BaseModel):
     jobs: Sequence[JobView]
+    # Of a page only: the jobs there are on all pages, and the values the
+    # jobs can be filtered by.
+    total: Optional[int] = None
+    values: Optional[Dict[str, List[str]]] = None
 
 
 class ConfigSchema(BaseModel):

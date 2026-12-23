@@ -2055,3 +2055,29 @@ def test_hunt_batch_reads_skip_unused_large_columns(hunt):
             assert reuse.vouches(session, scan_claim.job) is False
     finally:
         event.remove(hunt.db.engine, "before_cursor_execute", capture)
+
+
+def test_jobs_are_listed_in_pages(hunt):
+    hunt.files("a", 1)
+    ids = [hunt.submit() for _ in range(5)]
+    hunt.db.cancel_job(ids[1])
+    hunt.db.cancel_job(ids[3])
+
+    def page(limit, offset=0, **only):
+        listed = app.job_statuses(
+            limit, offset, *map(only.get, values), user=app.User(None)
+        )
+        return [job.id for job in listed.jobs], listed.total, listed.values
+
+    values = {
+        "rule_name": ["r"],
+        "rule_author": ["anonymous"],
+        "status": ["cancelled", "processing"],
+    }
+    assert page(2) == (ids[:2:-1], 5, values)
+    assert page(2, 4) == (ids[:1], 5, values)
+    assert page(2, 6) == ([], 5, values)
+    assert page(9, status="cancelled") == ([ids[3], ids[1]], 2, values)
+    assert page(9, rule_name="other") == ([], 0, values)
+    whole = app.job_statuses(None, 0, None, None, None, app.User(None))
+    assert ({job.id for job in whole.jobs}, whole.total) == (set(ids), None)
