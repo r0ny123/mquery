@@ -55,8 +55,7 @@ Register the files with the indexer. It picks them up within seconds and
 indexes them in the background:
 
 ```sh
-docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
+docker compose exec indexer mquery-indexer add default /mnt/samples
 ```
 
 `/mnt/samples` is where `SAMPLES_DIR` is mounted inside the containers. The

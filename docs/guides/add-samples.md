@@ -20,18 +20,17 @@ flowchart TB
 docker compose exec indexer mquery-indexer add default /mnt/samples/a.exe /mnt/samples/b.dll
 ```
 
-`default` is the worker group. `add` takes files, not folders, so use `find` for a whole tree:
+`default` is the worker group. A folder stands for every file under it, at any depth. Symlinks in it are not followed:
 
 ```sh
-docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
+docker compose exec indexer mquery-indexer add default /mnt/samples
 ```
 
-Files are indexed in place. `add` skips a file it already registered if its device, inode, size and times are unchanged, so running the same `find` again only picks up new and changed files. `--force` registers them all again.
+Files are indexed in place. `add` skips a file it already registered if its device, inode, size and times are unchanged, so adding the same folder again only picks up new and changed files. `--force` registers them all again.
 
 If you change a file in place, the running indexer notices on its own: it checks the stamps of up to 1000 registered files in each step, in a rolling pass, and indexes the changed ones again. Until the pass reaches a changed file, searches can miss its new content. Add it again to have it picked up at once.
 
-`add` checks every path before it registers any of them. If one is not a readable regular file, or its name holds a newline, carriage return, NUL or bytes that are not UTF-8, it prints the path and adds nothing from that call. Fix or leave out that file and run it again.
+A file that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, cannot be added. If you named it yourself, `add` prints the path and adds nothing. If it is in a folder, `add` adds the other files, prints the ones it left out and exits with status 1.
 
 ## Keep samples compressed
 

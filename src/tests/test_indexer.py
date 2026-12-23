@@ -11,7 +11,6 @@ and skip cleanly otherwise. The Malpedia drill runs only when
 
 import errno
 from collections import Counter
-from contextlib import nullcontext
 import hashlib
 import fcntl
 import gzip
@@ -2778,35 +2777,58 @@ def test_packs_copied_after_a_database_backup_still_read(ursadb_env, tmp_path):
 
 
 def test_add_command_skips_a_registered_raw_file(
-    tmp_path, monkeypatch, capsys
+    ursadb_env, tmp_path, monkeypatch, capsys
 ):
     raw = tmp_path / "raw"
     raw.write_bytes(b"first")
-    db = dbmodule.Database()
-    session = MagicMock()
-    session.exec.return_value = []
-    monkeypatch.setattr(db, "session", lambda: nullcontext(session))
-    monkeypatch.setattr(indexer, "Database", lambda: db)
-    monkeypatch.setattr(db, "stored_sources", lambda paths: {})
-
-    def assign_id():
-        (row,) = session.add_all.call_args.args[0]
-        row.id = 1
-
-    session.flush.side_effect = assign_id
+    monkeypatch.setattr(indexer, "Database", lambda: ursadb_env.db)
     args = ["add", "default", str(raw)]
-    indexer.main(args)
-    assert capsys.readouterr().out == "group=default added=1\n"
-    (row,) = session.add_all.call_args.args[0]
-    session.exec.return_value = [(row.path, getattr(row, "raw_stamp", None))]
-    session.add_all.reset_mock()
-    indexer.main(args)
-    assert capsys.readouterr().out == "group=default added=0\n"
-    session.add_all.assert_not_called()
+    for extra, added in ([], 1), ([], 0), (["--force"], 1):
+        indexer.main([*args, *extra])
+        assert capsys.readouterr().out == f"group=default added={added}\n"
 
-    session.exec.return_value = []
-    indexer.main([*args, "--force"])
-    assert capsys.readouterr().out == "group=default added=1\n"
+
+def test_add_walks_folders(ursadb_env, tmp_path, monkeypatch, capsys):
+    db = ursadb_env.db
+    monkeypatch.setattr(indexer, "Database", lambda: db)
+    monkeypatch.setattr(indexer, "ADD_BATCH", 2)
+    folder = tmp_path / "folder"
+    (folder / "sub").mkdir(parents=True)
+    names = ["b", "a", "sub/c", "sub/d", "sub/za\u017c"]
+    for name in names:
+        (folder / name).write_bytes(name.encode())
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    (folder / "link").symlink_to(outside)
+    (folder / "folder link").symlink_to(tmp_path)
+    args = ["add", "default", str(folder), str(outside)]
+    indexer.main(args)
+    assert capsys.readouterr().out == "group=default added=6\n"
+    with db.session() as session:
+        added = session.exec(
+            select(CatalogFile.path).order_by(CatalogFile.id)
+        ).all()
+    order = ["a", "b", "sub/c", "sub/d", "sub/za\u017c"]
+    assert added == [*(str(folder / name) for name in order), str(outside)]
+
+    # What cannot be added is named, and the rest is added.
+    (folder / "sub" / "bad\nname").write_bytes(b"bad")
+    os.mkfifo(folder / "pipe")
+    (folder / "sub" / "new").write_bytes(b"new")
+    with pytest.raises(SystemExit) as stopped:
+        indexer.main(args)
+    assert stopped.value.code == 1
+    said = capsys.readouterr()
+    assert said.out == "group=default added=1\n"
+    assert "bad\\nname" in said.err and "pipe" in said.err
+
+    # A bad path given by name stops the command before anything is added.
+    (folder / "newer").write_bytes(b"newer")
+    with pytest.raises(SystemExit) as stopped:
+        indexer.main(["add", "default", str(folder), str(folder / "pipe")])
+    assert stopped.value.code == 2
+    indexer.main(["add", "default", str(folder / "newer")])
+    assert "added=1\n" in capsys.readouterr().out
 
 
 def test_raw_add_registers_changes_per_group(ursadb_env, tmp_path):

@@ -30,8 +30,7 @@ The first build takes a while. When the command returns, the web UI is at
 Register the files with the indexer, then wait for the first generation:
 
 ```sh
-docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
+docker compose exec indexer mquery-indexer add default /mnt/samples
 docker compose logs -f indexer
 ```
 

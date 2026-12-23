@@ -3497,7 +3497,7 @@ class Database:
         whose latest registration has the same file stamp. A raw path
         registered again supersedes its older rows in the same commit."""
         sources = sources or {}
-        rows = []
+        rows: List[Dict[str, Any]] = []
         for path in paths:
             source = sources.get(path)
             size, stamp = None, None
@@ -3510,14 +3510,15 @@ class Database:
                     pass  # Still register the path so the scan reports a failure.
                 else:
                     size, stamp = info.st_size, filerecord.stamp(info)
+            # Plain dicts: a model object costs more than its insert.
             rows.append(
-                CatalogFile(
-                    agent_group=agent_group,
-                    path=path,
-                    source=source,
-                    size=size,
-                    raw_stamp=stamp,
-                )
+                {
+                    "agent_group": agent_group,
+                    "path": path,
+                    "source": source,
+                    "size": size,
+                    "raw_stamp": stamp,
+                }
             )
         if not rows:
             return []
@@ -3527,7 +3528,7 @@ class Database:
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": indexbackend.CATALOG_LOCK},
             )
-            paths = [row.path for row in rows if row.raw_stamp is not None]
+            paths = [row["path"] for row in rows if row["raw_stamp"]]
             if skip_unchanged and paths:
                 path_col = col(CatalogFile.path)
                 # Pairs, not the result itself: dict() would treat a result's keys() as a mapping.
@@ -3555,21 +3556,26 @@ class Database:
                 rows = [
                     row
                     for row in rows
-                    if row.raw_stamp is None
-                    or row.raw_stamp != latest.get(row.path)
+                    if row["raw_stamp"] is None
+                    or row["raw_stamp"] != latest.get(row["path"])
                 ]
             if not rows:
                 return []
             added = time_ns()
-            for row in rows:
-                row.added_ns = added
-            session.add_all(rows)
-            session.flush()
-            ids = [int(row.id) for row in rows if row.id is not None]
+            ids = list(
+                session.connection().scalars(
+                    insert(CatalogFile)
+                    .values(added_ns=added)
+                    .returning(
+                        col(CatalogFile.id), sort_by_parameter_order=True
+                    ),
+                    rows,
+                )
+            )
             raw = {
-                int(row.id): row.path
-                for row in rows
-                if row.source is None and row.id
+                id: row["path"]
+                for id, row in zip(ids, rows, strict=True)
+                if row["source"] is None
             }
             if raw:
                 self._supersede(session, agent_group, raw)

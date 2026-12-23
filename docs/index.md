@@ -23,8 +23,7 @@ install -d -m 700 secrets
 openssl rand -hex 24 > secrets/postgres_password && chmod 644 secrets/postgres_password
 cp .env.example .env            # set SAMPLES_DIR to your files
 docker compose up -d --wait
-docker compose exec indexer sh -c \
-  'find /mnt/samples -type f -exec mquery-indexer add default {} +'
+docker compose exec indexer mquery-indexer add default /mnt/samples
 ```
 
 Then open <http://localhost>. [Install](get-started/install.md)
