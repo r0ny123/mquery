@@ -924,6 +924,55 @@ def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch, narrow):
     assert hunt.scanned == hunt.datasets["a"]
 
 
+def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_BYTES", 3 * len(b"candidate"))
+    hunt.files("a", 13)
+    job_id = hunt.submit()
+    hunt.run_one()
+    lost = hunt.lease()
+    assert lost.files == hunt.datasets["a"][:3]
+    hunt.run_one()  # The second batch finishes first.
+    hunt.db.watch_searches(hunt.lease_expiry())
+    hunt.run(lost)  # The expired token cannot advance the stream.
+    assert hunt.db.get_job(job_id).files_processed == 3
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        13,
+        13,
+    )
+    assert spread_batches(hunt, job_id) == [
+        (0, 0, 3),
+        (1, 3, 6),
+        (2, 6, 9),
+        (3, 9, 12),
+        (4, 12, 13),
+    ]
+
+
+@pytest.mark.parametrize("sized, files", [(True, 4), (False, 2)])
+def test_long_stream_queues_enough_for_every_worker(
+    hunt, monkeypatch, sized, files
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 3)
+    hunt.files("a", 50)
+    job_id = hunt.submit()
+    if not sized:  # They may be large.
+        with hunt.db.session() as session:
+            session.execute(text("UPDATE catalogfile SET size = NULL"))
+            session.commit()
+    hunt.run_one()
+    parts = [s for s in hunt.steps(job_id) if s.part >= 0]
+    assert [len(s.files) for s in parts] == [files] * 8
+
+
 def test_later_search_gets_workers_before_an_earlier_one_drains(
     hunt, monkeypatch
 ):
