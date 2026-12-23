@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from .. import scanworker
-from ..lib import yarax
+from ..lib import samples, yarax
 from ..plugins import PluginManager
 from ..tasks import opened_once
 
@@ -330,6 +330,42 @@ def test_a_large_match_is_hashed_once_while_its_stamp_holds(
     assert scan(known) == {} and len(hashed) == 1  # the small one
     large.write_bytes(b"needle!" + bytes(yarax.SMALL_FILE))
     assert list(scan(known)) == [str(large)]
+
+
+def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
+    """One path can be a stored sample and, for another group, a raw file."""
+    content = b"needle" + os.urandom(2 * yarax.SMALL_FILE)
+    path = tmp_path / ("sample" + samples.SUFFIX)
+    path.write_bytes(samples.encode(content))
+    now = time.time_ns() + 3600 * 10**9
+    monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    no_config = SimpleNamespace(get_plugin_config=lambda name: {})
+    state = scanworker.ProcessState(None, PluginManager("", no_config))
+
+    def scan(stored, digests):
+        job = scanworker.ScanJob(
+            "query",
+            "rule every { condition: filesize > 0 }",
+            0,
+            stored=stored,
+            digests=digests,
+        )
+        results, error, new = scanworker.scan_batch(
+            state, job, [str(path)], {}
+        )
+        assert error is None
+        return results[0][2]["sha256"]["display_text"], new
+
+    forms = [
+        ({str(path): "original"}, hashlib.sha256(content).hexdigest()),
+        ({}, hashlib.sha256(path.read_bytes()).hexdigest()),
+    ]
+    for (one, digest), (other, unlike) in (forms, forms[::-1]):
+        shown, known = scan(one, {})
+        assert shown == digest and known
+        assert scan(one, known) == (digest, {})
+        assert scan(other, known)[0] == unlike
+    assert scan({}, None)[1] == {}  # Not asked for: none kept.
 
 
 def test_worker_opens_each_file_once(tmp_path, monkeypatch):

@@ -78,8 +78,9 @@ class ScanJob(NamedTuple):
     stored: Dict[str, str] = {}
     # The batch's raw files' registered stamps, when known.
     raw_stamps: Dict[str, str] = {}
-    # Stamps and hashes of some of its files, from an earlier search.
-    digests: Dict[str, Tuple[str, str]] = {}
+    # Stamps and hashes of some of its files, from an earlier search. None
+    # when they were not asked for: then no new ones are kept either.
+    digests: Optional[Dict[str, Tuple[str, str]]] = None
 
 
 class Found(NamedTuple):
@@ -438,7 +439,13 @@ def match_digest(
     """The sha256 of a match's bytes. To hash a large file takes longer
     than to scan it, so the hash is kept with the file's stamp, for the
     next search it matches while it has that stamp."""
+    if job.digests is None:
+        return yarax.digest(fd, info, data)
     stamp = filerecord.stamp(info)
+    if name in job.stored:
+        # Of what is stored in the file: not the file's own hash, should
+        # the same path be a raw file as well.
+        stamp = f"stored:{stamp}"
     known = job.digests.get(name)
     if known is not None and known[0] == stamp:
         return known[1]
