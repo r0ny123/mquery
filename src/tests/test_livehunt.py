@@ -525,6 +525,36 @@ def test_livehunt_reaches_a_group_added_after_the_rules(lh_env):
     ]
 
 
+def test_livehunt_new_group_starts_at_a_version_made_meanwhile(
+    lh_env, monkeypatch
+):
+    create()
+    lh_env.db.register_active_agent("late", {}, [])
+    lh_env.add_files([("before.bin", b"HIT")], group="late")
+    lock = livehunt._lock
+
+    def edited_before(session):
+        monkeypatch.setattr(livehunt, "_lock", lock)
+        create(name="second")
+        with lh_env.db.session() as other:
+            # The edit had listed the groups before this one came.
+            other.execute(
+                text("DELETE FROM livehunt WHERE agent_group = 'late'")
+            )
+            other.commit()
+        lock(session)
+
+    monkeypatch.setattr(livehunt, "_lock", edited_before)
+    lh_env.drain("late")
+    with lh_env.db.session() as session:
+        versions = session.execute(
+            text(
+                "SELECT ruleset_version FROM livehunt WHERE agent_group = 'late'"
+            )
+        ).scalars()
+        assert list(versions) == [2]
+
+
 def test_livehunt_stale_lease_is_fenced(lh_env):
     db = lh_env.db
     create()

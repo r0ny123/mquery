@@ -1085,7 +1085,6 @@ class Selected(NamedTuple):
     """The candidates of a group, found while the search is submitted."""
 
     ids: List[int]
-    names: List[str]
     lookup_ns: int
     index_bytes: int
     reused: int
@@ -1120,7 +1119,7 @@ def select_small(
     try:
         with session.begin_nested() as attempt:
             set_statement_timeout(session, ADMIT_MS)
-            rows = list(
+            ids = list(
                 islice(
                     candidate_rows(
                         session,
@@ -1129,7 +1128,7 @@ def select_small(
                         scope.tail_watermark,
                         ir,
                         pinned_ns,
-                        CatalogFile.path,
+                        CatalogFile.id,
                         remaining_ms=remaining_ms,
                         ledger=ledger,
                         index_read=index_bytes.append,
@@ -1137,7 +1136,6 @@ def select_small(
                             reused.append(count),
                             matched.extend(ids),
                         ),
-                        with_ids=True,
                         most=most,
                     ),
                     most + 1,
@@ -1150,11 +1148,10 @@ def select_small(
         # Out of time, most often: the worker says so if it is an error.
         logging.info("Leaving a select to a worker: %s", type(exc).__name__)
         return None
-    if len(rows) > most:
+    if len(ids) > most:
         return None
     return Selected(
-        [id for id, _ in rows],
-        [name for _, name in rows],
+        ids,
         monotonic_ns() - started,
         sum(index_bytes),
         sum(reused),

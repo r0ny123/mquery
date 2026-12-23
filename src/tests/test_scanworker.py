@@ -2,14 +2,18 @@
 outside, and what it settles when the process is lost. The process
 itself is exercised in test_completion."""
 
+import hashlib
 import mmap
+import multiprocessing
 import os
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from .. import scanworker
-from ..lib import yarax
+from ..lib import samples, yarax
 from ..plugins import PluginManager
 from ..tasks import opened_once
 
@@ -155,7 +159,9 @@ def test_process_is_replaced_after_an_engine_fault(
     child = process.process = Child()
     outcome = yarax.Outcome(yarax.ERROR if reason else yarax.NO_MATCH, reason)
     monkeypatch.setattr(
-        process, "_wait", lambda *args: (([("a", outcome, None)], None), [])
+        process,
+        "_wait",
+        lambda *args: (([("a", outcome, None)], None, {}), []),
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
@@ -283,6 +289,113 @@ def test_worker_reports_small_file_that_grows_while_read(
             with yarax.scan_open(fd, os.fstat(fd)):
                 pass
     assert failed.value.outcome.reason == "changed_while_reading"
+
+
+def test_a_large_match_is_hashed_once_while_its_stamp_holds(
+    tmp_path, monkeypatch
+):
+    hashed = []
+    real = yarax.digest
+    monkeypatch.setattr(
+        yarax, "digest", lambda *args: hashed.append(1) or real(*args)
+    )
+    large, small = tmp_path / "large", tmp_path / "small"
+    large.write_bytes(b"needle" + bytes(yarax.SMALL_FILE))
+    small.write_bytes(b"needle")
+    files = [str(large), str(small)]
+    now = time.time_ns() - 3600 * 10**9
+    monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    no_config = SimpleNamespace(get_plugin_config=lambda name: {})
+    state = scanworker.ProcessState(None, PluginManager("", no_config))
+
+    def scan(digests):
+        job = scanworker.ScanJob(
+            "query",
+            'rule marker { strings: $a = "needle" condition: $a }',
+            0,
+            digests=digests,
+        )
+        results, error, new = scanworker.scan_batch(state, job, files, {})
+        assert error is None
+        shown = [meta["sha256"]["display_text"] for _, _, meta in results]
+        assert shown == [
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (large, small)
+        ]
+        return new
+
+    assert scan({}) == {}  # Written after "now": it may change yet.
+    now += 7200 * 10**9
+    known = scan({})
+    assert list(known) == [str(large)]
+    hashed.clear()
+    assert scan(known) == {} and len(hashed) == 1  # the small one
+    large.write_bytes(b"needle!" + bytes(yarax.SMALL_FILE))
+    assert list(scan(known)) == [str(large)]
+
+
+def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
+    """One path can be a stored sample and, for another group, a raw file."""
+    content = b"needle" + os.urandom(2 * yarax.SMALL_FILE)
+    path = tmp_path / ("sample" + samples.SUFFIX)
+    path.write_bytes(samples.encode(content))
+    now = time.time_ns() + 3600 * 10**9
+    monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    no_config = SimpleNamespace(get_plugin_config=lambda name: {})
+    state = scanworker.ProcessState(None, PluginManager("", no_config))
+
+    def scan(stored, digests):
+        job = scanworker.ScanJob(
+            "query",
+            "rule every { condition: filesize > 0 }",
+            0,
+            stored=stored,
+            digests=digests,
+        )
+        results, error, new = scanworker.scan_batch(
+            state, job, [str(path)], {}
+        )
+        assert error is None
+        return results[0][2]["sha256"]["display_text"], new
+
+    forms = [
+        ({str(path): "original"}, hashlib.sha256(content).hexdigest()),
+        ({}, hashlib.sha256(path.read_bytes()).hexdigest()),
+    ]
+    for (one, digest), (other, unlike) in (forms, forms[::-1]):
+        shown, known = scan(one, {})
+        assert shown == digest and known
+        assert scan(one, known) == (digest, {})
+        assert scan(other, known)[0] == unlike
+    assert scan({}, None)[1] == {}  # Not asked for: none kept.
+
+
+def test_a_process_started_early_reads_its_settings_at_the_first_batch(
+    monkeypatch, tmp_path
+):
+    made = threading.Event()
+
+    def refuse(*args):  # This process must not offer itself to the OOM killer.
+        raise OSError
+
+    monkeypatch.setattr(scanworker, "open", refuse, raising=False)
+    monkeypatch.setattr(scanworker, "setup_logging", lambda: None)
+    monkeypatch.setattr(scanworker, "Database", lambda: None)
+    monkeypatch.setattr(
+        scanworker, "ProcessState", lambda *args, **kwargs: made.set() or 1
+    )
+    monkeypatch.setattr(scanworker, "scan_batch", lambda state, job: job)
+    monkeypatch.setattr(scanworker.resource, "setrlimit", lambda *args: None)
+    conn, child = multiprocessing.Pipe()
+    main = threading.Thread(
+        target=scanworker._main, args=(child, None, str(tmp_path / "journal"))
+    )
+    main.start()
+    assert not made.wait(0.2)
+    conn.send(("batch",))
+    assert conn.recv() == "batch" and made.is_set()
+    conn.close()
+    main.join()
 
 
 def test_worker_opens_each_file_once(tmp_path, monkeypatch):

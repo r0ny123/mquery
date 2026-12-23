@@ -1492,6 +1492,7 @@ if __name__ == "__main__":
         # cost the compile.
         compile_rules("rule warm { condition: true }")
         translator_build()
+        engine_version()  # The first look at the package takes 3 ms.
     _compile_child()
     sys.stdout.flush()
     os._exit(0)  # The parent waits for the exit: skip the teardown.

@@ -515,7 +515,10 @@ def ensure(
     ).one_or_none()
     if agent is not None:
         _lock(session)
-        _ensure_group(session, agent, version)
+        # Read again: a rule edit may have held the lock.
+        if (latest := _latest(session)) is not None:
+            assert latest.version is not None
+            _ensure_group(session, agent, latest.version)
 
 
 def version_of(session: Session, job: Job) -> int:

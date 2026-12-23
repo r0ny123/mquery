@@ -1,6 +1,6 @@
 import os
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
@@ -92,27 +92,6 @@ def opened_once(path: str, stored: bool = False):
 
 
 @contextmanager
-def candidate(
-    plugins: PluginManager,
-    pin: int,
-    name: str,
-    raw_stamp: Optional[str] = None,
-    stored: bool = False,
-):
-    """Fetch a candidate through the filter plugins and open it once.
-    Gives (path, fd, fstat of fd), or None when a plugin left
-    the file out. Raises CandidateChanged when the file is not what the
-    search was pinned to (at `pin`, see job_pin), or changes while the
-    caller reads it."""
-    path = plugins.filter(name)
-    if path is None:
-        yield None
-        return
-    with open_candidate(pin, name, path, raw_stamp, stored) as opened:
-        yield opened
-
-
-@contextmanager
 def open_candidate(
     pin: int,
     name: str,
@@ -120,7 +99,10 @@ def open_candidate(
     raw_stamp: Optional[str] = None,
     stored: bool = False,
 ):
-    """Open a candidate resolved by the filters and verify its identity."""
+    """Open a candidate the filters resolved to `path`. Gives (path, fd,
+    fstat of fd). Raises CandidateChanged when the file is not what the
+    search was pinned to (at `pin`, see job_pin), or changes while the
+    caller reads it."""
     raw_name = fs_path(name)
     if path != name and os.path.exists(raw_name):
         # A plugin made the file to scan out of this one.
@@ -212,17 +194,24 @@ class Agent:
         files: List[str],
         next_file: Callable[[], None],
         tail_watermark: Optional[int] = None,
+        ids: Optional[List[int]] = None,
+        known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None,
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
+        stored, stamps = known or self.db.sources_and_stamps(
+            files, self.group_id, tail_watermark, ids
+        )
+        # Not for a big batch: its files are small, or many.
+        digests = self.db.digests(files) if len(files) <= BATCH_SIZE else None
         return scanworker.run(
             scanworker.ScanJob(
                 job.id,
                 job.raw_yara,
                 job_pin(job),
-                *self.db.sources_and_stamps(
-                    files, self.group_id, tail_watermark
-                ),
+                stored,
+                stamps,
+                digests,
             ),
             files,
             self.records(job, files),
@@ -341,8 +330,9 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     files = claim.files
     if claim.part == SELECT_PART or files is None:
         raise RuntimeError("Scan step has no queued candidates")
+    listed = files if claim.known is None else map(str, claim.ids or [])
     if len(files) != claim.count or (
-        manifest_digest(files) != claim.manifest_sha256
+        manifest_digest(listed) != claim.manifest_sha256
     ):
         raise RuntimeError("Batch names differ from the queued ones")
     if claim.job.shared_sweep:
@@ -356,7 +346,12 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
 
     started = monotonic_ns()
     results = agent.execute_yara(
-        job, files, lambda: keep(budget), claim.tail_watermark
+        job,
+        files,
+        lambda: keep(budget),
+        claim.tail_watermark,
+        claim.ids or None,
+        claim.known,
     )
     scan_ns = monotonic_ns() - started
     complete = [name for name, _, _ in results] == files
@@ -389,10 +384,6 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
                         catalog_file_id=cid,
                     )
                 )
-    vouched = True
-    if job.reuse_key:
-        with agent.db.session() as session:
-            vouched = reuse.vouches(session, job)
     agent.db.acknowledge_batch(
         job.id,
         claim.token,
@@ -408,8 +399,10 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         outcome_counts={str(job.internal_id): dict(outcomes)}
         if complete
         else None,
-        vouched=vouched and complete,
+        vouched=complete
+        and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )
+    agent.db.save_digests(results.hashed)
 
 
 def run_claim(db: Database, group: str, claim: Claim) -> None:
