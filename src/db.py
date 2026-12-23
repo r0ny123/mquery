@@ -690,12 +690,7 @@ class Database:
         closing = []
         for r in ranges:
             if (
-                session.execute(
-                    sa_select(func.count()).where(
-                        col(CatalogFile.agent_group) == r.agent_group,
-                        col(CatalogFile.id) <= r.last_id,
-                    )
-                ).scalar_one()
+                indexbackend.rows_up_to(session, r.agent_group, r.last_id)
                 == r.catalog_rows
             ):
                 closing.append(r)
@@ -3871,6 +3866,7 @@ class Database:
                     rows,
                 )
             )
+            indexbackend.keep_count(session, agent_group, max(ids))
             raw = {
                 id: row["path"]
                 for id, row in zip(ids, rows, strict=True)

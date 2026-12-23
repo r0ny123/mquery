@@ -121,6 +121,7 @@ class Soak:
         ).items():
             monkeypatch.setattr(dbmodule, name, size)
         monkeypatch.setattr(tasks, "POP_SIZE", 4)
+        monkeypatch.setattr(indexbackend, "COUNT_STEP", 5)
         self.setattr = monkeypatch.setattr
         self.select_small = indexbackend.select_small
         monkeypatch.setattr(indexbackend, "select_small", self._select_small)

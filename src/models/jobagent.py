@@ -19,6 +19,7 @@ class JobAgent(SQLModel, table=True):
     """Information about job relating to a specific agent group."""
 
     __table_args__ = (
+        Index("ix_jobagent_job_id", "job_id"),
         Index(
             "ix_jobagent_canary_pending",
             "agent_id",

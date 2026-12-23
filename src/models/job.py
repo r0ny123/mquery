@@ -5,8 +5,10 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     ForeignKey,
+    Index,
     Integer,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects import postgresql
 
@@ -113,6 +115,17 @@ class Job(JobView, table=True):
 
     __table_args__ = (  # type: ignore[assignment]
         UniqueConstraint("id", name="uq_job_id"),
+        # The few searches that are still open, among all there have been.
+        Index(
+            "ix_job_processing",
+            "internal_id",
+            postgresql_where=text("status = 'processing'"),
+        ),
+        Index(
+            "ix_job_retry",
+            "retry_at",
+            postgresql_where=text("retry_at IS NOT NULL"),
+        ),
         {"extend_existing": True},
     )
 
