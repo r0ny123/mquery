@@ -169,7 +169,10 @@ def test_scan_process_reports_batch_cpu_time(tmp_path):
     )
     process = scanworker.ScanProcess()
     try:
+        process.start()  # As a worker does before its first batch.
+        started = process.process.pid
         batch = process.run(job, [str(path)], {}, lambda: None)
+        assert process.process.pid == started
         assert [out.kind for _, out, _ in batch] == [yarax.MATCH]
         assert batch.cpu_ns > 0
     finally:

@@ -207,7 +207,11 @@ class Agent:
         return {name: scanworker.Found(*row) for name, row in rows.items()}
 
     def execute_yara(
-        self, job: Job, files: List[str], next_file: Callable[[], None]
+        self,
+        job: Job,
+        files: List[str],
+        next_file: Callable[[], None],
+        tail_watermark: Optional[int] = None,
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file
         (see scanworker.run)."""
@@ -216,9 +220,8 @@ class Agent:
                 job.id,
                 job.raw_yara,
                 job_pin(job),
-                self.db.stored_sources(files, self.group_id),
-                self.db.raw_stamps(
-                    files, self.group_id, job_internal_id=job.internal_id
+                *self.db.sources_and_stamps(
+                    files, self.group_id, tail_watermark
                 ),
             ),
             files,
@@ -346,12 +349,15 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         sweep.scan_batch(agent, claim, renew)
         return
     job = claim.job
-    # Each file gets the time it can take, as in the sweep.
+    # Each file gets the time it can take, as in the sweep. The lease came
+    # with the time of two.
     budget = app_config.yarax.hard_timeout + claim.timeout
-    keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
+    keep = agent.db.deadline_keeper(claim.token, 2 * budget, renew)
 
     started = monotonic_ns()
-    results = agent.execute_yara(job, files, lambda: keep(budget))
+    results = agent.execute_yara(
+        job, files, lambda: keep(budget), claim.tail_watermark
+    )
     scan_ns = monotonic_ns() - started
     complete = [name for name, _, _ in results] == files
     ids = claim.ids if complete and claim.ids else [None] * len(results)
@@ -439,4 +445,5 @@ def serve(group: str, last_lane: int = lanes.LAST_LANE) -> None:
     the queue, one at a time. A worker with `last_lane` takes only steps
     of that lane and the ones before."""
     db = Database()
+    scanworker.start()
     jobqueue.serve(db.engine, lambda: work_once(db, group, last_lane))

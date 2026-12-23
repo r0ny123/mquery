@@ -1,0 +1,154 @@
+"""Selects a submission does itself, for no worker to do: the search ends
+up as a worker's select would leave it, or is left to one."""
+
+import pytest
+
+from .. import app
+from .. import db as dbmodule
+from ..config import app_config
+from ..lib import indexbackend
+from ..models.job import JobStatus
+from .test_index_backend import (  # noqa: F401 (fixtures)
+    fake_ursadb,
+    ursadb_hunt,
+)
+
+HIT = 'rule hit { strings: $a = "HIT!" condition: $a }'
+MISS = 'rule miss { strings: $a = "ABSENT" condition: $a }'
+
+
+@pytest.fixture
+def small(ursadb_hunt, fake_ursadb, monkeypatch):  # noqa: F811
+    """A searched corpus of 5 stored files, of which 3 are candidates for
+    HIT and 2 match it, and 1 raw one the index has not seen."""
+    ids, paths = ursadb_hunt.add_files(
+        [
+            ("a", b"HIT! a"),
+            ("b", b"HIT! b"),
+            ("close", b"HI T!"),
+            ("d", b"no"),
+            ("e", b"nor this"),
+        ],
+        stored=True,
+    )
+    tail, tail_paths = ursadb_hunt.add_files([("tail", b"HIT! tail")])
+    ursadb_hunt.db.publish_generation(
+        "default", ids[-1], [ursadb_hunt.segment("g", ids)]
+    )
+
+    def select(segments, ir, deadline):
+        return ids[:3] if b"HIT!".hex() in ir else [], True
+
+    fake_ursadb.select = select
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", 1000)
+    ursadb_hunt.hits = set(paths[:2] + tail_paths)
+    return ursadb_hunt
+
+
+def certified(hunt, job_id):
+    app.certifier.submit(int).result()  # The certificates before are made.
+    return hunt.db.get_job(job_id)
+
+
+def outcome(job):
+    return (
+        job.status,
+        job.total_files,
+        job.files_processed,
+        job.files_matched,
+        job.candidates_reused,
+        job.datasets_left,
+        job.agents_left,
+        job.index_bytes,
+        job.certificate["outcome_counts"],
+        job.certificate["candidate_digest"],
+        job.certificate["coverage_ok"],
+    )
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 50])
+def test_a_submission_leaves_what_a_worker_select_does(
+    small, monkeypatch, batch_size
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", batch_size)
+    seen = []
+    for most in (-1, 1000):
+        monkeypatch.setattr(dbmodule, "ADMIT_FILES", most)
+        job_id = small.submit(HIT, full_run=True)
+        small.drain()
+        assert small.matched(job_id) == small.hits
+        seen.append(outcome(certified(small, job_id)))
+    assert seen[0] == seen[1]
+    assert seen[0][0] == JobStatus.done and seen[0][-1]
+
+
+def test_workers_get_batches_at_once(small):
+    job_id = small.submit(HIT)
+    assert small.db.get_job(job_id).total_files == 4
+    claim = small.db.lease("default")
+    assert claim.part == 0 and len(claim.files) == 4
+
+
+def test_a_search_without_candidates_is_done_when_it_is_answered(small):
+    small.db.retire_catalog_files(list(small.hits))
+    job_id = small.submit(MISS)
+    assert small.db.get_job(job_id).status == JobStatus.done
+    assert small.db.lease("default") is None
+    job = certified(small, job_id)
+    assert job.finished and job.wall_ns and job.certificate["coverage_ok"]
+
+
+def test_a_submission_takes_over_verdicts(small):
+    first = small.submit(HIT)
+    small.drain()
+    again = small.submit(HIT)
+    small.drain()
+    job = certified(small, again)
+    assert small.matched(again) == small.matched(first) == small.hits
+    # The stored candidates are answered, the raw one is scanned again.
+    assert (job.candidates_reused, job.total_files) == (3, 1)
+    assert job.certificate["coverage_ok"]
+
+
+def unread(hunt, monkeypatch):
+    def refuse(*args, read, **kwargs):
+        assert not read
+        raise indexbackend.BackendError("not verified yet")
+
+    monkeypatch.setattr(indexbackend, "open_segments", refuse)
+
+
+def unpacks(hunt, monkeypatch):
+    # Only the workers have the filter.
+    hunt.db.register_active_agent("default", {"GzipPlugin": {}}, [])
+
+
+def unpacks_here_too(hunt, monkeypatch):
+    unpacks(hunt, monkeypatch)
+    package = (__package__ or "").rpartition(".")[0]
+    monkeypatch.setenv(
+        "MQUERY_PLUGINS", f"{package}.plugins.archive:GzipPlugin"
+    )
+    app_config.mquery.clear_cache()
+
+
+def too_many(hunt, monkeypatch):
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", 3)
+
+
+@pytest.mark.parametrize(
+    "why, how",
+    [
+        (too_many, {}),
+        (unread, {}),
+        (unpacks, {}),
+        (unpacks_here_too, {}),
+        (None, dict(files_limit=2)),
+        (None, dict(raw_yara="rule every { condition: true }")),
+    ],
+)
+def test_other_searches_are_left_to_a_worker(small, monkeypatch, why, how):
+    if why:
+        why(small, monkeypatch)
+    small.submit(**{"raw_yara": HIT, **how})
+    assert small.db.lease("default").part == indexbackend.SELECT_PART

@@ -1790,6 +1790,19 @@ def test_lease_lasts_as_long_as_the_timeout_the_step_was_queued_with(
     assert before + expected <= select_step.deadline <= before + expected + 2
 
 
+def test_a_scan_step_is_leased_with_the_time_of_two_files(hunt):
+    """Which is what the worker asks for as it starts on them."""
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.run_one()  # The select.
+    before = hunt.db.now()
+    claim = hunt.lease()
+    (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
+    budget = tasks.app_config.yarax.hard_timeout + claim.timeout
+    expected = 2 * budget + dbmodule.CLAIM_MARGIN
+    assert before + expected <= batch.deadline <= before + expected + 2
+
+
 def test_requeued_step_keeps_its_timeout(hunt, monkeypatch):
     hunt.files("a", 1)
     monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "2000")

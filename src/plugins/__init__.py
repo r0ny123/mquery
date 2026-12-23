@@ -2,6 +2,7 @@ from typing import Any, Iterable, List, Type, Optional
 from importlib import import_module
 import logging
 
+from ..config import app_config
 from ..metadata import MetadataPlugin
 from ..db import Database
 
@@ -44,6 +45,16 @@ def changes_bytes(plugins: Iterable[Any]) -> bool:
     return any(
         p.is_filter and not getattr(p, "keeps_bytes", False) for p in plugins
     )
+
+
+def keep_bytes(names: Optional[Iterable[str]]) -> bool:
+    """Do all plugins of these names, as a worker group reports the ones it
+    runs, scan the very bytes the index read? One that isn't configured
+    here can't be asked, so it counts as one that doesn't."""
+    here = load_plugins(parse_plugin_list(app_config.mquery.plugins))
+    return set(names or ()) <= {
+        plugin.get_name() for plugin in here if not changes_bytes([plugin])
+    }
 
 
 class PluginManager:
