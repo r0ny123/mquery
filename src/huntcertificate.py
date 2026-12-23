@@ -172,40 +172,36 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
                 if count == id_count == sum(tally.values()):
                     covered_batches[member] += 1
 
-    selected = valid = required_seen = inherited_seen = 0
-    with connection.execute(
-        text(
-            SCOPE
-            + """
-            SELECT n.id, s.id IS NOT NULL,
-                   s.mandatory AND NOT s.inherited,
-                   s.inherited
-            FROM jobdelivery d CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
-            LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
-                              AND NOT s.retired
-            WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
-              AND n.id IS NOT NULL
-            ORDER BY n.id
+    # As candidate_digest has it: no list of the ids leaves the database.
+    selected, valid, required_seen, inherited_seen, digest = (
+        connection.execute(
+            text(
+                SCOPE
+                + """
+            , chosen AS (
+                SELECT DISTINCT ON (n.id) n.id, s.id IS NOT NULL AS valid,
+                       s.mandatory AND NOT s.inherited AS required, s.inherited
+                FROM jobdelivery d
+                CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
+                LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
+                                  AND NOT s.retired
+                WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
+                  AND n.id IS NOT NULL
+                ORDER BY n.id
+            )
+            SELECT count(*), count(*) FILTER (WHERE valid),
+                   count(*) FILTER (WHERE required),
+                   count(*) FILTER (WHERE inherited),
+                   encode(sha256(coalesce(
+                       string_agg(int8send(id), '' ORDER BY id), ''
+                   )), 'hex')
+            FROM chosen
             """
-        ).execution_options(yield_per=4096),
-        params,
-    ) as rows:
-
-        def ids():
-            nonlocal selected, valid, required_seen, inherited_seen
-            previous = None
-            for file_id, in_scope, mandatory, reused in rows:
-                if file_id == previous:
-                    continue
-                previous = file_id
-                selected += 1
-                valid += in_scope
-                required_seen += bool(mandatory)
-                inherited_seen += bool(reused)
-                yield file_id
-
-        digest = candidate_digest(ids())
-    # The streamed IDs count once even if a batch repeats one of them.
+            ),
+            params,
+        ).one()
+    )
+    # An id counts once even if two batches hold it.
     inherited -= inherited_seen
     return ScopeEvidence(
         dict(
