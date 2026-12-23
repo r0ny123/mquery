@@ -26,11 +26,21 @@ import os
 import secrets
 import string
 from enum import Enum, auto
-from sqlalchemy import case, func, insert, not_, or_, text, update
+from sqlalchemy import (
+    bindparam,
+    case,
+    event,
+    func,
+    insert,
+    not_,
+    or_,
+    text,
+    update,
+)
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
-from sqlalchemy.orm import aliased, defer, object_session
+from sqlalchemy.orm import defer, object_session
 from sqlmodel import (
     Session,
     create_engine,
@@ -424,6 +434,19 @@ def _first_difference(ids: Any, known: Any) -> Optional[int]:
     return None
 
 
+def _jit_off(connection, _) -> None:
+    """Turn JIT off, unless the user, database or connection sets it: over
+    a large catalog, Postgres took seconds to compile queries that then run
+    for milliseconds."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT set_config('jit', 'off', false) FROM pg_settings"
+            " WHERE name = 'jit'"
+            " AND source IN ('default', 'configuration file')"
+        )
+    connection.commit()
+
+
 class Database:
     def __init__(self) -> None:
         # pre_ping: a Postgres restart leaves dead pooled connections,
@@ -433,6 +456,7 @@ class Database:
             connect_args=database_connect_args(),
             pool_pre_ping=True,
         )
+        event.listen(self.engine, "connect", _jit_off)
 
     @cached_property
     def exports(self) -> Engine:
@@ -3542,9 +3566,11 @@ class Database:
             session.add_all(rows)
             session.flush()
             ids = [int(row.id) for row in rows if row.id is not None]
-            raw = [
-                int(row.id) for row in rows if row.source is None and row.id
-            ]
+            raw = {
+                int(row.id): row.path
+                for row in rows
+                if row.source is None and row.id
+            }
             if raw:
                 self._supersede(session, agent_group, raw)
             self._notify(session)
@@ -3552,36 +3578,48 @@ class Database:
         return ids
 
     @staticmethod
-    def _supersede(session: Session, agent_group: str, new: List[int]) -> None:
-        """Retire the live rows of the raw paths of the catalog ids `new`
-        (just added, under the catalog lock) that are older than them,
+    def _supersede(
+        session: Session, agent_group: str, new: Dict[int, str]
+    ) -> None:
+        """Retire the live rows of the raw paths of the catalog rows `new`
+        (id to path, just added under the catalog lock) that are older,
         marked as superseded so they never count as retirements. Under
         the retire lock, with the time read inside it, as a retirement:
         a search pinned before this commit keeps the older row and can't
         see the new one, a search pinned after it has the new row only."""
-        newer = aliased(CatalogFile)
-        older = (
-            col(CatalogFile.agent_group) == agent_group,
-            col(CatalogFile.source).is_(None),
-            col(CatalogFile.retired_ns).is_(None),
-            col(CatalogFile.path) == newer.path,
-            col(CatalogFile.id) < newer.id,
-            col(newer.id).in_(new),
+        newest = {path: id for id, path in sorted(new.items())}
+        # Paired here: a new table has no statistics yet, and a join then
+        # compared every row with every file added.
+        live = session.exec(
+            select(CatalogFile.id, CatalogFile.path).where(
+                col(CatalogFile.agent_group) == agent_group,
+                col(CatalogFile.source).is_(None),
+                col(CatalogFile.retired_ns).is_(None),
+                col(CatalogFile.path).in_(newest),
+            )
         )
-        older_one = sa_select(col(CatalogFile.id)).where(*older).limit(1)
-        if session.execute(older_one).first() is None:
+        older = [
+            {"old": id, "newer": newest[path]}
+            for id, path in live
+            if id is not None and id < newest[path]
+        ]
+        if not older:
             return  # Spare plain adds from waiting on searches being pinned.
         session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": indexbackend.RETIRE_LOCK},
         )
-        session.execute(
+        session.connection().execute(
             update(CatalogFile)
-            .where(*older)
+            .where(
+                col(CatalogFile.id) == bindparam("old"),
+                col(CatalogFile.retired_ns).is_(None),
+            )
             .values(
                 retired_ns=Database._scope_clock(session),
-                superseded_by=newer.id,
-            )
+                superseded_by=bindparam("newer"),
+            ),
+            older,
         )
 
     def retire_catalog_files(self, paths: List[str]) -> int:
