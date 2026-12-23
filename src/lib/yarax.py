@@ -23,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from functools import cache
@@ -610,15 +611,66 @@ def translate_rules(
         raise TranslationUnavailable("yx2ursa panicked") from None
 
 
+_compiler_lock = threading.Lock()
+_spare: Optional[subprocess.Popen[bytes]] = None
+
+
+def _start_spare() -> Optional[subprocess.Popen[bytes]]:
+    try:
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError:
+        logging.warning(
+            "Cannot prestart YARA-X, each rule will start it on demand"
+        )
+        return None
+
+
+@contextmanager
+def warm_compiler() -> Generator[None, None, None]:
+    """Keep one fresh interpreter waiting on stdin in the web server.
+    Only imports happen ahead of time. No child sees two requests."""
+    global _spare
+    with _compiler_lock:
+        _spare = _start_spare()
+    try:
+        yield
+    finally:
+        with _compiler_lock:
+            child, _spare = _spare, None
+        if child is not None:
+            with child:
+                child.kill()
+
+
 def _run_child(
     request: Dict[str, Any], timeout: float
 ) -> Tuple[bytes, Optional[int]]:
     """Run the child on one request: what it wrote, and its exit code
     (None when it had to be killed at the deadline)."""
+    global _spare
+    data = json.dumps(request).encode("utf-8")
     try:
+        with _compiler_lock:
+            ready = _spare
+            if ready is not None:
+                _spare = _start_spare()
+        if ready is not None:
+            with ready:
+                if ready.poll() is None:
+                    try:
+                        stdout, _ = ready.communicate(data, timeout=timeout)
+                    except BaseException:
+                        ready.kill()
+                        raise
+                    return stdout, ready.returncode
         child = subprocess.run(
             [sys.executable, os.path.abspath(__file__)],
-            input=json.dumps(request).encode("utf-8"),
+            input=data,
             capture_output=True,
             timeout=timeout,
         )

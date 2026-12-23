@@ -53,16 +53,16 @@ usage: mquery-indexer add [-h] [--store STORE | --force]
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `group_id` | required | Agent group to add the files to. |
-| `paths` | required | Files to add. Directories are not walked. |
+| `paths` | required | Files to add, or folders. A folder stands for the regular files under it, at any depth; symlinks in it are not followed. |
 | `--store STORE` | none | Append the files, zstd-compressed, to the pack files of this sample store, and index the stored copies. |
 | `--force` | off | Register raw files again even if they are unchanged. Not with `--store`. |
 
 Without `--store`, files are indexed where they are. A raw file whose device, inode, size, modification and change time match its last registration is skipped. `run` also rechecks these stamps itself, up to 1000 files per step in a rolling pass, and registers changed files again, so a file changed in place is indexed again once the pass reaches it.
 
-Every path is checked before any is registered. A path that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, stops the command with an error, and nothing from that call is added.
+Every path is checked before any is registered. A path that is not a readable regular file, or whose name holds a newline, carriage return, NUL or bytes that are not UTF-8, stops the command with an error, and nothing from that call is added. Folders that cannot be read, and files like that inside a folder, are left out instead: the command adds the rest, prints what it left out and exits with status 1. Files are registered 10,000 at a time, so one that disappears in the middle of a long call can stop it after some were added; run it again to add the rest.
 
 ```sh
-find /mnt/samples -type f -print0 | xargs -0 mquery-indexer add default
+mquery-indexer add default /mnt/samples
 ```
 
 ### retire

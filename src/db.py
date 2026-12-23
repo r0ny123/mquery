@@ -169,6 +169,10 @@ BATCH_WINDOW = 128
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 16
+# A long full scan of small files takes up to this many in a batch, so that
+# leases and acknowledgements cost less than the scan.
+STREAM_BATCH_FILES = 400
+STREAM_BATCH_BYTES = 16 << 20
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
 # get smaller, down to SWEEP_MIN_FILES, so the workers finish together
@@ -215,17 +219,20 @@ def sweep_batch_files(left: int, workers: int, batches: int) -> List[int]:
 
 
 def _split(
-    rows: Sequence[Any], sizes: List[int], limit: Optional[int]
+    rows: Sequence[Any],
+    sizes: List[int],
+    limit: Optional[int],
+    minimum: int = 1,
 ) -> List[Sequence[Any]]:
     """`rows` (id, path, size) cut into batches of `sizes` files, each cut
-    short once it holds `limit` bytes. Rows past the last batch are left."""
+    short once it holds `minimum` files and `limit` bytes."""
     groups, start = [], 0
     for size in sizes:
         end, total = start, 0
         while end < min(len(rows), start + size):
             total += rows[end][2] or 0
             end += 1
-            if limit is not None and total >= limit:
+            if limit is not None and total >= limit and end - start >= minimum:
                 break
         if end == start:
             break
@@ -1695,13 +1702,25 @@ class Database:
             .limit(1)
         ).first():
             part, position = last[0] + 1, last[1] or 0
-        sizes, limit = [BATCH_SIZE] * batches, None
+        sizes, limit, minimum = [BATCH_SIZE] * batches, None, 1
         if job.shared_sweep:
             workers = self._live_workers(session, binding.agent_id)
             sizes = sweep_batch_files(
                 expected - position, workers, min(batches, 2 * workers)
             )
             limit = SWEEP_BATCH_BYTES
+        elif (
+            not follow
+            and expected >= STREAM_BATCH_FILES * STREAM_REFILL
+            and not app_config.mquery.yara_limit
+        ):
+            # Beyond a refill, enough for every worker until the next one.
+            workers = self._live_workers(session, binding.agent_id)
+            sizes = [STREAM_BATCH_FILES] * min(
+                batches, STREAM_REFILL + 2 * workers
+            )
+            limit = STREAM_BATCH_BYTES
+            minimum = BATCH_SIZE  # What a batch of large files holds.
         cursor, wanted = dataset.stream_next or 0, sum(sizes)
         ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
         found = session.exec(
@@ -1713,8 +1732,10 @@ class Database:
             .order_by(col(CatalogFile.id))
             .limit(wanted)
         ).all()
+        if minimum > 1 and any(size is None for _, _, size in found):
+            sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
         start, over = cursor, not follow and position + len(found) > expected
-        groups = [] if over else _split(found, sizes, limit)
+        groups = [] if over else _split(found, sizes, limit, minimum)
         taken = sum(map(len, groups))
         if 0 < taken < len(found):
             cursor = found[taken - 1][0]  # a batch filled up on bytes
@@ -3497,7 +3518,7 @@ class Database:
         whose latest registration has the same file stamp. A raw path
         registered again supersedes its older rows in the same commit."""
         sources = sources or {}
-        rows = []
+        rows: List[Dict[str, Any]] = []
         for path in paths:
             source = sources.get(path)
             size, stamp = None, None
@@ -3510,14 +3531,15 @@ class Database:
                     pass  # Still register the path so the scan reports a failure.
                 else:
                     size, stamp = info.st_size, filerecord.stamp(info)
+            # Plain dicts: a model object costs more than its insert.
             rows.append(
-                CatalogFile(
-                    agent_group=agent_group,
-                    path=path,
-                    source=source,
-                    size=size,
-                    raw_stamp=stamp,
-                )
+                {
+                    "agent_group": agent_group,
+                    "path": path,
+                    "source": source,
+                    "size": size,
+                    "raw_stamp": stamp,
+                }
             )
         if not rows:
             return []
@@ -3527,7 +3549,7 @@ class Database:
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": indexbackend.CATALOG_LOCK},
             )
-            paths = [row.path for row in rows if row.raw_stamp is not None]
+            paths = [row["path"] for row in rows if row["raw_stamp"]]
             if skip_unchanged and paths:
                 path_col = col(CatalogFile.path)
                 # Pairs, not the result itself: dict() would treat a result's keys() as a mapping.
@@ -3555,21 +3577,26 @@ class Database:
                 rows = [
                     row
                     for row in rows
-                    if row.raw_stamp is None
-                    or row.raw_stamp != latest.get(row.path)
+                    if row["raw_stamp"] is None
+                    or row["raw_stamp"] != latest.get(row["path"])
                 ]
             if not rows:
                 return []
             added = time_ns()
-            for row in rows:
-                row.added_ns = added
-            session.add_all(rows)
-            session.flush()
-            ids = [int(row.id) for row in rows if row.id is not None]
+            ids = list(
+                session.connection().scalars(
+                    insert(CatalogFile)
+                    .values(added_ns=added)
+                    .returning(
+                        col(CatalogFile.id), sort_by_parameter_order=True
+                    ),
+                    rows,
+                )
+            )
             raw = {
-                int(row.id): row.path
-                for row in rows
-                if row.source is None and row.id
+                id: row["path"]
+                for id, row in zip(ids, rows, strict=True)
+                if row["source"] is None
             }
             if raw:
                 self._supersede(session, agent_group, raw)

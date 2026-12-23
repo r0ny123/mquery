@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
-from itertools import groupby
+from itertools import batched, groupby
 import json
 import logging
 import os
@@ -1077,6 +1077,11 @@ def gc_generations(
     return deleted
 
 
+# Files registered in one transaction. Postgres takes at most 65,535
+# parameters in a query.
+ADD_BATCH = 10_000
+
+
 def add_files(
     db: Database,
     agent_group: str,
@@ -1114,6 +1119,35 @@ def add_files(
         return ids
     _check_manifest_path(store_dir)
     return samplestore.store_samples(db, agent_group, raw, store_dir)
+
+
+def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """`paths` with each folder replaced by the files under it, and what
+    under those folders cannot be added. Symlinks in them are skipped."""
+    files, bad = [], []
+
+    def refuse(exc: OSError) -> None:
+        bad.append(str(BackendError(f"Cannot list folder: {exc}")))
+
+    for path in paths:
+        if not os.path.isdir(path):
+            _check_input(path, probe_open=True)
+            files.append(os.path.realpath(path))
+            continue
+        top = os.path.realpath(path)
+        for folder, folders, names in os.walk(top, onerror=refuse):
+            folders.sort()
+            for name in sorted(names):
+                file = os.path.join(folder, name)
+                if os.path.islink(file):
+                    continue
+                try:
+                    _check_input(file, probe_open=True)
+                except BackendError as exc:
+                    bad.append(str(exc))
+                else:
+                    files.append(file)
+    return list(dict.fromkeys(files)), bad
 
 
 def pick_sample_group(sample_roots: dict[str, str]) -> str:
@@ -1221,7 +1255,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "can miss it until it is added again.",
     )
     add_p.add_argument("group_id")
-    add_p.add_argument("paths", nargs="+")
+    add_p.add_argument("paths", nargs="+", help="Files, or folders of them.")
     add_options = add_p.add_mutually_exclusive_group()
     add_options.add_argument(
         "--store",
@@ -1338,17 +1372,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parser.parse_args(argv)
     setup_logging(logging.INFO)
     if args.command == "add":
+        db, added = Database(), 0
         try:
-            ids = add_files(
-                Database(),
-                args.group_id,
-                args.paths,
-                args.store,
-                force=args.force,
-            )
+            paths, bad = list_files(args.paths)
+            for problem in bad:
+                print(problem, file=sys.stderr)
+            for batch in batched(paths, ADD_BATCH):
+                added += len(
+                    add_files(
+                        db, args.group_id, batch, args.store, force=args.force
+                    )
+                )
         except (BackendError, OSError) as exc:
-            add_p.error(str(exc))
-        print(f"group={args.group_id} added={len(ids)}")
+            add_p.error(f"{exc} (added {added} files before it)")
+        print(f"group={args.group_id} added={added}")
+        if bad:
+            sys.exit(1)
     elif args.command == "retire":
         paths = list(
             dict.fromkeys(os.path.realpath(path) for path in args.paths)

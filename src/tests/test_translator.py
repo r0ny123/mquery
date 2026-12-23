@@ -324,6 +324,24 @@ def test_translator_that_kills_the_child_leaves_the_compile_standing(
     assert alone.result is None and "crashed" in alone.error
 
 
+def test_warm_compiler_replaces_a_timed_out_child(tmp_path, monkeypatch):
+    fake_translator(tmp_path, monkeypatch, "import time; time.sleep(60)")
+    with yarax.warm_compiler():
+        first = yarax._spare
+        done = yarax.compile_isolated(
+            RULE, timeout=3, translate=yarax.TranslateRequest()
+        )
+        assert done.sha256 == yarax.compile_rules(RULE).sha256
+        assert "did not translate" in done.translation.error
+        assert first.returncode < 0
+        second = yarax._spare
+        assert yarax.compile_isolated(TWO_RULES).blob
+        assert second.returncode == 0
+        idle = yarax._spare
+    assert idle.returncode is not None
+    assert yarax._spare is None
+
+
 def test_translator_that_never_returns_leaves_the_compile_standing(
     tmp_path, monkeypatch
 ):
