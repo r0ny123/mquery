@@ -1854,18 +1854,21 @@ def test_rollback_while_a_publish_lands_during_its_check(
     opts = ursadb_env.opts(batch_size=1, min_merge=100)
     ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO")])
     indexer.drain(ursadb_env.db, "default", opts)
-    real_open = indexbackend.open_segments
-    armed = []
+    real_verify = indexer.verify_for_scrub
+    armed, checked = [], []
+    target = 1
 
-    def open_while_publishing(specs, *args, **kwargs):
-        opened = real_open(specs, *args, **kwargs)
-        if armed:
+    def verify_while_publishing(spec):
+        failure = real_verify(spec)
+        # Generation n here has n segments, checked in order.
+        checked.append(spec)
+        if armed and len(checked) == target:
             # The indexer publishes the next generation during the check.
             ursadb_env.add_files([(f"n{len(armed)}", b"NEW")])
             assert indexer.step(ursadb_env.db, "default", armed.pop())
-        return opened
+        return failure
 
-    monkeypatch.setattr(indexbackend, "open_segments", open_while_publishing)
+    monkeypatch.setattr(indexer, "verify_for_scrub", verify_while_publishing)
     armed.append(opts)
     back = indexer.rollback_generation(ursadb_env.db, "default", 1)
     assert not armed
@@ -1873,6 +1876,8 @@ def test_rollback_while_a_publish_lands_during_its_check(
     check_inventory(ursadb_env.db)
 
     # If that step's GC deleted the target, rollback says so.
+    target = 2
+    checked.clear()
     armed.append(
         ursadb_env.opts(batch_size=1, min_merge=100, keep_generations=1)
     )
