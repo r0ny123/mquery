@@ -2566,10 +2566,12 @@ class Database:
             logging.exception("Cannot start a shared sweep")
         with self.session() as session:
             retries = session.exec(
-                select(Job.id).where(
+                select(Job.id)
+                .where(
                     Job.status == JobStatus.incomplete,
                     col(Job.retry_at) <= now,
                 )
+                .order_by(col(Job.retry_at), col(Job.internal_id))
             ).all()
             expired = session.exec(
                 select(Job.id, JobDelivery.token)
