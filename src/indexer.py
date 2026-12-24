@@ -29,7 +29,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from time import sleep, time, time_ns
+from time import monotonic, sleep, time, time_ns
 from typing import (
     Any,
     Collection,
@@ -48,7 +48,7 @@ from sqlmodel import col, delete, select, update
 
 from .config import app_config
 from .db import Database, unfinished
-from . import samplestore
+from . import jobqueue, samplestore
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import encodable, fs_path
@@ -72,9 +72,10 @@ AUDIT_SECONDS = 86400
 class Options:
     data_dir: str | Path = "/var/lib/mquery/s2"
     ursadb_bin: Optional[str] = None
-    # A batch ends at this many files or once it holds batch_mib MiB.
+    # A batch ends at this many files or once it holds batch_mib MiB (None:
+    # as many as a build in memory_mib has room for in one piece).
     batch_size: int = 100_000
-    batch_mib: Optional[int] = 32 * 1024
+    batch_mib: Optional[int] = None
     # Merge this many segments of the same size class at once.
     min_merge: int = 32
     keep_generations: int = 3
@@ -168,7 +169,7 @@ def _write_manifest(
 
 
 def _check_manifest_path(path: str) -> None:
-    if any(char in path for char in "\n\r\0"):
+    if "\n" in path or "\r" in path or "\0" in path:
         raise BackendError(f"Path {path!r} cannot go in a manifest")
     if not encodable(path):
         raise BackendError(f"Path {path!r} is not valid UTF-8")
@@ -279,14 +280,14 @@ def compaction_inputs(
     return []
 
 
-def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
+def bounded(batch: Sequence[Any], mib: int) -> List[Any]:
     """The first rows of `batch`, (id, path, source, size) rows, up to
     the one that brings it to `mib` MiB. Sizes not known count as
     nothing."""
     total = 0
     for n, row in enumerate(batch):
         total += row[3] or 0
-        if mib is not None and total >= mib << 20:
+        if total >= mib << 20:
             return list(batch[: n + 1])
     return list(batch)
 
@@ -543,7 +544,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        batch = bounded(batch, opts.batch_mib)
+        # ursadb works in up to 1.6 bytes of memory per byte it reads.
+        batch = bounded(batch, opts.batch_mib or opts.memory_mib * 5 // 8)
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
@@ -583,7 +585,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             kept if placed is None else [*kept, placed],
             expected=current.id if current is not None else 0,
             not_indexed=skipped,
-            built_segment=placed if built else None,
+            # The inputs of a merge go, so what it wrote is read back.
+            built_segment=placed if built and not merge else None,
         )
         checkpoint("after_publish")
         logging.info(
@@ -988,16 +991,20 @@ def add_files(
     store_dir: Optional[str] = None,
     *,
     force: bool = False,
+    listed: bool = False,
 ) -> List[int]:
-    """Register files in the group's catalog. With `store_dir` the files
+    """Register files in the group's catalog, `listed` if list_files gave
+    their paths, which are real and were checked then. With `store_dir` the files
     are written into the sample store, and the stored samples registered
     in their place, once per group and source path. Gives the ids of the
     new rows. For raw files, skip unchanged paths unless forced."""
-    for path in paths:
-        _check_manifest_path(path)
-    raw = list(dict.fromkeys(_real_paths(paths)))
-    for path in raw:
-        _check_input(path, probe_open=True)
+    raw = list(paths)
+    if not listed:
+        for path in paths:
+            _check_manifest_path(path)
+        raw = list(dict.fromkeys(_real_paths(paths)))
+        for path in raw:
+            _check_input(path, probe_open=True)
     if store_dir is None:
         stored = db.stored_sources(raw)
         if stored:
@@ -1116,21 +1123,29 @@ def indexer_main(
         drain(db, group_id, opts)
         return
     scrubber = Scrubber(db, group_id, opts)
+    waiter = jobqueue.Waiter(db.engine, jobqueue.FILES_ADDED)
     delay = poll_interval
+    worked = -poll_interval
     while True:
         try:
             scrubber.tick()
         except Exception:
             logging.exception("Scrubbing %s failed", group_id)
         try:
+            started = monotonic()
             did_work = step(db, group_id, opts)
             delay = poll_interval
             if did_work:
+                worked = started
                 continue
         except Exception:
             logging.exception("Indexing %s failed", group_id)
             delay = min(delay * 2, 300.0)
-        sleep(delay)
+            sleep(delay)
+            continue
+        waiter.wait(delay)
+        # Files added one by one still share a segment per interval.
+        sleep(max(0.0, worked + poll_interval - monotonic()))
 
 
 def positive_int(text: str) -> int:
@@ -1212,8 +1227,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     run_p.add_argument(
         "--batch-mib",
         type=positive_int,
-        default=defaults.batch_mib,
-        help="end a batch once its files hold this many MiB",
+        help="end a batch once its files hold this many MiB (default: "
+        "what a build in --memory-mib has room for)",
     )
     run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
     run_p.add_argument(
@@ -1297,11 +1312,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             for batch in batched(paths, ADD_BATCH):
                 added += len(
                     add_files(
-                        db, args.group_id, batch, args.store, force=args.force
+                        db,
+                        args.group_id,
+                        batch,
+                        args.store,
+                        force=args.force,
+                        listed=True,
                     )
                 )
         except (BackendError, OSError) as exc:
             add_p.error(f"{exc} (added {added} files before it)")
+        db.wake_indexers()
         print(f"group={args.group_id} added={added}")
         if bad:
             sys.exit(1)
@@ -1315,7 +1336,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         roots = dict(args.sample_root)
         if len(roots) != len(args.sample_root):
             place_p.error("Specify one sample root per group")
-        for group, ids in place_files(Database(), roots, args.paths).items():
+        db = Database()
+        placed = place_files(db, roots, args.paths)
+        db.wake_indexers()
+        for group, ids in placed.items():
             print(f"group={group} added={len(ids)}")
     elif args.command == "run":
         opts = Options(
