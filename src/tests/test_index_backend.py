@@ -39,6 +39,7 @@ dbmodule = importlib.import_module(f"{_pkg}.db")
 huntcanary = importlib.import_module(f"{_pkg}.huntcanary")
 canaryplan = importlib.import_module(f"{_pkg}.lib.canaryplan")
 huntcertificate = importlib.import_module(f"{_pkg}.huntcertificate")
+filerecord = importlib.import_module(f"{_pkg}.lib.filerecord")
 indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 lanes = importlib.import_module(f"{_pkg}.lanes")
 library = importlib.import_module(f"{_pkg}.library")
@@ -56,6 +57,9 @@ Job = importlib.import_module(f"{_pkg}.models.job").Job
 JobStatus = importlib.import_module(f"{_pkg}.models.job").JobStatus
 YaraxJob = importlib.import_module(f"{_pkg}.models.yarax").YaraxJob
 HuntRange = importlib.import_module(f"{_pkg}.models.huntrange").HuntRange
+HuntRevocation = importlib.import_module(
+    f"{_pkg}.models.huntrange"
+).HuntRevocation
 CatalogFile = importlib.import_module(f"{_pkg}.models.generation").CatalogFile
 _jobdataset = importlib.import_module(f"{_pkg}.models.jobdataset")
 JobDataset, JobDelivery = _jobdataset.JobDataset, _jobdataset.JobDelivery
@@ -522,11 +526,10 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
 
     def inline(job, files, records, next_file):
         state = scanworker.ProcessState(db)
-        return scanworker.ScanResults(
-            scanworker.settle(
-                scanworker.scan_batch(state, job, files, records)
-            )
-        )
+        reply = scanworker.scan_batch(state, job, files, records)
+        results = scanworker.ScanResults(scanworker.settle(reply))
+        results.exact = reply[3]
+        return results
 
     monkeypatch.setattr(scanworker, "run", inline)
     db.register_active_agent("default", {}, [])
@@ -1578,6 +1581,258 @@ def test_a_rerun_reuses_final_outcomes_of_stored_samples(
         (raw_ids[1], raw[1]),
         (new[0], more[0]),
     }
+
+
+def scans(monkeypatch):
+    """The names given to scan processes from here on."""
+    real, seen = tasks.Agent.execute_yara, []
+
+    def scan(agent, job, files, *rest):
+        seen.extend(files)
+        return real(agent, job, files, *rest)
+
+    monkeypatch.setattr(tasks.Agent, "execute_yara", scan)
+    return seen
+
+
+SCAN_ALL = 'rule all_of { strings: $a = "HIT" condition: $a or filesize > 40 }'
+
+
+@pytest.mark.parametrize("streamed", (True, False))
+def test_a_rerun_scans_only_raw_files_that_changed(
+    ursadb_hunt, fake_ursadb, monkeypatch, streamed
+):
+    """A raw file with the stamp it was registered with, then and now,
+    keeps the verdict of the earlier search, its match row and all. One
+    that was written, replaced, touched or lost since is scanned. A full
+    run takes nothing over."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    names = ("same", "hit", "written", "replaced", "touched", "lost")
+    ids, paths = hunt.add_files(
+        [(name, b"HIT" if name == "hit" else b"no") for name in names]
+    )
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    rule = SCAN_ALL if streamed else RULE
+    time.sleep(0.05)  # Older than the search by more than a clock tick.
+    seen = scans(monkeypatch)
+    first = hunt.submit(rule)
+    hunt.drain()
+    assert set(seen) == set(paths)
+    by_name = dict(zip(names, paths, strict=True))
+
+    seen.clear()
+    again = hunt.submit(rule)
+    hunt.drain()
+    job = db.get_job_detail(again)
+    assert not seen and job.status == JobStatus.done
+    assert job.certificate["coverage_ok"] and job.total_files == len(ids)
+    rows = "matches", "file", "meta", "context", "sha256"
+
+    def found(job_id):
+        return [
+            {k: v for k, v in match.items() if k in rows}
+            for match in db.get_job_matches(job_id, limit=100).matches
+        ]
+
+    assert found(again) == found(first) != []
+
+    Path(by_name["written"]).write_bytes(b"HI")
+    other = Path(by_name["replaced"] + ".new")
+    other.write_bytes(b"no")
+    other.rename(by_name["replaced"])
+    os.utime(by_name["touched"])
+    Path(by_name["lost"]).unlink()
+    rerun = hunt.submit(rule)
+    hunt.drain()
+    assert set(seen) == {
+        by_name[name] for name in ("written", "replaced", "touched", "lost")
+    }
+    assert hunt.matched(rerun) == {by_name["hit"]}
+
+    seen.clear()
+    hunt.submit(rule, full_run=True)
+    hunt.drain()
+    assert set(seen) == set(paths)
+
+
+@pytest.mark.parametrize(
+    "case", ("young", "changed", "old", "revoked", "unlike")
+)
+def test_a_raw_verdict_needs_proof_of_its_file(
+    ursadb_hunt, fake_ursadb, monkeypatch, case
+):
+    """Nothing is taken over for a file stamped too close to the earlier
+    search to say which came first, from a range with a file that was not
+    the registered one, that does not say, or that a miss revoked, or by
+    a worker set up unlike the one the search was admitted for."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    if case == "changed":
+        Path(paths[1]).write_bytes(b"HIT b")
+    if case == "young":
+        monkeypatch.setattr(metadata, "FINE_SLACK_NS", 10**12)
+        monkeypatch.setattr(metadata, "COARSE_SLACK_NS", 10**12)
+    else:
+        time.sleep(0.05)
+    first = hunt.submit(SCAN_ALL)
+    hunt.drain()
+    with db.session() as session:
+        [range] = session.exec(select(HuntRange)).all()
+        assert range.closed and range.raw == (case != "changed")
+        if case == "old":
+            range.raw = None
+        if case == "revoked":
+            session.add(
+                HuntRevocation(
+                    seq=range.closed_seq + 1,
+                    **{
+                        key: getattr(range, key)
+                        for key in (
+                            "plan_hash",
+                            "engine_build_hash",
+                            "translator_key",
+                            "index_salt",
+                            "agent_group",
+                        )
+                    },
+                )
+            )
+        session.commit()
+    if case == "unlike":
+        monkeypatch.setattr(reuse, "vouches", lambda *_: False)
+    seen = scans(monkeypatch)
+    again = hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert set(seen) == set(paths)
+    assert hunt.matched(again) == hunt.matched(first)
+
+
+@pytest.fixture
+def blurred(monkeypatch):
+    """File stamps that do not show a write, as when it comes in the same
+    tick of the file system's clock. Only the real ctime does."""
+    monkeypatch.setattr(
+        filerecord, "stamp", lambda info: f"{info.st_ino}:{info.st_size}"
+    )
+
+
+def test_a_raw_file_is_older_than_every_search_that_may_have_scanned_it(
+    ursadb_hunt, fake_ursadb, blurred
+):
+    """The second search scans the file, as it was written after the first
+    began. The third must not take the first one's match of it."""
+    hunt = ursadb_hunt
+    ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    time.sleep(0.05)
+    for content, found in (b"HIT", {paths[0]}), (b"no!", set()), (None, set()):
+        if content and found == set():
+            Path(paths[0]).write_bytes(content)
+            time.sleep(0.05)
+        search = hunt.submit(SCAN_ALL)
+        hunt.drain()
+        assert hunt.matched(search) == found
+
+
+@pytest.mark.parametrize("seen", (True, False))
+def test_a_pass_vouches_for_no_file_below_its_floor(
+    ursadb_hunt, fake_ursadb, blurred, seen
+):
+    """A pass of a search kept live scans new files only. A file the first
+    pass scanned that was written since (its stamp does not show it), or
+    was not the registered one then, is scanned again."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"no!"), ("b", b"no")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    if not seen:
+        Path(paths[1]).write_bytes(b"longer")
+    time.sleep(0.05)
+    live = hunt.submit(SCAN_ALL)
+    hunt.drain()
+    if seen:
+        Path(paths[0]).write_bytes(b"HIT")
+        time.sleep(0.05)
+    hunt.add_files([("c", b"no")])
+    keep_live(live)
+    hunt.drain()
+    with db.session() as session:
+        raw = session.exec(select(HuntRange.raw).order_by(HuntRange.id)).all()
+    assert raw == [seen, seen]
+    rerun = hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert hunt.matched(rerun) == ({paths[0]} if seen else set())
+
+
+def test_a_raw_range_answers_only_for_its_files(
+    ursadb_hunt, fake_ursadb, monkeypatch, tmp_path
+):
+    """Not for a file added after it, one its index left out that had
+    changed before, or one retired before it that this search still has."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    late = tmp_path / "late"
+    late.write_bytes(b"HIT late")
+    ids, (gone, *paths) = hunt.add_files(
+        [("gone", b"HIT g"), ("a", b"HIT a"), ("left out", b"no")]
+    )
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    Path(paths[1]).write_bytes(b"HIT o")
+    time.sleep(0.05)
+    monkeypatch.setattr(
+        indexbackend, "resolve_ursadb_ir", lambda *_: '{"lit":"484954"}'
+    )
+    fake_ursadb.select = lambda *_: ([ids[1]], True)
+    monkeypatch.setattr(indexbackend, "select_small", lambda *_: None)
+
+    def hold(state):
+        with db.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE jobdelivery SET state = :state WHERE job_id ="
+                    " (SELECT internal_id FROM job WHERE id = :id)"
+                ),
+                dict(state=state, id=early),
+            )
+
+    early = hunt.submit()
+    hold("waiting")
+    db.retire_catalog_files([gone])
+    first = hunt.submit()
+    hunt.drain()
+    assert hunt.matched(first) == {paths[0]}
+    fake_ursadb.select = lambda segments, *_: (
+        sorted({i for s in segments for i in s.ids}),
+        True,
+    )
+    hold("queued")
+    hunt.drain()
+    assert hunt.matched(early) == {gone, *paths}
+    more = db.register_catalog_files("default", [str(late)])
+    db.publish_generation(
+        "default", more[-1], [hunt.segment("g2", ids + more)]
+    )
+    again = hunt.submit()
+    hunt.drain()
+    assert hunt.matched(again) == {*paths, str(late)}
+
+
+@pytest.mark.parametrize("workers", (1, 16))
+def test_a_repeated_full_scan_is_read_to_its_end(
+    ursadb_hunt, fake_ursadb, monkeypatch, workers
+):
+    """Its batches are large, but each refill still queues the one whose
+    end brings the next refill."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_FILES", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 2)
+    monkeypatch.setattr(dbmodule.Database, "_live_workers", lambda *_: workers)
+    ids, _ = hunt.add_files([(f"f{i}", b"no") for i in range(60)])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    for _ in range(2):
+        search = hunt.submit(SCAN_ALL)
+        hunt.drain()
+        assert db.get_job(search).status == JobStatus.done
 
 
 def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from .. import scanworker
-from ..lib import samples, yarax
+from ..lib import filerecord, samples, yarax
 from ..plugins import PluginManager
 from ..tasks import opened_once
 
@@ -161,7 +161,7 @@ def test_process_is_replaced_after_an_engine_fault(
     monkeypatch.setattr(
         process,
         "_wait",
-        lambda *args: (([("a", outcome, None)], None, {}), []),
+        lambda *args: (([("a", outcome, None)], None, {}, True), []),
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
@@ -315,7 +315,7 @@ def test_a_large_match_is_hashed_once_while_its_stamp_holds(
             0,
             digests=digests,
         )
-        results, error, new = scanworker.scan_batch(state, job, files, {})
+        results, error, new, _ = scanworker.scan_batch(state, job, files, {})
         assert error is None
         shown = [meta["sha256"]["display_text"] for _, _, meta in results]
         assert shown == [
@@ -352,7 +352,7 @@ def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
             stored=stored,
             digests=digests,
         )
-        results, error, new = scanworker.scan_batch(
+        results, error, new, _ = scanworker.scan_batch(
             state, job, [str(path)], {}
         )
         assert error is None
@@ -449,3 +449,29 @@ def test_a_worker_compiles_rules_only_to_run_them(monkeypatch):
     )
     assert scanner.scan(b"x", {}).kind == yarax.MATCH
     assert asked == [False]
+
+
+@pytest.mark.parametrize("case", ("same", "written", "elsewhere"))
+def test_a_batch_says_if_every_raw_file_was_the_registered_one(tmp_path, case):
+    path, other = tmp_path / "a", tmp_path / "b"
+    path.write_bytes(b"needle")
+    os.link(path, other)
+    stamp = filerecord.stamp(path.stat())
+    if case == "written":
+        path.write_bytes(b"another")
+    fetched = str(other if case == "elsewhere" else path)
+    plugins = SimpleNamespace(
+        active_plugins=[],
+        pin=lambda pin: None,
+        cleanup=lambda: None,
+        filter=lambda name: fetched,
+    )
+    job = scanworker.ScanJob(
+        "query",
+        'rule marker { strings: $a = "needle" condition: $a }',
+        time.time_ns() + 10**10,
+        raw_stamps={str(path): stamp},
+    )
+    state = scanworker.ProcessState(None, plugins)
+    reply = scanworker.scan_batch(state, job, [str(path)], {})
+    assert reply[1] is None and reply[3] == (case == "same")

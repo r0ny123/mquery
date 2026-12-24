@@ -1,7 +1,8 @@
 from abc import ABC
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from .db import Database
+if TYPE_CHECKING:
+    from .db import Database
 
 Metadata = Dict[str, Any]
 MetadataPluginConfig = Dict[str, str]
@@ -44,7 +45,7 @@ class MetadataPlugin(ABC):
     # Configuration key defaults
     config_defaults: Dict[str, str] = {}
 
-    def __init__(self, db: Database, config: MetadataPluginConfig) -> None:
+    def __init__(self, db: "Database", config: MetadataPluginConfig) -> None:
         self.db = db
         for key in self.config_fields.keys():
             if key not in config or not config[key]:

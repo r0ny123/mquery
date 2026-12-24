@@ -6,19 +6,26 @@ each match and each file without a plain verdict. Catalog ids commit in
 order and a stored sample is written once, so any other stored sample of
 the range that was active at the pin has no match for the plan and
 engine build, and a later search of them neither selects nor scans it
-again. A raw path can be written over, so it is always scanned.
+again. A raw path can be written over, so a later search still queues it,
+and its worker takes the range's verdict only if the file has the stamp it
+was registered with, then and now (see earlier).
 """
 
 import hashlib
 import json
-from typing import Any, Dict, Optional, Sequence
+import os
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, func, select
 
 from .config import app_config
-from .lib import yarax
+from .lib import filerecord, indexbackend, yarax
+from .lib.paths import fs_path
+from .metadata import changed_since
 from .models.configentry import ConfigEntry
+from .models.huntrange import HuntMatch, HuntRange
 from .models.job import Job
+from .models.jobdataset import JobDataset
 from .models.yarax import YaraxJob, YaraxRuleset
 
 # Bump when an index fix can change which files it selects as candidates.
@@ -142,3 +149,104 @@ def vouches(session: Session, job: Job) -> bool:
             required_plugins=job.required_plugins,
         )
     )
+
+
+def raw_ranges(job: Job, ledger: Tuple[Any, ...], group: str) -> List[Any]:
+    """SQL conditions: a closed range of the `ledger` that has verdicts of
+    the group's raw files too."""
+    return [
+        indexbackend.closed_range(ledger),
+        col(HuntRange.agent_group) == group,
+        col(HuntRange.raw),
+        # Files retired in between are none of this search's.
+        col(HuntRange.pinned_ns) <= job.pinned_ns,
+    ]
+
+
+def raw_reach(
+    session: Session, job: Job, ledger: indexbackend.Ledger, group: str
+) -> Optional[int]:
+    """The last catalog id that a raw range covers, if there is one."""
+    if ledger is None or job.pinned_ns is None:
+        return None
+    return session.exec(
+        select(func.max(HuntRange.last_id)).where(
+            *raw_ranges(job, ledger, group)
+        )
+    ).one()
+
+
+def earlier(
+    agent: Any, claim: Any, files: List[str]
+) -> Dict[str, Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]]:
+    """What scans of earlier searches of the plan found in the raw files
+    of a batch that have not changed since: an outcome and the metadata of
+    a match, by name. A file has not changed when it has the stamp it was
+    registered with, as it had for those searches, and got it well before
+    the first of them began: a later write would have moved its ctime.
+    The first, because any of them may be the one that scanned it. Any
+    other file is scanned."""
+    if not (claim.job.reuse_key and claim.ids and claim.known):
+        return {}
+    stamps = claim.known[1]
+    if not stamps:
+        return {}
+    first, last = min(claim.ids), max(claim.ids)
+    with agent.db.session() as session:
+        dataset = session.get_one(JobDataset, claim.dataset_pk)
+        ledger = indexbackend.search_ledger(
+            session, claim.job, dataset.job_agent_id
+        )
+        reach = raw_reach(session, claim.job, ledger, agent.group_id)
+        if ledger is None or reach is None or reach < first:
+            return {}
+        if not vouches(session, claim.job):
+            return {}
+        ranges = raw_ranges(claim.job, ledger, agent.group_id)
+        pins = session.exec(
+            select(HuntRange.last_id, func.min(HuntRange.pinned_ns))
+            .where(*ranges, col(HuntRange.last_id) >= first)
+            .group_by(col(HuntRange.last_id))
+            .order_by(col(HuntRange.last_id).desc())
+        ).all()
+        rows = session.exec(
+            select(
+                HuntMatch.catalog_file_id,
+                HuntMatch.rules,
+                HuntMatch.context,
+                HuntMatch.meta,
+            )
+            .join(HuntRange, col(HuntRange.id) == HuntMatch.range_id)
+            .where(*ranges)
+            .where(col(HuntMatch.catalog_file_id).between(first, last))
+        ).all()
+    matches = {id: found for id, *found in rows}
+    kept: Dict[
+        str, Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]
+    ] = {}
+    pin, wider = None, iter([*pins, (0, 0)])
+    last_id, pinned_ns = next(wider)
+    # From the last id down, as each range covers all ids up to its last.
+    for id, name in sorted(zip(claim.ids, files, strict=True), reverse=True):
+        while id <= last_id:
+            pin = pinned_ns if pin is None else min(pin, pinned_ns)
+            last_id, pinned_ns = next(wider)
+        if pin is None or name not in stamps:
+            continue
+        try:
+            info = os.stat(fs_path(name))
+        except OSError:
+            continue  # The scan says what is wrong with it.
+        if filerecord.stamp(info) != stamps[name] or changed_since(
+            info.st_ctime_ns, pin
+        ):
+            continue
+        meta = None
+        outcome = yarax.Outcome(yarax.NO_MATCH)
+        if id in matches:
+            rules, context, meta = matches[id]
+            outcome = yarax.Outcome(
+                yarax.MATCH, rules=tuple(rules), context=context
+            )
+        kept[name] = outcome, meta
+    return kept
