@@ -2,7 +2,15 @@
 
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import ARRAY, JSON, BigInteger, ForeignKey, Index, String
+from sqlalchemy import (
+    ARRAY,
+    JSON,
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Index,
+    String,
+)
 from sqlmodel import Column, Field, SQLModel
 
 
@@ -36,6 +44,9 @@ class HuntRange(SQLModel, table=True):
         default=None, sa_column=Column(BigInteger)
     )
     """The place of the range in the order ranges closed in."""
+    raw: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
+    """Every raw file the search scanned had its registered stamp then, so
+    the range answers for those that still have it (see reuse.earlier)."""
 
 
 class HuntMatch(SQLModel, table=True):

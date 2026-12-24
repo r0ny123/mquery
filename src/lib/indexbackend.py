@@ -749,9 +749,8 @@ def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:
     return found.exists()
 
 
-def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
-    """SQL condition: the range is a closed one of the `ledger` that
-    covers the catalog file, a stored sample active at its pin, and no
+def closed_range(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
+    """SQL condition: the range is a closed one of the `ledger`, and no
     miss the search could see revoked it. Of the index `salt`, by default
     the running one."""
     from ..reuse import INDEX_SALT
@@ -768,6 +767,14 @@ def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
         col(HuntRange.engine_build_hash) == build,
         col(HuntRange.translator_key).is_not_distinct_from(translator),
         col(HuntRange.index_salt) == salt,
+    )
+
+
+def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
+    """SQL condition: the closed range of the `ledger` covers the catalog
+    file, a stored sample active at its pin."""
+    return and_(
+        closed_range(ledger, salt),
         col(HuntRange.agent_group) == CatalogFile.agent_group,
         col(CatalogFile.id) <= HuntRange.last_id,
         col(CatalogFile.source).is_not(None),

@@ -104,6 +104,8 @@ class ScanResults(List[Result]):
 
     cpu_ns = 0
     hashed: Dict[str, Tuple[str, str]] = {}
+    exact = False
+    """Every raw file had its registered stamp when it was scanned."""
 
 
 class InFlight(NamedTuple):
@@ -300,6 +302,7 @@ class ProcessState:
         self.slot = slot or Slot()
         self.journal = journal or Journal()
         self.hashed: Dict[str, Tuple[str, str]] = {}
+        self.exact = True
 
 
 @contextmanager
@@ -486,6 +489,10 @@ def verify_file(
         with open_candidate(
             file_pin, name, fetched, raw_stamp, source is not None
         ) as (path, fd, info):
+            if source is None and (
+                fetched != name or filerecord.stamp(info) != raw_stamp
+            ):
+                state.exact = False
             outcome, digest = None, None
             found = records.get(name)
             if modules is not None and found is not None and source is None:
@@ -536,7 +543,7 @@ def verify_file(
 
 
 Reply = Tuple[
-    List[Result], Optional[Tuple[str, str]], Dict[str, Tuple[str, str]]
+    List[Result], Optional[Tuple[str, str]], Dict[str, Tuple[str, str]], bool
 ]
 
 
@@ -553,6 +560,7 @@ def scan_batch(
     settings = Settings.now()
     results: List[Result] = []
     state.hashed = {}
+    state.exact = True
     state.slot.batch(True)
     try:
         try:
@@ -561,7 +569,7 @@ def scan_batch(
                 lambda: load_scanner(state, job.raw_yara, settings),
             )
         except yarax.RuleRejected as exc:
-            return results, ("rejected", str(exc)[:500]), {}
+            return results, ("rejected", str(exc)[:500]), {}, False
         state.journal.start(files)
         state.plugins.pin(job.pin)
         try:
@@ -571,14 +579,14 @@ def scan_batch(
                         state, job, loaded, name, settings, records
                     )
                 except CandidateChanged as exc:
-                    return results, ("changed", str(exc)), {}
+                    return results, ("changed", str(exc)), {}, False
                 results.append((name, outcome, meta))
                 state.journal.add(results[-1])
                 state.slot.cpu_ns.value = time.process_time_ns() - started
         finally:
             state.plugins.cleanup()
             state.journal.finish()
-        return results, None, state.hashed
+        return results, None, state.hashed, state.exact
     finally:
         state.slot.cpu_ns.value = time.process_time_ns() - started
         state.slot.batch(False)
@@ -586,7 +594,7 @@ def scan_batch(
 
 def settle(reply: Reply) -> List[Result]:
     """The results of a batch, or the error that ends the attempt."""
-    results, error, _ = reply
+    results, error, *_ = reply
     if error is None:
         return results
     kind, message = error
@@ -696,6 +704,8 @@ class ScanProcess:
                     self.stop()
                 results.extend(settle(reply))
                 results.hashed = reply[2]
+                # Not known of the files of a process that was lost.
+                results.exact = reply[3] and len(rest) == len(files)
                 return results
             self.stop()
             results.extend(lost)

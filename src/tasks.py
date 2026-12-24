@@ -347,14 +347,21 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     keep = agent.db.deadline_keeper(claim.token, 2 * budget, renew)
 
     started = monotonic_ns()
-    results = agent.execute_yara(
-        job,
-        files,
-        lambda: keep(budget),
-        claim.tail_watermark,
-        claim.ids or None,
-        claim.known,
-    )
+    kept = reuse.earlier(agent, claim, files)
+    results = scanworker.ScanResults()
+    results.exact = True
+    if left := [name for name in files if name not in kept]:
+        results = agent.execute_yara(
+            job,
+            left,
+            lambda: keep(budget),
+            claim.tail_watermark,
+            claim.ids or None,
+            claim.known,
+        )
+    if kept:
+        kept |= {name: (found, meta) for name, found, meta in results}
+        results[:] = [(name, *kept[name]) for name in files if name in kept]
     scan_ns = monotonic_ns() - started
     complete = [name for name, _, _ in results] == files
     ids = claim.ids if complete and claim.ids else [None] * len(results)
@@ -401,6 +408,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         outcome_counts={str(job.internal_id): dict(outcomes)}
         if complete
         else None,
+        exact=results.exact,
         vouched=complete
         and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )

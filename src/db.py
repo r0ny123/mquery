@@ -612,7 +612,11 @@ class Database:
         filled = []
         for r in ranges:
             batches = session.exec(
-                select(JobDelivery.candidate_ids, JobDelivery.exceptions)
+                select(
+                    JobDelivery.candidate_ids,
+                    JobDelivery.exceptions,
+                    JobDelivery.exact,
+                )
                 .join(AgentGroup, col(AgentGroup.id) == JobDelivery.agent_id)
                 .where(JobDelivery.job_id == job.internal_id)
                 .where(JobDelivery.part != SELECT_PART)
@@ -659,7 +663,7 @@ class Database:
                 for cid, rules, context, meta in matches
             }
             if None in found or any(
-                ids is None or exceptions for ids, exceptions in batches
+                ids is None or exceptions for ids, exceptions, _ in batches
             ):
                 session.delete(r)
                 continue
@@ -668,6 +672,19 @@ class Database:
                     insert(HuntMatch.__table__),  # type: ignore
                     list(found.values()),
                 )
+            # The rows below a floor are an earlier range's, seen as it says.
+            r.raw = all(exact for _, _, exact in batches) and (
+                not floor
+                or bool(
+                    session.exec(
+                        select(HuntRange.raw)
+                        .where(HuntRange.job_id == job.internal_id)
+                        .where(HuntRange.agent_group == r.agent_group)
+                        .where(HuntRange.last_id == floor)
+                        .where(col(HuntRange.closed))
+                    ).first()
+                )
+            )
             filled.append(r)
         return filled
 
@@ -1919,6 +1936,10 @@ class Database:
         ).first():
             part, position = last[0] + 1, last[1] or 0
         sizes, limit, minimum = [BATCH_SIZE] * batches, None, 1
+        ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
+        ahead = reuse.raw_reach(session, job, ledger, group)
+        # Few files of these are scanned, unless they changed.
+        checked = bool(ahead and ahead > (dataset.stream_next or 0))
         if job.shared_sweep:
             workers = self._live_workers(session, binding.agent_id)
             sizes = sweep_batch_files(
@@ -1927,7 +1948,7 @@ class Database:
             limit = SWEEP_BATCH_BYTES
         elif (
             not follow
-            and expected >= STREAM_LONG_FILES
+            and (checked or expected >= STREAM_LONG_FILES)
             and not app_config.mquery.yara_limit
         ):
             # Beyond a refill, enough for every worker until the next one.
@@ -1936,12 +1957,13 @@ class Database:
                 expected - position,
                 workers,
                 min(batches, STREAM_REFILL + 2 * workers),
-                file_ns,
+                1 if checked else file_ns,
             )
             limit = STREAM_BATCH_BYTES * max(sizes) // STREAM_BATCH_FILES
+            if checked:
+                limit = SWEEP_BATCH_BYTES
             minimum = BATCH_SIZE  # What a batch of large files holds.
         cursor, wanted = dataset.stream_next or 0, sum(sizes)
-        ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
         files = (
             select(CatalogFile.id, CatalogFile.size)
             .where(CatalogFile.agent_group == group)
@@ -2107,7 +2129,7 @@ class Database:
             SET state = 'done', lease_until = NULL, deadline = NULL,
                 files = NULL, filtered = :filtered,
                 matched = (SELECT count(*) FROM added),
-                exceptions = CAST(:exceptions AS json),
+                exceptions = CAST(:exceptions AS json), exact = :exact,
                 outcome_counts = CAST(:outcome_counts AS json),
                 scanned_bytes = :bytes, scan_cpu_ns = :scan_cpu_ns
             WHERE id = :step
@@ -2163,11 +2185,12 @@ class Database:
         outcome_counts: Optional[dict[str, dict[str, int]]] = None,
         vouched: bool | Callable[[Session], bool] = True,
         settle: Optional[Callable[[Session, JobDelivery, int], None]] = None,
+        exact: bool = False,
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
-        nothing, for the lease's holder only. The token names the batch, and with it the
-        files it covers.
+        nothing, for the lease's holder only. The token names the batch,
+        and with it the files it covers.
 
         A batch of a shared sweep has no matches of its own. `fan_out`
         has the outcome for each member search instead (by its internal
@@ -2177,8 +2200,8 @@ class Database:
         `errored` of the scanned files got no verdict: the search goes on,
         and ends incomplete. A worker that did not scan with the search's
         plan (see reuse.vouches) is not `vouched` for: the search closes
-        no range. `settle` records the rest of a livehunt batch, in the
-        same transaction."""
+        no range. `exact`: see JobDelivery. `settle` records the rest of
+        a livehunt batch, in the same transaction."""
         with self.session() as session:
             if callable(vouched):
                 vouched = vouched(session)  # Before the job is locked.
@@ -2239,6 +2262,7 @@ class Database:
                     scanned=scanned,
                     matches=match_rows(matches),
                     exceptions=json.dumps(exceptions) if exceptions else None,
+                    exact=exact,
                     outcome_counts=json.dumps(outcome_counts)
                     if outcome_counts is not None
                     else None,

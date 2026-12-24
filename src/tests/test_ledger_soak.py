@@ -39,6 +39,7 @@ from .test_index_backend import (  # noqa: F401 (fixtures)
     huntcertificate,
     indexbackend,
     indexer,
+    metadata,
     reuse,
     samples,
     tasks,
@@ -122,6 +123,11 @@ class Soak:
             monkeypatch.setattr(dbmodule, name, size)
         monkeypatch.setattr(tasks, "POP_SIZE", 4)
         monkeypatch.setattr(indexbackend, "COUNT_STEP", 5)
+        # Files are searched right after they are written, but for this
+        # one more tick of the kernel's clock.
+        monkeypatch.setattr(metadata, "FINE_SLACK_NS", 5 * 10**6)
+        self.earlier = reuse.earlier
+        monkeypatch.setattr(reuse, "earlier", self._earlier)
         self.setattr = monkeypatch.setattr
         self.select_small = indexbackend.select_small
         monkeypatch.setattr(indexbackend, "select_small", self._select_small)
@@ -169,6 +175,11 @@ class Soak:
             search, pin, inherited = self.selecting
             self.lost[search][pin] = inherited | lost
         return sorted(found - lost), True
+
+    def _earlier(self, *args):
+        kept = self.earlier(*args)
+        self.counts["raw_reused"] += len(kept)
+        return kept
 
     def _rows(self, sql, **params):
         with self.db.engine.connect() as conn:
@@ -791,4 +802,4 @@ def test_searches_find_what_the_model_has(soak):
     # The runs did reach what they are for.
     assert soak.counts["reused"] and soak.counts["revoked"]
     assert soak.counts["excused"] and soak.counts["killed"]
-    assert soak.counts["admitted"]
+    assert soak.counts["admitted"] and soak.counts["raw_reused"]

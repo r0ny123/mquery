@@ -4,6 +4,7 @@ from sqlalchemy import (
     ARRAY,
     JSON,
     BigInteger,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -196,6 +197,9 @@ class JobDelivery(SQLModel, table=True):
     matched: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
     )
+    exact: Optional[bool] = Field(default=None, sa_column=Column(Boolean))
+    """Every raw file of the batch had its registered stamp when it was
+    scanned, or answered from an earlier scan that saw the same."""
     exceptions: Optional[List[Any]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
