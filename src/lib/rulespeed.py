@@ -447,6 +447,8 @@ def _presence_only(rest: str) -> bool:
 
 _XOR = re.compile(r"\bxor\b(?:\s*\(\s*(\w+)\s*(?:-\s*(\w+)\s*)?\))?")
 _DECLARATION = re.compile(r"\$\w*\s*=\s*")
+# Where a comment, a text string or a declaration can start.
+_START = re.compile(r'[/"$]')
 
 
 _MODIFIER = re.compile(
@@ -521,7 +523,10 @@ def costly_xor(source: Union[str, bytes]) -> List[Tuple[int, int, str]]:
             continue
         declared = _DECLARATION.match(text, i) if c == "$" else None
         if not declared:
-            i += 1
+            start = _START.search(text, i + 1)
+            if start is None:
+                break
+            i = start.start()
             continue
         j = declared.end()
         if text.startswith('"', j):

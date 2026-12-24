@@ -155,12 +155,18 @@ impl Namespace {
             } else {
                 Q::and(vec![q.clone(), globals.clone()])
             };
-            rules.push(json!({"rule": row.name, "global": row.global,
+            let mut rule = json!({"rule": row.name, "global": row.global,
                 "private": row.private, "all": full.is_all(),
-                "query": full.render(), "ir": full.to_json(), "lits": full.n_lits(),
-                "patterns": row.patterns, "fallbacks": row.fallbacks}));
+                "query": full.render(), "lits": full.n_lits(),
+                "fallbacks": row.fallbacks});
+            rule["ir"] = full.to_json();
+            rule["patterns"] = Value::Array(row.patterns);
+            rules.push(rule);
         }
-        json!({"rules": rules, "combined": combined.render(), "combined_ir": combined.to_json(), "includes": self.includes})
+        let mut answer = json!({"combined": combined.render(), "includes": self.includes});
+        answer["combined_ir"] = combined.to_json();
+        answer["rules"] = Value::Array(rules);
+        answer
     }
 }
 
