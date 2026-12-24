@@ -414,8 +414,9 @@ def compile_rules(
     started = time.perf_counter()
     # Unless there is something to show in the source, one compile is enough.
     stripped = without_meta(source, simple=True) if serialize else None
-    quick = _quietly(stripped, options) if stripped else None
-    rules, warnings = quick or (None, [])
+    quick, warnings = _quietly(stripped, options) if stripped else (None, [])
+    shown = any(w.get("code") in SPEED for w in warnings)
+    rules = None if shown else quick
     compiler = _compiler(options)
     try:
         if rules is None:
@@ -437,9 +438,11 @@ def compile_rules(
     blob = b""
     if serialize:
         # Identity only: nothing loads the blob.
-        stripped = None if quick else without_meta(source)
+        stripped = without_meta(source) if quick is None else None
         try:
-            plain = rules if stripped is None else _plain(stripped, options)
+            plain = rules if quick is None else quick
+            if stripped is not None:
+                plain = _plain(stripped, options)
         except yara_x.CompileError:
             plain = rules
         buffer = io.BytesIO()
@@ -468,20 +471,16 @@ def _compiler(options: Options, strict: bool = True) -> Any:
     return compiler
 
 
-def _quietly(
-    source: str, options: Options
-) -> Optional[Tuple[Any, List[Dict[str, Any]]]]:
-    """The compiled rules and the warnings. None if one is an error, or
-    one that is shown in the source (see compile_rules)."""
+def _quietly(source: str, options: Options) -> Tuple[Any, List[Any]]:
+    """The compiled rules and the warnings, or None and none if it has
+    an error."""
     compiler = _compiler(options)
     try:
         compiler.add_source(source)
         warnings = compiler.warnings()
-        if any(w.get("code") in SPEED for w in warnings):
-            return None
         return compiler.build(), warnings
     except yara_x.CompileError:
-        return None
+        return None, []
 
 
 def _plain(source: str, options: Options) -> Any:
