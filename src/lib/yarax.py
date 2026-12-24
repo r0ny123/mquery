@@ -1414,6 +1414,8 @@ class FileScanner:
         if scanner is None:
             scanner = self._factory(self.rules)
             self.scanners_built += 1
+            # A context shows the first match only (see match_context).
+            scanner.fast_scan_keep_first(True)
             if self._learns:
                 scanner.console_log(self._hear)
         return scanner

@@ -2,3 +2,4 @@
 b5f69d16e049a889225176af51edc94c76d0e01d087c567f62d3e369cdba61a6  patches/0002-python-lazy-module-outputs.patch
 3634f3ecfe8d3325655286cfe7bdf80c560edc9c198d3d792b8013229d40deb4  patches/0003-no-search-without-atoms.patch
 51c61fef36e54e9ca5a296ca0ce3d8ca9ff4b4e902ddda2f29eb4f54b089293b  patches/0004-math-byte-counts.patch
+a60b71f4eb02caaef6380ff0d7fee6233a39e10a72641ab59eb49eb027ec4725  patches/0005-end-the-search-early.patch
