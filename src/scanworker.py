@@ -31,6 +31,7 @@ import multiprocessing
 import os
 import resource
 import tempfile
+import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -81,6 +82,17 @@ class ScanJob(NamedTuple):
     # Stamps and hashes of some of its files, from an earlier search. None
     # when they were not asked for: then no new ones are kept either.
     digests: Optional[Dict[str, Tuple[str, str]]] = None
+    # Seconds of scanning after which to leave the rest of the files.
+    share_after: float = float("inf")
+
+
+class Crowded(Exception):
+    """Other searches wait for this worker, which is on a file that takes
+    long. Not an outcome: the file is scanned again later."""
+
+
+class LeaseLost(Exception):
+    """The search is over, or its step went to another worker."""
 
 
 class Found(NamedTuple):
@@ -104,6 +116,8 @@ class ScanResults(List[Result]):
 
     cpu_ns = 0
     hashed: Dict[str, Tuple[str, str]] = {}
+    crowded = False
+    """Given up on a file that takes long: it and the rest are left."""
     exact = False
     """Every raw file had its registered stamp when it was scanned."""
 
@@ -572,6 +586,7 @@ def scan_batch(
             return results, ("rejected", str(exc)[:500]), {}, False
         state.journal.start(files)
         state.plugins.pin(job.pin)
+        scanning = time.monotonic()
         try:
             for name in files:
                 try:
@@ -583,6 +598,8 @@ def scan_batch(
                 results.append((name, outcome, meta))
                 state.journal.add(results[-1])
                 state.slot.cpu_ns.value = time.process_time_ns() - started
+                if time.monotonic() - scanning > job.share_after:
+                    break
         finally:
             state.plugins.cleanup()
             state.journal.finish()
@@ -643,6 +660,12 @@ class ScanProcess:
         self.conn: Optional[Any] = None
         self.slot = Slot()
         self.journal = ""
+        self.lost = threading.Event()
+        """Set when nobody waits for the batch any more."""
+        self.crowded: Callable[[], bool] = lambda: False
+        self.patience = 0.0
+        """Asked while a file takes longer than `patience` seconds:
+        should others go first?"""
 
     def stop(self) -> None:
         if self.process is not None:
@@ -677,10 +700,11 @@ class ScanProcess:
         records: Dict[str, Found],
         next_file: Callable[[], None],
     ) -> ScanResults:
-        """An outcome for each of `files`. `next_file` is called each
-        time the process starts on a file, to keep the step alive: each
-        file has hard_timeout, whatever the files before it took."""
-        results = ScanResults()
+        """An outcome for each of `files`, or for the first ones if the
+        batch takes long (see ScanJob). `next_file` is called each time the
+        process starts on a file, to keep the step alive: each file has
+        hard_timeout, whatever the files before it took."""
+        results, started = ScanResults(), time.monotonic()
         rest = list(files)
         while rest:
             if self.process is None or not self.process.is_alive():
@@ -689,6 +713,12 @@ class ScanProcess:
             self.slot.cpu_ns.value = 0
             try:
                 reply, lost = self._wait(job, rest, records, next_file)
+            except Crowded:
+                results.extend(self._finished(rest))
+                results.cpu_ns += self.slot.cpu_ns.value
+                results.crowded = True
+                self.stop()
+                return results
             except BaseException:
                 self.stop()
                 raise
@@ -710,6 +740,8 @@ class ScanProcess:
             self.stop()
             results.extend(lost)
             rest = rest[len(lost) :]
+            if time.monotonic() - started > job.share_after:
+                break
         return results
 
     def _wait(
@@ -725,13 +757,15 @@ class ScanProcess:
         mine = {name: records[name] for name in files if name in records}
         self.conn.send((job, files, mine))
         next_file()  # Starting the process and compiling count as one.
-        on = None
+        on, since = None, 0.0
         while True:
             try:
                 if self.conn.poll(self.POLL):
                     return self.conn.recv(), []
             except (EOFError, OSError):
                 pass
+            if self.lost.is_set():
+                raise LeaseLost("Nobody waits for this batch any more")
             flight = self.slot.read()
             if not self.process.is_alive():
                 # Also how a sample truncated during its scan ends: reading
@@ -743,9 +777,15 @@ class ScanProcess:
             if flight is None or flight.name is None:
                 continue
             if flight.seq != on:
-                on = flight.seq
+                on, since = flight.seq, time.monotonic()
                 next_file()
-            if time.monotonic() <= flight.deadline:
+            now = time.monotonic()
+            crowded = (
+                now > since + self.patience
+                and flight.stage != "compile"
+                and self.crowded()
+            )
+            if now <= flight.deadline and not crowded:
                 continue
             # Read again: only kill if it is still on the same file.
             again = self.slot.read()
@@ -753,8 +793,18 @@ class ScanProcess:
                 continue
             self.process.kill()
             self.process.join(self.KILL_WAIT)
+            if crowded:
+                raise Crowded(flight.name)
             reason = f"watchdog:{flight.stage}"
             return None, self._lost(files, flight, yarax.TIMEOUT, reason)
+
+    def _finished(self, files: List[str]) -> List[Result]:
+        """What a process that was killed had finished of its batch."""
+        saved = Journal.read(self.journal)
+        done = saved[1] if saved is not None and saved[0] == files else []
+        if [name for name, _, _ in done] != files[: len(done)]:
+            return []
+        return done
 
     def _lost(
         self,
@@ -771,12 +821,7 @@ class ScanProcess:
             (flight and flight.name) or "its batch",
             reason,
         )
-        saved = Journal.read(self.journal)
-        done: List[Result] = []
-        if saved is not None and saved[0] == files:
-            done = saved[1]
-        if [name for name, _, _ in done] != files[: len(done)]:
-            done = []
+        done = self._finished(files)
         lost: List[Result] = []
         if flight is not None and files[len(done) : len(done) + 1] == [
             flight.name
@@ -788,6 +833,15 @@ class ScanProcess:
 
 
 _process = ScanProcess()
+
+
+def watch(
+    lost: threading.Event, crowded: Callable[[], bool], patience: float
+) -> None:
+    """Drop the next batch, scan process and all, once `lost` is set, or
+    when it is `patience` seconds on a file while `crowded`."""
+    _process.lost, _process.crowded = lost, crowded
+    _process.patience = patience
 
 
 def run(

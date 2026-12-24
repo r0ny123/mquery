@@ -63,6 +63,8 @@ class Heartbeat:
     def __init__(self, beat: Callable[[], bool], interval: float) -> None:
         self.beat = beat
         self.interval = interval
+        self.lost = threading.Event()
+        """Set once the lease is found gone."""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -70,6 +72,7 @@ class Heartbeat:
         while not self._stop.wait(self.interval):
             try:
                 if not self.beat():
+                    self.lost.set()
                     return
             except Exception:
                 # The database is away for a moment. The lease may still

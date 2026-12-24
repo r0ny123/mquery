@@ -198,8 +198,9 @@ class Agent:
         ids: Optional[List[int]] = None,
         known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None,
     ) -> scanworker.ScanResults:
-        """Scan a batch of a search with YARA-X: an outcome for each file
-        (see scanworker.run)."""
+        """Scan a batch of a search with YARA-X: an outcome for each file,
+        or for the first ones of a slow batch whose `ids` can go to other
+        workers (see scanworker.run)."""
         stored, stamps = known or self.db.sources_and_stamps(
             files, self.group_id, tail_watermark, ids
         )
@@ -213,6 +214,7 @@ class Agent:
                 stored,
                 stamps,
                 digests,
+                SHARE_AFTER if ids else float("inf"),
             ),
             files,
             self.records(job, files),
@@ -279,6 +281,8 @@ def search_step(db: Database, group: str, claim: Claim):
             )
         agent.plugins.pin(job_pin(claim.job) or None)
         yield agent
+    except scanworker.LeaseLost:
+        logging.info("Search %s step %s: no longer wanted", job_id, token)
     except Exception as exc:
         if isinstance(exc, DBAPIError):
             # The step may be on record or not. Either way the attempt goes
@@ -318,6 +322,12 @@ def search_step(db: Database, group: str, claim: Claim):
             logging.exception("Could not record the failure of %s", token)
         raise
 
+
+# Seconds between looks at whether a search is still wanted, at most.
+BEAT = 3.0
+# A batch that takes longer shares the files it has not reached, and one
+# on a file that takes longer makes way for other searches.
+SHARE_AFTER = 5.0
 
 # Candidates a select queues at a time: enough that the first ones tell a
 # long select from others.
@@ -363,8 +373,19 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         kept |= {name: (found, meta) for name, found, meta in results}
         results[:] = [(name, *kept[name]) for name in files if name in kept]
     scan_ns = monotonic_ns() - started
+    if results.crowded and not results:
+        agent.db.give_back(job.id, claim.token)
+        return
+    ids, rest = claim.ids or [], []
+    if ids and 0 < len(results) < len(files):
+        done = {name for name, _, _ in results}
+        rest = [
+            id for name, id in zip(files, ids, strict=True) if name not in done
+        ]
+        ids = [id for name, id in zip(files, ids, strict=True) if name in done]
+        files = [name for name in files if name in done]
     complete = [name for name, _, _ in results] == files
-    ids = claim.ids if complete and claim.ids else [None] * len(results)
+    ids = ids if complete and ids else [None] * len(results)
     matches = []
     exceptions: List[List[Any]] = []
     outcomes: Counter[str] = Counter()
@@ -409,17 +430,35 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         if complete
         else None,
         exact=results.exact,
+        rest=rest,
         vouched=complete
         and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )
     agent.db.save_digests(results.hashed)
 
 
-def run_claim(db: Database, group: str, claim: Claim) -> None:
+def run_claim(
+    db: Database, group: str, claim: Claim, last_lane: int = lanes.LAST_LANE
+) -> None:
     """Run a step this worker has leased, keeping the lease alive while
     it runs and stopping it at its timeout."""
-    interval = max(0.5, lease_seconds() / 3)
-    with jobqueue.Heartbeat(lambda: db.heartbeat(claim.token), interval):
+    interval = max(0.5, min(BEAT, lease_seconds() / 3))
+    beat = jobqueue.Heartbeat(lambda: db.heartbeat(claim.token), interval)
+
+    def crowded() -> bool:
+        job = claim.job
+        if not claim.ids or job.shared_sweep or job.livehunt:
+            return False
+        try:
+            return db.crowded(job.id, claim.token, last_lane)
+        except DBAPIError:
+            logging.exception("Could not look for searches that wait")
+            return False
+
+    slow = claim.lane == lanes.LAST_LANE  # Known from an earlier batch.
+    patience = min(1.0, SHARE_AFTER) if slow else SHARE_AFTER
+    scanworker.watch(beat.lost, crowded, patience)
+    with beat:
         with jobqueue.time_limit(claim.timeout) as renew:
             with search_step(db, group, claim) as agent:
                 if claim.part == SELECT_PART:
@@ -437,7 +476,7 @@ def work_once(
     if claim is None:
         return False
     try:
-        run_claim(db, group, claim)
+        run_claim(db, group, claim, last_lane)
     except Exception:
         logging.exception("Search step %s failed", claim.token)
     return True

@@ -432,6 +432,7 @@ class Claim(NamedTuple):
     ids: Optional[List[int]] = None
     # The files' sources and stamps, when the lease read them.
     known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None
+    lane: int = 0
 
 
 _DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
@@ -1362,6 +1363,7 @@ class Database:
                 tail_watermark=binding.tail_watermark,
                 ids=step.candidate_ids,
                 known=known,
+                lane=step.lane,
             )
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
@@ -1973,7 +1975,14 @@ class Database:
             .order_by(col(JobDelivery.part).desc())
             .limit(1)
         ).first():
-            part, position = last[0] + 1, last[1] or 0
+            part, position = last[0] + 1, last[1]
+            if position is None:  # A slow batch was shared (see _share).
+                position = session.exec(
+                    select(func.sum(JobDelivery.count))
+                    .where(JobDelivery.dataset_id == dataset.id)
+                    .where(JobDelivery.part >= 0)
+                ).one()
+                position = int(position)
         sizes, limit, minimum = [BATCH_SIZE] * batches, None, 1
         ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
         ahead = reuse.raw_reach(session, job, ledger, group)
@@ -2177,6 +2186,7 @@ class Database:
             WHERE id = (
                 SELECT id FROM jobdelivery
                 WHERE dataset_id = :dataset AND state = 'waiting'
+                    AND NOT :shared
                 ORDER BY part LIMIT 1
             )
         ), dataset AS (
@@ -2225,6 +2235,7 @@ class Database:
         vouched: bool | Callable[[Session], bool] = True,
         settle: Optional[Callable[[Session, JobDelivery, int], None]] = None,
         exact: bool = False,
+        rest: Sequence[int] = (),
     ) -> bool:
         """Record the outcome of the batch this lease holds: its matches,
         its counts and the files that were not plainly scanned, all or
@@ -2240,7 +2251,8 @@ class Database:
         and ends incomplete. A worker that did not scan with the search's
         plan (see reuse.vouches) is not `vouched` for: the search closes
         no range. `exact`: see JobDelivery. `settle` records the rest of
-        a livehunt batch, in the same transaction."""
+        a livehunt batch, in the same transaction. `rest`: the ids of the
+        files a slow batch has not reached, which go back to the queue."""
         with self.session() as session:
             if callable(vouched):
                 vouched = vouched(session)  # Before the job is locked.
@@ -2251,6 +2263,10 @@ class Database:
             now = self._clock(session)
             if step.part == SELECT_PART:
                 raise RuntimeError("Not a batch step")
+            # A piece of a batch: that one brought up the next already.
+            shared = step.start_offset is None
+            if rest:
+                self._share(session, claimed, rest)
             if not 0 <= filtered <= step.count:
                 raise RuntimeError("Invalid count of filtered files")
             scanned = step.count - filtered
@@ -2261,6 +2277,7 @@ class Database:
                 session.flush()
             elif job.shared_sweep:
                 raise RuntimeError("A sweep batch needs outcomes per member")
+            slow = step.lane == lanes.LAST_LANE != lanes.PRIORITY[job.lane]
             yara_limit = app_config.mquery.yara_limit
             match_limit = app_config.mquery.match_limit
             reason = None
@@ -2295,6 +2312,7 @@ class Database:
                     job=job.internal_id,
                     step=step.id,
                     dataset=dataset.id,
+                    shared=shared,
                     count=step.count,
                     now=now,
                     filtered=filtered,
@@ -2318,7 +2336,7 @@ class Database:
             # at a time, read when the first of the last ones is done.
             if job.shared_sweep:
                 refill = 1
-            elif step.part % STREAM_REFILL == 0:
+            elif step.part % STREAM_REFILL == 0 and not shared:
                 refill = STREAM_REFILL
             else:
                 refill = 0
@@ -2331,6 +2349,8 @@ class Database:
             ):
                 session.commit()
                 return True
+            if refill and slow:
+                self._update_open_steps(session, job, lane=lanes.LAST_LANE)
             if drained or complete or over:
                 # The rare end of a dataset or of the search, or a search
                 # that ran past its lane's budget.
@@ -2341,10 +2361,117 @@ class Database:
                     # A search that just scanned its last file is done,
                     # whatever that file cost.
                     self._demote(session, job, now)
+                    if slow:
+                        self._update_open_steps(
+                            session, job, lane=lanes.LAST_LANE
+                        )
                 session.flush()
                 self._finalize(session, job)
             session.commit()
         return True
+
+    def crowded(self, job_id: JobId, token: str, last_lane: int) -> bool:
+        """For a batch on a file that takes long: put its search behind
+        all others, and say whether one that waits, and is not slow
+        itself, should have its worker.
+        The oldest such batch of the group stays, so that they all come
+        to an end. `last_lane`: as for lease."""
+        with self.session() as session:
+            claimed = self._claimed(session, job_id, token)
+            if claimed is None:
+                return False
+            job, step, _ = claimed
+            self._put_last(session, job, step)
+            waits = session.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM jobdelivery t
+                        JOIN job j ON j.internal_id = t.job_id
+                        WHERE t.agent_id = :agent AND t.state = 'queued'
+                        AND t.lane <= :lane AND t.job_id <> :job
+                        AND t.queued_at < :now AND j.status = 'processing'
+                        AND NOT EXISTS (  -- Of a slow one, lifted.
+                            SELECT 1 FROM jobdelivery o
+                            WHERE o.job_id = t.job_id AND o.lane = :last
+                        )
+                    ) AND EXISTS (
+                        SELECT 1 FROM jobdelivery WHERE state = 'claimed'
+                        AND agent_id = :agent AND lane = :last AND id < :step
+                    )
+                    """
+                ),
+                dict(
+                    agent=step.agent_id,
+                    job=job.internal_id,
+                    step=step.id,
+                    lane=min(last_lane, lanes.LAST_LANE - 1),
+                    last=lanes.LAST_LANE,
+                    # Not in this second: an idle worker takes it at once.
+                    now=self._clock(session),
+                ),
+            ).scalar_one()
+            session.commit()
+            return waits
+
+    def _put_last(self, session: Session, job: Job, step: JobDelivery) -> None:
+        """Queue the steps of a slow search behind those of all others,
+        where workers kept for interactive ones leave them. Call under
+        the job lock."""
+        if step.lane != lanes.LAST_LANE:
+            step.lane = lanes.LAST_LANE
+            session.flush()
+            self._update_open_steps(session, job, lane=lanes.LAST_LANE)
+
+    def give_back(self, job_id: JobId, token: str) -> None:
+        """Queue a batch again as it was (see crowded)."""
+        with self.session() as session:
+            claimed = self._claimed(session, job_id, token, on_time=True)
+            if claimed is None:
+                return
+            step = claimed[1]
+            step.state, step.queued_at = QUEUED, self._clock(session)
+            step.lease_until = step.deadline = None
+            step.attempts -= 1  # No worker was lost.
+            self._notify(session)
+            session.commit()
+
+    def _share(
+        self,
+        session: Session,
+        claimed: tuple[Job, JobDelivery, JobDataset],
+        rest: Sequence[int],
+    ) -> None:
+        """Take the files `rest` out of a batch and queue them as new
+        ones, one for each worker. Call under the job lock."""
+        job, step, dataset = claimed
+        self._put_last(session, job, step)
+        ids, left = step.candidate_ids or [], set(rest)
+        done = [id for id in ids if id not in left]
+        if not done or len(done) + len(left) != len(ids):
+            raise RuntimeError("Not the files of this batch")
+        last = session.exec(
+            select(func.max(JobDelivery.part)).where(
+                JobDelivery.dataset_id == dataset.id
+            )
+        ).one()
+        workers = max(1, self._live_workers(session, step.agent_id))
+        size = -(-len(rest) // workers)
+        rows = []
+        for start in range(0, len(rest), size):
+            part = last + 1 + len(rows)
+            some = list(rest[start : start + size])
+            # Before the search's later batches, so that few are open.
+            row = self._staged_row(claimed, "", part, 0, some, step.queued_at)
+            row |= dict(state=QUEUED, token=None, lane=step.lane)
+            # Not in the order of the iterator any more.
+            rows.append(row | dict(start_offset=None, end_offset=None))
+        session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
+        step.count, step.candidate_ids = len(done), done
+        step.start_offset = step.end_offset = None
+        step.manifest_sha256 = manifest_digest(map(str, done))
+        session.flush()
+        self._notify(session)
 
     def _stop_at_limit(
         self,
@@ -2892,6 +3019,27 @@ class Database:
             )
             session.commit()
 
+    LIFT = text(
+        """
+        UPDATE jobdelivery SET lane = :to WHERE state = 'queued' AND id IN (
+            SELECT t.id FROM jobdelivery t
+            JOIN job j ON j.internal_id = t.job_id
+            WHERE t.state = 'queued' AND t.lane = :last
+            AND t.queued_at <= :now AND j.shared_sweep
+            UNION ALL
+            SELECT min(t.id) FROM jobdelivery t
+            JOIN job j ON j.internal_id = t.job_id
+            WHERE t.state = 'queued' AND t.lane = :last
+            AND t.queued_at <= :now AND NOT j.shared_sweep
+            GROUP BY t.job_id, t.agent_id HAVING NOT EXISTS (
+                SELECT 1 FROM jobdelivery o WHERE o.job_id = t.job_id
+                AND o.agent_id = t.agent_id
+                AND o.state IN ('queued', 'claimed') AND o.lane < :last
+            )
+        )
+        """
+    )
+
     def watch_searches(self, now: int) -> None:
         """Keep searches moving, whatever happened to a worker.
 
@@ -2907,7 +3055,8 @@ class Database:
 
         A sweep step that waited lanes.LANE_AGE moves up to the batch
         lane, so steady batch work can't starve the sweep. It goes no
-        higher: interactive steps always go first.
+        higher: interactive steps always go first. Of a slow search (see
+        crowded) one step of a group at a time does.
         """
         try:
             self._start_sweep(now)
@@ -2931,12 +3080,12 @@ class Database:
                 .where(Job.status == JobStatus.processing)
             ).all()
             session.execute(
-                update(JobDelivery)
-                .where(col(JobDelivery.state) == QUEUED)
-                .where(col(JobDelivery.lane) == lanes.PRIORITY[lanes.SWEEP])
-                .where(col(JobDelivery.queued_at) <= now - lanes.LANE_AGE)
-                .values(lane=lanes.PRIORITY[lanes.BATCH])
-                .execution_options(synchronize_session=False)
+                self.LIFT,
+                dict(
+                    now=now - lanes.LANE_AGE,
+                    last=lanes.LAST_LANE,
+                    to=lanes.PRIORITY[lanes.BATCH],
+                ),
             )
             session.commit()
             queue_wait = app_config.queue.wait

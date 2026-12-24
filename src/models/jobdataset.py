@@ -177,8 +177,8 @@ class JobDelivery(SQLModel, table=True):
     end_offset: Optional[int] = Field(
         default=None, sa_column=Column(BigInteger)
     )
-    """The candidates a batch covers, as the iterator numbered them, and
-    a digest of their names in that order."""
+    """The candidates a batch covers, as the iterator numbered them (None
+    once a slow batch was shared), and a digest of their names in order."""
     manifest_sha256: Optional[str] = None
     files: Optional[List[str]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
