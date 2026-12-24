@@ -106,8 +106,10 @@ def hunt(database_url, monkeypatch, tmp_path):
     # Samples are written right before the search is submitted, which the
     # slack for rounded timestamps would take for "changed".
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
-    # The batches the tests count.
+    # The batches the tests count, however fast the scans are.
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 50)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 50)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 0)
     real_clock = Database._clock
     monkeypatch.setattr(
         Database,
@@ -116,6 +118,7 @@ def hunt(database_url, monkeypatch, tmp_path):
     )
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
     monkeypatch.setattr(scanworker, "scan", scan)
+    monkeypatch.setattr(scanworker, "read_registered", lambda *_: None)
 
     def inline(job, files, records, next_file):
         """The scan process's work, done in this process."""
@@ -950,8 +953,8 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
-    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_BYTES", 3 * len(b"candidate"))
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
     hunt.files("a", 13)
     job_id = hunt.submit()
     hunt.run_one()
@@ -972,40 +975,46 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
         (0, 0, 3),
         (1, 3, 6),
         (2, 6, 9),
-        (3, 9, 12),
-        (4, 12, 13),
+        (3, 9, 11),
+        (4, 11, 13),
     ]
 
 
-def test_batches_of_a_long_stream_grow_with_the_measured_speed(
-    hunt, monkeypatch
-):
-    ms = 10**6
+def test_batches_of_a_stream_get_smaller_towards_the_end():
+    """The workers so reach it together."""
     sizes = dbmodule.stream_batch_files
     assert sizes(10**6, 4, 3, 0) == [400] * 3  # not measured yet
-    assert sizes(10**6, 4, 3, 10 * ms) == [400] * 3  # a cold disk
-    assert sizes(10**6, 4, 2, 0.05 * ms) == [2000] * 2  # 0.1 s of work
-    assert sizes(10**6, 4, 1, 0.001 * ms) == [dbmodule.SWEEP_BATCH_FILES]
-    # Smaller towards the end, which the workers so reach together.
-    assert sizes(8000, 4, 9, 0.05 * ms) == [
-        *(1000, 875, 765, 670, 586, 513),
-        *(448, 400, 400),
+    assert sizes(10**6, 4, 3, 10) == [400] * 3  # a cold disk
+    assert sizes(10**6, 4, 2, 2000.5) == [2000] * 2
+    assert sizes(10**6, 4, 1, 10**9) == [dbmodule.SWEEP_BATCH_FILES]
+    assert sizes(8000, 4, 8, 2000) == [
+        *(2000, 1500, 1125, 843, 633),
+        *(500, 500, 500),
     ]
+    assert sizes(1000, 4, 6, 0) == [250, 187, 140, 105, 100, 100]
+    assert sizes(10, 4, 1, 10**9) == [dbmodule.SWEEP_BATCH_FILES // 4]
 
+
+@pytest.mark.parametrize("large", [False, True])
+def test_batches_of_a_stream_grow_with_the_measured_speed(
+    hunt, monkeypatch, tmp_path, large
+):
+    """In files and in bytes, also in a small collection."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
-    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
-    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 1000 * ms)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
     monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
-    hunt.files("a", 100)
+    if large:
+        monkeypatch.setattr(dbmodule, "STREAM_BATCH_BYTES", 1)
+    sized_files(hunt, tmp_path, [9000 if large else 9] * 100)
     job_id = hunt.submit()
     hunt.drain()
     job = hunt.db.get_job(job_id)
     assert (job.status, job.files_matched) == (JobStatus.done, 100)
     assert hunt.scanned == hunt.datasets["a"]
     counts = [step.count for step in hunt.steps(job_id) if step.part >= 0]
-    assert counts[:4] == [4] * 4 and max(counts) > 20
+    assert counts[:4] == [2 if large else 4] * 4 and max(counts) > 80
 
 
 @pytest.mark.parametrize("sized, files", [(True, 4), (False, 2)])
@@ -1015,7 +1024,6 @@ def test_long_stream_queues_enough_for_every_worker(
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
-    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 8)
     monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 3)
     hunt.files("a", 50)
     job_id = hunt.submit()
@@ -1026,6 +1034,26 @@ def test_long_stream_queues_enough_for_every_worker(
     hunt.run_one()
     parts = [s for s in hunt.steps(job_id) if s.part >= 0]
     assert [s.count for s in parts] == [files] * 8
+
+
+def test_kept_hashes_are_read_for_the_large_files(hunt, monkeypatch, tmp_path):
+    """Of a batch of any size."""
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 60)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
+    monkeypatch.setattr(yarax, "SMALL_FILE", 10)
+    sized_files(hunt, tmp_path, [9] * 59 + [11])
+    small, large = hunt.datasets["a"][-2:]
+    hunt.db.save_digests({large: ("stamp", "kept"), small: ("s", "k")})
+    given, run = [], scanworker.run
+
+    def spy(job, files, *rest):
+        given.append((len(files), job.digests))
+        return run(job, files, *rest)
+
+    monkeypatch.setattr(scanworker, "run", spy)
+    hunt.submit()
+    hunt.drain()
+    assert given == [(60, {large: ("stamp", "kept")})]
 
 
 def test_later_search_gets_workers_before_an_earlier_one_drains(
@@ -1082,7 +1110,7 @@ def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
 
 
 def test_concurrent_leases_never_share_a_step(hunt):
-    hunt.files("a", 2000)
+    hunt.files("a", 1800)
     job_id = hunt.submit()
     hunt.run_one()
     claims = []
@@ -1101,10 +1129,10 @@ def test_concurrent_leases_never_share_a_step(hunt):
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(claims) == 40
-    assert len({claim.token for claim in claims}) == 40
-    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 40
-    assert len(hunt.steps(job_id, "claimed")) == 40
+    assert len(claims) == 36
+    assert len({claim.token for claim in claims}) == 36
+    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 36
+    assert len(hunt.steps(job_id, "claimed")) == 36
 
 
 def test_concurrent_workers_scan_every_file_once(hunt):
@@ -1245,7 +1273,7 @@ def test_a_slow_batch_shares_the_files_it_has_not_reached(
     while the stream it came from is read on."""
     monkeypatch.setattr(tasks, "SHARE_AFTER", 0)
     for name, value in dict(
-        BATCH_SIZE=5, BATCH_WINDOW=2, STREAM_REFILL=2
+        BATCH_SIZE=5, BATCH_WINDOW=2, STREAM_BATCH_FILES=5, STREAM_REFILL=2
     ).items():
         monkeypatch.setattr(dbmodule, name, value)
     monkeypatch.setattr(hunt.db, "_live_workers", lambda *_, **k: workers)

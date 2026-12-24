@@ -422,6 +422,8 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     SQLModel.metadata.create_all(db.engine)
     monkeypatch.setattr(app, "db", db)
     config.app_config.mquery.clear_cache()
+    # Batches of the same size however fast the scans are.
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 0)
     monkeypatch.setattr(metadata, "FINE_SLACK_NS", 0)
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
 
@@ -1562,6 +1564,36 @@ def test_a_rerun_scans_only_raw_files_that_changed(
     assert set(seen) == set(paths)
 
 
+def test_one_batch_finds_that_no_search_came_before(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """The others of that search don't ask again. Those of the next one,
+    which has its verdicts, all do."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    for size in "BATCH_SIZE", "STREAM_BATCH_FILES", "SWEEP_BATCH_FILES":
+        monkeypatch.setattr(dbmodule, size, 1)
+    ids, paths = hunt.add_files([(f"f{i}", b"no") for i in range(3)])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    seen, asked = scans(monkeypatch), []
+    session, earlier = db.session, reuse.earlier
+
+    def spy(agent, claim, files):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                db, "session", lambda: asked.append(claim.part) or session()
+            )
+            return earlier(agent, claim, files)
+
+    monkeypatch.setattr(reuse, "earlier", spy)
+    hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert (asked, seen) == ([0], paths)
+    hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert (asked[1:], seen) == ([0, 1, 2], paths)
+
+
 @pytest.mark.parametrize(
     "case", ("young", "changed", "old", "revoked", "unlike")
 )
@@ -1620,7 +1652,7 @@ def blurred(monkeypatch):
     """File stamps that do not show a write, as when it comes in the same
     tick of the file system's clock. Only the real ctime does."""
     monkeypatch.setattr(
-        filerecord, "stamp", lambda info: f"{info.st_ino}:{info.st_size}"
+        filerecord, "stamp", lambda info: f"0:{info.st_ino}:{info.st_size}"
     )
 
 
@@ -1730,16 +1762,24 @@ def test_a_repeated_full_scan_is_read_to_its_end(
     """Its batches are large, but each refill still queues the one whose
     end brings the next refill."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
-    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_FILES", 2)
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_FILES", 4)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 2)
     monkeypatch.setattr(dbmodule.Database, "_live_workers", lambda *_: workers)
-    ids, _ = hunt.add_files([(f"f{i}", b"no") for i in range(60)])
+    ids, _ = hunt.add_files([(f"f{i}", b"no") for i in range(120)])
     db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
     time.sleep(0.05)
-    for _ in range(2):
+    for batches in 60, 30:
         search = hunt.submit(SCAN_ALL)
         hunt.drain()
-        assert db.get_job(search).status == JobStatus.done
+        job = db.get_job(search)
+        assert job.status == JobStatus.done
+        with db.session() as session:
+            parts = session.exec(
+                select(JobDelivery.part)
+                .where(JobDelivery.job_id == job.internal_id)
+                .where(JobDelivery.part >= 0)
+            ).all()
+        assert len(parts) == batches
 
 
 def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):

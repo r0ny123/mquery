@@ -24,17 +24,19 @@ incomplete (see Database._finalize).
 """
 
 import ctypes
+import hashlib
 import json
 import logging
 import mmap
 import multiprocessing
 import os
 import resource
+import stat
 import tempfile
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from json.encoder import encode_basestring_ascii
 from multiprocessing.sharedctypes import RawArray, RawValue
@@ -55,7 +57,7 @@ from .config import app_config
 from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
-from .lib.paths import decode_path, encode_path
+from .lib.paths import decode_path, encode_path, fs_path
 from .metadata import CandidateChanged, changed_since
 from .plugins import PluginManager
 from .util import setup_logging
@@ -433,25 +435,75 @@ def scan(
     state.slot.stage("read")
     try:
         with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
-            if time.monotonic() > deadline:
-                return yarax.Outcome(
-                    yarax.TIMEOUT,
-                    "deadline:read",
-                    size=len(data),
-                    disk=info.st_size,
-                ), None
-            state.slot.stage("scan")
-            externals = yarax.externals_for(name, settings.options)
-            outcome = scanner.scan(data, externals, deadline)
-            digest = None
-            if outcome.kind == yarax.MATCH:
-                digest = (
-                    sha256(data) if sha256 else yarax.digest(fd, info, data)
-                )
-                outcome = outcome._replace(file_type=yarax.file_type(data))
-            return outcome._replace(disk=info.st_size), digest
+            return scan_bytes(
+                state,
+                scanner,
+                data,
+                info,
+                name,
+                settings,
+                deadline,
+                sha256 or partial(yarax.digest, fd, info),
+            )
     except yarax.ReadFailed as failed:
         return failed.outcome, None
+
+
+def scan_bytes(
+    state: ProcessState,
+    scanner: yarax.FileScanner,
+    data: Union[bytes, memoryview],
+    info: os.stat_result,
+    name: str,
+    settings: Settings,
+    deadline: float,
+    sha256: Optional[Callable[[Union[bytes, memoryview]], str]] = None,
+) -> Tuple[yarax.Outcome, Optional[str]]:
+    """Scan what was read of a file and hash that of a match, with `sha256`
+    when given."""
+    if time.monotonic() > deadline:
+        return yarax.Outcome(
+            yarax.TIMEOUT,
+            "deadline:read",
+            size=len(data),
+            disk=info.st_size,
+        ), None
+    state.slot.stage("scan")
+    externals = yarax.externals_for(name, settings.options)
+    outcome = scanner.scan(data, externals, deadline)
+    digest = None
+    if outcome.kind == yarax.MATCH:
+        digest = sha256(data) if sha256 else hashlib.sha256(data).hexdigest()
+        outcome = outcome._replace(file_type=yarax.file_type(data))
+    return outcome._replace(disk=info.st_size), digest
+
+
+def read_registered(
+    state: ProcessState, name: str, raw_stamp: str, max_size: int
+) -> Optional[Tuple[bytes, os.stat_result]]:
+    """The bytes and the fstat of a small raw file, in one read, if it then
+    still has its registered stamp, as nearly every file of a full scan has.
+    None: open_candidate and scan have to say what it is."""
+    size = int(raw_stamp.split(":")[2])
+    if size > min(yarax.SMALL_FILE, max_size or size):
+        return None
+    try:
+        fd = os.open(fs_path(name), os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            state.slot.stage("read")
+            data = os.pread(fd, size + 1, 0)
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    if (
+        len(data) != size
+        or filerecord.stamp(info) != raw_stamp
+        or not stat.S_ISREG(info.st_mode)
+    ):
+        return None
+    return data, info
 
 
 def match_digest(
@@ -509,8 +561,6 @@ def verify_file(
     plugin left it out), with the metadata of a match. Raises
     CandidateChanged when the file is not the one the search was pinned
     to."""
-    from .tasks import match_metadata, open_candidate
-
     scanner, modules = loaded
     deadline = time.monotonic() + settings.hard_timeout
     state.slot.begin(name, deadline)
@@ -521,15 +571,31 @@ def verify_file(
         fetched = state.plugins.filter(name)
         if fetched is None:
             return None, None
-        with open_candidate(
-            file_pin, name, fetched, raw_stamp, source is not None
-        ) as (path, fd, info):
-            if source is None and (
+        read, found = None, records.get(name)
+        # An extractor could read the file later than this.
+        plain = fetched == name and not state.plugins.active_plugins
+        if raw_stamp and plain and not found:
+            read = read_registered(
+                state, name, raw_stamp, settings.max_file_size
+            )
+        if read:
+            opened: Any = nullcontext((name, -1, read[1]))
+        else:
+            from .tasks import open_candidate
+
+            opened = open_candidate(
+                file_pin, name, fetched, raw_stamp, source is not None
+            )
+        with opened as (path, fd, info):
+            outcome, digest = None, None
+            if read:
+                outcome, digest = scan_bytes(
+                    state, scanner, *read, name, settings, deadline
+                )
+            elif source is None and (
                 fetched != name or filerecord.stamp(info) != raw_stamp
             ):
                 state.exact = False
-            outcome, digest = None, None
-            found = records.get(name)
             if modules is not None and found is not None and source is None:
                 state.slot.stage("scan")
                 outcome = replay(
@@ -554,6 +620,8 @@ def verify_file(
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
+                from .tasks import match_metadata
+
                 assert digest is not None
                 meta = match_metadata(
                     state.plugins,
