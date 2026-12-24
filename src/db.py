@@ -43,7 +43,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import select as sa_select
-from sqlalchemy.dialects.postgresql import aggregate_order_by
+from sqlalchemy.dialects.postgresql import BYTEA, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
 from sqlalchemy.orm import defer, object_session
@@ -279,11 +279,46 @@ def _split(
 def id_array(ids: Sequence[int]) -> str:
     """`ids` as the text of a Postgres array, which it reads much faster
     than an ARRAY of as many constants."""
-    return f"{{{','.join(map(str, ids))}}}"
+    return _array(ids)
+
+
+def _array(items: Iterable[Any]) -> str:
+    """The text of a Postgres array of `items` that need no quotes."""
+    values = ("NULL" if item is None else str(item) for item in items)
+    return f"{{{','.join(values)}}}"
 
 
 def any_id(ids: Sequence[int]) -> Any:
     return func.any(cast(literal(id_array(ids), String), ARRAY(BigInteger)))
+
+
+def path_array(paths: Iterable[Optional[str]]) -> str:
+    """`paths` as the text of a Postgres array of bytea, like id_array."""
+    items = (
+        "NULL" if path is None else f'"\\\\x{encode_path(path).hex()}"'
+        for path in paths
+    )
+    return f"{{{','.join(items)}}}"
+
+
+def any_path(paths: Iterable[str]) -> Any:
+    return func.any(cast(literal(path_array(paths), String), ARRAY(BYTEA)))
+
+
+# The ids are handed out in the order of the arrays.
+_ADD_FILES = text(
+    """
+    INSERT INTO catalogfile
+        (agent_group, path, source, size, raw_stamp, added_ns)
+    SELECT :group, path, source, size, stamp, :added
+    FROM unnest(
+        CAST(:paths AS bytea[]), CAST(:sources AS bytea[]),
+        CAST(:sizes AS bigint[]), CAST(:stamps AS text[])
+    ) WITH ORDINALITY AS f (path, source, size, stamp, place)
+    ORDER BY place
+    RETURNING id
+    """
+)
 
 
 def sources_and_stamps(
@@ -3908,7 +3943,7 @@ class Database:
                         .where(
                             CatalogFile.agent_group == agent_group,
                             col(CatalogFile.source).is_(None),
-                            path_col.in_(paths),
+                            path_col == any_path(paths),
                         )
                         .distinct(path_col)
                         .order_by(path_col, col(CatalogFile.id).desc())
@@ -3923,16 +3958,16 @@ class Database:
             if not rows:
                 return []
             added = time_ns()
-            ids = list(
-                session.connection().scalars(
-                    insert(CatalogFile)
-                    .values(added_ns=added)
-                    .returning(
-                        col(CatalogFile.id), sort_by_parameter_order=True
-                    ),
-                    rows,
-                )
-            )
+            params = {
+                "group": agent_group,
+                "added": added,
+                "paths": path_array(row["path"] for row in rows),
+                "sources": path_array(row["source"] for row in rows),
+                # Lists of plain numbers and of digits and colons.
+                "sizes": _array(row["size"] for row in rows),
+                "stamps": _array(row["raw_stamp"] for row in rows),
+            }
+            ids = sorted(session.connection().scalars(_ADD_FILES, params))
             indexbackend.keep_count(session, agent_group, max(ids))
             raw = {
                 id: row["path"]
@@ -3963,7 +3998,7 @@ class Database:
                 col(CatalogFile.agent_group) == agent_group,
                 col(CatalogFile.source).is_(None),
                 col(CatalogFile.retired_ns).is_(None),
-                col(CatalogFile.path).in_(newest),
+                col(CatalogFile.path) == any_path(newest),
             )
         )
         older = [
@@ -4023,7 +4058,7 @@ class Database:
         (of `agent_group`, or any), with the paths they were added from."""
         query = select(CatalogFile.path, CatalogFile.source).where(
             col(CatalogFile.source).is_not(None),
-            col(CatalogFile.path).in_(paths),
+            col(CatalogFile.path) == any_path(paths),
         )
         if agent_group is not None:
             query = query.where(CatalogFile.agent_group == agent_group)
@@ -4142,8 +4177,8 @@ class Database:
         built_segment: Optional[Path] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
-        segment is verified here, once; searches trust it after that for
-        as long as its file stays the one that was verified.
+        segment is verified here; searches then only check its digest and
+        the pages they read.
         The segments and `not_indexed` must cover the group's catalog ids
         up to `watermark` exactly once. Refuses a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
@@ -4151,7 +4186,7 @@ class Database:
         verification before a full idle scrub. With `expected` (a
         generation id, or 0 for none), refuses
         unless that generation is still current, and trusts a segment
-        given as the same SegmentSpec as in its manifest without hashing
+        given as the same SegmentSpec as in its manifest without verifying
         it again.
 
         Without `expected` (an import or a recovery), every id is checked
@@ -4171,7 +4206,7 @@ class Database:
                     specs = indexbackend.parse_manifest(prior.manifest)
                     trusted = {s: 0 for s in specs if s.size is not None}
         manifest: Dict[str, Any] = {"version": indexbackend.MANIFEST_VERSION}
-        segments, fresh, verified, held = [], [], [], 0
+        segments, fresh, held = [], [], 0
         for field, items in (
             ("base_segments", base_segments),
             ("delta_segments", delta_segments),
@@ -4181,15 +4216,14 @@ class Database:
                 if isinstance(item, SegmentSpec) and item in trusted:
                     trusted[item] += 1
                     spec = item
-                    segment = indexbackend.open_segment(item, self.engine)
+                    segment = indexbackend.open_segment(item)
                 else:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
-                    spec, segment, stamp = indexbackend.verify_segment(
+                    spec, segment = indexbackend.verify_segment(
                         path, checksums_only=path == built_segment
                     )
                     fresh.append(segment)
-                    verified.append((spec, stamp))
                 manifest[field].append(spec._asdict())
                 segments.append(segment)
                 held += segment.file_count
@@ -4202,9 +4236,7 @@ class Database:
                 for spec in indexbackend.parse_manifest(prior.manifest)
                 if not trusted.get(spec)
             ]
-            opened = [
-                indexbackend.open_segment(spec, self.engine) for spec in gone
-            ]
+            opened = [indexbackend.open_segment(spec) for spec in gone]
             replaced, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(opened, '"all"')
             )
@@ -4302,8 +4334,6 @@ class Database:
                 raw_rechecked_ns=current.raw_rechecked_ns if current else None,
             )
             session.add(gen)
-            for spec, stamp in verified:
-                indexbackend.remember(session, spec, stamp)
             session.commit()
             session.refresh(gen)
         self._catch_up(group=agent_group)

@@ -32,7 +32,7 @@ The index is a set of segment files. The indexer is the only writer. The web ser
 4. Catalog files above the watermark are not in any segment yet. The select step adds them all as candidates, so new files are scanned in full.
 5. Pricing for lanes uses `select_count` on the same segments within a 2-second limit (see [Admission and lanes](admission-and-lanes.md)).
 
-Before a segment is used, its file is checked against the sha256 in the generation's manifest. The check is remembered per file and repeated only when the file at that path changes. A segment that failed its last scrub is refused.
+A segment is read through once, before it is published. After that, opening it takes a check of its digest against the generation's manifest, which reads the header and about one byte per MiB of index: the digest covers a checksum for every page, and ursadb checks a page the first time it reads it. So a restart never has to reread the index, and a damaged page is an error, not a missing match. The checksums catch accidents, not someone who rewrites a segment on purpose: only the indexer should be able to write to the data directory. A segment that failed its last scrub is refused.
 
 ## Why it is faster and safer
 

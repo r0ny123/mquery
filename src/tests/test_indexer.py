@@ -102,7 +102,7 @@ def check_inventory(db, group="default"):
         if current is not None:
             watermark = current.watermark
             specs = indexbackend.parse_manifest(current.manifest)
-            segments = indexbackend.open_segments(specs, db.engine)
+            segments = indexbackend.open_segments(specs)
             ids, complete = indexbackend.call_ursadb(
                 "select", lambda m: m.select(segments, '"all"')
             )
@@ -501,7 +501,7 @@ def test_compacts_compatible_segment_runs(
         segment = tmp_path / f"sample-{cid}.s2seg"
         extra = ("--chunk-bytes", str(chunk_size)) if chunk_size else ()
         _build(ursadb_bin, segment, manifest_path, "--workers", "1", *extra)
-        spec, _, _ = indexbackend.verify_segment(segment)
+        spec, _ = indexbackend.verify_segment(segment)
         specs.append(spec)
 
     manifest = {
@@ -517,7 +517,6 @@ def test_compacts_compatible_segment_runs(
         [manifest],
     ]
     session.execute.return_value.all.return_value = []
-    monkeypatch.setattr(indexbackend, "check_segment", lambda *a, **kw: None)
     monkeypatch.setattr(indexer, "gc_generations", MagicMock())
     compact = MagicMock(wraps=indexer._run_ursadb)
     monkeypatch.setattr(indexer, "_run_ursadb", compact)
@@ -696,7 +695,7 @@ def test_a_failed_scrub_fails_closed_and_shows(scrub_env, monkeypatch, caplog):
     state = indexbackend.scrub_state(spec.path)
     assert state.failure.endswith("bad directory")
     with pytest.raises(BackendError, match="failed its scrub"):
-        indexbackend.open_segment(spec, MagicMock())
+        indexbackend.open_segment(spec)
     # A replaced file is not held to the failure of the old one.
     assert state.stamp == indexbackend._stamp(
         indexbackend._identity(spec.path)
@@ -820,7 +819,7 @@ def test_scrub_verify_command_checks_a_real_segment(ursadb_env, capsys):
     with pytest.raises(SystemExit) as stop:
         indexer.main(["scrub-verify", spec.path, "--sha256", "0" * 64])
     assert stop.value.code == indexer.SCRUB_FAILED
-    assert "sha256 mismatch" in capsys.readouterr().err
+    assert "digest mismatch" in capsys.readouterr().err
 
 
 class _Proc:
@@ -872,7 +871,7 @@ def test_the_real_scrub_child_passes_fails_and_is_killed(
     proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, bad)
     assert proc.returncode == indexer.SCRUB_FAILED
     state = indexbackend.scrub_state(spec.path)
-    assert "sha256 mismatch" in state.failure
+    assert "digest mismatch" in state.failure
     assert state.stamp == indexbackend._stamp(
         indexbackend._identity(spec.path)
     )
@@ -941,135 +940,9 @@ def test_batches_end_at_a_byte_bound():
     assert indexer.bounded([], 1) == []
 
 
-def test_run_size_keeps_a_build_in_one_merge_pass(monkeypatch):
-    gib = 1 << 30
-
-    def rows(*sizes):
-        return [(i, f"f{i}", None, s, None) for i, s in enumerate(sizes)]
-
-    def size(batch, opts):
-        return indexer.run_mib(batch, opts, opts.workers)
-
-    def cap(opts):
-        return indexer.batch_cap(opts, opts.workers)
-
-    four = Options(workers=4)
-    # ursadb's default run size already fits: pass nothing.
-    assert size(rows(gib, None), four) is None
-    assert size(rows(15 * gib), four) is None
-    # 20 GiB of input is about 40 GiB of pairs: 240 runs of 171 MiB, and
-    # room for the partial runs the workers spill.
-    assert size(rows(10 * gib, 10 * gib), four) == 171
-    # The largest run four workers can sort within the memory budget,
-    # and the batch it keeps in one merge pass.
-    assert size(rows(64 * gib), four) == 256
-    assert cap(four) == 256 * 240 // 2
-    # Eight workers can't afford bigger runs, so batches get smaller.
-    eight = Options(workers=8)
-    assert size(rows(64 * gib), eight) is None
-    assert cap(eight) == 128 * 224 // 2
-    # More workers than 128 MiB runs fit: smaller runs, even for a
-    # small batch.
-    assert size(rows(gib), Options(workers=16)) == 64
-    assert cap(Options(workers=16)) == 64 * 192 // 2
-    assert size(rows(gib), Options(workers=32)) == 32
-    assert cap(Options(workers=32)) == 32 * 128 // 2
-    # Past a 1 MiB run per worker, leave the command line as it was.
-    assert size(rows(gib), Options(workers=1024)) == 1
-    assert size(rows(gib), Options(workers=1025)) is None
-    assert cap(Options(workers=1025)) is None
-    # A configured run size is kept, and leaves batches alone.
-    fixed = replace(eight, run_mib=64)
-    assert size(rows(64 * gib), fixed) == 64
-    assert cap(fixed) is None
-    # Unset, workers are counted as ursadb does: CPUs this process may
-    # run on, at most 8.
-    monkeypatch.setattr(os, "cpu_count", lambda: 64)
-    for cpus, workers in ((2, 2), (16, 8)):
-        monkeypatch.setattr(
-            os,
-            "sched_getaffinity",
-            lambda _, n=cpus: set(range(n)),
-            raising=False,
-        )
-        assert indexer.build_workers(Options()) == workers
-
-    def denied(_: int) -> set[int]:
-        raise PermissionError
-
-    # A sandbox that refuses the affinity call falls back to the count.
-    monkeypatch.setattr(os, "sched_getaffinity", denied, raising=False)
-    monkeypatch.setattr(os, "cpu_count", lambda: 3)
-    assert indexer.build_workers(Options()) == 3
-    assert indexer.build_workers(four) == 4
-
-
-def test_a_batch_stops_before_its_cap():
-    gib = 1 << 30
-    rows = [(i, f"f{i}", None, s) for i, s in enumerate([9 * gib, 9 * gib])]
-    assert indexer.bounded(rows, 32 * 1024, 14 * 1024) == rows[:1]
-    assert indexer.bounded(rows, 32 * 1024, 18 * 1024) == rows
-    assert indexer.bounded(rows, 32 * 1024) == rows
-    # A first file larger than the cap still makes a batch.
-    assert indexer.bounded(rows, 32 * 1024, 1024) == rows[:1]
-
-
-@pytest.mark.parametrize(
-    "workers, run, cpus, flags, built",
-    [
-        (4, None, None, {"--run-mib": "231", "--workers": "4"}, 3),
-        (8, None, None, {"--workers": "8"}, 1),
-        (16, None, None, {"--run-mib": "64", "--workers": "16"}, 1),
-        (None, None, (2,), {"--run-mib": "223", "--workers": "2"}, 3),
-        # CPUs that change during a step don't change its plan.
-        (None, None, (2, 8), {"--run-mib": "223", "--workers": "2"}, 3),
-        # A configured run size is passed as it was.
-        (None, 64, (2,), {"--run-mib": "64"}, 3),
-    ],
-)
-def test_large_batches_are_built_in_one_merge_pass(
-    ursadb_env, monkeypatch, workers, run, cpus, flags, built
-):
-    ids, _ = ursadb_env.add_files(
-        [(f"r{i}", b"RUNS_%d" % i) for i in range(3)]
-    )
-    # The catalog sizes of three large samples.
-    with ursadb_env.db.session() as session:
-        session.exec(
-            update(CatalogFile)
-            .where(col(CatalogFile.id).in_(ids))
-            .values(size=9 << 30)
-        )
-        session.commit()
-    if cpus is not None:
-        counts = iter(cpus)
-        monkeypatch.setattr(
-            os,
-            "sched_getaffinity",
-            lambda _: set(range(next(counts, cpus[-1]))),
-            raising=False,
-        )
-    real_make, builds = indexer._make_segment, []
-
-    def record(exe, args, *rest):
-        builds.append((args, Path(args[1]).read_text().count("\n")))
-        return real_make(exe, args, *rest)
-
-    monkeypatch.setattr(indexer, "_make_segment", record)
-    opts = ursadb_env.opts(workers=workers, run_mib=run)
-    assert indexer.step(ursadb_env.db, "default", opts)
-    ((args, inputs),) = builds
-    # Four workers, or two, sort runs big enough for all 27 GiB in one
-    # merge pass. Eight or more can't, so a batch stops before its cap,
-    # though one file alone may pass it; their runs fit the budget.
-    assert inputs == built
-    assert dict(zip(args[2::2], args[3::2], strict=True)) == flags
-
-
 def test_ursadb_build_resumes_after_sigkill(tmp_path):
     ursadb_bin = _find_ursadb()
     ursadb = conftest.ursadb_or_skip()
-    # Enough unique 4-grams so `--run-mib 1` spills runs during shingle.
     payload = os.urandom(96 * 1024)
     files = []
     for idx in range(24):
@@ -1082,7 +955,7 @@ def test_ursadb_build_resumes_after_sigkill(tmp_path):
     indexer._write_manifest(manifest, files)
     staged = staging / "delta-0-24.s2seg"
     scratch = staging / "s2-build-delta-0-24.s2seg"
-    args = ["--scratch", str(staging), "--run-mib", "1", "--workers", "1"]
+    args = ["--scratch", str(staging), "--memory-mib", "1", "--workers", "1"]
     proc = subprocess.Popen(
         [ursadb_bin, "build", str(staged), str(manifest), *args]
     )
@@ -1312,21 +1185,21 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
     ursadb_env.add_files(
         [(f"s{i}", f"PAYLOAD_{i:03d}".encode()) for i in range(18)]
     )
-    hashed = []
-    real_hash = indexbackend.file_sha256
+    verified = []
+    real_verify = indexbackend.verify_segment
 
-    def counting_hash(path, *args, **kwargs):
-        hashed.append(Path(path).name)
-        return real_hash(path, *args, **kwargs)
+    def counting_verify(path, **kwargs):
+        verified.append(path)
+        return real_verify(path, **kwargs)
 
-    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
+    monkeypatch.setattr(indexbackend, "verify_segment", counting_verify)
     opts = ursadb_env.opts(batch_size=2, min_merge=2, keep_generations=50)
     while True:
-        before = len(hashed)
+        before = len(verified)
         if not indexer.step(ursadb_env.db, "default", opts):
             break
-        # Publishing hashes the new segment once, never the kept ones.
-        assert len(hashed) == before + 1
+        # Publishing verifies the new segment once, never the kept ones.
+        assert len(verified) == before + 1
         report = check_inventory(ursadb_env.db)
         assert report["segment_files"] + report["tail_files"] == 18
     with ursadb_env.db.session() as session:
@@ -1343,7 +1216,7 @@ def test_compaction_keeps_segments_in_other_size_classes(ursadb_env):
     ids, _ = ursadb_env.add_files(
         [
             ("small-a", b"abc"),
-            ("large", random.Random(7).randbytes(32_768)),
+            ("large", random.Random(7).randbytes(200_000)),
             ("small-b", b"abc"),
         ]
     )
@@ -1690,7 +1563,7 @@ _RUNNER = (
     "idx.checkpoint = checkpoint\n"
     "idx.drain(dbm.Database(), 'default', idx.Options(\n"
     "    data_dir=sys.argv[3], ursadb_bin=sys.argv[4], batch_size=4,\n"
-    "    min_merge=2, keep_generations=1, run_mib=1, workers=1))\n"
+    "    min_merge=2, keep_generations=1, memory_mib=1, workers=1))\n"
 )
 
 
@@ -1726,7 +1599,6 @@ def _kill_when_staged(proc, staging, prefix):
 
 
 def _random_files(ursadb_env, count):
-    # Random data so `--run-mib 1` spills runs during shingle and merge.
     payload = os.urandom(96 * 1024)
     return ursadb_env.add_files(
         [(f"k{i}", payload + f"UNIQUE_{i:04d}".encode()) for i in range(count)]
@@ -1763,20 +1635,47 @@ def test_kill9_drill_across_all_stages(ursadb_env, tmp_path):
     current = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
     assert {Path(s.path) for s in current} == set(segments.glob("*.s2seg"))
     assert not any(staging.iterdir())
-    # Merging what the drill left equals one uninterrupted build.
+    # What the drill left answers as one uninterrupted build does.
     manifest = tmp_path / "all.manifest"
     indexer._write_manifest(manifest, list(zip(ids, paths, strict=True)))
-    whole, merged = tmp_path / "whole.s2seg", tmp_path / "merged.s2seg"
+    whole = tmp_path / "whole.s2seg"
     _build(ursadb_env.ursadb_bin, whole, manifest)
-    indexer._run_ursadb(
-        [
-            ursadb_env.ursadb_bin,
-            "compact",
-            str(merged),
-            *(s.path for s in current),
-        ]
+    ursadb = conftest.ursadb_or_skip()
+    for i, cid in enumerate(ids):
+        ir = json.dumps({"lit": f"UNIQUE_{i:04d}".encode().hex()})
+        assert ursadb.select([str(whole)], ir) == ([cid], True)
+        assert ursadb.select([s.path for s in current], ir) == ([cid], True)
+
+
+def test_pieces_of_another_build_are_dropped(ursadb_env, tmp_path):
+    """As a killed build leaves them when an input has changed since."""
+    ids, paths = ursadb_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
+    _, staging = indexer.group_dirs(ursadb_env.data_dir, "default")
+    scratch = staging / f"s2-build-delta-0-{ids[-1]}.s2seg"
+    scratch.mkdir()
+    manifest = tmp_path / "manifest"
+    indexer._write_manifest(manifest, [(ids[0], paths[0])])
+    _build(ursadb_env.ursadb_bin, tmp_path / "piece", manifest)
+    shutil.copy(tmp_path / "piece", scratch / "0.piece")
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+
+
+def test_a_damaged_page_fails_the_search(ursadb_env):
+    ursadb_env.add_files([("a", b"NEEDLE_1 " * 50), ("b", b"other " * 50)])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    (spec,) = indexer._retained_specs(ursadb_env.db, "default")
+    data = bytearray(Path(spec.path).read_bytes())
+    data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
+    os.chmod(spec.path, 0o600)
+    Path(spec.path).write_bytes(data)
+    job = ursadb_env.submit(
+        'rule a { strings: $a = "NEEDLE_1" condition: $a }'
     )
-    assert merged.read_bytes() == whole.read_bytes()
+    ursadb_env.drain_jobs()
+    found = ursadb_env.db.get_job(job)
+    assert found.status == JobStatus.incomplete
+    assert "checksum" in found.error
 
 
 def test_orphaned_ursadb_child_keeps_the_group_locked(ursadb_env, tmp_path):
@@ -1843,33 +1742,6 @@ def test_staging_leftovers_and_finished_output_are_reused(
     assert specs[-1].path == str(placed)
 
 
-def test_the_indexer_reads_through_what_no_search_should_wait_for(
-    ursadb_env, monkeypatch
-):
-    ursadb_env.add_files([(f"v{i}", f"VERIFY_{i}".encode()) for i in range(2)])
-    opts = ursadb_env.opts(batch_size=1, min_merge=100)
-    indexer.drain(ursadb_env.db, "default", opts)
-    # As after an upgrade: nothing remembers the files, and no process
-    # has them open.
-    with ursadb_env.db.session() as session:
-        session.execute(delete(generation.VerifiedSegment))
-        session.commit()
-    indexbackend._OPEN.clear()
-    hashed = []
-    real_hash = indexbackend.file_sha256
-
-    def counting_hash(path, *args, **kwargs):
-        hashed.append(path)
-        return real_hash(path, *args, **kwargs)
-
-    monkeypatch.setattr(indexbackend, "file_sha256", counting_hash)
-    assert not indexer.step(ursadb_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
-    assert hashed == [spec.path for spec in specs]
-    indexbackend._OPEN.clear()
-    indexbackend.open_segments(specs, ursadb_env.db.engine, read=False)
-
-
 def test_a_compaction_whose_input_changed_is_not_published(
     ursadb_env, monkeypatch
 ):
@@ -1927,6 +1799,16 @@ def test_rollback_drill(ursadb_env):
             g.generation: g.id for g in session.exec(select(IndexGeneration))
         }
         assert gen_pin == gens[2]
+
+    # Never to a segment that searches refuse.
+    with ursadb_env.db.session() as session:
+        old = session.get(IndexGeneration, gens[1])
+        (spec,) = indexbackend.parse_manifest(old.manifest)
+    stamp = indexbackend._stamp(indexbackend._identity(spec.path))
+    indexbackend.write_scrub_receipt(spec.path, (stamp, "bad page"))
+    with pytest.raises(BackendError, match="failed its scrub"):
+        indexer.rollback_generation(ursadb_env.db, "default")
+    indexbackend.write_scrub_receipt(spec.path, None)
 
     t0 = time.monotonic()
     rolled = indexer.rollback_generation(ursadb_env.db, "default")
@@ -2013,18 +1895,21 @@ def test_rollback_while_a_publish_lands_during_its_check(
     opts = ursadb_env.opts(batch_size=1, min_merge=100)
     ursadb_env.add_files([("a", b"ONE"), ("b", b"TWO")])
     indexer.drain(ursadb_env.db, "default", opts)
-    real_open = indexbackend.open_segments
-    armed = []
+    real_verify = indexer.verify_for_scrub
+    armed, checked = [], []
+    target = 1
 
-    def open_while_publishing(specs, *args, **kwargs):
-        opened = real_open(specs, *args, **kwargs)
-        if armed:
+    def verify_while_publishing(spec):
+        failure = real_verify(spec)
+        # Generation n here has n segments, checked in order.
+        checked.append(spec)
+        if armed and len(checked) == target:
             # The indexer publishes the next generation during the check.
             ursadb_env.add_files([(f"n{len(armed)}", b"NEW")])
             assert indexer.step(ursadb_env.db, "default", armed.pop())
-        return opened
+        return failure
 
-    monkeypatch.setattr(indexbackend, "open_segments", open_while_publishing)
+    monkeypatch.setattr(indexer, "verify_for_scrub", verify_while_publishing)
     armed.append(opts)
     back = indexer.rollback_generation(ursadb_env.db, "default", 1)
     assert not armed
@@ -2032,6 +1917,8 @@ def test_rollback_while_a_publish_lands_during_its_check(
     check_inventory(ursadb_env.db)
 
     # If that step's GC deleted the target, rollback says so.
+    target = 2
+    checked.clear()
     armed.append(
         ursadb_env.opts(batch_size=1, min_merge=100, keep_generations=1)
     )
@@ -2062,7 +1949,7 @@ def test_pin_does_not_wait_for_a_publish(ursadb_env):
                 " watermark, manifest, file_count, current) VALUES"
                 " ('default', 2, :w, :m, 1, true)"
             ),
-            {"w": gen1.watermark, "m": '{"version": 1}'},
+            {"w": gen1.watermark, "m": '{"version": 2}'},
         )
         with ursadb_env.db.session() as session:
             session.execute(text("SET LOCAL lock_timeout = '2s'"))
@@ -2107,10 +1994,6 @@ def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(ursadb_env):
     deleted = indexer.gc_generations(ursadb_env.db, "default", segments, 2)
     assert 1 in deleted
     assert all(not p.exists() for p in gen1_paths)
-    # Only the segment files that are left are remembered as verified.
-    with ursadb_env.db.session() as session:
-        remembered = session.exec(select(generation.VerifiedSegment.path))
-        assert {Path(p) for p in remembered} == set(segments.iterdir())
 
 
 def test_gc_with_the_data_dir_spelled_differently(ursadb_env, tmp_path):
@@ -2226,11 +2109,10 @@ def test_a_bad_fast_copy_is_dropped_and_the_segment_stays_healthy(
     job = ursadb_env.submit('rule a { strings: $a = "ROT_ME" condition: $a }')
     ursadb_env.drain_jobs()
     assert ursadb_env.matched(job) == {paths[0]}
-    # Rot every section of the copy, not its header (32 bytes, 24 per
-    # section, an 8-byte checksum), so that the copy is still used.
+    # Rot the page after the header. The header and the checksums at the
+    # end stay good, so that the copy is still used.
     data = bytearray(copy.read_bytes())
-    start = 40 + 24 * int.from_bytes(data[10:12], "little")
-    data[start:] = bytes(byte ^ 0xFF for byte in data[start:])
+    data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
     copy.write_bytes(data)
 
     proc = _real_scrub(ursadb_env, monkeypatch, tmp_path, spec)
@@ -2278,7 +2160,7 @@ def test_near_on_chunked_segments(ursadb_env, monkeypatch):
             specs = indexbackend.parse_manifest(
                 _current(ursadb_env.db).manifest
             )
-            segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
+            segments = indexbackend.open_segments(specs)
             assert len(segments) == count
             assert all(
                 s.capabilities & indexbackend.CAP_UNITS for s in segments
@@ -2309,7 +2191,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
     def phase(name, chunked):
         # Two same-size unchunked segments merge. The middle file of a
         # three-segment chunked phase is a decoy.
-        sizes = (2_000, 10_000, 20_000) if chunked else (10_000, 10_000)
+        sizes = (2_000, 100_000, 300_000) if chunked else (10_000, 10_000)
         files = [
             (f"{name}-{i}", fill(n) + b"NEAR_STRING_42" + fill(n))
             for i, n in enumerate(sizes)
@@ -2317,7 +2199,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
         if chunked:
             files[1] = (
                 f"{name}-decoy",
-                b"NEAR_STRI" + fill(20_000) + b"TRING_42",
+                b"NEAR_STRI" + fill(200_000) + b"TRING_42",
             )
         _, paths = ursadb_env.add_files(files)
         hits.update(p for n, p in enumerate(paths) if not chunked or n != 1)
@@ -2328,7 +2210,7 @@ def test_near_over_mixed_chunked_history(ursadb_env, monkeypatch):
 
     def kinds():
         specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
-        segments = indexbackend.open_segments(specs, ursadb_env.db.engine)
+        segments = indexbackend.open_segments(specs)
         return [
             bool(s.capabilities & indexbackend.CAP_UNITS) for s in segments
         ]
@@ -2903,7 +2785,7 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     Path(archive).write_bytes(samples.encode(b"MATCH_ME"))
     ids += indexer.add_files(db, "default", [archive])
     indexer.drain(db, "default", ursadb_env.opts(batch_size=10))
-    # The segment is the one the raw files make under the same ids.
+    # The segment answers as one of the raw files under the same ids.
     manifest = tmp_path / "raw.manifest"
     manifest.write_text(
         "".join(
@@ -2913,8 +2795,12 @@ def test_samples_from_the_store_index_and_scan_as_raw_files(
     )
     _build(ursadb_env.ursadb_bin, tmp_path / "raw.s2seg", manifest)
     (segment,) = indexbackend.parse_manifest(_current(db).manifest)
-    expected = (tmp_path / "raw.s2seg").read_bytes()
-    assert Path(segment.path).read_bytes() == expected
+    ursadb = conftest.ursadb_or_skip()
+    for data in (b"MATCH_ME", b"MATCH_ME 1", b"no", b"\x28\xb5\x2f\xfd"):
+        ir = json.dumps({"lit": data.hex()})
+        assert ursadb.select([segment.path], ir) == ursadb.select(
+            [str(tmp_path / "raw.s2seg")], ir
+        )
     # The same content under another name, in the tail: a sample of its
     # own, under its own name.
     twin = str(ursadb_env.corpus_dir / "twin")

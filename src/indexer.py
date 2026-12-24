@@ -27,7 +27,6 @@ import os
 from pathlib import Path
 import shutil
 import stat
-from struct import Struct, error as StructError
 import subprocess
 import sys
 from time import sleep, time, time_ns
@@ -53,7 +52,7 @@ from . import samplestore
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
 from .lib.paths import encodable, fs_path
-from .models.generation import CatalogFile, IndexGeneration, VerifiedSegment
+from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .util import setup_logging
@@ -79,7 +78,8 @@ class Options:
     # Merge this many segments of the same size class at once.
     min_merge: int = 32
     keep_generations: int = 3
-    run_mib: Optional[int] = None
+    # Memory a build works in. Leaves the indexer room in a 4 GiB container.
+    memory_mib: int = 3072
     workers: Optional[int] = None
     # Build chunked segments, chunks of about this many bytes (None: off).
     chunk_bytes: Optional[int] = None
@@ -279,109 +279,16 @@ def compaction_inputs(
     return []
 
 
-def _compaction_kind(
-    entry: Tuple[SegmentSpec, Any],
-) -> Optional[Tuple[int, int, int, int]]:
-    spec, segment = entry
-    if not segment.capabilities & indexbackend.CAP_UNITS:
-        return None
-    # The ursadb v1 header gives the section count and table. The units
-    # section (9) starts with the window, min, average and max chunk sizes.
-    header = Struct("<8sHH20x")
-    section = Struct("<I4xQQ")
-    params = Struct("<4I")
-    try:
-        with open(fs_path(spec.path), "rb") as handle:
-            magic, version, count = header.unpack(handle.read(header.size))
-            if (magic, version) == (b"URS2SEG\0", 1):
-                table = handle.read(section.size * count)
-                for section_id, offset, size in section.iter_unpack(table):
-                    if section_id == 9 and size >= params.size:
-                        handle.seek(offset)
-                        return params.unpack(handle.read(params.size))
-    except (OSError, StructError, OverflowError) as exc:
-        raise BackendError(
-            f"Cannot read chunk parameters for {spec.path!r}"
-        ) from exc
-    raise BackendError(f"Cannot read chunk parameters for {spec.path!r}")
-
-
-def bounded(
-    batch: Sequence[Any], mib: Optional[int], cap: Optional[int] = None
-) -> List[Any]:
+def bounded(batch: Sequence[Any], mib: Optional[int]) -> List[Any]:
     """The first rows of `batch`, (id, path, source, size) rows, up to
-    the one that brings it to `mib` MiB and short of the one that would
-    take it past `cap` MiB; at least one. Sizes not known count as
+    the one that brings it to `mib` MiB. Sizes not known count as
     nothing."""
     total = 0
     for n, row in enumerate(batch):
         total += row[3] or 0
-        if cap is not None and n and total > cap << 20:
-            return list(batch[:n])
         if mib is not None and total >= mib << 20:
             return list(batch[: n + 1])
     return list(batch)
-
-
-# Best effort at keeping `ursadb build` to one merge pass: it merges this
-# many runs at once (its --fan-in default), and runs past that in extra
-# merge passes on one thread, up to half again the time.
-FAN_IN = 256
-DEFAULT_RUN_MIB = 128
-# Buffered bytes of (gram, file) pairs per input byte: about 1.8 measured
-# on executables. Random or packed data can take 7.5; its batches fall
-# back to the extra merge passes, slower but the same index.
-PAIR_DENSITY = 2
-# For the workers' runs and as much again to sort them, within the
-# indexer's default 4 GiB.
-BUILD_MEMORY_MIB = 2048
-
-
-def build_workers(opts: Options) -> int:
-    """`opts.workers`, else as ursadb counts its workers: one per CPU
-    this process may run on, at most 8."""
-    if opts.workers is not None:
-        return opts.workers
-    try:
-        return min(len(os.sched_getaffinity(0)), 8)
-    except (AttributeError, OSError):  # No affinity call, or not allowed.
-        return min(os.cpu_count() or 1, 8)
-
-
-def _run_budget(workers: int) -> Optional[Tuple[int, int]]:
-    """The largest run in MiB the workers can sort within the memory
-    budget, and the full runs to plan for in one merge pass; None if
-    not even 1 MiB runs fit. The rest is left for the partial runs a
-    worker spills when it runs out of files or takes over others': 3
-    to 5 per worker measured, though nothing bounds them."""
-    if not 0 < workers <= BUILD_MEMORY_MIB // 2:
-        return None
-    largest = BUILD_MEMORY_MIB // (2 * workers)
-    return largest, max(FAN_IN - 4 * workers, FAN_IN // 2)
-
-
-def batch_cap(opts: Options, workers: int) -> Optional[int]:
-    """With no run size set, the MiB of input the largest affordable
-    runs should build in one merge pass."""
-    budget = _run_budget(workers)
-    if opts.run_mib is not None or budget is None:
-        return None
-    return budget[0] * budget[1] // PAIR_DENSITY
-
-
-def run_mib(
-    batch: Sequence[Any], opts: Options, workers: int
-) -> Optional[int]:
-    """The run size for building `batch`: `opts.run_mib`, else the
-    smallest affordable one that should keep it to one merge pass, or
-    None while ursadb's default does."""
-    budget = _run_budget(workers)
-    if opts.run_mib is not None or budget is None:
-        return opts.run_mib
-    largest, runs = budget
-    pairs = sum(row[3] or 0 for row in batch) * PAIR_DENSITY
-    mib = min(max(-(-pairs // (runs << 20)), DEFAULT_RUN_MIB), largest)
-    return None if mib == DEFAULT_RUN_MIB else mib
 
 
 def _make_segment(
@@ -410,7 +317,16 @@ def _make_segment(
     built = not staged.exists()
     if built:
         cmd = [exe, args[0], str(staged), *args[1:]]
-        _run_ursadb([*cmd, "--scratch", str(staging_dir)], lock_fd)
+        cmd += ["--scratch", str(staging_dir)]
+        try:
+            _run_ursadb(cmd, lock_fd)
+        except _UrsadbCommandError as exc:
+            # What a killed run left is of no use once an input or an
+            # option changed.
+            if "belongs to another build" not in exc.detail:
+                raise
+            _remove(staging_dir / f"s2-{args[0]}-{staged.name}")
+            _run_ursadb(cmd, lock_fd)
     # One filesystem: the rename is atomic and leaves the file unchanged.
     placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
     os.rename(fs_path(str(staged)), fs_path(str(placed)))
@@ -441,7 +357,6 @@ def _build_batch(
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
     opts: Options,
-    workers: int,
 ) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
@@ -473,12 +388,9 @@ def _build_batch(
         manifest = staging / f"{build_key}.manifest"
         _write_manifest(manifest, list(inputs.items()), stored)
         args = ["build", str(manifest)]
-        run = run_mib(batch, opts, workers)
-        # A run size chosen here was chosen for these workers.
-        chosen = opts.run_mib is None and run is not None
         for flag, value in (
-            ("--run-mib", run),
-            ("--workers", workers if chosen else opts.workers),
+            ("--memory-mib", opts.memory_mib),
+            ("--workers", opts.workers),
             ("--chunk-bytes", opts.chunk_bytes),
         ):
             if value is not None:
@@ -603,12 +515,11 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                 )
                 for spec in indexbackend.parse_manifest(manifest)
             }
-        # A segment whose file changed is read through here, where no
-        # search waits for it.
-        opened = indexbackend.open_segments(specs, db.engine)
+        opened = indexbackend.open_segments(specs)
         merge = []
         for _, run in groupby(
-            zip(specs, opened, strict=True), key=_compaction_kind
+            zip(specs, opened, strict=True),
+            key=lambda entry: entry[1].chunking,
         ):
             merge = compaction_inputs(
                 [spec for spec, _ in run], opts.min_merge
@@ -632,9 +543,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        # One count for sizing and building, should CPUs change meanwhile.
-        workers = build_workers(opts)
-        batch = bounded(batch, opts.batch_mib, batch_cap(opts, workers))
+        batch = bounded(batch, opts.batch_mib)
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
@@ -643,7 +552,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
             key = f"compact-{prev}-{digest.hexdigest()[:12]}"
             _clean_staging(dirs[1], key)
-            inputs = indexbackend.open_segments(merge, db.engine)
+            inputs = indexbackend.open_segments(merge)
             ids, _ = indexbackend.call_ursadb(
                 "select", lambda m: m.select(inputs, '"all"')
             )
@@ -653,7 +562,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             placed, built = _make_segment(exe, args, key, ids, dirs, listed)
             # Check that compact opened the same inputs we verified.
             try:
-                same = indexbackend.open_segments(merge, db.engine) == inputs
+                same = indexbackend.open_segments(merge) == inputs
             except BackendError:
                 same = False
             if not same:
@@ -663,7 +572,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             watermark, kept = batch[-1][0], specs
             key = f"delta-{prev}-{watermark}"
             placed, built, skipped = _build_batch(
-                exe, key, batch, dirs, listed, opts, workers
+                exe, key, batch, dirs, listed, opts
             )
         if placed is not None:
             _make_fast_copy(exe, placed, dirs[2])
@@ -734,9 +643,9 @@ def verify_for_scrub(spec: SegmentSpec) -> Optional[str]:
     Needs no lock: a segment is never changed after it is published.
     Gives the failure, None when it passed."""
     try:
-        checked, _, _ = indexbackend.verify_segment(spec.path)
+        checked, _ = indexbackend.verify_segment(spec.path)
         if checked.sha256 != spec.sha256:
-            raise BackendError(f"Segment {spec.path!r} sha256 mismatch")
+            raise BackendError(f"Segment {spec.path!r} digest mismatch")
     except (BackendError, OSError) as exc:
         return str(exc) or type(exc).__name__
     return None
@@ -918,9 +827,12 @@ def rollback_generation(
         tgt_id, manifest = tgt.id, tgt.manifest
     # Verify before taking row locks, which would stall searches.
     specs = indexbackend.parse_manifest(manifest)
+    # Refuses, as a search would, one that failed its scrub.
+    indexbackend.open_segments(specs)
     for spec in specs:
-        indexbackend.check_segment(db.engine, spec, reread=True)
-    indexbackend.open_segments(specs, db.engine)
+        failure = verify_for_scrub(spec)
+        if failure is not None:
+            raise BackendError(failure)
     with db.session() as session:
         # Same lock order as gc_generations.
         gens = session.exec(
@@ -1062,23 +974,10 @@ def gc_generations(
                 path.unlink(missing_ok=True)
     except OSError as exc:
         logging.warning("Not sweeping %s: %s", fast, exc)
-    with db.session() as session:
-        session.execute(
-            delete(VerifiedSegment)
-            .where(
-                col(VerifiedSegment.path).startswith(
-                    f"{segments_dir}/", autoescape=True
-                )
-            )
-            .where(col(VerifiedSegment.path).not_in([s.path for s in kept]))
-            .execution_options(synchronize_session=False)
-        )
-        session.commit()
     return deleted
 
 
-# Files registered in one transaction. Postgres takes at most 65,535
-# parameters in a query.
+# Files registered in one transaction.
 ADD_BATCH = 10_000
 
 
@@ -1096,7 +995,7 @@ def add_files(
     new rows. For raw files, skip unchanged paths unless forced."""
     for path in paths:
         _check_manifest_path(path)
-    raw = list(dict.fromkeys(os.path.realpath(path) for path in paths))
+    raw = list(dict.fromkeys(_real_paths(paths)))
     for path in raw:
         _check_input(path, probe_open=True)
     if store_dir is None:
@@ -1119,6 +1018,19 @@ def add_files(
         return ids
     _check_manifest_path(store_dir)
     return samplestore.store_samples(db, agent_group, raw, store_dir)
+
+
+def _real_paths(paths: Sequence[str]) -> Iterator[str]:
+    """The realpath of each, resolving a folder once for its files."""
+    folders: Dict[str, str] = {}
+    for path in paths:
+        folder, name = os.path.split(path)
+        if folder not in folders:
+            folders[folder] = os.path.realpath(folder)
+        real = os.path.join(folders[folder], name)
+        if name in ("", ".", "..") or os.path.islink(real):
+            real = os.path.realpath(real)
+        yield real
 
 
 def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -1304,7 +1216,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="end a batch once its files hold this many MiB",
     )
     run_p.add_argument("--min-merge", type=int, default=defaults.min_merge)
-    run_p.add_argument("--run-mib", type=int, default=None)
+    run_p.add_argument(
+        "--memory-mib",
+        type=positive_int,
+        default=defaults.memory_mib,
+        help="memory in MiB a build may work in",
+    )
     run_p.add_argument("--workers", type=int, default=None)
     run_p.add_argument(
         "--chunk-bytes",
@@ -1408,7 +1325,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             batch_mib=args.batch_mib,
             min_merge=args.min_merge,
             keep_generations=args.keep_generations,
-            run_mib=args.run_mib,
+            memory_mib=args.memory_mib,
             workers=args.workers,
             chunk_bytes=args.chunk_bytes,
             scrub_days=args.scrub_days,

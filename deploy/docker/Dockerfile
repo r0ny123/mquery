@@ -14,7 +14,7 @@
 
 # ursadb commit the index tools come from. Build against a local checkout with
 #   --build-context ursadb=../ursadb
-ARG URSADB_REF=b0e8af6b4d4a8d8333fb6a96691c054d65963683
+ARG URSADB_REF=511ed0109cc4b57f3e7db0ae10e6410fe425c537
 
 FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
 WORKDIR /app

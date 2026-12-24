@@ -277,11 +277,11 @@ def test_a_relaxed_draw_samples_only_eligible_ids(monkeypatch):
 
 
 @pytest.fixture
-def indexed(tmp_path, monkeypatch):
+def indexed(tmp_path):
     cli = shutil.which("ursadb")
     if cli is None:
         raise pytest.skip.Exception("ursadb CLI is required")
-    ursadb = ursadb_or_skip()
+    ursadb_or_skip()
     sample_bytes = [b"needle", b"needlex", b"none"]
     files = []
     for file_id, data in enumerate(sample_bytes, 1):
@@ -304,11 +304,17 @@ def indexed(tmp_path, monkeypatch):
         check=True,
         capture_output=True,
     )
-    monkeypatch.setattr(
-        huntcanary, "_segments", lambda *args: [ursadb.open(segment)]
-    )
+    spec, _ = huntcanary.indexbackend.verify_segment(segment)
     return files, IndexGeneration(
-        id=3, generation=1, manifest={}, watermark=3, agent_group="g"
+        id=3,
+        generation=1,
+        manifest={
+            "version": 2,
+            "base_segments": [spec._asdict()],
+            "delta_segments": [],
+        },
+        watermark=3,
+        agent_group="g",
     )
 
 
