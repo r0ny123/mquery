@@ -1,6 +1,6 @@
 mod hex;
 mod regex;
-mod text;
+pub(crate) mod text;
 
 use crate::{ir::Pat, lower::Budget, Options, Result};
 use yara_x_parser::ast::{Pattern, PatternModifier as M, WithSpan};

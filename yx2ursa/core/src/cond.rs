@@ -2,8 +2,9 @@
 //! is true satisfies. Anything not listed returns Q::All.
 use crate::{
     ir::{SizeOp, Q},
-    lower::Budget,
-    mutate, Result,
+    lower::{lower, Budget, Limits},
+    meta::reader_width,
+    mutate, values, Result,
 };
 use std::{collections::HashMap, rc::Rc};
 use yara_x_parser::ast::{self, Expr};
@@ -12,8 +13,9 @@ pub struct RuleCtx<'a> {
     pub idents: Vec<&'a str>, // pattern identifiers, `$` for anonymous
     pub queries: Vec<Q>,      // per pattern
     pub rules: &'a HashMap<String, Rc<Q>>, // earlier rules in the same source
-    pub bound: Vec<String>,   // loop / with variables in scope
+    pub bound: Vec<(String, Option<String>)>, // loop / with variables, see values::Scope
     pub cur: Option<usize>,   // pattern bound to `$` inside for..of
+    pub limits: Limits,
     pub budget: Budget,
     pub fallbacks: Vec<String>, // explain: what went to "everything"
 }
@@ -99,6 +101,10 @@ impl RuleCtx<'_> {
                     self.strict(a, out)?;
                 }
             }
+            // Undefined when the file has no such section.
+            Expr::FuncCall(f) if f.identifier.name == "section_index" => {
+                out.extend(self.value(e)?);
+            }
             _ => {}
         }
         Ok(())
@@ -116,15 +122,28 @@ impl RuleCtx<'_> {
         Ok(())
     }
 
-    /// `count OP other` implies the pattern is present when `other` is known
-    /// to be >= `need` (0 for strict comparisons, 1 otherwise).
+    /// `count OP other` implies the pattern, or the import, is present when
+    /// `other` is known to be >= `need` (0 for strict comparisons, 1 otherwise).
     fn count_cmp(&mut self, count: &Expr, other: &Expr, need: i64) -> Result<Option<Q>> {
-        if let Expr::PatternCount(c) = count {
-            if lower_bound(other) >= need {
-                return Ok(Some(self.pat(c.identifier.name)?));
+        match count {
+            Expr::PatternCount(c) if lower_bound(other) >= need => {
+                Ok(Some(self.pat(c.identifier.name)?))
             }
+            Expr::FuncCall(f) if f.identifier.name == "imports" && lower_bound(other) >= need => {
+                self.value(count)
+            }
+            _ => Ok(None),
         }
-        Ok(None)
+    }
+
+    /// What `e` needs of the file for the module value or number it is about.
+    fn value(&mut self, e: &Expr) -> Result<Option<Q>> {
+        let mut v = vec![];
+        for part in values::find(e, &self.bound).into_iter().flatten() {
+            v.push(lower(&part, &self.limits, &mut self.budget)?);
+        }
+        let q = Q::and(v);
+        Ok((!q.is_all()).then_some(q))
     }
 
     fn fallback(&mut self, what: &str) -> Result<Q> {
@@ -190,6 +209,7 @@ impl RuleCtx<'_> {
                     _ => None,
                 };
                 v.extend(c);
+                v.extend(self.value(e)?);
                 if v.is_empty() {
                     return self.fallback("comparison");
                 }
@@ -237,8 +257,14 @@ impl RuleCtx<'_> {
                     _ => return self.fallback("for..in: quantifier without lower bound"),
                 }
                 let n = self.bound.len();
-                for v in &f.variables {
-                    self.bound.push(v.name.to_string());
+                let over = match &f.iterable {
+                    ast::Iterable::Expr(e) => values::path(e, &self.bound),
+                    _ => None,
+                };
+                for (i, v) in f.variables.iter().enumerate() {
+                    // Of a map's key and value, the value.
+                    let path = over.clone().filter(|_| i + 1 == f.variables.len());
+                    self.bound.push((v.name.to_string(), path));
                 }
                 let q = self.must(&f.body)?;
                 self.bound.truncate(n);
@@ -247,14 +273,15 @@ impl RuleCtx<'_> {
             Expr::With(w) => {
                 let n = self.bound.len();
                 for d in &w.declarations {
-                    self.bound.push(d.identifier.name.to_string());
+                    let path = values::path(&d.expression, &self.bound);
+                    self.bound.push((d.identifier.name.to_string(), path));
                 }
                 let q = self.must(&w.body)?;
                 self.bound.truncate(n);
                 q
             }
             Expr::Ident(id) => {
-                if self.bound.iter().any(|b| b == id.name) {
+                if self.bound.iter().any(|(b, _)| b == id.name) {
                     return Ok(Q::All);
                 }
                 match self.rules.get(id.name) {
@@ -269,6 +296,17 @@ impl RuleCtx<'_> {
                 }
                 self.fallback("not")?
             }
+            Expr::FuncCall(_)
+            | Expr::Contains(_)
+            | Expr::IContains(_)
+            | Expr::StartsWith(_)
+            | Expr::IStartsWith(_)
+            | Expr::EndsWith(_)
+            | Expr::IEndsWith(_)
+            | Expr::IEquals(_) => match self.value(e)? {
+                Some(q) => q,
+                None => self.fallback("no string requirement")?,
+            },
             Expr::True { .. } => Q::All,
             Expr::False { .. }
             | Expr::Filesize { .. }
@@ -276,18 +314,10 @@ impl RuleCtx<'_> {
             | Expr::Defined(_)
             | Expr::Lookup(_)
             | Expr::FieldAccess(_)
-            | Expr::FuncCall(_)
             | Expr::LiteralString(_)
             | Expr::LiteralInteger(_)
             | Expr::LiteralFloat(_)
             | Expr::Regexp(_)
-            | Expr::Contains(_)
-            | Expr::IContains(_)
-            | Expr::StartsWith(_)
-            | Expr::IStartsWith(_)
-            | Expr::EndsWith(_)
-            | Expr::IEndsWith(_)
-            | Expr::IEquals(_)
             | Expr::Matches(_) => self.fallback("no string requirement")?,
         })
     }
@@ -314,21 +344,7 @@ pub fn size_bounds(e: &Expr, out: &mut Vec<Q>) {
 }
 
 fn is_int_reader(name: &str) -> bool {
-    matches!(
-        name,
-        "uint8"
-            | "uint16"
-            | "uint32"
-            | "int8"
-            | "int16"
-            | "int32"
-            | "uint8be"
-            | "uint16be"
-            | "uint32be"
-            | "int8be"
-            | "int16be"
-            | "int32be"
-    )
+    !name.starts_with("float") && reader_width(name).is_some()
 }
 
 /// A provable lower bound of an integer expression (i64::MIN = unknown).

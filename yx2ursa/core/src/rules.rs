@@ -66,6 +66,7 @@ impl Namespace {
             bound: vec![],
             cur: None,
             fallbacks: vec![],
+            limits: opts.limits,
             budget: Budget(opts.limits.max_rule_size),
         };
         #[cfg(test)]

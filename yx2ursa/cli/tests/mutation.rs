@@ -40,6 +40,18 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "{616263}",
         "({616263} & filesize < 9)",
     ),
+    (
+        "rdn",
+        r#"import "pe" rule r { condition: pe.signatures[0].subject contains "Foo LtdOU" }"#,
+        "{466f6f20}",
+        "{466f6f204c74644f55}",
+    ),
+    (
+        "ordinal",
+        r#"import "pe" rule r { condition: pe.imports("32.1", "ORD") }"#,
+        "{33322e31}",
+        "({33322e31} & ({4f5244} | {4f5264} | {4f7244} | {4f7264} | {6f5244} | {6f5264} | {6f7244} | {6f7264}))",
+    ),
 ];
 
 #[test]

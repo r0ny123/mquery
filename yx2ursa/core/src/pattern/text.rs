@@ -58,7 +58,7 @@ fn base64_patterns(s: &[u8], alphabet: &[u8]) -> Vec<Vec<u8>> {
 
 const STD_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn nocase_seq(b: &[u8]) -> Pat {
+pub(crate) fn nocase_seq(b: &[u8]) -> Pat {
     Pat::Seq(
         b.iter()
             .map(|x| {
