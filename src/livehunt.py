@@ -23,7 +23,7 @@ from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
 from .models.jobdataset import JobDataset, JobDelivery
 from .models.livehunt import Livehunt, LivehuntVersion
-from .models.match import Match
+from .models.match import Match, NewMatch, match_rows
 
 LIVEHUNT_LOCK = 0x4C48554E  # "LHUN"
 _T = TypeVar("_T")
@@ -549,7 +549,7 @@ def settle(
     outcomes: Sequence[Tuple[int, str, Optional[str]]],
     now: int,
     job: int = 0,
-    newest: Mapping[str, Tuple[int, Optional[Match], bool]] = {},
+    newest: Mapping[str, Tuple[int, Optional[NewMatch], bool]] = {},
 ) -> None:
     """Record the final outcome of each file of a step under `version`,
     the one it was leased with, update the matches kept under `job` from
@@ -557,8 +557,6 @@ def settle(
     open step is what holds the group's cursor back. A path whose later
     row another step settled first keeps what that one left. Call under
     the job lock."""
-    from .db import match_rows
-
     rows = [{"cid": c, "outcome": k, "reason": r} for c, k, r in outcomes]
     session.execute(
         ADD_OUTCOMES_SQL,
@@ -715,7 +713,7 @@ def scan_batch(agent: Any, claim: Any, renew: Any) -> None:
     outcomes: List[Tuple[int, str, Optional[str]]] = []
     # A path's newest row in this step decides its match row: its match,
     # a delete when it is clean now, or nothing when it has no verdict.
-    newest: Dict[str, Tuple[int, Optional[Match], bool]] = {}
+    newest: Dict[str, Tuple[int, Optional[NewMatch], bool]] = {}
     keep = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
     try:
         _engine.load(("livehunt", *members), members)

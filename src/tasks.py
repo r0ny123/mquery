@@ -22,7 +22,7 @@ from .config import app_config
 from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
-from .models.match import Match
+from .models.match import NewMatch, match_row
 from .lib import filerecord, indexbackend, learned, samples, yarax
 from .lib.paths import fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
@@ -155,18 +155,13 @@ class Agent:
         sha256: str,
         catalog_file_id: Optional[int] = None,
         file_type: str = "",
-    ) -> Match:
+    ) -> NewMatch:
         """Collect the match and its metadata for the batch acknowledgement."""
         meta = match_metadata(
             self.plugins, job, orig_name, path, sha256, file_type
         )
-        return Match(  # type: ignore
-            file=orig_name,
-            meta=meta,
-            matches=matches,
-            context=context,
-            catalog_file_id=catalog_file_id,
-        )
+        row = match_row(orig_name, meta, matches, context)
+        return NewMatch(row, catalog_file_id)
 
     def records(
         self, job: Job, files: List[str]
@@ -393,7 +388,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     exceptions: List[List[Any]] = []
     outcomes: Counter[str] = Counter()
     filtered = errored = timeouts = scanned_bytes = read_bytes = 0
-    for cid, (name, outcome, meta) in zip(ids, results, strict=True):
+    for cid, (name, outcome, row) in zip(ids, results, strict=True):
         outcomes[outcome.kind if outcome else FILTERED] += 1
         read_bytes += outcome.disk if outcome else 0
         if outcome is None:
@@ -408,15 +403,8 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         else:
             scanned_bytes += max(0, outcome.size)
             if outcome.kind == yarax.MATCH:
-                matches.append(
-                    Match(  # type: ignore
-                        file=name,
-                        meta=meta or {},
-                        matches=list(outcome.rules),
-                        context=outcome.context or {},
-                        catalog_file_id=cid,
-                    )
-                )
+                assert row is not None
+                matches.append(NewMatch(row, cid))
     agent.db.acknowledge_batch(
         job.id,
         claim.token,

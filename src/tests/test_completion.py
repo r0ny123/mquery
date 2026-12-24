@@ -7,6 +7,7 @@ from hashlib import sha256
 import threading
 import time
 from asyncio import run
+from itertools import groupby
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,7 @@ from ..metadata import CandidateChanged
 from ..models.generation import CatalogFile
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
+from ..models.match import NewMatch, match_row
 from ..schema import QueryRequestSchema
 from .conftest import reset_database
 from .test_auth import parse_metrics, request
@@ -1157,6 +1159,138 @@ def test_concurrent_workers_scan_every_file_once(hunt):
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert all((step.state, step.attempts) == ("done", 1) for step in batches)
     assert len(hunt.db.get_job_matches(job_id).matches) == 1990
+
+
+def held(hunt, monkeypatch, claim):
+    """Run a batch in a thread that stops once its matches are added, right
+    before it locks the search. Returns what lets it go on, to its end."""
+    added, go = threading.Event(), threading.Event()
+    real = Database._claimed
+
+    def claimed(self, session, job_id, token, *args, **kwargs):
+        if token == claim.token:
+            added.set()
+            assert go.wait(20)
+        return real(self, session, job_id, token, *args, **kwargs)
+
+    monkeypatch.setattr(Database, "_claimed", claimed)
+    worker = threading.Thread(target=hunt.run, args=(claim,))
+    worker.start()
+
+    def finish():
+        go.set()
+        worker.join(20)
+        assert not worker.is_alive()
+
+    if not added.wait(10):
+        finish()
+        pytest.fail("The matches waited")
+    return finish
+
+
+def test_a_reader_who_pages_misses_no_match(hunt, monkeypatch):
+    """Workers add matches at the same time, so some can show before
+    others with lower ids. A reader gets those first."""
+    hunt.files("a", 150)
+    job_id = hunt.submit()
+    hunt.run_one()
+    with hunt.db.engine.begin() as connection:  # As in a pass.
+        connection.execute(text("UPDATE job SET diff_gone = '{}'"))
+    first, second, third = hunt.lease(), hunt.lease(), hunt.lease()
+    seen = []
+
+    def read_on():
+        count, after = len(seen), seen[-1]["id"] if seen else 0
+        diff = hunt.db.get_job_diff(job_id, after=after)["new"]
+        while after is not None:
+            page = hunt.db.get_job_matches(job_id, limit=20, after=after)
+            seen.extend(page.matches)
+            after = page.next_cursor
+        rest = hunt.db.get_job_matches(job_id, offset=count).matches
+        assert rest == seen[count:]
+        assert [new["id"] for new in diff] == [match["id"] for match in rest]
+        return [match["file"] for match in rest]
+
+    hunt.run(first)
+    assert read_on() == first.files
+    finish = held(hunt, monkeypatch, second)
+    hunt.run(third)
+    assert hunt.db.get_job(job_id).files_matched == 100
+    assert read_on() == []
+    finish()
+    assert read_on() == second.files + third.files
+    assert hunt.db.get_job(job_id).status == JobStatus.done
+
+
+def test_the_matches_of_a_batch_stay_together(hunt):
+    """In the list, whatever workers add at the same time."""
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    start = threading.Barrier(4)
+    batches = [[f"{name}/{i}" for i in range(1500)] for name in "abcd"]
+
+    def add(files):
+        rows = [NewMatch(match_row(file, {}, ["r"], {})) for file in files]
+        with hunt.db.session() as session:
+            start.wait(10)
+            hunt.db._add_first(session, job_id, rows)
+            session.commit()
+
+    threads = [threading.Thread(target=add, args=(b,)) for b in batches]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    files = [m["file"] for m in hunt.db.get_job_matches(job_id).matches]
+    listed = [list(some) for _, some in groupby(files, key=lambda f: f[0])]
+    assert sorted(listed) == batches
+
+
+def test_matches_are_added_while_the_search_is_locked(hunt, monkeypatch):
+    """That takes longer than the rest of an acknowledgement, which waits
+    for the ones before."""
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    with hunt.db.session() as session:
+        assert hunt.db._job_for_update(session, job_id)
+        finish = held(hunt, monkeypatch, claim)
+    finish()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_matched) == (JobStatus.done, 1)
+
+
+@pytest.mark.parametrize("end", ["removed before", "removed", "cancelled"])
+def test_no_match_outlives_its_search(hunt, monkeypatch, end):
+    hunt.files("a", 60)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    if end == "removed before":
+        execute_yara = tasks.Agent.execute_yara
+
+        def scan(agent, *args):
+            outcomes = execute_yara(agent, *args)
+            hunt.db.remove_query(job_id)
+            return outcomes
+
+        monkeypatch.setattr(tasks.Agent, "execute_yara", scan)
+        hunt.run(claim)
+    else:
+        finish = held(hunt, monkeypatch, claim)
+        call = getattr(
+            hunt.db, "cancel_job" if end == "cancelled" else "remove_query"
+        )
+        thread = threading.Thread(target=call, args=(job_id,))
+        thread.start()  # A removal waits until the batch is recorded.
+        thread.join(0.3)
+        finish()
+        thread.join(10)
+        assert not thread.is_alive()
+    with hunt.db.engine.connect() as connection:
+        count = text("SELECT count(*) FROM match")
+        assert connection.execute(count).scalar() == 0
 
 
 def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):

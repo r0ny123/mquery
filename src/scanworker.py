@@ -59,6 +59,7 @@ from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
 from .lib.paths import decode_path, encode_path, fs_path
 from .metadata import CandidateChanged, changed_since
+from .models.match import match_row
 from .plugins import PluginManager
 from .util import setup_logging
 
@@ -110,8 +111,9 @@ class Found(NamedTuple):
 
 
 # A file's name, its outcome (None when a filter plugin left it out) and
-# the metadata of a match.
-Result = Tuple[str, Optional[yarax.Outcome], Optional[Dict[str, Any]]]
+# the row of a match: its rules, context and metadata (see
+# models.match.match_row).
+Result = Tuple[str, Optional[yarax.Outcome], Optional[str]]
 
 
 class ScanResults(List[Result]):
@@ -699,7 +701,13 @@ def scan_batch(
                     )
                 except CandidateChanged as exc:
                     return results, ("changed", str(exc)), {}, False, {}
-                results.append((name, outcome, meta))
+                row = None
+                if outcome is not None and outcome.kind == yarax.MATCH:
+                    row = match_row(
+                        name, meta or {}, outcome.rules, outcome.context or {}
+                    )
+                    outcome = outcome._replace(rules=(), context=None)
+                results.append((name, outcome, row))
                 state.journal.add(results[-1])
                 state.slot.cpu_ns.value = time.process_time_ns() - started
                 if time.monotonic() - scanning > job.share_after:

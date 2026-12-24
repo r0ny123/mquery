@@ -1,12 +1,14 @@
 """Raw file paths, from the scan to the stored match."""
 
+import base64
+import json
 import os
 import time
 
 from .. import scanworker, tasks
 from ..lib import yarax
 from ..lib.paths import decode_path, encode_path
-from ..models.match import FsPath, Match
+from ..models.match import FsPath
 
 
 def test_non_utf8_name_to_scan(tmp_path):
@@ -20,7 +22,7 @@ def test_non_utf8_name_to_scan(tmp_path):
     # Through the real scan process: the name crosses its pipe and its
     # journal.
     try:
-        ((name, outcome, meta),) = scanworker.run(
+        ((name, outcome, row),) = scanworker.run(
             scanworker.ScanJob(
                 "job1",
                 'rule hit { strings: $a = "unique_marker_0xff" condition: $a }',
@@ -34,11 +36,12 @@ def test_non_utf8_name_to_scan(tmp_path):
         scanworker._process.stop()
     assert encode_path(name) == raw_path
     assert outcome.kind == yarax.MATCH and outcome.size == len(payload)
-    assert meta["sha256"]
-    matches = [Match(file=name, meta=meta, matches=["hit"], context={})]
+    found = json.loads(row)
+    assert found["matches"] == ["hit"] and found["meta"]["sha256"]
+    assert base64.b64decode(found["file_b64"]) == raw_path
 
     fspath = FsPath()
-    stored_bytes = fspath.process_bind_param(matches[0].file, None)
+    stored_bytes = fspath.process_bind_param(name, None)
     assert stored_bytes == raw_path
     assert fspath.process_result_value(stored_bytes, None) == decode_path(
         raw_path

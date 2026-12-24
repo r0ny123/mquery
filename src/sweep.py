@@ -66,7 +66,7 @@ from .jobqueue import StepTimeout
 from .lib import indexbackend, learned, yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
-from .models.match import Match
+from .models.match import NewMatch
 from .models.yarax import YaraxJob
 from .scanworker import as_registered
 
@@ -855,7 +855,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     keep(claim.timeout)
     ids = claim.ids or [None] * len(files)
     admit = admissions(agent, claim, searches) if claim.ids else {}
-    found: Dict[int, List[Match]] = {m.internal_id: [] for m in searches}
+    found: Dict[int, List[NewMatch]] = {m.internal_id: [] for m in searches}
     errored = dict.fromkeys(found, 0)
     timeouts = dict.fromkeys(found, 0)
     counts: dict[int, Counter[str]] = {id: Counter() for id in found}
