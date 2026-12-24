@@ -1707,7 +1707,9 @@ def test_pieces_of_another_build_are_dropped(ursadb_env, tmp_path):
 
 def test_a_damaged_page_fails_the_search(ursadb_env):
     ursadb_env.add_files([("a", b"NEEDLE_1 " * 50), ("b", b"other " * 50)])
-    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    # One worker, as several write the rows in no fixed order.
+    opts = ursadb_env.opts(workers=1)
+    indexer.drain(ursadb_env.db, "default", opts)
     (spec,) = indexer._retained_specs(ursadb_env.db, "default")
     data = bytearray(Path(spec.path).read_bytes())
     data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
