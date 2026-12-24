@@ -80,11 +80,12 @@ def check_stamp(
 def opened_once(path: str, stored: bool = False):
     """Open a file once, so that the checks, the scan and the hash all
     look at the same bytes even if the path is pointed at something else
-    meanwhile. A stored sample opens as samples.open_stored has it."""
+    meanwhile. A stored sample opens as samples.open_stored has it. A FIFO
+    is opened without waiting for a writer: the scan refuses it."""
     fd = (
         samples.open_stored(path)
         if stored
-        else os.open(fs_path(path), os.O_RDONLY)
+        else os.open(fs_path(path), os.O_RDONLY | os.O_NONBLOCK)
     )
     try:
         yield fd

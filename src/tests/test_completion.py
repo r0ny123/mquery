@@ -1315,8 +1315,12 @@ def test_a_reader_who_pages_misses_no_match(hunt, monkeypatch):
     assert read_on() == first.files
     finish = held(hunt, monkeypatch, second)
     hunt.run(third)
-    assert hunt.db.get_job(job_id).files_matched == 100
+    job = hunt.db.get_job(job_id)
+    assert job.files_matched == 100
     assert read_on() == []
+    job.status = JobStatus.incomplete  # Read just before it ran again.
+    with hunt.db.session() as session:
+        assert hunt.db._settled(session, job) == seen[-1]["id"]
     finish()
     assert read_on() == second.files + third.files
     assert hunt.db.get_job(job_id).status == JobStatus.done

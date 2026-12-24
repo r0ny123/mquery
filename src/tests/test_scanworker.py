@@ -579,6 +579,25 @@ def test_a_pipe_in_place_of_a_small_file_is_not_waited_for(tmp_path, state):
     assert read == [None]
 
 
+def test_a_pipe_in_place_of_a_file_is_an_error(tmp_path):
+    path = tmp_path / "sample"
+    os.mkfifo(path)
+    failures = []
+
+    def read():
+        with opened_once(str(path)) as fd:
+            try:
+                with yarax.scan_open(fd, os.fstat(fd)):
+                    pass
+            except yarax.ReadFailed as failed:
+                failures.append(failed.outcome.reason)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert failures == ["not_a_regular_file"]
+
+
 @pytest.mark.parametrize("when", ("reading", "scanning", "extracting"))
 def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
     """One written while it is read is not the one the search was pinned

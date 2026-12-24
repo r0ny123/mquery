@@ -394,7 +394,6 @@ ADD_MATCHES = text(
         FROM huntmatch k JOIN catalogfile c ON c.id = k.catalog_file_id
         WHERE m.range_id IS NOT NULL
             AND k.range_id = m.range_id AND k.catalog_file_id = m.file_id
-        LIMIT 1
     ) AS h ON true
     ON CONFLICT DO NOTHING
     """
@@ -1418,7 +1417,11 @@ class Database:
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
                 claim = claim._replace(livehunt_version=step.livehunt_version)
-            if dataset.stream_floor is None and step.start_offset is not None:
+            if (
+                dataset.stream_floor is None
+                and step.start_offset is not None
+                and not job.livehunt
+            ):
                 self._join_next(session, job, step)
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
@@ -1469,6 +1472,8 @@ class Database:
             .limit(most // BATCH_SIZE)
             .with_for_update(of=JobDelivery, skip_locked=True)
         ).all()
+        if queued:
+            self._notify(session)  # Who finds them locked has no work.
         rows: List[int] = []
         ids: List[int] = []
         held, end = 0, None
@@ -1499,7 +1504,6 @@ class Database:
             )
             .execution_options(synchronize_session=False)
         )
-        self._notify(session)  # Who found them locked had no work.
 
     def heartbeat(self, token: str) -> bool:
         """Extend the lease of a step this worker holds, never past its
@@ -2321,12 +2325,10 @@ class Database:
         )
 
     @staticmethod
-    def _settled(session: Session, job: Job) -> Optional[int]:
-        """The id up to which no more matches of a running search will
-        show, for who reads on after it. None: there are none to come."""
-        if job.status != JobStatus.processing:
-            return None
-        return session.execute(SETTLED, dict(job=job.internal_id)).scalar()
+    def _settled(session: Session, job: Job) -> int:
+        """The id up to which no more matches of a search will show, for
+        who reads on after it. A done one may just have started again."""
+        return session.execute(SETTLED, dict(job=job.internal_id)).scalar_one()
 
     @staticmethod
     def _live_workers(
