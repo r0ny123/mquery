@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
 from functools import cached_property, lru_cache
-from itertools import repeat, zip_longest
+from itertools import accumulate, repeat, zip_longest
 from typing import (
     Any,
     Callable,
@@ -1418,10 +1418,88 @@ class Database:
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
                 claim = claim._replace(livehunt_version=step.livehunt_version)
+            if dataset.stream_floor is None and step.start_offset is not None:
+                self._join_next(session, job, step)
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
             session.commit()
             return claim
+
+    def _join_next(
+        self, session: Session, job: Job, step: JobDelivery
+    ) -> None:
+        """Join the queued batches of a select that follow a leased one,
+        so that the next worker gets as many files as STREAM_BATCH_NS are
+        enough for at the search's pace so far: a full scan's batches are
+        cut so in the first place (see _stream). No job lock is held."""
+        pace = STREAM_BATCH_NS / max(job.scan_ns, 1)
+        files = job.files_processed * pace
+        left = job.total_files - job.files_processed - job.files_filtered
+        if (
+            min(files, left // 2) < 2 * BATCH_SIZE
+            or app_config.mquery.yara_limit
+        ):
+            return
+        workers = self._live_workers(session, step.agent_id)
+        [size] = stream_batch_files(left, workers, 1, files)
+        most = int(min(files, size))
+        limit = SWEEP_BATCH_BYTES
+        if job.bytes_scanned:  # None are, if earlier verdicts answer.
+            limit = max(STREAM_BATCH_BYTES, int(job.bytes_scanned * pace))
+            limit = min(SWEEP_BATCH_BYTES, limit)
+        bytes = func.coalesce(CatalogFile.size, SWEEP_BATCH_BYTES)
+        queued = session.execute(
+            select(  # type: ignore
+                JobDelivery.id,
+                JobDelivery.start_offset,
+                JobDelivery.end_offset,
+                JobDelivery.candidate_ids,
+                select(func.sum(bytes))
+                .where(
+                    col(CatalogFile.id) == func.any(JobDelivery.candidate_ids)
+                )
+                .scalar_subquery(),
+            )
+            .where(JobDelivery.dataset_id == step.dataset_id)
+            .where(JobDelivery.state == QUEUED)
+            .where(JobDelivery.attempts == 0)
+            .where(col(JobDelivery.files).is_(None))  # An old release's.
+            .where(JobDelivery.part > step.part)
+            .order_by(col(JobDelivery.part))
+            .limit(most // BATCH_SIZE)
+            .with_for_update(of=JobDelivery, skip_locked=True)
+        ).all()
+        rows: List[int] = []
+        ids: List[int] = []
+        held, end = 0, None
+        for row, start, stop, some, size in queued:
+            held += size
+            if rows and (
+                start != end or len(ids) + len(some) > most or held > limit
+            ):
+                break
+            rows.append(row)
+            ids += some
+            end = stop
+        if len(rows) < 2 or end is None:
+            return
+        session.execute(
+            delete(JobDelivery)
+            .where(col(JobDelivery.id).in_(rows[1:]))
+            .execution_options(synchronize_session=False)
+        )
+        session.execute(
+            update(JobDelivery)
+            .where(col(JobDelivery.id) == rows[0])
+            .values(
+                count=len(ids),
+                end_offset=end,
+                candidate_ids=ids,
+                manifest_sha256=manifest_digest(map(str, ids)),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self._notify(session)  # Who found them locked had no work.
 
     def heartbeat(self, token: str) -> bool:
         """Extend the lease of a step this worker holds, never past its
@@ -1899,6 +1977,21 @@ class Database:
         claimed, expected = (job, step, dataset), len(found.ids)
         workers = self._may_spread(session, claimed, expected)
         spans = self._spans(session, found.ids, workers) if workers else None
+        if expected > BATCH_SIZE:
+            ledger = indexbackend.search_ledger(session, job, binding.id)
+            group = session.get_one(AgentGroup, binding.agent_id).name
+            reach = reuse.raw_reach(session, job, ledger, group)
+            if reach and reach >= found.ids[-1]:
+                # Few of these are scanned, unless they changed.
+                workers = self._live_workers(session, binding.agent_id)
+                batches = -(-expected // BATCH_SIZE)
+                ends = accumulate(
+                    stream_batch_files(
+                        expected, workers, batches, SWEEP_BATCH_FILES
+                    )
+                )
+                starts = [0, *(end for end in ends if end < expected)]
+                spans = list(zip(starts, [*starts[1:], expected], strict=True))
         rows = [
             self._staged_row(
                 claimed,
@@ -2252,7 +2345,8 @@ class Database:
         return int(live) or unknown
 
     # A batch result, once its job is locked, its lease checked and its
-    # matches added: the step, the next batch behind the window, the
+    # matches added: the step, the batches behind the window that take its
+    # place (it stands for all parts up to the next, see _join_next), the
     # dataset's coverage and the job's counters. The names leave the row:
     # the batch is never run again.
     ACKNOWLEDGE = text(
@@ -2267,11 +2361,14 @@ class Database:
             WHERE id = :step
         ), promoted AS (
             UPDATE jobdelivery SET state = 'queued', queued_at = :now
-            WHERE id = (
+            WHERE id IN (
                 SELECT id FROM jobdelivery
                 WHERE dataset_id = :dataset AND state = 'waiting'
                     AND NOT :shared
-                ORDER BY part LIMIT 1
+                ORDER BY part LIMIT (
+                    SELECT min(part) - :part FROM jobdelivery
+                    WHERE dataset_id = :dataset AND part > :part
+                )
             )
         ), dataset AS (
             UPDATE jobdataset SET covered = covered + :count
@@ -2401,6 +2498,7 @@ class Database:
                     job=job.internal_id,
                     step=step.id,
                     dataset=dataset.id,
+                    part=step.part,
                     shared=shared,
                     count=step.count,
                     now=now,

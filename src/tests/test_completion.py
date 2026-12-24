@@ -1137,10 +1137,14 @@ def test_concurrent_leases_never_share_a_step(hunt):
     assert len(hunt.steps(job_id, "claimed")) == 36
 
 
-def test_concurrent_workers_scan_every_file_once(hunt):
+@pytest.mark.parametrize("joined", [False, True])
+def test_concurrent_workers_scan_every_file_once(hunt, monkeypatch, joined):
+    if joined:  # Its batches are, as they are leased.
+        monkeypatch.setattr(dbmodule, "BATCH_SIZE", 10)
+        monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 10**8)
     hunt.files("a", 1000)
     hunt.files("b", 990)
-    job_id = hunt.submit()
+    job_id = hunt.submit(NARROW) if joined else hunt.submit()
     threads = [threading.Thread(target=hunt.drain) for _ in range(8)]
     for thread in threads:
         thread.start()
@@ -1158,7 +1162,103 @@ def test_concurrent_workers_scan_every_file_once(hunt):
     )
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert all((step.state, step.attempts) == ("done", 1) for step in batches)
+    assert not joined or len(batches) < 150
     assert len(hunt.db.get_job_matches(job_id).matches) == 1990
+    assert job.certificate["coverage_ok"]
+
+
+@pytest.fixture
+def fast(hunt, monkeypatch):
+    """A select of 30 batches of 10 files, 8 of them queued at a time, of
+    which the first is done: any number can be scanned in time."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 10)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 8)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 10**12)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_, **k: 2)
+    hunt.files("a", 300)
+    hunt.job_id = hunt.submit(NARROW)
+    hunt.run_one()
+    hunt.run_one()
+    return hunt
+
+
+def batch_files(hunt, state=None):
+    return {
+        step.part: step.count
+        for step in hunt.steps(hunt.job_id, state)
+        if step.part >= 0
+    }
+
+
+def test_a_fast_select_joins_its_batches(fast):
+    """The next batch takes in the queued ones after it, and once it is
+    done, as many move up from behind the window."""
+    assert batch_files(fast, "queued") == {part: 10 for part in range(1, 9)}
+    fast.run_one()
+    assert batch_files(fast, "queued") == {2: 70, 9: 10}
+    claim = fast.lease()
+    assert (claim.part, len(claim.files), claim.count) == (2, 70, 70)
+    fast.run(claim)
+    assert batch_files(fast, "queued") == {n: 10 for n in range(9, 17)}
+    fast.drain()
+    job = fast.db.get_job(fast.job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        300,
+        300,
+    )
+    assert fast.scanned == fast.datasets["a"]
+    assert len(batch_files(fast)) < 12 and job.certificate["coverage_ok"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE jobdelivery SET attempts = 1 WHERE part = 4",
+        # Shared out by a slow batch, or listed by an old release.
+        "UPDATE jobdelivery SET start_offset = NULL, end_offset = NULL "
+        "WHERE part IN (4, 5)",
+        "UPDATE jobdelivery SET files = names, manifest_sha256 = digest "
+        "FROM (SELECT json_agg(name ORDER BY id) AS names, encode(sha256("
+        "string_agg(path, '\\x0a' ORDER BY id)), 'hex') AS digest FROM ("
+        "SELECT id, path, convert_from(path, 'UTF8') AS name "
+        "FROM catalogfile WHERE id BETWEEN 41 AND 50) AS f) AS f "
+        "WHERE part = 4",
+        # Of any size, or too large.
+        "UPDATE catalogfile SET size = NULL WHERE id = 45",
+        f"UPDATE catalogfile SET size = {1 << 30} WHERE id = 45",
+    ],
+)
+def test_batches_are_joined_only_up_to_an_odd_one(fast, change):
+    with fast.db.engine.begin() as connection:
+        connection.execute(text(change))
+    fast.run_one()
+    assert batch_files(fast, "queued") == {
+        2: 20,
+        **{part: 10 for part in range(4, 10)},
+    }
+    fast.drain()
+    job = fast.db.get_job(fast.job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, 300)
+    assert sorted(fast.scanned) == sorted(fast.datasets["a"])
+    assert batch_files(fast)[4] == 10
+
+
+@pytest.mark.parametrize("why", ["slow", "limited"])
+def test_a_slow_or_limited_select_keeps_its_batches(fast, monkeypatch, why):
+    """The limit is one of files scanned: a large batch would go past it."""
+    if why == "limited":
+        monkeypatch.setenv("MQUERY_YARA_LIMIT", "10000")
+        tasks.app_config.mquery.clear_cache()
+    else:
+        with fast.db.engine.begin() as connection:
+            connection.execute(text("UPDATE job SET scan_ns = 10 ^ 12"))
+    try:
+        fast.run_one()
+    finally:
+        monkeypatch.delenv("MQUERY_YARA_LIMIT", raising=False)
+        tasks.app_config.mquery.clear_cache()
+    assert batch_files(fast, "queued") == {part: 10 for part in range(2, 10)}
 
 
 def held(hunt, monkeypatch, claim):
