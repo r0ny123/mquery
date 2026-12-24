@@ -14,9 +14,10 @@ promises.
 
 from array import array
 from bisect import bisect_left
+from contextlib import contextmanager
 from heapq import merge
 import importlib
-from itertools import chain, groupby, islice, zip_longest
+from itertools import chain, filterfalse, groupby, islice, zip_longest
 import json
 import logging
 from operator import itemgetter
@@ -25,7 +26,7 @@ from pathlib import Path
 import re
 import stat
 import sys
-from struct import iter_unpack, unpack_from
+from struct import iter_unpack, pack, unpack_from
 import tempfile
 import threading
 from time import monotonic, monotonic_ns, time as wall_time
@@ -38,6 +39,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Set,
     Tuple,
     TypedDict,
     Union,
@@ -55,6 +57,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from ..config import app_config
@@ -65,6 +68,7 @@ from ..models.job import Job
 from ..models.jobagent import JobAgent
 from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
+from . import filerecord, learned
 from .paths import fs_path
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
@@ -80,9 +84,13 @@ CAP_SLICE = 16
 CAP_UNITS = 32
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
+# Raw files looked at before a step's timeout starts again.
+RAW_CHUNK = 10_000
 # Milliseconds a submission spends on finding its own candidates: enough
 # for 400 rules. What a slower one read is in memory for the worker's try.
 ADMIT_MS = 500
+# Milliseconds to find out whether learned values narrow a search.
+TOLD_MS = 2000
 # Reads of the current generation an admission makes before giving up.
 PIN_ATTEMPTS = 3
 # Catalog inserts and generation publishes hold this transaction lock, so
@@ -442,17 +450,24 @@ def open_segments(specs: List[SegmentSpec]) -> List[Any]:
     return [open_segment(spec) for spec in specs]
 
 
-def query_ir(query: Optional[str], translation: Any) -> str:
-    """The translated query, or '"all"' for a full scan."""
+def query_ir(
+    query: Optional[str],
+    translation: Any,
+    learns: Optional[List[str]] = None,
+    pinned_ns: Optional[int] = None,
+) -> str:
+    """The translated query, or '"all"' for a full scan, with what a search
+    that `learns` asks of the values of files (see learned.plan)."""
     if (
         query is None
-        or query.strip() == EVERY_FILE
         or not isinstance(translation, dict)
-        or translation.get("combined_ir") is None
+        or (ir := translation.get("combined_ir")) is None
+        or (query.strip() == EVERY_FILE and ir != "all")
     ):
         # Soundness: never narrow without a stored IR.
         return ALL
-    return json.dumps(translation["combined_ir"])
+    facts = translation.get("facts")
+    return json.dumps(learned.plan(ir, facts, learns, pinned_ns))
 
 
 def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
@@ -460,6 +475,8 @@ def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     return query_ir(
         None if job.shared_sweep else job.ursadb_query,
         yarax_job.translation if yarax_job is not None else None,
+        job.learns,
+        job.pinned_ns,
     )
 
 
@@ -693,6 +710,54 @@ def to_scan(
     return and_(~retired_at(pinned_ns), ~answered(ledger, salt=salt))
 
 
+@contextmanager
+def _tried(session: Session, ms: Optional[int]) -> Iterator[Any]:
+    """A savepoint for what a search does without, with `ms` for each of its
+    statements: what Postgres fails in it is logged and undone."""
+    try:
+        with session.begin_nested() as attempt:
+            if ms is not None:
+                set_statement_timeout(session, ms)
+            yield attempt
+    except SQLAlchemyError as exc:
+        logging.warning("Values of files: %s", type(exc).__name__)
+
+
+def _may_have(
+    session: Session,
+    generation_id: Optional[int],
+    asked: Optional[Dict[str, Any]],
+    remaining_ms: Callable[[], Optional[int]],
+) -> Optional[Set[int]]:
+    """The indexed files that may have a value `asked` for (see
+    learned.plan). None when they are more than half of the files, as a
+    search does better to scan every file then, or can't be looked up."""
+    if asked is None or generation_id is None:
+        return None
+    found = None
+    with _tried(session, remaining_ms()) as attempt:
+        gen = session.get_one(IndexGeneration, generation_id)
+        most = gen.file_count // 2
+        found = learned.may_have(
+            session, gen.agent_group, gen.watermark, asked, most
+        )
+        attempt.rollback()  # Restores the statement timeout.
+    return found
+
+
+def narrowed(
+    session: Session, pins: Dict[str, PinnedScope], ir: str, ms: int = TOLD_MS
+) -> str:
+    """The query `ir`: as it is when the values told of files narrow it in
+    every group, else without what it asks of them."""
+    asked, plain = learned.unwrap(ir)
+    for _, generation_id, tail_watermark in pins.values():
+        found = _may_have(session, generation_id, asked, lambda: ms)
+        if found is None and tail_watermark is not None:
+            return plain
+    return ir
+
+
 def _selected(
     session: Session,
     group: str,
@@ -702,12 +767,16 @@ def _selected(
     estimate: bool = False,
     index_read: Callable[[int], None] = lambda size: None,
     floor: int = 0,
+    found: Optional[Set[int]] = None,
+    rewritten: Optional[Callable[[List[int]], Iterable[int]]] = None,
 ) -> Tuple[int, Optional[bytes], List[int]]:
     """The watermark, packed candidate ids and ids omitted from the index.
     None in place of the buffer means every id up to the watermark. An
     estimate skips the buffer on zero matches. The bytes of index read go to `index_read`. With a `floor`,
     the segments of a generation that ends at or below it are left out:
-    they hold no id above it."""
+    they hold no id above it. `found` is what _may_have said, if the caller
+    asked. Of the raw files that only their values leave out, the ones that
+    are `rewritten` are candidates."""
     if generation_id is None:
         return 0, b"", []
     gen = session.get(IndexGeneration, generation_id)
@@ -727,6 +796,47 @@ def _selected(
     segments = open_segments(
         [s for s in parse_manifest(gen.manifest) if s not in old]
     )
+
+    def listed(ir: str) -> bytes:
+        ids, complete, touched = call_ursadb(
+            "select",
+            lambda m: m.select_ids(
+                segments, ir, remaining_ms(), with_bytes=True
+            ),
+        )
+        index_read(touched)
+        if not complete:
+            raise BackendError("ursadb select ran out of time")
+        return ids
+
+    asked, ir = learned.unwrap(ir)
+    if found is None:
+        found = _may_have(session, generation_id, asked, remaining_ms)
+    if asked is not None and found is not None:
+        # The query's candidates that may have a value it asks for, or
+        # match without one.
+        if asked["left"] is not None:
+            found.update(_ids(listed(json.dumps(asked["left"]))))
+        raw = sa_select(func.array_agg(CatalogFile.id)).where(
+            col(CatalogFile.agent_group) == group,
+            col(CatalogFile.id).between(floor + 1, gen.watermark),
+            col(CatalogFile.source).is_(None),
+            ~retired_at(asked["pin"]),
+        )
+        if ir != ALL:
+            wide = listed(ir)
+            found.intersection_update(_ids(wide))
+            if len(wide) <= 8 * RAW_CHUNK:
+                few = literal([*_ids(wide)], ARRAY(BigInteger))
+                raw = raw.where(col(CatalogFile.id) == any_(few))
+        if rewritten:
+            others = session.execute(raw).scalar_one() or ()
+            if others and ir != ALL:
+                others = {*others}.intersection(_ids(wide))
+            others = sorted(filterfalse(found.__contains__, others))
+            found.update(rewritten(others))
+        ids = pack(f"<{len(found)}Q", *sorted(found))
+        return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
         held = session.execute(
@@ -751,14 +861,7 @@ def _selected(
             raise BackendError("ursadb select ran out of time")
         if not count:
             return gen.watermark, b"", gen.not_indexed
-    ids, complete, touched = call_ursadb(
-        "select",
-        lambda m: m.select_ids(segments, ir, remaining_ms(), with_bytes=True),
-    )
-    index_read(touched)
-    if not complete:
-        raise BackendError("ursadb select ran out of time")
-    return gen.watermark, ids, gen.not_indexed
+    return gen.watermark, listed(ir), gen.not_indexed
 
 
 def _id_chunks(ids: bytes, omitted: List[int]) -> Iterator[List[int]]:
@@ -775,6 +878,16 @@ def _id_chunks(ids: bytes, omitted: List[int]) -> Iterator[List[int]]:
         for offset in range(0, len(ids), ID_CHUNK * 8):
             count = min(ID_CHUNK, (len(ids) - offset) // 8)
             yield list(unpack_from(f"<{count}Q", ids, offset))
+
+
+def _ids(packed: bytes) -> Iterator[int]:
+    return chain.from_iterable(_id_chunks(packed, []))
+
+
+_STAMPS = text(
+    "SELECT id, path, raw_stamp FROM catalogfile"
+    " WHERE id = ANY(CAST(:ids AS bigint[]))"
+)
 
 
 def candidate_rows(
@@ -794,14 +907,33 @@ def candidate_rows(
     with_ids: bool = False,
     floor: int = 0,
     most: Optional[int] = None,
+    found: Optional[Set[int]] = None,
 ) -> Iterator[Any]:
     """Yield one catalog column for each candidate in the pinned scope
     above `floor` that the `ledger` does not answer. The bytes of index
     the select read go to `index_read`, and the number of candidates the
     ledger answers, with the IDs of those that matched, to `reused`.
     With `with_ids`, yield the catalog ID alongside the value. With
-    `most`, TooMany is raised when the select finds more candidates.
+    `most`, TooMany is raised when the select finds more candidates, or
+    when a raw file is left out for a value (see `_selected`, which has
+    `found` too): the web server may not see the files.
     """
+
+    def rewritten(raw: List[int]) -> Iterator[int]:
+        # A scan reads the bytes there are now, not those with the values.
+        if raw and most is not None:
+            raise TooMany
+        for at in range(0, len(raw), RAW_CHUNK):
+            progress()
+            ids = learned.array(raw[at : at + RAW_CHUNK])
+            for id, path, stamp in session.execute(_STAMPS, {"ids": ids}):
+                try:
+                    if filerecord.stamp(os.stat(bytes(path))) == stamp:
+                        continue
+                except OSError:
+                    pass
+                yield id
+
     watermark, ids, omitted = _selected(
         session,
         group,
@@ -810,8 +942,11 @@ def candidate_rows(
         remaining_ms,
         index_read=index_read,
         floor=floor,
+        found=found,
+        rewritten=rewritten,
     )
-    assert ids is not None, "a search of every file is counted, not listed"
+    if ids is None:  # A search of every file is counted, not listed.
+        raise BackendError("The values of files can't be looked up")
     if most is not None and len(ids) // 8 + len(omitted) > most:
         raise TooMany
     files = (
@@ -881,7 +1016,9 @@ def admits(
     """Whether a search with the IR `ir` pinned on the generation would
     select a catalog id, before retirements and the ledger: an index
     candidate, an id the generation omits, or one above its watermark
-    (the tail). With the bytes of ids that answer holds."""
+    (the tail). With the bytes of ids that answer holds. The values of
+    files don't count: more may be known now than when it selected."""
+    _, ir = learned.unwrap(ir)
     if ir == ALL:
         return (lambda id: True), 0
     watermark, ids, omitted = _selected(
@@ -1034,7 +1171,8 @@ def select_small(
     `most` of them and they are found within ADMIT_MS. None leaves the
     select to a worker, whatever the reason."""
     started = monotonic_ns()
-    if scope.tail_watermark is None or ir == ALL:
+    # Import hashes are those of a YARA-X build: a worker knows its own.
+    if scope.tail_watermark is None or ir == ALL or '"imphash ' in ir:
         return None
     index_bytes: List[int] = []
     reused: List[int] = []
@@ -1208,6 +1346,21 @@ def select_dataset(
         if not begin_select(session, agent.db, claim, binding, blind):
             return
         ledger = search_ledger(session, job, binding)
+        more = bool(job.learns) and not blind
+        while more:
+            more = False
+            ms = remaining_ms()
+            with _tried(session, ms and ms // 20):
+                more = learned.advance(
+                    session, group, job.learns, claim.tail_watermark
+                )
+            session.commit()
+            if more:
+                progress()
+        asked, plain = learned.unwrap(ir)
+        found = _may_have(session, claim.generation_id, asked, lambda: TOLD_MS)
+        if found is None:
+            ir = plain
         if ir == ALL:
             expected, known = candidate_count(
                 session,
@@ -1236,6 +1389,7 @@ def select_dataset(
                 lambda count, ids: (reused.append(count), matched.extend(ids)),
                 with_ids=True,
                 floor=floor,
+                found=found,
             )
             expected = parts = 0
             while chunk := list(islice(candidates, pop_size)):

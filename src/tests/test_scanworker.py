@@ -161,7 +161,7 @@ def test_process_is_replaced_after_an_engine_fault(
     monkeypatch.setattr(
         process,
         "_wait",
-        lambda *args: (([("a", outcome, None)], None, {}, True), []),
+        lambda *args: (([("a", outcome, None)], None, {}, True, {}), []),
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
@@ -315,7 +315,7 @@ def test_a_large_match_is_hashed_once_while_its_stamp_holds(
             0,
             digests=digests,
         )
-        results, error, new, _ = scanworker.scan_batch(state, job, files, {})
+        results, error, new, *_ = scanworker.scan_batch(state, job, files, {})
         assert error is None
         shown = [meta["sha256"]["display_text"] for _, _, meta in results]
         assert shown == [
@@ -352,7 +352,7 @@ def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
             stored=stored,
             digests=digests,
         )
-        results, error, new, _ = scanworker.scan_batch(
+        results, error, new, *_ = scanworker.scan_batch(
             state, job, [str(path)], {}
         )
         assert error is None
@@ -435,9 +435,9 @@ def test_a_worker_compiles_rules_only_to_run_them(monkeypatch):
     asked = []
     compile_rules = yarax.compile_rules
 
-    def spy(source, options, serialize=True):
+    def spy(source, options, serialize=True, learns=()):
         asked.append(serialize)
-        return compile_rules(source, options, serialize)
+        return compile_rules(source, options, serialize, learns)
 
     monkeypatch.setattr(yarax, "compile_rules", spy)
     state = SimpleNamespace(

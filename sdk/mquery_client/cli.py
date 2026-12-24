@@ -160,8 +160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "quick",
         help="hunt for a hex string, a text or a file hash",
         description="Hunt with the rule the server makes for the value "
-        "(printed to stderr). A hash rule scans every file, which needs "
-        "--force-slow-queries.",
+        "(printed to stderr). The first search for each kind of hash scans "
+        "every file, which needs --force-slow-queries.",
     )
     quick.add_argument("kind", choices=["hex", "text", "hash"])
     quick.add_argument("value")

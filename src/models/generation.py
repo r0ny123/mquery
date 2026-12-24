@@ -27,6 +27,13 @@ class CatalogFile(SQLModel, table=True):
     __table_args__ = (
         Index("ix_catalogfile_group_id", "agent_group", "id"),
         Index(
+            "ix_catalogfile_raw",
+            "agent_group",
+            "id",
+            postgresql_where=text("source IS NULL"),
+            postgresql_include=["retired_ns"],
+        ),
+        Index(
             "ix_catalogfile_stored",
             "path",
             postgresql_where=text("source IS NOT NULL"),
@@ -106,6 +113,24 @@ class CatalogCount(SQLModel, table=True):
     )
     files: int = Field(sa_column=Column(BigInteger, nullable=False))
     stored: int = Field(sa_column=Column(BigInteger, nullable=False))
+
+
+class LearnedValue(SQLModel, table=True):
+    """The value named `name` ("md5") of a catalog file, as YARA-X gave it
+    (see lib/learned.py). A row named "md5 of <group>" is a watermark: each
+    file of the group up to this id has a row named "md5", but those retired
+    by then. It is in the same table on purpose: without those rows a search
+    would take a file nobody has read for one that does not match."""
+
+    __table_args__ = (Index("ix_learnedvalue_value", "name", "value"),)
+
+    name: str = Field(primary_key=True)
+    catalog_file_id: int = Field(
+        sa_column=Column(BigInteger, primary_key=True, autoincrement=False)
+    )
+    value: Optional[int] = Field(default=None, sa_column=Column(BigInteger))
+    """The first 8 bytes of a hash, NULL when the file has none, or
+    learned.UNKNOWN or learned.DISTRUSTED."""
 
 
 class IndexGeneration(SQLModel, table=True):

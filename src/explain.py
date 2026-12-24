@@ -16,7 +16,7 @@ from sqlmodel import Session, col, select
 from . import admission
 from .config import app_config
 from .db import FILTERED, Database
-from .lib import indexbackend, yarax
+from .lib import indexbackend, learned, yarax
 from .lib.canaryplan import literal_grams
 from .lib.paths import display_path
 from .models.agentgroup import AgentGroup
@@ -238,7 +238,9 @@ def explain(
             # A worker whose filters change bytes scans every file. A
             # shared sweep reads a file for a member only if the member's
             # own query selects it.
-            ir = indexbackend.resolve_ursadb_ir(job, admitted)
+            _, ir = learned.unwrap(
+                indexbackend.resolve_ursadb_ir(job, admitted)
+            )
         unscanned = _unscanned(session, job, work, row.id)
         ruleset = (
             admitted
@@ -326,9 +328,10 @@ def explain(
     )
     if unscanned:
         return said("not_scanned", f"Not scanned: {_ended(job)}.{near}")
+    by = ", by it or by one that told its hash" if job.learns else ""
     return said(
         "condition_false",
-        "Scanned, and no rule's condition held; `hits` counts the strings "
+        f"Scanned{by}, and no rule's condition held; `hits` counts the strings "
         f"that hit (up to {yarax.EXPLAIN_HITS} each).{near}",
     )
 

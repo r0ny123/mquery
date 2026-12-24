@@ -89,7 +89,7 @@ from .schema import (
     ConfigSchema,
 )
 from .config import app_config, database_connect_args, strict_bool
-from .lib import filerecord, indexbackend, samples, yarax
+from .lib import filerecord, indexbackend, learned, samples, yarax
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
     display_path,
@@ -3259,8 +3259,14 @@ class Database:
                         raise SearchTopologyError(
                             f"Cannot pin datasets for worker group {group}: {exc}"
                         ) from exc
-            ir = indexbackend.query_ir(
-                ursadb_query, (yarax_translator or {}).get("translation")
+            translation = (yarax_translator or {}).get("translation")
+            learns = learned.names(translation) if reuse_results else None
+            ir = indexbackend.narrowed(
+                session,
+                ursadb_pins,
+                indexbackend.query_ir(
+                    ursadb_query, translation, learns, pinned_ns
+                ),
             )
             if lane is None:
                 lane, lane_reason, byte_budget, estimate = lanes.route(
@@ -3388,6 +3394,7 @@ class Database:
                 reuse_key=None if waits or ledger is None else plan_hash,
                 # A later select reads its own, with later revocations.
                 reuse_seq=reuse_seq if found else None,
+                learns=learns,
             )
             session.add(obj)
             session.flush()
@@ -3402,6 +3409,9 @@ class Database:
                     .with_for_update()
                 ).all():
                     self._reset_member(session, obj, member, now)
+                    # Its select moves the watermarks of what they learn.
+                    names = {*(obj.learns or ()), *(member.learns or ())}
+                    obj.learns = sorted(names) or None
             if yarax_ruleset is not None or yarax_translator:
                 # Tie the job to the exact YARA-X compile it was admitted
                 # with and to the query the translator made for it, in the
@@ -3874,6 +3884,21 @@ class Database:
             session.add(entry)
             session.commit()
 
+    def told(self, translation: Any) -> bool:
+        """Whether the values told of files make up for a query that is slow
+        for want of them: few files may have one, and each of the others
+        that can match, whatever the rule, holds a literal."""
+        learns = learned.names(translation)
+        if not learns or not learned.by_content(translation["facts"]["ir"]):
+            return False
+        ir = indexbackend.query_ir("", translation, learns)
+        with self.session() as session:
+            pins = {
+                group: indexbackend.pin(session, group)
+                for group in self.get_active_agents()
+            }
+            return indexbackend.narrowed(session, pins, ir) == ir
+
     def get_active_agents(self) -> Dict[str, AgentGroup]:
         with self.session() as session:
             agents = session.exec(select(AgentGroup)).all()
@@ -4293,6 +4318,25 @@ class Database:
                 ),
                 rows,
             )
+            session.commit()
+
+    def save_told(
+        self, claim: Claim, told: Dict[str, Dict[str, Optional[str]]]
+    ) -> None:
+        """Keep what the scan of a batch told of its files, by name (see
+        lib/learned.py)."""
+        ids, files = claim.ids, claim.files or []
+        # A raw file can have the path of a stored sample, but not its value.
+        if not (told and ids and len(set(files)) == len(files)):
+            return
+        rows = {
+            id: told[name]
+            for id, name in zip(ids, files, strict=True)
+            if name in told
+        }
+        with self.session() as session:
+            self._synchronous(session, on=False)
+            learned.save(session, rows)
             session.commit()
 
     @staticmethod

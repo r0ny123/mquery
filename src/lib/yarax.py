@@ -398,18 +398,52 @@ def without_meta(source: str, simple: bool = False) -> Optional[str]:
     return "".join(kept) + source[last:]
 
 
+# The values of a whole file that a scan can tell, by yx2ursa's names for
+# them: the module and the call.
+TOLD = {
+    "imphash": ("pe", "imphash()"),
+    "md5": ("hash", "md5(0, filesize)"),
+    "sha1": ("hash", "sha1(0, filesize)"),
+    "sha256": ("hash", "sha256(0, filesize)"),
+}
+# Starts the lines that tell one. Rules can log too, but not guess this.
+_TOLD_BY = os.urandom(8).hex()
+
+
+def teller(names: Sequence[str]) -> str:
+    """Rules that log the value a file has for each of `names`, or nothing
+    after its name when it has none (no file but a PE has an imphash).
+    They are private, so no scan reports them. YARA-X computes a hash once
+    per scan, whoever asks."""
+    source = 'import "console"'
+    for module in sorted({TOLD[name][0] for name in names}):
+        source += f' import "{module}"'
+    for name in names:
+        log = f'console.log("{_TOLD_BY}{name}="'
+        source += f"""
+            private rule {name} {{
+                condition: {log}, {".".join(TOLD[name])}) or {log})
+            }}"""
+    return source
+
+
 # The codes of the warnings that compile_rules explains.
 SPEED = (rulespeed.SLOW_LOOP, *rulespeed.SLOW_PATTERN)
 
 
 def compile_rules(
-    source: str, options: Options = Options(), serialize: bool = True
+    source: str,
+    options: Options = Options(),
+    serialize: bool = True,
+    learns: Sequence[str] = (),
 ) -> Compiled:
     """Strict compile: no includes, slow patterns are errors.
 
     The source is passed through untouched. Raises RuleRejected with
     YARA-X's own message, which already points at the line and column,
-    and says why each slow pattern is slow.
+    and says why each slow pattern is slow. The rules that tell what it
+    `learns` come in a namespace of their own, out of reach of the
+    source's names and global rules.
     """
     started = time.perf_counter()
     # Unless there is something to show in the source, one compile is enough.
@@ -423,6 +457,9 @@ def compile_rules(
             compiler.add_source(source)
             # build() leaves the compiler empty, warnings included.
             warnings = compiler.warnings()
+            if learns:
+                compiler.new_namespace("teller")
+                compiler.add_source(teller(learns))
             rules = compiler.build()
     except yara_x.CompileError as exc:
         errors = compiler.errors()
@@ -574,9 +611,9 @@ def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
 
     The combined query is all or nothing: over `max_query` bytes it is
     dropped, never shortened, because a shortened query is a different
-    and possibly narrower one. The per-rule queries and the explain
-    lines are for people to read, so they are kept while they fit in a
-    few times that and left out (and marked as such) after.
+    and possibly narrower one. So are the `facts`. The per-rule queries
+    and the explain lines are for people to read, so they are kept while
+    they fit in a few times that and left out (and marked as such) after.
     """
     combined = result["combined"]
     rules = result["rules"]
@@ -590,6 +627,7 @@ def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
     if "combined_ir" in result:
         kept["combined_ir"] = result["combined_ir"]
     size = len(combined.encode("utf-8"))
+    facts = result.get("facts")
     if size > max_query:
         kept["combined"] = None
         if "combined_ir" in kept:
@@ -598,6 +636,8 @@ def slim_translation(result: Dict[str, Any], max_query: int) -> Dict[str, Any]:
             f"the combined query is {size} bytes, "
             f"over the limit of {max_query}"
         )
+    elif facts and len(json.dumps(facts)) <= max_query:
+        kept["facts"] = facts
     budget = max(4 * max_query, 1 << 16)
     for rule in rules:
         for entry in (_slim_rule(rule, True), _slim_rule(rule, False)):
@@ -1353,9 +1393,13 @@ class FileScanner:
         scanner_factory: Callable[[Any], Any] = yara_x.Scanner,
         clock: Callable[[], float] = time.monotonic,
         namespaced: bool = False,
+        learns: bool = False,
     ) -> None:
         # `namespaced` reports rules as "namespace:identifier".
         self._namespaced = namespaced
+        # What the last scan told, of rules compiled to tell (see teller).
+        self._learns = learns
+        self.told: Dict[str, Optional[str]] = {}
         self.rules = rules
         self.options = options
         self.timeout = max(1, int(timeout))
@@ -1370,7 +1414,14 @@ class FileScanner:
         if scanner is None:
             scanner = self._factory(self.rules)
             self.scanners_built += 1
+            if self._learns:
+                scanner.console_log(self._hear)
         return scanner
+
+    def _hear(self, line: str) -> None:
+        if line.startswith(_TOLD_BY):
+            name, _, value = line.removeprefix(_TOLD_BY).partition("=")
+            self.told[name] = value or None
 
     def scan(
         self,
@@ -1386,6 +1437,7 @@ class FileScanner:
         """
         size = len(data)
         externals = externals or {}
+        self.told = {}
 
         # Each pattern keeps at most one match per start offset, and a
         # buffer of N bytes has N + 1 of those. A cap above that can't be

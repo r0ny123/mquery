@@ -63,11 +63,12 @@ from .config import app_config
 from .db import FILTERED, Claim
 from .huntcertificate import INDEX_EXCLUDED
 from .jobqueue import StepTimeout
-from .lib import indexbackend, yarax
+from .lib import indexbackend, learned, yarax
 from .metadata import CandidateChanged
 from .models.job import Job, JobStatus
 from .models.match import Match
 from .models.yarax import YaraxJob
+from .scanworker import as_registered
 
 
 class Member(NamedTuple):
@@ -75,6 +76,7 @@ class Member(NamedTuple):
     id: str
     raw_yara: str
     timeouts: int = 0  # Job.sweep_timeouts when the batch started
+    learns: Optional[List[str]] = None  # Job.learns
 
 
 Externals = Mapping[str, str | bytes]
@@ -96,6 +98,7 @@ class ScanResult(NamedTuple):
     size: int = 0
     disk: int = 0
     digest: Optional[str] = None
+    told: Dict[str, Optional[str]] = {}  # see scanworker.ScanResults
 
 
 def namespace(member: Member) -> str:
@@ -110,6 +113,7 @@ def members(db, sweep: Job) -> List[Member]:
             .where(Job.sweep_id == sweep.internal_id)
             .where(Job.status == JobStatus.processing)
             .order_by(col(Job.internal_id))
+            .add_columns(col(Job.learns))
         ).all()
     return [Member(*row) for row in rows]
 
@@ -152,6 +156,9 @@ class SharedScanner:
         self.cap_limit = cap_limit
         self.searches = self.members = list(searches)
         self.rejected: Dict[int, str] = {}
+        wanted = {name for m in searches for name in m.learns or ()}
+        self.learns = learned.told_as(wanted)
+        self.told: Dict[str, Optional[str]] = {}  # by the last shared scan
         # Each member's own scanner, compiled the first time a shared
         # scan gives no verdict.
         self.alone: Dict[int, yarax.FileScanner] = {}
@@ -172,15 +179,18 @@ class SharedScanner:
             ]
             combined = self._together() if self.members else None
         self.together = (
-            self._scanner(combined.rules, namespaced=True)
+            self._scanner(
+                combined.rules, namespaced=True, learns=bool(self.learns)
+            )
             if combined is not None
             else None
         )
 
     def _together(self) -> yarax.Compiled:
-        return compile_together(
-            {namespace(m): m.raw_yara for m in self.members}, self.options
-        )
+        sources = {namespace(m): m.raw_yara for m in self.members}
+        if self.learns:
+            sources["teller"] = yarax.teller(self.learns)
+        return compile_together(sources, self.options)
 
     def _scanner(self, rules, **kwargs) -> yarax.FileScanner:
         return yarax.FileScanner(
@@ -218,6 +228,7 @@ class SharedScanner:
             return outcomes
         members = [m for m in self.members if m.internal_id not in skip]
         shared = self.together.scan(data, externals)
+        self.told = self.together.told if shared.is_verdict else {}
         if not shared.is_verdict:
             # A member alone in the shared scan would get the same again.
             for member in members:
@@ -272,6 +283,8 @@ class Patched:
     build, which leaves out what changed or went. Each search has a
     namespace of its own, so this scans exactly as a full build of the
     searches would."""
+
+    told: Dict[str, Optional[str]] = {}  # A live hunt learns nothing.
 
     def __init__(
         self, base: SharedScanner, changed: List[Member], drop: Set[int]
@@ -343,7 +356,11 @@ def scan_path(
             with yarax.scan_open(fd, info, max_size, stored) as data:
                 outcomes = scanner.scan(data, externals, skip)
                 digest = _digest(fd, info, data, outcomes)
-                return ScanResult(outcomes, len(data), info.st_size, digest)
+                exact = path == name and as_registered(info, raw_stamp, stored)
+                told = scanner.told if exact else {}
+                return ScanResult(
+                    outcomes, len(data), info.st_size, digest, told
+                )
     except yarax.ReadFailed as exc:
         outcome = exc.outcome
     except CandidateChanged as exc:
@@ -673,10 +690,12 @@ def scan_files(
     progress: Callable[[], None] = lambda: None,
     raw_stamps: Optional[Mapping[str, str]] = None,
     skips: Sequence[AbstractSet[int]] = (),
+    told: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
 ) -> Generator[Tuple[str, Scanned], None, None]:
     """(name, what scan_file gives) for each of `names`, in order;
     `stored` has the sources of those that are stored samples, `skips`
-    (when given) the members not to scan each one for. Local files
+    (when given) the members not to scan each one for. `told` gets what
+    YARA-X told of the files scanned as they were registered. Local files
     go to the engine CHUNK at a time, so it reads and scans the next one
     while the worker records the last. `progress` is called before each
     file is fetched. The filter plugins' files of a chunk are cleaned up
@@ -744,7 +763,9 @@ def scan_files(
                 if entry is None:
                     result = next(results)
                     assert isinstance(result, ScanResult)
-                    outcomes, size, disk, digest = result
+                    outcomes, size, disk, digest, known = result
+                    if told is not None and known:
+                        told[name] = known
                     entry = (outcomes, size, disk, next(paths), digest)
                 yield name, entry
         agent.plugins.cleanup()
@@ -861,8 +882,12 @@ def scan_batch(agent, claim: Claim, renew) -> None:
     exceptions: List[List[str]] = []
     names = [files[i] for i in todo]
     stored, raw_stamps = agent.db.sources_and_stamps(
-        names, agent.group_id, claim.tail_watermark
+        names,
+        agent.group_id,
+        claim.tail_watermark,
+        claim.ids and [claim.ids[i] for i in todo],
     )
+    told: Dict[str, Dict[str, Optional[str]]] = {}
 
     def next_file() -> None:
         # The engine gives up on a file first, so the step never does.
@@ -883,6 +908,7 @@ def scan_batch(agent, claim: Claim, renew) -> None:
                     next_file,
                     raw_stamps,
                     [skips[i] for i in todo[position:]],
+                    told,
                 )
             ) as results:
                 for name, (outcomes, size, disk, path, digest) in results:
@@ -973,3 +999,5 @@ def scan_batch(agent, claim: Claim, renew) -> None:
             for member_id in found
         },
     )
+    if not agent.plugins.changes_bytes:
+        agent.db.save_told(claim, told)

@@ -392,7 +392,9 @@ def route(
     blind = changes_bytes(
         load_plugins(parse_plugin_list(app_config.mquery.plugins))
     )
-    every = query.strip() == EVERY_FILE or blind
+    every = blind or (
+        query.strip() == EVERY_FILE and ursadb.ir == indexbackend.ALL
+    )
     if every and ursadb.ledger is not None:
         from .reuse import INDEX_SALT
 

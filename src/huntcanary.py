@@ -14,7 +14,7 @@ from struct import Struct
 import sys
 from threading import Event
 from time import process_time
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 
 from sqlalchemy import BigInteger, any_, func, insert, literal, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -23,7 +23,7 @@ from sqlmodel import Session, col, select
 
 from .config import app_config
 from .db import Database
-from .lib import canaryplan, filerecord, indexbackend, samples, yarax
+from .lib import canaryplan, filerecord, indexbackend, learned, samples, yarax
 from .models.agentgroup import AgentGroup
 from .models.generation import CatalogFile, IndexGeneration
 from .models.huntrange import HuntRevocation
@@ -60,6 +60,8 @@ class Audit(NamedTuple):
     pinned_ns: int | None
     # Its plan, engine build, translator and index salt, if it reuses.
     key: tuple[Any, ...] | None = None
+    # The values of files that it may have gone by.
+    learns: Sequence[str] = ()
 
 
 def _count(segments: list[Any], ir: str) -> int:
@@ -178,6 +180,7 @@ def _draw(
     *,
     eligible: Callable[[list[int]], set[int]],
     listed: Callable[[int, int], list[int] | None] = lambda low, high: None,
+    selected: bytes | None = None,
 ) -> tuple[str, list[int], bool]:
     """Excluded ids to audit, near misses if the relaxed plan is narrow
     enough to list, and whether the draw came up short: it ran out of
@@ -186,11 +189,14 @@ def _draw(
     to answer, not ones the ledger answered for it, so a search that
     reuses most of its scope still audits its own. `listed(low, high)`
     lists those ids between `low` and `high`, or gives None when there
-    are more than LIST_SIZE or they take too long to list."""
+    are more than LIST_SIZE or they take too long to list. `selected` has
+    the ids the search did, when they are not all those of `ir`."""
     short = False
-    if _count(segments, ir) > MAX_IDS:
-        raise ValueError("the real plan is too wide to audit")
-    real = _selection(segments, ir)
+    if selected is None:
+        if _count(segments, ir) > MAX_IDS:
+            raise ValueError("the real plan is too wide to audit")
+        selected = _selection(segments, ir)
+    real = selected
     relaxed_ir = json.dumps(canaryplan.relax(json.loads(ir)))
     relaxed = None
     if (
@@ -353,19 +359,30 @@ def _hunt(
         ids = [file_id for file_id in found if file_id is not None]
         return ids if len(ids) <= LIST_SIZE else None
 
+    plan = indexbackend.resolve_ursadb_ir(job, admitted)
+    asked, ir = learned.unwrap(plan)
+    selected = None
+    if asked is not None:
+        _, selected, _ = indexbackend._selected(
+            session, group, generation_id, plan, lambda: None
+        )
+        if selected is None:
+            reason = "the values of files can't be looked up"
+            return dict(status="unavailable", reason=reason)
     try:
         population, drawn, short = _draw(
             session,
             indexbackend.open_segments(
                 indexbackend.parse_manifest(gen.manifest)
             ),
-            indexbackend.resolve_ursadb_ir(job, admitted),
+            ir,
             group,
             min(gen.watermark, binding.tail_watermark),
             set(gen.not_indexed),
             Random(f"{job.id}:{group}"),
             eligible=eligible,
             listed=listed,
+            selected=selected,
         )
     except ValueError as exc:
         return dict(status="unavailable", reason=str(exc))
@@ -510,8 +527,8 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
         if row is None:
             return None
         # A restart waits for this row's lock: the pin is the claimed pass's.
-        pinned_ns, certificate = session.exec(
-            select(Job.pinned_ns, Job.certificate).where(
+        pinned_ns, certificate, learns = session.exec(
+            select(Job.pinned_ns, Job.certificate, Job.learns).where(
                 Job.internal_id == row[0]
             )
         ).one()
@@ -528,29 +545,37 @@ def _claim(db: Database, group: str) -> tuple[Audit, int] | None:
             build = admitted.engine_build_hash
             key = (admitted.plan_hash, build, admitted.translator_key, salt)
         session.commit()
-        return Audit(row[0], group, pinned_ns, key), row[1]
+        return Audit(row[0], group, pinned_ns, key, learns or ()), row[1]
 
 
 def _revoke(session: Session, audit: Audit) -> None:
     """No search that selects from now on reuses a range of the audited
-    pass's ledger on the group, and none of it closes any more."""
+    pass's ledger on the group, and none of it closes any more. When the
+    pass `learns`, a wrong value may have misled any plan: the same goes
+    for all of them."""
     session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
         {"key": indexbackend.CLOSE_LOCK},
     )
-    assert audit.key is not None
-    plan, build, translator, salt = audit.key
-    session.execute(
-        insert(HuntRevocation).values(
-            seq=indexbackend.last_place() + 1,
-            plan_hash=plan,
-            engine_build_hash=build,
-            translator_key=translator,
-            index_salt=salt,
-            agent_group=audit.group,
-            job_id=audit.job_id,
+    keys = {audit.key} if audit.key is not None else set()
+    if audit.learns:
+        plans = text(
+            "SELECT DISTINCT plan_hash, engine_build_hash, translator_key,"
+            " index_salt FROM huntrange WHERE agent_group = :group"
         )
-    )
+        keys.update(map(tuple, session.execute(plans, {"group": audit.group})))
+    for plan, build, translator, salt in keys:
+        session.execute(
+            insert(HuntRevocation).values(
+                seq=indexbackend.last_place() + 1,
+                plan_hash=plan,
+                engine_build_hash=build,
+                translator_key=translator,
+                index_salt=salt,
+                agent_group=audit.group,
+                job_id=audit.job_id,
+            )
+        )
 
 
 def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
@@ -596,7 +621,8 @@ def _store(db: Database, audit: Audit, report: dict[str, Any]) -> None:
             session.flush()
         # Last, as a certificate takes it: the search's rows are locked
         # before the closing order, which is held only until the commit.
-        if miss is not None and audit.key is not None:
+        if miss is not None:
+            learned.distrust(session, audit.learns, miss["catalog_file_id"])
             _revoke(session, audit)
         session.commit()
 

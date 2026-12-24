@@ -8,6 +8,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -30,6 +31,25 @@ def matching(rules, data):
     return {
         r.identifier for r in scanner(rules, data).scan(data).matching_rules
     }
+
+
+# The values that `facts` name, as a rule asks for them.
+VALUES = {
+    "imphash": ("pe", "imphash()"),
+    "md5": ("hash", "md5(0, filesize)"),
+    "sha1": ("hash", "sha1(0, filesize)"),
+    "sha256": ("hash", "sha256(0, filesize)"),
+}
+
+
+def has_value(name, value, data):
+    """Whether this is the file's value, by YARA-X. All of them are hashes."""
+    if not re.fullmatch("[0-9a-f]*", value):
+        return False
+    module, call = VALUES[name]
+    rule = f'{module}.{call} == "{value}"'
+    rule = f'import "{module}" rule r {{ condition: {rule} }}'
+    return bool(matching(compile_yx(rule), data))
 
 
 def scanner(rules, data):
@@ -187,6 +207,9 @@ class Report:
             )
         elif tr["combined"] != "{}":
             st["positive_selective"] += 1
+        if tr.get("facts"):
+            st["positive_facts"] += 1
+            self.facts(tr["facts"], matched, data, src, ctx)
         by = {r["rule"]: r for r in tr["rules"]}
         for n in sorted(matched):
             st["rule_positive"] += 1
@@ -212,6 +235,29 @@ class Report:
                     matched=n,
                     **ctx,
                 )
+
+    def facts(self, facts, matched, data, src, ctx):
+        """A matched file has one of the `values`, or is selected by the
+        query that is left when no file has (none is by null)."""
+        ir, values = facts["ir"], facts["values"]
+        query = json.dumps(facts)
+        try:
+            ok = any([has_value(name, value, data) for name, value in values])
+            ok |= ir is not None and all(
+                ev_ir(ir, data, u) for u in self.models
+            )
+        except (ValueError, KeyError) as e:
+            self.fail("bad query", src, data, query, error=repr(e), **ctx)
+            return
+        if not ok:
+            self.fail(
+                "FALSE NEGATIVE (facts)",
+                src,
+                data,
+                query,
+                matched=sorted(matched),
+                **ctx,
+            )
 
     def translated(self, tr, src):
         """Counts a translation; returns False if the translator failed."""

@@ -23,7 +23,7 @@ from .plugins import PluginManager
 from .models.job import Job
 from .models.jobdataset import SELECT_PART
 from .models.match import Match
-from .lib import filerecord, indexbackend, samples, yarax
+from .lib import filerecord, indexbackend, learned, samples, yarax
 from .lib.paths import fs_path
 from .metadata import CandidateChanged, Metadata, changed_since
 from . import jobqueue, lanes, livehunt, reuse, scanworker, sweep
@@ -206,6 +206,7 @@ class Agent:
         )
         # Not for a big batch: its files are small, or many.
         digests = self.db.digests(files) if len(files) <= BATCH_SIZE else None
+        wanted = () if self.plugins.changes_bytes else job.learns or ()
         return scanworker.run(
             scanworker.ScanJob(
                 job.id,
@@ -215,6 +216,7 @@ class Agent:
                 stamps,
                 digests,
                 SHARE_AFTER if ids else float("inf"),
+                learned.told_as(wanted),
             ),
             files,
             self.records(job, files),
@@ -435,6 +437,7 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
     )
     agent.db.save_digests(results.hashed)
+    agent.db.save_told(claim, results.told)
 
 
 def run_claim(

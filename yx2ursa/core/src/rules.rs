@@ -1,5 +1,5 @@
 use crate::{
-    cond::{size_bounds, RuleCtx},
+    cond::{size_bounds, Facts, RuleCtx},
     explain,
     ir::Q,
     lower::{lower, Budget},
@@ -23,6 +23,8 @@ struct Namespace {
     rows: Vec<Row>,
     includes: usize,
     unknown_public: bool,
+    facts: Facts,
+    known: bool, // see RuleCtx
 }
 
 struct Row {
@@ -68,6 +70,8 @@ impl Namespace {
             fallbacks: vec![],
             limits: opts.limits,
             budget: Budget(opts.limits.max_rule_size),
+            facts: &self.facts,
+            known: self.known,
         };
         #[cfg(test)]
         if rule.identifier.name == "test_panic" {
@@ -121,28 +125,35 @@ impl Namespace {
         }
     }
 
-    fn finish(self, opts: &Options) -> Value {
-        let globals = Q::and(
+    fn globals(&self) -> Q {
+        Q::and(
             self.rows
                 .iter()
                 .filter(|r| r.global)
                 .map(|r| (*r.query).clone())
                 .collect(),
-        );
+        )
+    }
+
+    fn combined(&self) -> Q {
         let public: Vec<_> = self
             .rows
             .iter()
             .filter(|r| !r.private)
             .map(|r| r.query.as_ref())
             .collect();
-        let combined = if public.is_empty() || self.unknown_public || self.includes > 0 {
+        if public.is_empty() || self.unknown_public || self.includes > 0 {
             Q::All
         } else {
             Q::and(vec![
                 Q::or(public.into_iter().cloned().collect()),
-                globals.clone(),
+                self.globals(),
             ])
-        };
+        }
+    }
+
+    fn finish(self, combined: Q, opts: &Options) -> Value {
+        let globals = self.globals();
         let global_cost = globals.cost();
         let mut rules = Vec::new();
         for mut row in self.rows {
@@ -228,16 +239,41 @@ fn recover(src: &[u8], opts: &Options, ns: &mut Namespace) {
     }
 }
 
-/// Translate one source without sharing rule names with another namespace.
-pub fn translate(source: &[u8], options: &Options) -> Value {
+fn read(source: &[u8], options: &Options, known: bool) -> Namespace {
     let ast = AST::from(source);
-    let mut ns = Namespace::default();
+    let mut ns = Namespace {
+        known,
+        ..Default::default()
+    };
     if ast.errors().is_empty() {
         ns.items(&ast, source, options);
     } else {
         recover(source, options, &mut ns);
     }
-    ns.finish(options)
+    ns
+}
+
+/// Translate one source without sharing rule names with another namespace.
+///
+/// When the rules compare a value of the whole file with a text (see
+/// values::fact), `facts` has those `values`, and the query left when every
+/// such comparison is false (`ir`, null when no file is left): a file the
+/// rules match is in it, or has one of the values. Without `facts` they
+/// narrow nothing.
+pub fn translate(source: &[u8], options: &Options) -> Value {
+    let ns = read(source, options, false);
+    let combined = ns.combined();
+    // A rule that failed says "every file" here as well.
+    let facts = (!ns.facts.borrow().is_empty() && !ns.rows.iter().any(|r| r.failed))
+        .then(|| read(source, options, true));
+    let left = facts.map(|ns| (ns.combined(), ns.facts.into_inner()));
+    let left = left.filter(|(q, _)| *q != combined);
+    let mut answer = ns.finish(combined, options);
+    if let Some((q, values)) = left {
+        let ir = (q != Q::Never).then(|| q.to_json());
+        answer["facts"] = json!({"ir": ir, "values": values});
+    }
+    answer
 }
 
 #[cfg(test)]

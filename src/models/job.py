@@ -222,6 +222,12 @@ class Job(JobView, table=True):
     """The closing order of the last range of the ledger that was closed
     when the search began to select: it takes over the outcomes of no
     range closed after, so its selects and its certificate agree."""
+    learns: Optional[List[str]] = Field(
+        default=None, sa_column=Column(ARRAY(String))
+    )
+    """The values of the files that narrow the search: it looks up the ones
+    known and learns the others (see lib/learned.py). NULL: neither. A
+    shared sweep has those of its searches."""
 
     parent_job_id: Optional[int] = Field(
         default=None,

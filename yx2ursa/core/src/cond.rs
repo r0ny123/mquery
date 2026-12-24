@@ -6,8 +6,15 @@ use crate::{
     meta::reader_width,
     mutate, values, Result,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 use yara_x_parser::ast::{self, Expr};
+
+/// The values asked for by values::fact, each with its name.
+pub type Facts = RefCell<BTreeSet<(&'static str, String)>>;
 
 pub struct RuleCtx<'a> {
     pub idents: Vec<&'a str>, // pattern identifiers, `$` for anonymous
@@ -18,6 +25,8 @@ pub struct RuleCtx<'a> {
     pub limits: Limits,
     pub budget: Budget,
     pub fallbacks: Vec<String>, // explain: what went to "everything"
+    pub facts: &'a Facts,       // each one the condition asks for is added
+    pub known: bool,            // they are taken to be false, not unknown
 }
 
 impl RuleCtx<'_> {
@@ -155,6 +164,12 @@ impl RuleCtx<'_> {
 
     pub fn must(&mut self, e: &Expr) -> Result<Q> {
         self.budget.charge(1)?;
+        if let Some(fact) = values::fact(e, &self.bound) {
+            self.facts.borrow_mut().insert(fact);
+            if self.known {
+                return Ok(Q::Never);
+            }
+        }
         // No wildcard arm on purpose: a parser upgrade that adds a condition
         // form must fail the build here until someone gives it a rule.
         Ok(match e {

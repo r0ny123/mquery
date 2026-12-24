@@ -19,7 +19,7 @@ const QuickSearch = ({ onRule }) => {
             onRule(data.rule);
             setNote(
                 kind === "hash"
-                    ? "A hash rule scans every file: submit it as a slow query."
+                    ? "The first search for each kind of hash scans every file, as a slow query. Later ones are fast."
                     : null,
             );
         } catch (error) {
