@@ -14,7 +14,8 @@ was registered with, then and now (see earlier).
 import hashlib
 import json
 import os
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from sqlmodel import Session, col, func, select
 
@@ -176,6 +177,12 @@ def raw_reach(
     ).one()
 
 
+# The latest searches that no raw range answers, by dataset and place in the
+# closing order. One that closes later is none of theirs, so their other
+# batches need not ask.
+_unanswered: Deque[Tuple[str, int, Optional[int]]] = deque(maxlen=16)
+
+
 def earlier(
     agent: Any, claim: Any, files: List[str]
 ) -> Dict[str, Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]]:
@@ -191,6 +198,9 @@ def earlier(
     stamps = claim.known[1]
     if not stamps:
         return {}
+    search = claim.job.id, claim.dataset_pk, claim.job.reuse_seq
+    if search in _unanswered:
+        return {}
     first, last = min(claim.ids), max(claim.ids)
     with agent.db.session() as session:
         dataset = session.get_one(JobDataset, claim.dataset_pk)
@@ -198,7 +208,10 @@ def earlier(
             session, claim.job, dataset.job_agent_id
         )
         reach = raw_reach(session, claim.job, ledger, agent.group_id)
-        if ledger is None or reach is None or reach < first:
+        if ledger is None or reach is None:
+            _unanswered.append(search)
+            return {}
+        if reach < first:
             return {}
         if not vouches(session, claim.job):
             return {}

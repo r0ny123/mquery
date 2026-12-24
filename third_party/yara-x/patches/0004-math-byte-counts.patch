@@ -1,0 +1,66 @@
+From 5cb2705052ec796ff4a851942b5d94104edce660 Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:52:38 +0000
+Subject: [PATCH 4/4] perf(math): count the bytes of long data in four tables
+
+With a single table, a byte that appears again soon has to wait until its count is written. This takes 20 % off math.entropy(0, filesize) on real files.
+---
+ lib/src/modules/math.rs | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/lib/src/modules/math.rs b/lib/src/modules/math.rs
+index 9780dd5..d6bbc2c 100644
+--- a/lib/src/modules/math.rs
++++ b/lib/src/modules/math.rs
+@@ -284,7 +284,7 @@ fn distribution_for_range(
+         return Some(distribution);
+     }
+ 
+-    let distribution = byte_distribution(data);
++    let distribution = long_byte_distribution(data);
+ 
+     DISTRIBUTION_CACHE.with(|cache| {
+         let mut cache = cache.borrow_mut();
+@@ -304,6 +304,23 @@ fn byte_distribution(data: &[u8]) -> ByteDistribution {
+     distribution
+ }
+ 
++/// Like [`byte_distribution`], but faster if there are many bytes. With a
++/// single count per value, a byte that appears again soon has to wait until
++/// its count is written, so this uses four of them, added up at the end.
++fn long_byte_distribution(data: &[u8]) -> ByteDistribution {
++    let mut counts = [[0u64; 256]; 4];
++    let (chunks, rest) = data.as_chunks::<4>();
++    for chunk in chunks {
++        for (count, byte) in counts.iter_mut().zip(chunk) {
++            count[*byte as usize] += 1;
++        }
++    }
++    for byte in rest {
++        counts[0][*byte as usize] += 1;
++    }
++    std::array::from_fn(|i| counts.iter().map(|count| count[i]).sum())
++}
++
+ fn entropy(data: &[u8]) -> f64 {
+     let distribution = byte_distribution(data);
+     entropy_from_distribution(&distribution, data.len())
+@@ -455,6 +472,18 @@ mod tests {
+     use crate::tests::rule_true;
+     use crate::tests::test_rule;
+ 
++    #[test]
++    fn long_byte_distribution() {
++        for len in [0, 3, 4, 4096, 4097, 4099] {
++            let data =
++                (0..len).map(|i: u32| (i * i / 7) as u8).collect::<Vec<_>>();
++            assert_eq!(
++                super::long_byte_distribution(&data),
++                super::byte_distribution(&data),
++            );
++        }
++    }
++
+     #[test]
+     fn min_and_max() {
+         rule_true!(

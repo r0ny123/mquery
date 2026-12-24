@@ -82,7 +82,7 @@ CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
-    return metadata.version("yara-x").removesuffix("+mquery.1")
+    return metadata.version("yara-x").partition("+mquery.")[0]
 
 
 @cache
@@ -1471,12 +1471,9 @@ class FileScanner:
             )
 
         try:
-            results = scanner.scan(data)
-            names = tuple(
-                sorted(
-                    rule_name(rule, self._namespaced)
-                    for rule in results.matching_rules
-                )
+            matching = scanner.scan(data).matching_rules
+            names = matching and tuple(
+                sorted(rule_name(rule, self._namespaced) for rule in matching)
             )
         except yara_x.TimeoutError:
             return Outcome(TIMEOUT, "engine", size=size)
@@ -1502,9 +1499,7 @@ class FileScanner:
         if not names:
             return Outcome(NO_MATCH, size=size)
         try:
-            context = match_context(
-                data, results.matching_rules, self._namespaced
-            )
+            context = match_context(data, matching, self._namespaced)
         except Exception:
             # The verdict stands even if the nice-to-have part fails.
             context = {}

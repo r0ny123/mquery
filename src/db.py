@@ -177,15 +177,16 @@ ADMIT_FILES = 50 * BATCH_SIZE
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 4
-# A full scan of this many files or more is a long one. Its batches take up
-# to STREAM_BATCH_FILES small files, so that leases and acknowledgements
-# cost less than the scan.
+# The batches of a full scan, and of other searches with this many files or
+# more, take up to STREAM_BATCH_FILES small files, so that leases and
+# acknowledgements cost less than the scan.
 STREAM_LONG_FILES = 6400
 STREAM_BATCH_FILES = 400
 STREAM_BATCH_BYTES = 16 << 20
-# Once some are scanned, a batch takes the files that this many nanoseconds
-# are enough for, if that is more: small files in the page cache are read
-# at 20,000 a second and more, those on a cold disk at 100.
+# Once some are scanned, a batch of a full scan takes the files and bytes
+# that this many nanoseconds are enough for, if that is more: small files in
+# the page cache are read at 20,000 a second and more, those on a cold disk
+# at 100.
 STREAM_BATCH_NS = 100 * 10**6
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
@@ -233,20 +234,18 @@ def sweep_batch_files(left: int, workers: int, batches: int) -> List[int]:
 
 
 def stream_batch_files(
-    left: int, workers: int, batches: int, file_ns: float
+    left: int, workers: int, batches: int, files: float
 ) -> List[int]:
-    """File counts of the next `batches` batches of a long full scan with
-    `left` files to go, at `file_ns` a file (0: not known yet). Towards the
-    end they get smaller, so the workers finish together."""
-    most = STREAM_BATCH_FILES
-    if file_ns:
-        most = max(
-            most, min(SWEEP_BATCH_FILES, int(STREAM_BATCH_NS / file_ns))
-        )
+    """File counts of the next `batches` batches of a full scan with `left`
+    files to go, of which STREAM_BATCH_NS are enough for `files` (0: not
+    known yet). Towards the end they get smaller, so the workers finish
+    together."""
+    measured = min(SWEEP_BATCH_FILES, int(files))
+    most = max(STREAM_BATCH_FILES, measured)
+    least = max(BATCH_SIZE, measured // 4)
     sizes: List[int] = []
     for _ in range(batches):
-        share = max(STREAM_BATCH_FILES, left // (2 * workers))
-        sizes.append(min(most, share))
+        sizes.append(min(most, max(least, left // workers)))
         left -= sizes[-1]
     return sizes
 
@@ -319,20 +318,30 @@ _ADD_FILES = text(
 )
 
 
+# Of a batch's files: the sources of stored samples and the stamps of raw
+# files, by name, and the names of those over yarax.SMALL_FILE.
+Known = Tuple[Dict[str, str], Dict[str, str], List[str]]
+
+
 def sources_and_stamps(
-    rows: Iterable[Tuple[int, str, Optional[str], Optional[str]]],
+    rows: Iterable[
+        Tuple[int, str, Optional[str], Optional[str], Optional[int]]
+    ],
     tail_watermark: Optional[int],
-) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """What catalog `rows` (id, path, source, raw_stamp), in id order, say
-    of their files (see Database.sources_and_stamps)."""
+) -> Known:
+    """What catalog `rows` (id, path, source, raw_stamp, size), in id order,
+    say of their files (see Database.sources_and_stamps)."""
     sources: Dict[str, str] = {}
     stamps: Dict[str, Optional[str]] = {}
-    for id, path, source, stamp in rows:
+    large: List[str] = []
+    for id, path, source, stamp, size in rows:
+        if size is None or size > yarax.SMALL_FILE:
+            large.append(path)
         if source is not None:
             sources[path] = source
         elif tail_watermark is None or id <= tail_watermark:
             stamps[path] = stamp
-    return sources, {p: s for p, s in stamps.items() if s is not None}
+    return sources, {p: s for p, s in stamps.items() if s is not None}, large
 
 
 def lease_seconds() -> int:
@@ -430,8 +439,7 @@ class Claim(NamedTuple):
     tail_watermark: Optional[int] = None
     livehunt_version: Optional[int] = None
     ids: Optional[List[int]] = None
-    # The files' sources and stamps, when the lease read them.
-    known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None
+    known: Optional[Known] = None  # When the lease read it.
     lane: int = 0
 
 
@@ -1337,17 +1345,20 @@ class Database:
             if files is None and step.part != SELECT_PART:
                 # In id order, as the batch lists them. Catalog rows are never
                 # deleted, and a store migration waits for queued batches.
-                rows = session.exec(
-                    select(
-                        CatalogFile.id,
-                        CatalogFile.path,
-                        CatalogFile.source,
-                        CatalogFile.raw_stamp,
+                rows = session.execute(
+                    sa_select(
+                        col(CatalogFile.id),
+                        col(CatalogFile.path),
+                        col(CatalogFile.source),
+                        col(CatalogFile.raw_stamp),
+                        col(CatalogFile.size),
                     )
-                    .where(CatalogFile.id == any_id(step.candidate_ids or []))
+                    .where(
+                        col(CatalogFile.id) == any_id(step.candidate_ids or [])
+                    )
                     .order_by(col(CatalogFile.id))
                 ).all()
-                files = [path for _, path, _, _ in rows]
+                files = [path for _, path, *_ in rows]
                 known = sources_and_stamps(rows, binding.tail_watermark)
             claim = Claim(
                 job=job,
@@ -1946,13 +1957,13 @@ class Database:
         batches: int,
         timeout: int,
         now: int,
-        file_ns: int = 0,
+        pace: Sequence[float] = (0, 0),
     ) -> bool:
         """Queue up to `batches` more batches of a select of every file,
         the next catalog files of its scope after `stream_next`, by the
-        (agent_group, id) index, at a measured `file_ns` a file if any has
-        been scanned. Ids are read here, a window ahead of
-        the scan, never for the whole scope. When the scope is read
+        (agent_group, id) index. `pace`: the files and the bytes scanned
+        so far in STREAM_BATCH_NS, if any. Ids are read here, a window
+        ahead of the scan, never for the whole scope. When the scope is read
         through, the batches must hold exactly the files the select
         counted: a catalog that changed under the search ends it
         incomplete, and this gives False. A following job's stream has
@@ -1986,30 +1997,26 @@ class Database:
         sizes, limit, minimum = [BATCH_SIZE] * batches, None, 1
         ledger = indexbackend.search_ledger(session, job, dataset.job_agent_id)
         ahead = reuse.raw_reach(session, job, ledger, group)
-        # Few files of these are scanned, unless they changed.
-        checked = bool(ahead and ahead > (dataset.stream_next or 0))
+        if ahead and ahead > (dataset.stream_next or 0):
+            # Few files of these are scanned, unless they changed.
+            pace = SWEEP_BATCH_FILES, SWEEP_BATCH_BYTES
         if job.shared_sweep:
             workers = self._live_workers(session, binding.agent_id)
             sizes = sweep_batch_files(
                 expected - position, workers, min(batches, 2 * workers)
             )
             limit = SWEEP_BATCH_BYTES
-        elif (
-            not follow
-            and (checked or expected >= STREAM_LONG_FILES)
-            and not app_config.mquery.yara_limit
-        ):
+        elif not follow and not app_config.mquery.yara_limit:
             # Beyond a refill, enough for every worker until the next one.
             workers = self._live_workers(session, binding.agent_id)
             sizes = stream_batch_files(
                 expected - position,
                 workers,
                 min(batches, STREAM_REFILL + 2 * workers),
-                1 if checked else file_ns,
+                pace[0],
             )
-            limit = STREAM_BATCH_BYTES * max(sizes) // STREAM_BATCH_FILES
-            if checked:
-                limit = SWEEP_BATCH_BYTES
+            limit = max(STREAM_BATCH_BYTES, int(pace[1]))
+            limit = min(SWEEP_BATCH_BYTES, limit)
             minimum = BATCH_SIZE  # What a batch of large files holds.
         cursor, wanted = dataset.stream_next or 0, sum(sizes)
         files = (
@@ -2209,10 +2216,13 @@ class Database:
             RETURNING files_processed + files_filtered = total_files
                 AS complete,
                 byte_budget > 0 AND bytes_scanned > byte_budget AS over,
-                scan_ns / GREATEST(files_processed, 1) AS file_ns
+                files_processed * CAST(:batch_ns AS float8)
+                    / GREATEST(scan_ns, 1) AS files,
+                bytes_scanned * CAST(:batch_ns AS float8)
+                    / GREATEST(scan_ns, 1) AS bytes
         )
         SELECT dataset.drained, counters.complete, counters.over,
-            counters.file_ns
+            counters.files, counters.bytes
         FROM dataset, counters
         """
     )
@@ -2306,7 +2316,7 @@ class Database:
                 settle(session, step, now)
                 session.commit()
                 return True
-            drained, complete, over, file_ns = session.execute(
+            drained, complete, over, *pace = session.execute(
                 self.ACKNOWLEDGE,
                 dict(
                     job=job.internal_id,
@@ -2329,6 +2339,7 @@ class Database:
                     timeouts=timeouts,
                     scan_cpu_ns=scan_cpu_ns,
                     scan_ns=scan_ns,
+                    batch_ns=STREAM_BATCH_NS,
                 ),
             ).one()
             # A streamed select gets one more batch for each done in a
@@ -2344,7 +2355,7 @@ class Database:
                 dataset.stream_next is not None
                 and refill
                 and not self._stream(
-                    session, job, dataset, refill, step.timeout, now, file_ns
+                    session, job, dataset, refill, step.timeout, now, pace
                 )
             ):
                 session.commit()
@@ -4255,26 +4266,27 @@ class Database:
         agent_group: str,
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
-    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+    ) -> Known:
         """What a scan of `paths` needs of the group's catalog: the stored
         samples with the paths they were added from (as stored_sources),
-        and each raw file's latest registered stamp up to
-        `tail_watermark`, when it has one. The `ids` of the paths, when
-        known, find them faster."""
+        each raw file's latest registered stamp up to `tail_watermark`,
+        when it has one, and which files are large. The `ids` of the
+        paths, when known, find them faster."""
         with self.session() as session:
             return sources_and_stamps(
-                session.exec(
-                    select(
-                        CatalogFile.id,
-                        CatalogFile.path,
-                        CatalogFile.source,
-                        CatalogFile.raw_stamp,
+                session.execute(
+                    sa_select(
+                        col(CatalogFile.id),
+                        col(CatalogFile.path),
+                        col(CatalogFile.source),
+                        col(CatalogFile.raw_stamp),
+                        col(CatalogFile.size),
                     )
-                    .where(CatalogFile.agent_group == agent_group)
+                    .where(col(CatalogFile.agent_group) == agent_group)
                     .where(
                         col(CatalogFile.path).in_(paths)
                         if ids is None
-                        else CatalogFile.id == any_id(ids)
+                        else col(CatalogFile.id) == any_id(ids)
                     )
                     .order_by(col(CatalogFile.id))
                 ),

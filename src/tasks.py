@@ -1,18 +1,18 @@
 import os
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError, NoResultFound
 
 from .db import (
-    BATCH_SIZE,
     STREAM_LONG_FILES,
     FILTERED,
     Claim,
     Database,
     JobId,
+    Known,
     PermanentSearchError,
     lease_seconds,
     manifest_digest,
@@ -196,16 +196,17 @@ class Agent:
         next_file: Callable[[], None],
         tail_watermark: Optional[int] = None,
         ids: Optional[List[int]] = None,
-        known: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None,
+        known: Optional[Known] = None,
     ) -> scanworker.ScanResults:
         """Scan a batch of a search with YARA-X: an outcome for each file,
         or for the first ones of a slow batch whose `ids` can go to other
         workers (see scanworker.run)."""
-        stored, stamps = known or self.db.sources_and_stamps(
+        stored, stamps, large = known or self.db.sources_and_stamps(
             files, self.group_id, tail_watermark, ids
         )
-        # Not for a big batch: its files are small, or many.
-        digests = self.db.digests(files) if len(files) <= BATCH_SIZE else None
+        # Kept of large files only (see scanworker.match_digest).
+        large = [*{*files}.intersection(large)]
+        digests = self.db.digests(large) if large else {}
         wanted = () if self.plugins.changes_bytes else job.learns or ()
         return scanworker.run(
             scanworker.ScanJob(

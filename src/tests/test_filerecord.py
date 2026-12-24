@@ -205,14 +205,19 @@ SOURCE = 'import "pe"\nrule big_pe { condition: pe.is_pe and filesize > 8KB }'
 def records(env, monkeypatch):
     configure(monkeypatch, file_records="true")
     read_paths = []
-    read = yarax.scan_open
+    read, read_small = yarax.scan_open, scanworker.read_registered
 
     def counting_read(fd, *args, **kwargs):
         # The worker reads the file it has open, by its descriptor.
         read_paths.append(os.path.realpath(f"/proc/self/fd/{fd}"))
         return read(fd, *args, **kwargs)
 
+    def counting_small_read(state, name, *args):
+        read_paths.append(name)
+        return read_small(state, name, *args)
+
     monkeypatch.setattr(yarax, "scan_open", counting_read)
+    monkeypatch.setattr(scanworker, "read_registered", counting_small_read)
     env.read_paths = read_paths
     return env
 
@@ -228,7 +233,16 @@ def outcomes(env, files, source=SOURCE):
     results = scanworker.settle(
         scanworker.scan_batch(
             state,
-            scanworker.ScanJob("JOB", source, time_ns() + 60 * 10**9),
+            scanworker.ScanJob(
+                "JOB",
+                source,
+                time_ns() + 60 * 10**9,
+                raw_stamps={
+                    name: filerecord.stamp(os.stat(name))
+                    for name in files
+                    if os.path.exists(name)
+                },
+            ),
             files,
             agent.records(job, files),
         )

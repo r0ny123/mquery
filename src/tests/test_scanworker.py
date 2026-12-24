@@ -475,3 +475,150 @@ def test_a_batch_says_if_every_raw_file_was_the_registered_one(tmp_path, case):
     state = scanworker.ProcessState(None, plugins)
     reply = scanworker.scan_batch(state, job, [str(path)], {})
     assert reply[1] is None and reply[3] == (case == "same")
+
+
+@pytest.fixture
+def state(tmp_path):
+    no_config = SimpleNamespace(get_plugin_config=lambda name: {})
+    return scanworker.ProcessState(None, PluginManager("", no_config))
+
+
+NEEDLE = 'rule marker { strings: $a = "needle" condition: $a }'
+
+
+def test_a_small_registered_file_is_read_at_once(tmp_path, monkeypatch, state):
+    """Its result is that of the usual way, which a file that is large or
+    not as it was registered still goes."""
+    contents = dict(
+        empty=b"",
+        hit=b"needle",
+        miss=b"hay",
+        small=b"needle".rjust(yarax.SMALL_FILE, b"x"),
+        large=b"needle".rjust(yarax.SMALL_FILE + 1, b"x"),
+        written=b"hay",
+        replaced=b"hay",
+        lost=b"needle",
+        unknown=b"needle",
+    )
+    stamps = {}
+    for name, content in contents.items():
+        path = tmp_path / name
+        path.write_bytes(content)
+        stamps[str(path)] = filerecord.stamp(path.stat())
+    stamps[os.devnull] = filerecord.stamp(os.stat(os.devnull))
+    del stamps[str(tmp_path / "unknown")]
+    (tmp_path / "written").write_bytes(b"needle and hay")
+    (tmp_path / "new").write_bytes(b"needle")
+    (tmp_path / "new").rename(tmp_path / "replaced")
+    (tmp_path / "lost").unlink()
+    now = time.time_ns() + 3600 * 10**9
+    monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    opened = []
+    scan_open = yarax.scan_open
+
+    def spy(fd, *args):
+        opened.append(os.path.basename(os.readlink(f"/proc/self/fd/{fd}")))
+        return scan_open(fd, *args)
+
+    monkeypatch.setattr(yarax, "scan_open", spy)
+    files = [*(str(tmp_path / name) for name in contents), os.devnull]
+
+    def scan(limit):
+        settings = scanworker.Settings(yarax.Options(), 60, limit)
+        monkeypatch.setattr(scanworker.Settings, "now", lambda: settings)
+        opened.clear()
+        job = scanworker.ScanJob(
+            "query", NEEDLE, 0, raw_stamps=stamps, digests={}
+        )
+        reply = scanworker.scan_batch(state, job, files, {})
+        assert reply[1] is None
+        return reply
+
+    for limit, usual in (
+        (0, ["large", "written", "replaced"]),
+        (3, ["hit", "small", "large", "written", "replaced"]),
+    ):
+        reply = scan(limit)
+        assert opened == [*usual, "unknown", "null"]
+        with monkeypatch.context() as patch:
+            patch.setattr(scanworker, "read_registered", lambda *_: None)
+            assert scan(limit) == reply
+
+
+def test_a_small_file_read_short_is_read_again(tmp_path, monkeypatch, state):
+    path = tmp_path / "sample"
+    path.write_bytes(b"needle")
+    stamps = {str(path): filerecord.stamp(path.stat())}
+    pread = os.pread
+    monkeypatch.setattr(os, "pread", lambda *args: pread(*args)[:3])
+    job = scanworker.ScanJob("query", NEEDLE, 0, raw_stamps=stamps)
+    ((_, outcome, _),), *_ = scanworker.scan_batch(state, job, [str(path)], {})
+    assert outcome.kind == yarax.MATCH
+
+
+def test_a_pipe_in_place_of_a_small_file_is_not_waited_for(tmp_path, state):
+    path = tmp_path / "sample"
+    path.write_bytes(b"needle")
+    stamp = filerecord.stamp(path.stat())
+    path.unlink()
+    os.mkfifo(path)
+    read = []
+    thread = threading.Thread(
+        target=lambda: read.append(
+            scanworker.read_registered(state, str(path), stamp, 0)
+        ),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(10)
+    assert read == [None]
+
+
+@pytest.mark.parametrize("when", ("reading", "scanning", "extracting"))
+def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
+    """One written while it is read is not the one the search was pinned
+    to. Later, its registered bytes have been read, and have a verdict,
+    unless a plugin may read it too."""
+    path = tmp_path / "sample"
+    path.write_bytes(b"needle")
+    os.utime(path, (0, 0))
+    stamp = filerecord.stamp(path.stat())
+    pread, scan = os.pread, yarax.FileScanner.scan
+
+    def write():
+        path.write_bytes(b"cactus")
+
+    def read_late(*args):
+        write()
+        return pread(*args)
+
+    def scan_late(*args):
+        write()
+        return scan(*args)
+
+    if when == "reading":
+        monkeypatch.setattr(os, "pread", read_late)
+    elif when == "scanning":
+        monkeypatch.setattr(yarax.FileScanner, "scan", scan_late)
+    else:
+        extractor = SimpleNamespace(
+            filter=lambda name, path: path,
+            is_filter=False,
+            is_extractor=True,
+            run=lambda *_: write() or {},
+            cleanup=lambda: None,
+        )
+        state.plugins.active_plugins.append(extractor)
+    job = scanworker.ScanJob(
+        "query", NEEDLE, 1, raw_stamps={str(path): stamp}, digests={}
+    )
+    results, error, _, exact, _ = scanworker.scan_batch(
+        state, job, [str(path)], {}
+    )
+    if when != "scanning":
+        assert error[0] == "changed" and results == []
+    else:
+        ((_, outcome, meta),) = results
+        assert error is None and exact and outcome.kind == yarax.MATCH
+        shown = meta["sha256"]["display_text"]
+        assert shown == hashlib.sha256(b"needle").hexdigest()

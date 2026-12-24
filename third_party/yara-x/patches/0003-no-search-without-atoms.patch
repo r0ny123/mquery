@@ -1,0 +1,68 @@
+From 6bc831f9700251eab661f8d228018d2b763e7399 Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:52:38 +0000
+Subject: [PATCH 3/4] perf(scanner): don't search for atoms if there are none
+
+Rules whose patterns are all anchored ($a at 0) have no atoms, but every scan still ran the empty automaton over all the data.
+---
+ lib/src/scanner/context.rs |  6 ++++++
+ lib/src/scanner/tests.rs   | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/lib/src/scanner/context.rs b/lib/src/scanner/context.rs
+index b3a9734..b7a73fa 100644
+--- a/lib/src/scanner/context.rs
++++ b/lib/src/scanner/context.rs
+@@ -803,6 +803,12 @@ impl ScanContext<'_, '_> {
+         base: usize,
+         data: &[u8],
+     ) -> Result<(), ScanError> {
++        // Without atoms (e.g. all patterns are anchored) nothing can be
++        // found, but the automaton would still read all the data.
++        if self.compiled_rules.atoms().is_empty() {
++            return Ok(());
++        }
++
+         let ac = self.compiled_rules.ac_automaton();
+ 
+         #[cfg(feature = "logging")]
+diff --git a/lib/src/scanner/tests.rs b/lib/src/scanner/tests.rs
+index 40854d0..3b41984 100644
+--- a/lib/src/scanner/tests.rs
++++ b/lib/src/scanner/tests.rs
+@@ -1478,6 +1478,35 @@ fn runtime_string_from_large_slice() {
+     assert_eq!(results.matching_rules().len(), 2);
+ }
+ 
++#[test]
++fn only_anchored_patterns() {
++    let rules = crate::compile(
++        r#"
++        rule test {
++            strings:
++                $a = "MZ"
++                $b = "PE"
++            condition:
++                $a at 0 or $b at 3
++        }"#,
++    )
++    .unwrap();
++
++    assert!(rules.atoms().is_empty());
++
++    let mut scanner = Scanner::new(&rules);
++
++    for (data, matching) in
++        [("MZ", 1), ("..MZ", 0), ("...PE", 1), ("PE.PE", 1), ("PE", 0)]
++    {
++        assert_eq!(
++            scanner.scan(data.as_bytes()).unwrap().matching_rules().len(),
++            matching,
++            "{data}"
++        );
++    }
++}
++
+ #[test]
+ fn anchored_pattern_large_offsets() {
+     let rules = crate::compile(
