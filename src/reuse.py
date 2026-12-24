@@ -27,6 +27,7 @@ from .models.configentry import ConfigEntry
 from .models.huntrange import HuntMatch, HuntRange
 from .models.job import Job
 from .models.jobdataset import JobDataset
+from .models.match import kept_row
 from .models.yarax import YaraxJob, YaraxRuleset
 
 # Bump when an index fix can change which files it selects as candidates.
@@ -185,10 +186,10 @@ _unanswered: Deque[Tuple[str, int, Optional[int]]] = deque(maxlen=16)
 
 def earlier(
     agent: Any, claim: Any, files: List[str]
-) -> Dict[str, Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]]:
+) -> Dict[str, Tuple[Optional[yarax.Outcome], Optional[str]]]:
     """What scans of earlier searches of the plan found in the raw files
-    of a batch that have not changed since: an outcome and the metadata of
-    a match, by name. A file has not changed when it has the stamp it was
+    of a batch that have not changed since: an outcome and the row of a
+    match, by name. A file has not changed when it has the stamp it was
     registered with, as it had for those searches, and got it well before
     the first of them began: a later write would have moved its ctime.
     The first, because any of them may be the one that scanned it. Any
@@ -222,21 +223,29 @@ def earlier(
             .group_by(col(HuntRange.last_id))
             .order_by(col(HuntRange.last_id).desc())
         ).all()
+        # The widest range and those below its floor have every match.
+        widest = (
+            select(HuntRange.job_id)
+            .where(*ranges)
+            .order_by(col(HuntRange.last_id).desc(), col(HuntRange.id))
+            .limit(1)
+        )
         rows = session.exec(
             select(
-                HuntMatch.catalog_file_id,
-                HuntMatch.rules,
-                HuntMatch.context,
-                HuntMatch.meta,
+                HuntMatch.range_id, func.array_agg(HuntMatch.catalog_file_id)
             )
             .join(HuntRange, col(HuntRange.id) == HuntMatch.range_id)
             .where(*ranges)
+            .where(HuntRange.job_id == widest.scalar_subquery())
             .where(col(HuntMatch.catalog_file_id).between(first, last))
+            .group_by(col(HuntMatch.range_id))
         ).all()
-    matches = {id: found for id, *found in rows}
-    kept: Dict[
-        str, Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]
-    ] = {}
+    matches: Dict[int, Tuple[Optional[yarax.Outcome], Optional[str]]] = {}
+    for range_id, ids in rows:
+        match = yarax.Outcome(yarax.MATCH), kept_row(range_id)
+        matches.update(dict.fromkeys(ids, match))
+    no_match = yarax.Outcome(yarax.NO_MATCH), None
+    kept: Dict[str, Tuple[Optional[yarax.Outcome], Optional[str]]] = {}
     pin, wider = None, iter([*pins, (0, 0)])
     last_id, pinned_ns = next(wider)
     # From the last id down, as each range covers all ids up to its last.
@@ -254,12 +263,5 @@ def earlier(
             info.st_ctime_ns, pin
         ):
             continue
-        meta = None
-        outcome = yarax.Outcome(yarax.NO_MATCH)
-        if id in matches:
-            rules, context, meta = matches[id]
-            outcome = yarax.Outcome(
-                yarax.MATCH, rules=tuple(rules), context=context
-            )
-        kept[name] = outcome, meta
+        kept[name] = matches.get(id, no_match)
     return kept

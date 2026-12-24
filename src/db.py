@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from bisect import bisect_right
 from functools import cached_property, lru_cache
-from itertools import repeat, zip_longest
+from itertools import accumulate, repeat, zip_longest
 from typing import (
     Any,
     Callable,
@@ -16,7 +16,6 @@ from typing import (
     Tuple,
 )
 from time import monotonic, monotonic_ns, time, time_ns
-import base64
 import hashlib
 import json
 import logging
@@ -72,7 +71,7 @@ from .models.jobdataset import (
     JobDataset,
 )
 from .models.huntrange import HuntMatch, HuntRange
-from .models.match import Match
+from .models.match import Match, NewMatch, kept_row, match_rows
 from .models.yarax import (
     YaraxFilePath,
     YaraxFileRecord,
@@ -136,12 +135,15 @@ def job_matches_query(
     limit: Optional[int] = None,
     after: Optional[int] = None,
     keep: Optional[workbench.MatchFilter] = None,
+    last: Optional[int] = None,
 ):
     query = select(Match).where(Match.job == job)
     if keep is not None:
         query = workbench.narrowed(query, job, keep)
     if after is not None:
         query = query.where(col(Match.id) > after)
+    if last is not None:
+        query = query.where(col(Match.id) <= last)
     query = query.order_by(col(Match.id))
     if offset:
         query = query.offset(offset)
@@ -356,35 +358,84 @@ def seconds(ns: Optional[int]) -> Optional[float]:
     return None if ns is None else ns / 1e9
 
 
-def match_rows(matches: List[Match]) -> str:
-    """Matches as the JSON that ADD_MATCHES reads."""
-    return json.dumps(
-        [
-            dict(
-                file_b64=base64.b64encode(encode_path(match.file)).decode(
-                    "ascii"
-                ),
-                meta=match.meta,
-                matches=match.matches,
-                context=match.context,
-                catalog_file_id=match.catalog_file_id,
-            )
-            for match in matches
-        ]
+# Ids for the matches of a batch, all in a row: workers add to a search at
+# the same time, and take turns here. A turn ends with the savepoint, but
+# the ids stay taken: a sequence is never rolled back.
+TAKE_IDS = text(
+    """
+    SAVEPOINT turn;
+    SELECT ARRAY(
+        SELECT nextval('match_id_seq') FROM generate_series(1, :count)
     )
+    FROM (SELECT pg_advisory_xact_lock(:job, -1) OFFSET 0) AS turn
+    """
+)
+END_TURN = text("ROLLBACK TO SAVEPOINT turn; RELEASE SAVEPOINT turn")
 
-
-# Add matches, each file once per search. Returns a row for each new one.
-ADD_MATCHES_SQL = """
-    INSERT INTO match (job_id, file, meta, matches, context, catalog_file_id)
-    SELECT :job, decode(m.file_b64, 'base64'), m.meta, m.matches, m.context,
-           m.catalog_file_id
-    FROM json_to_recordset(CAST(:matches AS json))
-        AS m(file_b64 text, meta json, matches text[], context json, catalog_file_id bigint)
+# Add matches, each file once per search. One with a range is copied from
+# there.
+ADD_MATCHES = text(
+    """
+    INSERT INTO match
+        (id, job_id, file, meta, matches, context, catalog_file_id)
+    SELECT m.id, :job, coalesce(h.path, decode(m.file_b64, 'base64')),
+        coalesce(h.meta, m.meta), coalesce(h.rules, m.matches),
+        coalesce(h.context, m.context), m.file_id
+    FROM ROWS FROM (
+        json_to_recordset(CAST(:matches AS json)) AS (
+            file_b64 text, meta json, matches text[], context json,
+            range_id bigint
+        ),
+        unnest(CAST(:files AS bigint[])),
+        unnest(CAST(:ids AS bigint[]))
+    ) AS m (file_b64, meta, matches, context, range_id, file_id, id)
+    LEFT JOIN LATERAL (
+        SELECT c.path, k.meta, k.rules, k.context
+        FROM huntmatch k JOIN catalogfile c ON c.id = k.catalog_file_id
+        WHERE m.range_id IS NOT NULL
+            AND k.range_id = m.range_id AND k.catalog_file_id = m.file_id
+    ) AS h ON true
     ON CONFLICT DO NOTHING
-    RETURNING 1
-"""
-ADD_MATCHES = text(ADD_MATCHES_SQL)
+    """
+)
+
+
+# Copy the matches of a done search to a range that it closes: those of the
+# range's files.
+FILL_RANGE = text(
+    """
+    INSERT INTO huntmatch (range_id, catalog_file_id, rules, context, meta)
+    SELECT :range, c.id, m.matches, m.context, m.meta
+    FROM match m JOIN catalogfile c ON c.id = m.catalog_file_id
+    WHERE m.job_id = :job AND c.agent_group = :group
+        AND c.id BETWEEN :first AND :last
+    """
+)
+
+# Workers add matches to a search at the same time, so ids do not show in
+# order. A worker says here, for as long as its matches do not show, after
+# which id its own come (see Database._settled). The search stays meanwhile.
+ADDING = text(
+    """
+    SELECT internal_id, pg_advisory_xact_lock_shared(
+        internal_id, (SELECT CAST(last_value AS int) FROM match_id_seq)
+    )
+    FROM job WHERE id = :job FOR KEY SHARE
+    """
+)
+SETTLED = text(
+    """
+    SELECT least(last_value, (
+        SELECT min(CAST(objid AS bigint)) FROM pg_locks
+        WHERE locktype = 'advisory' AND classid = :job AND objsubid = 2
+            AND CAST(objid AS bigint) <= last_value
+            AND database = (
+                SELECT oid FROM pg_database WHERE datname = current_database()
+            )
+    ))
+    FROM match_id_seq
+    """
+)
 
 
 def manifest_digest(files: Iterable[str]) -> str:
@@ -673,47 +724,21 @@ class Database:
                 .where(JobAgent.job_id == job.internal_id)
                 .where(AgentGroup.name == r.agent_group)
             ).first()
-            matches = session.exec(
-                select(
-                    Match.catalog_file_id,
-                    Match.matches,
-                    Match.context,
-                    Match.meta,
-                )
-                .outerjoin(CatalogFile)
-                .where(Match.job_id == job.internal_id)
-                .where(
-                    or_(
-                        col(Match.catalog_file_id).is_(None),
-                        and_(
-                            col(CatalogFile.agent_group) == r.agent_group,
-                            col(CatalogFile.id).between(
-                                (floor or 0) + 1, r.last_id
-                            ),
-                        ),
-                    )
-                )
-            ).all()
-            found = {
-                cid: dict(
-                    range_id=r.id,
-                    catalog_file_id=cid,
-                    rules=rules,
-                    context=context,
-                    meta=meta,
-                )
-                for cid, rules, context, meta in matches
-            }
-            if None in found or any(
+            if self._unnamed_match(session, job) or any(
                 ids is None or exceptions for ids, exceptions, _ in batches
             ):
                 session.delete(r)
                 continue
-            if found:
-                session.execute(
-                    insert(HuntMatch.__table__),  # type: ignore
-                    list(found.values()),
-                )
+            session.execute(
+                FILL_RANGE,
+                dict(
+                    range=r.id,
+                    job=job.internal_id,
+                    group=r.agent_group,
+                    first=(floor or 0) + 1,
+                    last=r.last_id,
+                ),
+            )
             # The rows below a floor are an earlier range's, seen as it says.
             r.raw = all(exact for _, _, exact in batches) and (
                 not floor
@@ -729,6 +754,18 @@ class Database:
             )
             filled.append(r)
         return filled
+
+    @staticmethod
+    def _unnamed_match(session: Session, job: Job) -> bool:
+        """Whether a match of the search has no catalog id."""
+        return bool(
+            session.exec(
+                select(Match.id)
+                .where(Match.job_id == job.internal_id)
+                .where(col(Match.catalog_file_id).is_(None))
+                .limit(1)
+            ).first()
+        )
 
     def _close_ranges(self, session: Session, ranges: List[HuntRange]) -> None:
         """Close the `ranges`, whose match rows are written, in the order
@@ -1073,13 +1110,14 @@ class Database:
         self, session: Session, job_id: JobId
     ) -> Optional[Job]:
         """Lock the job row. Every change of a search's state happens
-        under this lock and is on disk before its commit returns."""
+        under this lock and is on disk before its commit returns. Rows that
+        refer to the job can still be added: its matches are."""
         self._synchronous(session)
         return session.exec(
             select(Job)
             .where(Job.id == job_id)
             .options(*_DEFERRED_JOB_COLUMNS)
-            .with_for_update()
+            .with_for_update(key_share=True)
         ).one_or_none()
 
     def _synchronous(self, session: Session, on: bool = True) -> None:
@@ -1379,10 +1417,93 @@ class Database:
             if job.livehunt:
                 step.livehunt_version = livehunt.version_of(session, job)
                 claim = claim._replace(livehunt_version=step.livehunt_version)
+            if (
+                dataset.stream_floor is None
+                and step.start_offset is not None
+                and not job.livehunt
+            ):
+                self._join_next(session, job, step)
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
             session.commit()
             return claim
+
+    def _join_next(
+        self, session: Session, job: Job, step: JobDelivery
+    ) -> None:
+        """Join the queued batches of a select that follow a leased one,
+        so that the next worker gets as many files as STREAM_BATCH_NS are
+        enough for at the search's pace so far: a full scan's batches are
+        cut so in the first place (see _stream). No job lock is held."""
+        pace = STREAM_BATCH_NS / max(job.scan_ns, 1)
+        files = job.files_processed * pace
+        left = job.total_files - job.files_processed - job.files_filtered
+        if (
+            min(files, left // 2) < 2 * BATCH_SIZE
+            or app_config.mquery.yara_limit
+        ):
+            return
+        workers = self._live_workers(session, step.agent_id)
+        [size] = stream_batch_files(left, workers, 1, files)
+        most = int(min(files, size))
+        limit = SWEEP_BATCH_BYTES
+        if job.bytes_scanned:  # None are, if earlier verdicts answer.
+            limit = max(STREAM_BATCH_BYTES, int(job.bytes_scanned * pace))
+            limit = min(SWEEP_BATCH_BYTES, limit)
+        bytes = func.coalesce(CatalogFile.size, SWEEP_BATCH_BYTES)
+        queued = session.execute(
+            select(  # type: ignore
+                JobDelivery.id,
+                JobDelivery.start_offset,
+                JobDelivery.end_offset,
+                JobDelivery.candidate_ids,
+                select(func.sum(bytes))
+                .where(
+                    col(CatalogFile.id) == func.any(JobDelivery.candidate_ids)
+                )
+                .scalar_subquery(),
+            )
+            .where(JobDelivery.dataset_id == step.dataset_id)
+            .where(JobDelivery.state == QUEUED)
+            .where(JobDelivery.attempts == 0)
+            .where(col(JobDelivery.files).is_(None))  # An old release's.
+            .where(JobDelivery.part > step.part)
+            .order_by(col(JobDelivery.part))
+            .limit(most // BATCH_SIZE)
+            .with_for_update(of=JobDelivery, skip_locked=True)
+        ).all()
+        if queued:
+            self._notify(session)  # Who finds them locked has no work.
+        rows: List[int] = []
+        ids: List[int] = []
+        held, end = 0, None
+        for row, start, stop, some, size in queued:
+            held += size
+            if rows and (
+                start != end or len(ids) + len(some) > most or held > limit
+            ):
+                break
+            rows.append(row)
+            ids += some
+            end = stop
+        if len(rows) < 2 or end is None:
+            return
+        session.execute(
+            delete(JobDelivery)
+            .where(col(JobDelivery.id).in_(rows[1:]))
+            .execution_options(synchronize_session=False)
+        )
+        session.execute(
+            update(JobDelivery)
+            .where(col(JobDelivery.id) == rows[0])
+            .values(
+                count=len(ids),
+                end_offset=end,
+                candidate_ids=ids,
+                manifest_sha256=manifest_digest(map(str, ids)),
+            )
+            .execution_options(synchronize_session=False)
+        )
 
     def heartbeat(self, token: str) -> bool:
         """Extend the lease of a step this worker holds, never past its
@@ -1520,6 +1641,7 @@ class Database:
         if on_time:
             now = self._clock(session)
             if step.lease_until is None or step.lease_until <= now:
+                self._take_back(session, job)
                 self._expire(session, job, step, now)
                 session.commit()
                 return None
@@ -1859,6 +1981,21 @@ class Database:
         claimed, expected = (job, step, dataset), len(found.ids)
         workers = self._may_spread(session, claimed, expected)
         spans = self._spans(session, found.ids, workers) if workers else None
+        if expected > BATCH_SIZE:
+            ledger = indexbackend.search_ledger(session, job, binding.id)
+            group = session.get_one(AgentGroup, binding.agent_id).name
+            reach = reuse.raw_reach(session, job, ledger, group)
+            if reach and reach >= found.ids[-1]:
+                # Few of these are scanned, unless they changed.
+                workers = self._live_workers(session, binding.agent_id)
+                batches = -(-expected // BATCH_SIZE)
+                ends = accumulate(
+                    stream_batch_files(
+                        expected, workers, batches, SWEEP_BATCH_FILES
+                    )
+                )
+                starts = [0, *(end for end in ends if end < expected)]
+                spans = list(zip(starts, [*starts[1:], expected], strict=True))
         rows = [
             self._staged_row(
                 claimed,
@@ -2123,7 +2260,7 @@ class Database:
         if ledger is None:
             return
         found = session.exec(
-            select(CatalogFile, HuntMatch)
+            select(CatalogFile.id, HuntRange.id)
             .select_from(CatalogFile)
             .join(HuntRange, indexbackend.answering(ledger))
             .join(
@@ -2136,26 +2273,62 @@ class Database:
             .where(which)
             .distinct(col(CatalogFile.id))
         ).all()
-        matches = [
-            Match(  # type: ignore
-                file=c.path,
-                meta=e.meta,
-                matches=e.rules,
-                context=e.context,
-                catalog_file_id=c.id,
-            )
-            for c, e in found
-        ]
-        if matches:
-            added = session.execute(
-                ADD_MATCHES,
-                dict(job=job.internal_id, matches=match_rows(matches)),
-            ).all()
+        if found:
+            matches = [NewMatch(kept_row(r or 0), id) for id, r in found]
+            added = self._add_matches(session, job.internal_id, matches)
             # In SQL: the ACKNOWLEDGE before a refill counted past `job`.
             job.files_matched = (  # type: ignore
-                col(Job.files_matched) + len(added)
+                col(Job.files_matched) + added
             )
             session.flush()  # Before a refresh drops it.
+
+    @staticmethod
+    def _add_matches(
+        session: Session, job: Optional[int], matches: Sequence[NewMatch]
+    ) -> int:
+        """Add `matches` to a search, each file once, and give how many of
+        them are new. Call under the job lock, or see _add_first."""
+        if not matches:
+            return 0
+        ids = session.execute(TAKE_IDS, dict(job=job, count=len(matches)))
+        ids = ids.scalar_one()
+        session.execute(END_TURN)
+        added: Any = session.execute(
+            ADD_MATCHES,
+            dict(
+                job=job,
+                matches=match_rows(matches),
+                files=_array(match.catalog_file_id for match in matches),
+                ids=_array(ids),
+            ),
+        )
+        return added.rowcount
+
+    def _add_first(
+        self, session: Session, job_id: JobId, matches: Sequence[NewMatch]
+    ) -> int:
+        """Add a batch's matches before its search is locked: that takes
+        longer than the rest, and workers do it side by side."""
+        if not matches:
+            return 0
+        job = session.execute(ADDING, dict(job=job_id)).scalar()
+        return self._add_matches(session, job, matches) if job else 0
+
+    @staticmethod
+    def _take_back(session: Session, job: Job) -> None:
+        """Drop the matches that this transaction added."""
+        session.execute(
+            delete(Match)
+            .where(col(Match.job_id) == job.internal_id)
+            .where(text("match.xmin = CAST(pg_current_xact_id() AS xid)"))
+            .execution_options(synchronize_session=False)
+        )
+
+    @staticmethod
+    def _settled(session: Session, job: Job) -> int:
+        """The id up to which no more matches of a search will show, for
+        who reads on after it. A done one may just have started again."""
+        return session.execute(SETTLED, dict(job=job.internal_id)).scalar_one()
 
     @staticmethod
     def _live_workers(
@@ -2173,28 +2346,31 @@ class Database:
         ).scalar_one()
         return int(live) or unknown
 
-    # A batch result, once its job is locked and its lease checked: the
-    # matches (each file once per job), the step, the next batch behind
-    # the window, the dataset's coverage and the job's counters. The
-    # names leave the row: the batch is never run again.
+    # A batch result, once its job is locked, its lease checked and its
+    # matches added: the step, the batches behind the window that take its
+    # place (it stands for all parts up to the next, see _join_next), the
+    # dataset's coverage and the job's counters. The names leave the row:
+    # the batch is never run again.
     ACKNOWLEDGE = text(
-        f"""
-        WITH added AS ({ADD_MATCHES_SQL}), done AS (
+        """
+        WITH done AS (
             UPDATE jobdelivery
             SET state = 'done', lease_until = NULL, deadline = NULL,
-                files = NULL, filtered = :filtered,
-                matched = (SELECT count(*) FROM added),
+                files = NULL, filtered = :filtered, matched = :matched,
                 exceptions = CAST(:exceptions AS json), exact = :exact,
                 outcome_counts = CAST(:outcome_counts AS json),
                 scanned_bytes = :bytes, scan_cpu_ns = :scan_cpu_ns
             WHERE id = :step
         ), promoted AS (
             UPDATE jobdelivery SET state = 'queued', queued_at = :now
-            WHERE id = (
+            WHERE id IN (
                 SELECT id FROM jobdelivery
                 WHERE dataset_id = :dataset AND state = 'waiting'
                     AND NOT :shared
-                ORDER BY part LIMIT 1
+                ORDER BY part LIMIT (
+                    SELECT min(part) - :part FROM jobdelivery
+                    WHERE dataset_id = :dataset AND part > :part
+                )
             )
         ), dataset AS (
             UPDATE jobdataset SET covered = covered + :count
@@ -2205,7 +2381,7 @@ class Database:
                 files_processed = files_processed + :scanned,
                 files_filtered = files_filtered + :filtered,
                 files_errored = files_errored + :errored,
-                files_matched = files_matched + (SELECT count(*) FROM added),
+                files_matched = files_matched + :matched,
                 bytes_scanned = bytes_scanned + :bytes,
                 bytes_read = bytes_read + :read_bytes,
                 scan_timeouts = scan_timeouts + :timeouts,
@@ -2231,11 +2407,11 @@ class Database:
         self,
         job_id: JobId,
         token: str,
-        matches: List[Match],
+        matches: Sequence[NewMatch],
         filtered: int,
         exceptions: Optional[List[Any]] = None,
         scanned_bytes: int = 0,
-        fan_out: Optional[Dict[int, Tuple[List[Match], int, int]]] = None,
+        fan_out: Optional[Dict[int, Tuple[List[NewMatch], int, int]]] = None,
         errored: int = 0,
         timeouts: int = 0,
         scan_cpu_ns: int = 0,
@@ -2266,6 +2442,7 @@ class Database:
         with self.session() as session:
             if callable(vouched):
                 vouched = vouched(session)  # Before the job is locked.
+            added = self._add_first(session, job_id, matches)
             claimed = self._claimed(session, job_id, token, on_time=True)
             if claimed is None:
                 return False
@@ -2305,6 +2482,7 @@ class Database:
             if reason is not None:
                 # The search ends at a limit, but what this batch found
                 # (up to the match limit) stays found.
+                self._take_back(session, job)
                 self._stop_at_limit(session, job, step, matches, reason, now)
                 session.commit()
                 return True
@@ -2322,12 +2500,13 @@ class Database:
                     job=job.internal_id,
                     step=step.id,
                     dataset=dataset.id,
+                    part=step.part,
                     shared=shared,
                     count=step.count,
                     now=now,
                     filtered=filtered,
                     scanned=scanned,
-                    matches=match_rows(matches),
+                    matched=added,
                     exceptions=json.dumps(exceptions) if exceptions else None,
                     exact=exact,
                     outcome_counts=json.dumps(outcome_counts)
@@ -2489,19 +2668,15 @@ class Database:
         session: Session,
         job: Job,
         step: JobDelivery,
-        matches: List[Match],
+        matches: Sequence[NewMatch],
         reason: str,
         now: int,
     ) -> None:
         """Store a batch's matches and end its search for good at one of
         its limits, as a failed step. Call under the job lock."""
-        if matches:
-            job.files_matched += len(
-                session.execute(
-                    ADD_MATCHES,
-                    dict(job=job.internal_id, matches=match_rows(matches)),
-                ).all()
-            )
+        job.files_matched += self._add_matches(
+            session, job.internal_id, matches
+        )
         step.state = FAILED
         step.error = reason
         step.lease_until = step.deadline = None
@@ -2602,7 +2777,7 @@ class Database:
         self,
         session: Session,
         sweep: Job,
-        outcomes: Dict[int, Tuple[List[Match], int, int]],
+        outcomes: Dict[int, Tuple[List[NewMatch], int, int]],
         now: int,
     ) -> None:
         """Record what a sweep batch found for each of its members. A
@@ -2634,13 +2809,8 @@ class Database:
                 )
             # What the batch found counts even for a search that ends here.
             if matches:
-                member.files_matched += len(
-                    session.execute(
-                        ADD_MATCHES,
-                        dict(
-                            job=member.internal_id, matches=match_rows(matches)
-                        ),
-                    ).all()
+                member.files_matched += self._add_matches(
+                    session, member.internal_id, matches
                 )
             if errored:
                 member.files_errored += errored
@@ -3570,15 +3740,7 @@ class Database:
             ):
                 raise ValueError("Only a done search can be kept live")
             # A pass drops the matches of retired files by catalog id.
-            if (
-                live
-                and session.exec(
-                    select(Match.id)
-                    .where(Match.job_id == job.internal_id)
-                    .where(col(Match.catalog_file_id).is_(None))
-                    .limit(1)
-                ).first()
-            ):
+            if live and self._unnamed_match(session, job):
                 raise ValueError(
                     "A search older than catalog ids cannot be kept live, "
                     "run it again"
@@ -3664,12 +3826,7 @@ class Database:
                 b.start_id for b, _ in bindings
             ):
                 return
-            if session.exec(
-                select(Match.id)
-                .where(Match.job_id == internal_id)
-                .where(col(Match.catalog_file_id).is_(None))
-                .limit(1)
-            ).first():
+            if self._unnamed_match(session, job):
                 # Kept live by a release before catalog ids (keep_live
                 # refuses it now): a pass could not drop its matches of
                 # retired files.
@@ -3771,7 +3928,8 @@ class Database:
         """
         with self.session() as session:
             job = self.__get_job(session, job_id)
-            query = job_matches_query(job, offset, limit, after, keep)
+            last = self._settled(session, job)
+            query = job_matches_query(job, offset, limit, after, keep, last)
             found = session.execute(query.add_columns(workbench.TAGS)).all()
             next_cursor = None
             if limit and len(found) == limit:
@@ -3827,7 +3985,9 @@ class Database:
             if job.diff_gone is None:
                 raise ValueError("The search has had no pass since it ran")
             since = max(after or 0, job.diff_mark or 0)
-            new = session.exec(job_matches_query(job, 0, limit, since)).all()
+            last = self._settled(session, job)
+            query = job_matches_query(job, 0, limit, since, last=last)
+            new = session.exec(query).all()
             gone = session.exec(
                 select(CatalogFile.path).where(
                     col(CatalogFile.id).in_(job.diff_gone)

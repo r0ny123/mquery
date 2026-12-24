@@ -1285,7 +1285,6 @@ def test_hunt_upgrade_preserves_duplicate_job_agents(tmp_path, hunt_schema):
 
 
 def test_hunt_downgrade_keeps_one_match_per_path(tmp_path, hunt_schema):
-    db = import_module("..db", __package__)
     engine, job_id, old_match = hunt_schema
     alembic(tmp_path, "upgrade", HUNT_OUTCOMES)
     schema = inspect(engine)
@@ -1319,28 +1318,23 @@ def test_hunt_downgrade_keeps_one_match_per_path(tmp_path, hunt_schema):
             .all()
         )
         for cid, path, count in (
-            (None, "raw\udcff", 0),
-            (ids[0], "raw\udcff", 1),
-            (ids[1], "raw\udcff", 1),
-            (ids[0], "raw\udcff", 0),
-            (ids[2], "catalog\udcff", 1),
-            (ids[3], "catalog\udcff", 1),
+            (None, b"raw\xff", 0),
+            (ids[0], b"raw\xff", 1),
+            (ids[1], b"raw\xff", 1),
+            (ids[0], b"raw\xff", 0),
+            (ids[2], b"catalog\xff", 1),
+            (ids[3], b"catalog\xff", 1),
         ):
-            hit = db.Match(
-                job_id=job_id,
-                catalog_file_id=cid,
-                file=path,
-                matches=["g:r"],
-                meta={},
-                context={},
+            added = c.execute(
+                text(
+                    "insert into match (job_id, catalog_file_id, file, "
+                    "matches, meta, context) "
+                    "values (:job, :cid, :file, '{g:r}', '{}', '{}') "
+                    "on conflict do nothing"
+                ),
+                {"job": job_id, "cid": cid, "file": path},
             )
-            assert (
-                c.execute(
-                    db.ADD_MATCHES,
-                    {"job": job_id, "matches": db.match_rows([hit])},
-                ).rowcount
-                == count
-            )
+            assert added.rowcount == count
         rows = c.execute(
             text("select id, catalog_file_id from match order by id")
         ).all()

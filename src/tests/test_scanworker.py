@@ -3,6 +3,7 @@ outside, and what it settles when the process is lost. The process
 itself is exercised in test_completion."""
 
 import hashlib
+import json
 import mmap
 import multiprocessing
 import os
@@ -17,8 +18,13 @@ from ..lib import filerecord, samples, yarax
 from ..plugins import PluginManager
 from ..tasks import opened_once
 
-MATCH = yarax.Outcome(yarax.MATCH, rules=("marker",), context={}, size=3)
+MATCH = yarax.Outcome(yarax.MATCH, size=3)
 NO_MATCH = yarax.Outcome(yarax.NO_MATCH, size=42)
+
+
+def sha256(row):
+    """The digest in the metadata of a match's row."""
+    return json.loads(row)["meta"]["sha256"]["display_text"]
 
 
 def test_slot_shows_the_file_in_flight():
@@ -51,7 +57,7 @@ def test_journal_reuses_its_file(tmp_path, monkeypatch):
     path = tmp_path / "journal"
     journal = scanworker.Journal(str(path))
     journal.start(["first", "second"])
-    journal.add(("first", MATCH, {"sha256": "ab"}))
+    journal.add(("first", MATCH, '{"meta": {"sha256": "ab"}}'))
     journal.add(("second", None, None))
     capacity = path.stat().st_size
     monkeypatch.setattr(
@@ -317,8 +323,7 @@ def test_a_large_match_is_hashed_once_while_its_stamp_holds(
         )
         results, error, new, *_ = scanworker.scan_batch(state, job, files, {})
         assert error is None
-        shown = [meta["sha256"]["display_text"] for _, _, meta in results]
-        assert shown == [
+        assert [sha256(row) for _, _, row in results] == [
             hashlib.sha256(path.read_bytes()).hexdigest()
             for path in (large, small)
         ]
@@ -356,7 +361,7 @@ def test_a_kept_hash_is_of_the_form_that_was_scanned(tmp_path, monkeypatch):
             state, job, [str(path)], {}
         )
         assert error is None
-        return results[0][2]["sha256"]["display_text"], new
+        return sha256(results[0][2]), new
 
     forms = [
         ({str(path): "original"}, hashlib.sha256(content).hexdigest()),
@@ -574,6 +579,25 @@ def test_a_pipe_in_place_of_a_small_file_is_not_waited_for(tmp_path, state):
     assert read == [None]
 
 
+def test_a_pipe_in_place_of_a_file_is_an_error(tmp_path):
+    path = tmp_path / "sample"
+    os.mkfifo(path)
+    failures = []
+
+    def read():
+        with opened_once(str(path)) as fd:
+            try:
+                with yarax.scan_open(fd, os.fstat(fd)):
+                    pass
+            except yarax.ReadFailed as failed:
+                failures.append(failed.outcome.reason)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert failures == ["not_a_regular_file"]
+
+
 @pytest.mark.parametrize("when", ("reading", "scanning", "extracting"))
 def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
     """One written while it is read is not the one the search was pinned
@@ -618,7 +642,6 @@ def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
     if when != "scanning":
         assert error[0] == "changed" and results == []
     else:
-        ((_, outcome, meta),) = results
+        ((_, outcome, row),) = results
         assert error is None and exact and outcome.kind == yarax.MATCH
-        shown = meta["sha256"]["display_text"]
-        assert shown == hashlib.sha256(b"needle").hexdigest()
+        assert sha256(row) == hashlib.sha256(b"needle").hexdigest()

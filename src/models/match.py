@@ -1,3 +1,5 @@
+import base64
+import json
 from sqlalchemy import (
     BigInteger,
     ForeignKey,
@@ -7,7 +9,16 @@ from sqlalchemy import (
     text,
 )
 from sqlmodel import SQLModel, Field, ARRAY, String, Column, JSON, Relationship
-from typing import List, Union, Dict, Any
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from ..lib.paths import decode_path, encode_path
 from ..models.job import Job
@@ -85,6 +96,38 @@ class Match(SQLModel, table=True):
             postgresql_where=text("catalog_file_id IS NOT NULL"),
         ),
     )
+
+
+class NewMatch(NamedTuple):
+    """A match to store: its row, as match_row makes it, and the catalog id
+    of its file."""
+
+    row: str
+    catalog_file_id: Optional[int] = None
+
+
+def match_row(
+    file: str,
+    meta: Dict[str, Any],
+    matches: Sequence[str],
+    context: Dict[str, Any],
+) -> str:
+    """A match as the JSON that Postgres reads it from. It is made once,
+    where the file was scanned."""
+    file_b64 = base64.b64encode(encode_path(file)).decode("ascii")
+    return json.dumps(
+        dict(file_b64=file_b64, meta=meta, matches=matches, context=context)
+    )
+
+
+def kept_row(range_id: int) -> str:
+    """The row of a match that a closed range has already."""
+    return f'{{"range_id":{range_id}}}'
+
+
+def match_rows(matches: Iterable[NewMatch]) -> str:
+    """The rows of `matches` as one JSON array."""
+    return f"[{','.join(match.row for match in matches)}]"
 
 
 class FileTag(SQLModel, table=True):

@@ -5,7 +5,6 @@ The first test only compiles the query. The rest run on Postgres
 """
 
 import importlib
-import json
 import sys
 from pathlib import Path
 
@@ -48,23 +47,6 @@ def test_match_keys_distinguish_catalog_hits_from_legacy_paths():
         "(job_id, catalog_file_id) WHERE catalog_file_id IS NOT NULL"
         in indexes["uq_match_job_catalog_file"]
     )
-    hits = [
-        Match(file="sample", meta={}, matches=["x:r"], context={}, job_id=1),
-        Match(
-            file="sample",
-            meta={},
-            matches=["x:r"],
-            context={},
-            job_id=1,
-            catalog_file_id=2**32,
-        ),
-    ]
-    assert [
-        row["catalog_file_id"] for row in json.loads(db.match_rows(hits))
-    ] == [
-        None,
-        2**32,
-    ]
 
 
 @pytest.fixture

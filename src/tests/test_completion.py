@@ -7,6 +7,7 @@ from hashlib import sha256
 import threading
 import time
 from asyncio import run
+from itertools import groupby
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,7 @@ from ..metadata import CandidateChanged
 from ..models.generation import CatalogFile
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
+from ..models.match import NewMatch, match_row
 from ..schema import QueryRequestSchema
 from .conftest import reset_database
 from .test_auth import parse_metrics, request
@@ -1135,10 +1137,14 @@ def test_concurrent_leases_never_share_a_step(hunt):
     assert len(hunt.steps(job_id, "claimed")) == 36
 
 
-def test_concurrent_workers_scan_every_file_once(hunt):
+@pytest.mark.parametrize("joined", [False, True])
+def test_concurrent_workers_scan_every_file_once(hunt, monkeypatch, joined):
+    if joined:  # Its batches are, as they are leased.
+        monkeypatch.setattr(dbmodule, "BATCH_SIZE", 10)
+        monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 10**8)
     hunt.files("a", 1000)
     hunt.files("b", 990)
-    job_id = hunt.submit()
+    job_id = hunt.submit(NARROW) if joined else hunt.submit()
     threads = [threading.Thread(target=hunt.drain) for _ in range(8)]
     for thread in threads:
         thread.start()
@@ -1156,7 +1162,239 @@ def test_concurrent_workers_scan_every_file_once(hunt):
     )
     batches = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert all((step.state, step.attempts) == ("done", 1) for step in batches)
+    assert not joined or len(batches) < 150
     assert len(hunt.db.get_job_matches(job_id).matches) == 1990
+    assert job.certificate["coverage_ok"]
+
+
+@pytest.fixture
+def fast(hunt, monkeypatch):
+    """A select of 30 batches of 10 files, 8 of them queued at a time, of
+    which the first is done: any number can be scanned in time."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 10)
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 8)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 10**12)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_, **k: 2)
+    hunt.files("a", 300)
+    hunt.job_id = hunt.submit(NARROW)
+    hunt.run_one()
+    hunt.run_one()
+    return hunt
+
+
+def batch_files(hunt, state=None):
+    return {
+        step.part: step.count
+        for step in hunt.steps(hunt.job_id, state)
+        if step.part >= 0
+    }
+
+
+def test_a_fast_select_joins_its_batches(fast):
+    """The next batch takes in the queued ones after it, and once it is
+    done, as many move up from behind the window."""
+    assert batch_files(fast, "queued") == {part: 10 for part in range(1, 9)}
+    fast.run_one()
+    assert batch_files(fast, "queued") == {2: 70, 9: 10}
+    claim = fast.lease()
+    assert (claim.part, len(claim.files), claim.count) == (2, 70, 70)
+    fast.run(claim)
+    assert batch_files(fast, "queued") == {n: 10 for n in range(9, 17)}
+    fast.drain()
+    job = fast.db.get_job(fast.job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        300,
+        300,
+    )
+    assert fast.scanned == fast.datasets["a"]
+    assert len(batch_files(fast)) < 12 and job.certificate["coverage_ok"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE jobdelivery SET attempts = 1 WHERE part = 4",
+        # Shared out by a slow batch, or listed by an old release.
+        "UPDATE jobdelivery SET start_offset = NULL, end_offset = NULL "
+        "WHERE part IN (4, 5)",
+        "UPDATE jobdelivery SET files = names, manifest_sha256 = digest "
+        "FROM (SELECT json_agg(name ORDER BY id) AS names, encode(sha256("
+        "string_agg(path, '\\x0a' ORDER BY id)), 'hex') AS digest FROM ("
+        "SELECT id, path, convert_from(path, 'UTF8') AS name "
+        "FROM catalogfile WHERE id BETWEEN 41 AND 50) AS f) AS f "
+        "WHERE part = 4",
+        # Of any size, or too large.
+        "UPDATE catalogfile SET size = NULL WHERE id = 45",
+        f"UPDATE catalogfile SET size = {1 << 30} WHERE id = 45",
+    ],
+)
+def test_batches_are_joined_only_up_to_an_odd_one(fast, change):
+    with fast.db.engine.begin() as connection:
+        connection.execute(text(change))
+    fast.run_one()
+    assert batch_files(fast, "queued") == {
+        2: 20,
+        **{part: 10 for part in range(4, 10)},
+    }
+    fast.drain()
+    job = fast.db.get_job(fast.job_id)
+    assert (job.status, job.files_processed) == (JobStatus.done, 300)
+    assert sorted(fast.scanned) == sorted(fast.datasets["a"])
+    assert batch_files(fast)[4] == 10
+
+
+@pytest.mark.parametrize("why", ["slow", "limited"])
+def test_a_slow_or_limited_select_keeps_its_batches(fast, monkeypatch, why):
+    """The limit is one of files scanned: a large batch would go past it."""
+    if why == "limited":
+        monkeypatch.setenv("MQUERY_YARA_LIMIT", "10000")
+        tasks.app_config.mquery.clear_cache()
+    else:
+        with fast.db.engine.begin() as connection:
+            connection.execute(text("UPDATE job SET scan_ns = 10 ^ 12"))
+    try:
+        fast.run_one()
+    finally:
+        monkeypatch.delenv("MQUERY_YARA_LIMIT", raising=False)
+        tasks.app_config.mquery.clear_cache()
+    assert batch_files(fast, "queued") == {part: 10 for part in range(2, 10)}
+
+
+def held(hunt, monkeypatch, claim):
+    """Run a batch in a thread that stops once its matches are added, right
+    before it locks the search. Returns what lets it go on, to its end."""
+    added, go = threading.Event(), threading.Event()
+    real = Database._claimed
+
+    def claimed(self, session, job_id, token, *args, **kwargs):
+        if token == claim.token:
+            added.set()
+            assert go.wait(20)
+        return real(self, session, job_id, token, *args, **kwargs)
+
+    monkeypatch.setattr(Database, "_claimed", claimed)
+    worker = threading.Thread(target=hunt.run, args=(claim,))
+    worker.start()
+
+    def finish():
+        go.set()
+        worker.join(20)
+        assert not worker.is_alive()
+
+    if not added.wait(10):
+        finish()
+        pytest.fail("The matches waited")
+    return finish
+
+
+def test_a_reader_who_pages_misses_no_match(hunt, monkeypatch):
+    """Workers add matches at the same time, so some can show before
+    others with lower ids. A reader gets those first."""
+    hunt.files("a", 150)
+    job_id = hunt.submit()
+    hunt.run_one()
+    with hunt.db.engine.begin() as connection:  # As in a pass.
+        connection.execute(text("UPDATE job SET diff_gone = '{}'"))
+    first, second, third = hunt.lease(), hunt.lease(), hunt.lease()
+    seen = []
+
+    def read_on():
+        count, after = len(seen), seen[-1]["id"] if seen else 0
+        diff = hunt.db.get_job_diff(job_id, after=after)["new"]
+        while after is not None:
+            page = hunt.db.get_job_matches(job_id, limit=20, after=after)
+            seen.extend(page.matches)
+            after = page.next_cursor
+        rest = hunt.db.get_job_matches(job_id, offset=count).matches
+        assert rest == seen[count:]
+        assert [new["id"] for new in diff] == [match["id"] for match in rest]
+        return [match["file"] for match in rest]
+
+    hunt.run(first)
+    assert read_on() == first.files
+    finish = held(hunt, monkeypatch, second)
+    hunt.run(third)
+    job = hunt.db.get_job(job_id)
+    assert job.files_matched == 100
+    assert read_on() == []
+    job.status = JobStatus.incomplete  # Read just before it ran again.
+    with hunt.db.session() as session:
+        assert hunt.db._settled(session, job) == seen[-1]["id"]
+    finish()
+    assert read_on() == second.files + third.files
+    assert hunt.db.get_job(job_id).status == JobStatus.done
+
+
+def test_the_matches_of_a_batch_stay_together(hunt):
+    """In the list, whatever workers add at the same time."""
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    start = threading.Barrier(4)
+    batches = [[f"{name}/{i}" for i in range(1500)] for name in "abcd"]
+
+    def add(files):
+        rows = [NewMatch(match_row(file, {}, ["r"], {})) for file in files]
+        with hunt.db.session() as session:
+            start.wait(10)
+            hunt.db._add_first(session, job_id, rows)
+            session.commit()
+
+    threads = [threading.Thread(target=add, args=(b,)) for b in batches]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    files = [m["file"] for m in hunt.db.get_job_matches(job_id).matches]
+    listed = [list(some) for _, some in groupby(files, key=lambda f: f[0])]
+    assert sorted(listed) == batches
+
+
+def test_matches_are_added_while_the_search_is_locked(hunt, monkeypatch):
+    """That takes longer than the rest of an acknowledgement, which waits
+    for the ones before."""
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    with hunt.db.session() as session:
+        assert hunt.db._job_for_update(session, job_id)
+        finish = held(hunt, monkeypatch, claim)
+    finish()
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_matched) == (JobStatus.done, 1)
+
+
+@pytest.mark.parametrize("end", ["removed before", "removed", "cancelled"])
+def test_no_match_outlives_its_search(hunt, monkeypatch, end):
+    hunt.files("a", 60)
+    job_id = hunt.submit()
+    hunt.run_one()
+    claim = hunt.lease()
+    if end == "removed before":
+        execute_yara = tasks.Agent.execute_yara
+
+        def scan(agent, *args):
+            outcomes = execute_yara(agent, *args)
+            hunt.db.remove_query(job_id)
+            return outcomes
+
+        monkeypatch.setattr(tasks.Agent, "execute_yara", scan)
+        hunt.run(claim)
+    else:
+        finish = held(hunt, monkeypatch, claim)
+        call = getattr(
+            hunt.db, "cancel_job" if end == "cancelled" else "remove_query"
+        )
+        thread = threading.Thread(target=call, args=(job_id,))
+        thread.start()  # A removal waits until the batch is recorded.
+        thread.join(0.3)
+        finish()
+        thread.join(10)
+        assert not thread.is_alive()
+    with hunt.db.engine.connect() as connection:
+        count = text("SELECT count(*) FROM match")
+        assert connection.execute(count).scalar() == 0
 
 
 def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):

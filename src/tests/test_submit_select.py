@@ -2,6 +2,7 @@
 up as a worker's select would leave it, or is left to one."""
 
 import os
+import time
 from threading import Thread
 
 import pytest
@@ -114,6 +115,37 @@ def test_a_submission_takes_over_verdicts(small):
     # The stored candidates are answered, the raw one is scanned again.
     assert (job.candidates_reused, job.total_files) == (3, 1)
     assert job.certificate["coverage_ok"]
+
+
+def test_a_repeat_has_few_batches(small, monkeypatch):
+    """Its files have verdicts from before, so next to none are scanned. A
+    file it is the first to scan says nothing about the others."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+
+    def batches(rule=HIT):
+        job_id = small.submit(rule)
+        small.drain()
+        found = [m["meta"] for m in small.db.get_job_matches(job_id).matches]
+        assert len(found) == small.db.get_job(job_id).files_matched
+        with small.db.engine.connect() as connection:
+            counts = connection.execute(
+                text(
+                    "SELECT array_agg(d.count ORDER BY part) FROM jobdelivery d "
+                    "JOIN job ON job_id = internal_id "
+                    "WHERE part >= 0 AND job.id = :job"
+                ),
+                {"job": job_id},
+            ).scalar_one()
+        certified(small, job_id)
+        return counts, sorted(m["sha256"]["display_text"] for m in found)
+
+    small.add_files([(f"raw{i}", b"HIT! %d" % i) for i in range(6)])
+    time.sleep(0.05)
+    first, found = batches()
+    assert (first, len(found)) == ([2, 2, 2, 2, 2], 9)
+    assert batches() == ([7], found)
+    small.add_files([("late", b"HIT! late")])
+    assert batches()[0] == [2, 2, 2, 2]
 
 
 def test_a_submission_waits_for_a_revocation_in_flight(small):

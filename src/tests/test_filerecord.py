@@ -3,6 +3,7 @@ size) must match exactly what a fresh scan of the whole file matches."""
 
 import hashlib
 import importlib
+import json
 import os
 import struct
 import time
@@ -223,7 +224,8 @@ def records(env, monkeypatch):
 
 
 def outcomes(env, files, source=SOURCE):
-    """A worker's scan of a batch of `files`: the outcome of each."""
+    """A worker's scan of a batch of `files`: the outcome of each, with
+    the rules of its match row."""
     agent = object.__new__(tasks.Agent)
     agent.db = env.db
     # Pinned well after the samples were written.
@@ -247,7 +249,12 @@ def outcomes(env, files, source=SOURCE):
             agent.records(job, files),
         )
     )
-    return {name: outcome for name, outcome, _ in results}
+    return {
+        name: outcome._replace(rules=json.loads(row)["matches"])
+        if row
+        else outcome
+        for name, outcome, row in results
+    }
 
 
 def scan(env, files, source=SOURCE):
@@ -255,7 +262,7 @@ def scan(env, files, source=SOURCE):
     found = outcomes(env, files, source)
     assert all(outcome and outcome.is_verdict for outcome in found.values())
     return {
-        name: list(outcome.rules)
+        name: outcome.rules
         for name, outcome in found.items()
         if outcome.kind == yarax.MATCH
     }

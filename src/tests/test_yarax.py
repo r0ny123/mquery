@@ -60,6 +60,9 @@ class FakeScanner:
     def max_matches_per_pattern(self, cap):
         self.calls.append(("cap", cap))
 
+    def fast_scan_keep_first(self, on):
+        self.calls.append(("keep_first", on))
+
     def set_global(self, name, value):
         self.calls.append(("global", name, value))
 
@@ -484,6 +487,21 @@ def test_match_and_no_match():
     assert scanner.scanners_built == 1
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    ['"AB" nocase', '"ab" xor', '"ab" ascii wide', "/a.{4}late|ab/"],
+)
+def test_a_context_shows_the_first_match_in_the_file(pattern):
+    # The regular expression's first match is found after the one inside it.
+    data = b"..a_ab_late AB `c a\0b\0 ab"
+    rules = yarax.compile_rules(
+        "rule r { strings: $a = %s condition: $a }" % pattern
+    ).rules
+    every_match = yara_x.Scanner(rules).scan(data).matching_rules
+    outcome = yarax.FileScanner(rules).scan(data)
+    assert outcome.context == yarax.match_context(data, every_match)
+
+
 def test_engine_timeout_is_a_timeout():
     scanner, made = fake_scanner(fail=yara_x.TimeoutError("timeout"))
     outcome = scanner.scan(b"abc")
@@ -584,6 +602,7 @@ def test_every_scan_sets_timeout_cap_and_all_globals():
     scanner.scan(b"1", {"extension": "", "filename": "b"})
     assert len(made) == 1
     assert made[0].calls == [
+        ("keep_first", True),
         ("timeout", 7),
         ("cap", 7),
         ("global", "extension", ".exe"),
@@ -687,12 +706,13 @@ def test_cap_bound_was_checked_for_the_installed_engine():
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
 
 
-def test_no_scan_file_and_no_fast_scan_in_the_worker():
+def test_no_scan_file_and_no_plain_fast_scan_in_the_worker():
     # scan_file takes the size from stat and trusts a short read, and
-    # fast_scan drops match context. Neither belongs in this module.
+    # fast_scan can miss the first match, which a context shows. Neither
+    # belongs in this module.
     with open(yarax.__file__) as source:
         code = source.read()
-    assert ".scan_file" not in code and ".fast_scan" not in code
+    assert ".scan_file" not in code and ".fast_scan(" not in code
 
 
 def test_non_utf8_filename_external_in_scan_process_and_sweep(
@@ -770,7 +790,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.2")
+    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.3")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -780,7 +800,7 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
     monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.2")
+    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.3")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]
@@ -1119,14 +1139,15 @@ def test_a_child_lost_mid_request_costs_only_the_file_it_was_on(
     for index in range(6):
         folder = tmp_path / str(index)
         folder.mkdir()
-        path = folder / "sample.bin"
-        if index == 2:
-            os.mkfifo(path)  # the child blocks opening it
+        path, stuck = folder / "sample.bin", index == 2
+        if stuck:  # the child blocks opening its pack
+            os.mkfifo(folder / "0.pack")
+            path = folder / "0.pack" / "0+18" / "sample.bin"
         else:
             path.write_bytes(b"marker" if index % 2 else b"clean")
         externals = yarax.externals_for(str(path), admission.options())
         requests.append(
-            (sweep.ScanPath(str(path), str(path), 0, 0, False), externals)
+            (sweep.ScanPath(str(path), str(path), 0, 0, stuck), externals)
         )
     monkeypatch.setattr(engine, "limit", lambda: 2)
     results = []
