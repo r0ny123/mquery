@@ -1139,14 +1139,15 @@ def test_a_child_lost_mid_request_costs_only_the_file_it_was_on(
     for index in range(6):
         folder = tmp_path / str(index)
         folder.mkdir()
-        path = folder / "sample.bin"
-        if index == 2:
-            os.mkfifo(path)  # the child blocks opening it
+        path, stuck = folder / "sample.bin", index == 2
+        if stuck:  # the child blocks opening its pack
+            os.mkfifo(folder / "0.pack")
+            path = folder / "0.pack" / "0+18" / "sample.bin"
         else:
             path.write_bytes(b"marker" if index % 2 else b"clean")
         externals = yarax.externals_for(str(path), admission.options())
         requests.append(
-            (sweep.ScanPath(str(path), str(path), 0, 0, False), externals)
+            (sweep.ScanPath(str(path), str(path), 0, 0, stuck), externals)
         )
     monkeypatch.setattr(engine, "limit", lambda: 2)
     results = []
