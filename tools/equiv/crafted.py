@@ -12,6 +12,7 @@ import random
 import re._constants as sre_c
 import re._parser as sre_parse
 
+import signed_pe
 import yara_x
 from irev import _M, GEAR, Chunker
 
@@ -1169,6 +1170,7 @@ def generate(seed=20261205, nfuzz=0, windows=(256,), avg=4096):
     for w in windows:
         cases += near_cases(SEED, w, avg)
     cases += near_fixed()
+    cases += named_cases()
     seen = set()
     res = []
     for cid, grp, rule, data in cases:
@@ -1474,4 +1476,68 @@ def near_fixed():
                 b"OK",
             ),
         ]
+    ]
+
+
+# ---- values of a module field ------------------------------------------------
+
+
+def named_cases():
+    """Rules on the values of one PE file, each true for it. The cuts of the
+    certificate's subject take in every place where the text that YARA-X
+    prints is not what the file holds."""
+    data = signed_pe.pe_file()
+    subject, serial = signed_pe.SUBJECT, signed_pe.SERIAL
+    lower = "".join(c.lower() for c in subject)
+    conditions = [
+        f'pe.signatures[0].subject {op} "{_esc(text[i : i + n].encode())}"'
+        for op, text in (("contains", subject), ("icontains", lower))
+        for n in (3, 5, 8, 13, 21, 34)
+        for i in range(len(text) - n + 1)
+    ]
+    conditions += [
+        f'pe.signatures[0].subject == "{_esc(subject.encode())}"',
+        f'"{_esc(lower.encode())}" iequals pe.signatures[0].subject',
+        'pe.signatures[0].subject startswith "/C=US/O=Foo Bar Ltd"',
+        'pe.signatures[0].subject iendswith " tools"',
+        'for any s in pe.signatures : (s.issuer endswith "/CN=Example Root CA")',
+        f'pe.signatures[0].serial == "{serial}"',
+        f'"{serial.upper()}" iequals pe.signatures[0].certificates[0].serial',
+        'for any c in pe.signatures[0].signer_info.chain : (c.serial contains "a2:b3:c4")',
+        'pe.signatures[0].serial contains "1:a2:b3:c"',
+        'pe.imports("KERNEL32.DLL", "createremotethread")',
+        'pe.imports("kernel32.dll", "OrderBook")',
+        'pe.imports(pe.IMPORT_ANY, "kernel32.dll", "CreateRemoteThread")',
+        'pe.imports("kernel32.dll") == 2',
+        "pe.imports(/kernel32.dll/i, /Create/) > 0",
+        # Imported by number: these names are not in the file.
+        'pe.imports("ws2_32.dll", "send")',
+        'pe.imports("plain.dll", "ord7")',
+        'pe.imports("plain.dll", 7) and pe.imports("WS2_32.dll", 19)',
+        'pe.exports("reflectiveloader")',
+        'pe.dll_name == "Stage-2.dll" and pe.dll_name icontains "STAGE"',
+        r'pe.pdb_path contains "Kit \xff\\Rel" and pe.pdb_path icontains "KIT \xff\\REL"',
+        'pe.pdb_path iendswith "KIT.PDB"',
+        'pe.sections[0].name == ".boxed" and pe.sections[0].full_name == ".boxed"',
+        'pe.section_index(".boxed") == 0',
+        r'pe.resources[0].type_string == "L\x00O\x00A\x00D\x00E\x00R\x00"',
+        r'for any r in pe.resources : (r.name_string startswith "f\x00i\x00")',
+        'pe.version_info["CompanyName"] endswith "tz Kiosk Ltd"',
+        # What was no UTF-16 in the file is U+FFFD in the value.
+        r'for any k, v in pe.version_info : (v == "G\xc3\xb6rli\xef\xbf\xbdtz Kiosk Ltd")',
+        r'pe.version_info["CompanyName"] icontains "TZ \xe2\x84\xaaIOSK"',
+        'for any v in pe.version_info_list : (v.value == "a/b=c#d")',
+        "uint32(0x3c) == 0x40 and uint32be(0x40) == 0x50450000",
+        "uint32(0x200) == 0x72430000 and int32be(0x204) == 0x65617465",
+        "uint64(0x204) == 0x6f6d655265746165",
+        "for any i in (0..16) : (uint32(0x200 + i) == 0x65746165)",
+    ]
+    return [
+        (
+            f"named/{i}",
+            "module",
+            f'import "pe" rule r {{ condition: {condition} }}',
+            data,
+        )
+        for i, condition in enumerate(conditions)
     ]

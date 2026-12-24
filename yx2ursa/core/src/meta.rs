@@ -84,7 +84,7 @@ type Check = Result<(), &'static str>;
 
 /// Width in bytes of a built-in data reader: (u)int8..64, float32/64, with
 /// an optional `be` suffix.
-fn reader_width(name: &str) -> Option<i64> {
+pub(crate) fn reader_width(name: &str) -> Option<i64> {
     let base = name.strip_suffix("be").unwrap_or(name);
     let (bits, floats) = if let Some(bits) = base.strip_prefix("uint") {
         (bits, false)
@@ -100,7 +100,7 @@ fn reader_width(name: &str) -> Option<i64> {
 }
 
 /// Value of an integer expression made of literals only.
-fn constant(e: &Expr) -> Option<i64> {
+pub(crate) fn constant(e: &Expr) -> Option<i64> {
     let fold = |n: &ast::NAryExpr, f: fn(i64, i64) -> Option<i64>| {
         let mut ops = n.operands().map(constant);
         let first = ops.next()??;

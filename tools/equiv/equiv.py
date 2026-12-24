@@ -67,7 +67,9 @@ from check import (  # noqa: E402
 )
 from irev import Chunker  # noqa: E402
 
-MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size"]
+# The fuzz generator makes no rule on a module value: only the cases do.
+CASES_ONLY = ["rdn", "ordinal"]
+MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size", *CASES_ONLY]
 
 
 def load_regressions(path=os.path.join(HERE, "regressions.jsonl")):
@@ -203,7 +205,8 @@ def cmd_mutation(a):
         t = time.time()
         backend, units = near(a, m)
         r = Report(f"mutation {m}", units)
-        run_fuzz(a.sources, a.seed, backend, r, stop_on_fn=True)
+        if m not in CASES_ONLY:
+            run_fuzz(a.sources, a.seed, backend, r, stop_on_fn=True)
         used = max(used, r.stats["sources"])
         where = "fuzz"
         if not r.n_false_negatives():
@@ -229,6 +232,8 @@ def cmd_mutation(a):
     backend, units = near(a)
     r = Report(f"mutation control, no switch, {used} sources", units)
     run_fuzz(used, a.seed, backend, r)
+    if regressions:
+        run_cases(regressions, backend, r)
     if r.n_failures():
         r.print()
         print("the debug build fails without a planted bug")
