@@ -1211,6 +1211,7 @@ def test_slow_files_together_do_not_time_the_batch_out(
     """Each file has its own time: three that each take about all of
     it, in a batch whose step allows less than all three together, end
     with a timeout each, and the file after them is scanned."""
+    monkeypatch.setattr(tasks, "SHARE_AFTER", 60)
     monkeypatch.setenv("QUEUE_JOB_TIMEOUT", "6")
     tasks.app_config.queue.clear_cache()
     monkeypatch.setenv("YARAX_SCAN_TIMEOUT", "2")
@@ -1233,6 +1234,125 @@ def test_slow_files_together_do_not_time_the_batch_out(
     assert match["file"] == after
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]
     assert all(e[1].startswith("timeout:") for e in batch.exceptions)
+
+
+@pytest.mark.parametrize("narrow", [True, False])
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_slow_batch_shares_the_files_it_has_not_reached(
+    hunt, monkeypatch, narrow, workers
+):
+    """Every file is scanned once, also when each batch gives files back
+    while the stream it came from is read on."""
+    monkeypatch.setattr(tasks, "SHARE_AFTER", 0)
+    for name, value in dict(
+        BATCH_SIZE=5, BATCH_WINDOW=2, STREAM_REFILL=2
+    ).items():
+        monkeypatch.setattr(dbmodule, name, value)
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_, **k: workers)
+    hunt.files("a", 33)
+    job_id = hunt.submit(**({"raw_yara": NARROW} if narrow else {}))
+    hunt.run_one()
+    hunt.run_one()
+    (first,) = [s for s in hunt.steps(job_id, "done") if s.part >= 0]
+    assert (first.count, len(first.candidate_ids)) == (1, 1)
+    batches = [s for s in hunt.steps(job_id) if s.part >= 0]
+    shared = [s.count for s in batches if s.end_offset is None]
+    assert shared == ([1, 4] if workers == 1 else [1, 2, 2])
+    most = 0
+    while hunt.run_one():
+        batches = [s for s in hunt.steps(job_id, "queued") if s.part >= 0]
+        most = max(most, sum(s.end_offset is not None for s in batches))
+    # Shared batches bring up no more than whole ones would.
+    assert most <= 3
+    job = hunt.db.get_job(job_id)
+    assert (job.status, job.files_processed, job.files_matched) == (
+        JobStatus.done,
+        33,
+        33,
+    )
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+
+
+def test_a_slow_search_makes_way_for_the_others(
+    hunt, scan_process, monkeypatch, tmp_path
+):
+    """A worker on a file that takes long gives the batch back if other
+    searches wait, unless its batch is the oldest such one."""
+    monkeypatch.setattr(tasks, "SHARE_AFTER", 0.5)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    slow_id, _ = submit_slow(hunt, tmp_path, 3)
+    hunt.run_one()  # Its select.
+    oldest, batch = hunt.lease(), hunt.lease()
+    crowded = hunt.db.crowded
+    assert not crowded(slow_id, oldest.token, 2)
+    assert not crowded(slow_id, batch.token, 2)
+    assert {s.lane for s in hunt.steps(slow_id) if s.part >= 0} == {2}
+    other = hunt.submit("rule r { condition: filesize == 6 }")
+    hunt.run_one()
+    with hunt.db.session() as session:
+        session.execute(text("update jobdelivery set queued_at = queued_at-9"))
+        session.commit()
+    assert not crowded(slow_id, oldest.token, 2)
+    assert crowded(slow_id, batch.token, 2)
+    with hunt.db.session() as session:  # Not for another slow search.
+        mark = text("update jobdelivery set lane = :l where state = 'done'")
+        session.execute(mark, dict(l=2))
+        session.commit()
+        assert not crowded(slow_id, batch.token, 2)
+        session.execute(mark, dict(l=1))
+        session.commit()
+    started = time.monotonic()
+    hunt.run(batch)
+    assert time.monotonic() - started < 10
+    (again,) = [s for s in hunt.steps(slow_id, "queued") if s.part >= 0]
+    assert (again.count, again.attempts, again.lane) == (2, 0, 2)
+    assert again.candidate_ids == batch.ids
+    assert hunt.lease().job.id == other
+
+
+def test_a_slow_search_stays_behind_the_others(hunt, monkeypatch):
+    """Past its lane's budget it goes to the next lane, but its steps
+    stay in the last one. One that has waited long goes up, not all."""
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 5)
+    monkeypatch.setattr(tasks, "SHARE_AFTER", 0)
+    hunt.files("a", 20)
+    job_id = hunt.submit(NARROW)
+    hunt.run_one()
+    with hunt.db.session() as session:
+        session.execute(
+            text("update job set lane = 'interactive', byte_budget = 1")
+        )
+        session.commit()
+    hunt.run_one()
+    assert hunt.db.get_job(job_id).lane == "batch"
+
+    def queued():
+        return [s.lane for s in hunt.steps(job_id, "queued")]
+
+    assert set(queued()) == {2}
+    for _ in range(2):
+        hunt.db.watch_searches(hunt.db.now() + 100)
+        assert sorted(queued())[:2] == [1, 2]
+
+
+def test_a_cancelled_search_gives_its_worker_back(
+    hunt, scan_process, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(tasks, "BEAT", 0.5)
+    job_id, _ = submit_slow(hunt, tmp_path, 5)
+    hunt.run_one()
+    claim = hunt.lease()
+    timer = threading.Timer(1, hunt.db.cancel_job, [job_id])
+    timer.start()
+    started = time.monotonic()
+    hunt.run(claim)
+    assert time.monotonic() - started < 10  # One file alone takes 30.
+    assert scanworker._process.process is None
+    assert hunt.db.get_job(job_id).status == JobStatus.cancelled
+    # And its process is fit for the next search.
+    job_id = hunt.submit("rule r { condition: filesize == 6 }")
+    hunt.drain()
+    assert hunt.db.get_job(job_id).files_matched == 1
 
 
 def test_watchdog_must_wait_for_the_engine_timeout(monkeypatch):

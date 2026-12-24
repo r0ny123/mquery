@@ -787,6 +787,8 @@ def test_searches_find_what_the_model_has(soak):
     seconds = float(os.environ.get("MQUERY_SOAK_SECONDS", "0"))
     end, last = time.monotonic() + seconds, seed + 40
     while time.monotonic() < end if seconds else seed < last:
+        # Every other program has only slow batches, which are shared.
+        soak.setattr(tasks, "SHARE_AFTER", 60 * (seed % 2))
         if why := soak.fails(program(seed)):
             short = soak.shrink(program(seed), why)
             pytest.fail(
