@@ -1,5 +1,3 @@
-from alembic.config import Config
-from alembic import command
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
@@ -1085,6 +1083,12 @@ class Database:
     def _notify(self, session: Session) -> None:
         """Wake idle workers once this transaction commits."""
         session.execute(text(f"NOTIFY {jobqueue.CHANNEL}"))
+
+    def wake_indexers(self) -> None:
+        """Have idle indexers look for new catalog files now."""
+        with self.session() as session:
+            session.execute(text(f"NOTIFY {jobqueue.FILES_ADDED}"))
+            session.commit()
 
     def _datasets(self, job: Job):
         return (
@@ -3812,6 +3816,10 @@ class Database:
             connection.execute(text("SELECT 1"))
 
     def alembic_upgrade(self) -> None:
+        # Only a server start migrates: no other command waits for this.
+        from alembic import command
+        from alembic.config import Config
+
         config_file = Path(__file__).parent / "alembic.ini"
         alembic_cfg = Config(str(config_file))
         # alembic.ini's logging setup is for the command line; here it
@@ -4177,17 +4185,15 @@ class Database:
         built_segment: Optional[Path] = None,
     ) -> IndexGeneration:
         """Make the given segments the group's current generation. Each
-        segment is verified here; searches then only check its digest and
-        the pages they read.
+        segment is verified here, except for the indexer's fresh
+        `built_segment`, which waits for the idle scrub; searches then only
+        check its digest and the pages they read.
         The segments and `not_indexed` must cover the group's catalog ids
         up to `watermark` exactly once. Refuses a watermark that goes back or
         past the catalog, since a later catalog id could then fall below
-        it. The indexer may pass its fresh `built_segment` for checksum
-        verification before a full idle scrub. With `expected` (a
-        generation id, or 0 for none), refuses
-        unless that generation is still current, and trusts a segment
-        given as the same SegmentSpec as in its manifest without verifying
-        it again.
+        it. With `expected` (a generation id, or 0 for none), refuses
+        unless that generation is still current, and trusts a segment given
+        as the same SegmentSpec as in its manifest without verifying it.
 
         Without `expected` (an import or a recovery), every id is checked
         against the catalog. With it, the expected generation was checked
@@ -4221,7 +4227,7 @@ class Database:
                     path = item.path if isinstance(item, SegmentSpec) else item
                     _make_read_only(path)
                     spec, segment = indexbackend.verify_segment(
-                        path, checksums_only=path == built_segment
+                        path, built=path == built_segment
                     )
                     fresh.append(segment)
                 manifest[field].append(spec._asdict())

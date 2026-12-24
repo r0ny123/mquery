@@ -92,15 +92,9 @@ def stamp(info: os.stat_result) -> str:
     written once: a write through a shared memory mapping can change the
     bytes and leave all of these as they were.
     """
-    return ":".join(
-        str(v)
-        for v in (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_mtime_ns,
-            info.st_ctime_ns,
-        )
+    return (
+        f"{info.st_dev}:{info.st_ino}:{info.st_size}"
+        f":{info.st_mtime_ns}:{info.st_ctime_ns}"
     )
 
 

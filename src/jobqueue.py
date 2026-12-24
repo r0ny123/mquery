@@ -13,6 +13,8 @@ from typing import Any, Callable, Generator, Optional
 from sqlalchemy.engine import Engine
 
 CHANNEL = "mquery_queue"
+# For the indexers: an add has registered its last file.
+FILES_ADDED = "mquery_files_added"
 # Seconds an idle worker waits before it looks for work again, when no
 # notification woke it up earlier (one may have been missed).
 POLL_SECONDS = 1.0
@@ -105,14 +107,15 @@ def serve(
 
 
 class Waiter:
-    """Sleep until new work is queued (Postgres NOTIFY) or `timeout`
-    passes.
+    """Sleep until new work is queued (a Postgres NOTIFY on `channel`) or
+    `timeout` passes.
 
     The LISTEN connection is switched to autocommit, so it never goes
     back to the engine's pool: closing it closes it for good."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, channel: str = CHANNEL) -> None:
         self.engine = engine
+        self.channel = channel
         self.connection: Optional[Any] = None
 
     def _listen(self):
@@ -122,7 +125,7 @@ class Waiter:
                 dbapi: Any = connection.dbapi_connection
                 dbapi.autocommit = True
                 with dbapi.cursor() as cursor:
-                    cursor.execute(f"LISTEN {CHANNEL}")
+                    cursor.execute(f"LISTEN {self.channel}")
             except BaseException:
                 _discard(connection)
                 raise

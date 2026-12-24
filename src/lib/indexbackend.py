@@ -179,21 +179,19 @@ def open_segment_file(module: Any, path: str | Path) -> Any:
 def verify_segment(
     path: str | Path,
     *,
-    checksums_only: bool = False,
+    built: bool = False,
 ) -> Tuple[SegmentSpec, Any]:
     """Check a segment's contents through. Gives its manifest entry and
-    the open segment. Refuses a slice, which
-    cannot answer every query. A freshly built segment can skip decoding
-    its postings and directories until the idle scrub."""
+    the open segment. Refuses a slice, which cannot answer every query. One
+    just `built` is not read through: each page has a checksum, checked when
+    the page is first read, and the idle scrub takes new segments first."""
     identity = _identity(str(path))
 
     def check(segment: Any) -> Any:
         if segment.capabilities & CAP_SLICE:
             raise ValueError("it holds only a slice of gram space")
-        verify = segment.verify
-        if checksums_only:
-            verify = getattr(segment, "verify_checksums", verify)
-        verify()
+        if not built:
+            segment.verify()
         return segment
 
     def check_with_copy(module: Any) -> Any:

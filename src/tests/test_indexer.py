@@ -50,6 +50,7 @@ indexbackend = importlib.import_module(f"{_pkg}.lib.indexbackend")
 metadata = importlib.import_module(f"{_pkg}.metadata")
 reuse = importlib.import_module(f"{_pkg}.reuse")
 indexer = importlib.import_module(f"{_pkg}.indexer")
+jobqueue = importlib.import_module(f"{_pkg}.jobqueue")
 livehunt = importlib.import_module(f"{_pkg}.livehunt")
 samples = importlib.import_module(f"{_pkg}.lib.samples")
 samplestore = importlib.import_module(f"{_pkg}.samplestore")
@@ -452,10 +453,10 @@ def test_compaction_inputs_use_one_size_class_and_limit_rewrites():
 
     opts = Options()
     assert 16 <= opts.min_merge <= 32
-    assert opts.batch_size > 10_000 and opts.batch_mib >= 16 * 1024
+    assert opts.batch_size > 10_000 and opts.batch_mib is None
     # Equal full batches plus a small tail, as in a one-time bulk load.
-    batches = 1020
-    full = 32 << 30
+    batches = 32 * 32 - 4
+    full = 2 << 30
     sizes, written = [], batches
     for _ in range(batches):
         sizes.append(spec(full))
@@ -900,7 +901,7 @@ def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
 
     monkeypatch.setattr(indexer, "step", busy_step)
     monkeypatch.setattr(indexer, "time", lambda: clock[0])
-    monkeypatch.setattr(indexer, "Database", lambda: None)
+    monkeypatch.setattr(indexer, "Database", MagicMock)
     with pytest.raises(KeyboardInterrupt):
         indexer.indexer_main("g", opts, 5.0, once=False)
     # Both segments were scrubbed though the indexer never went idle; one
@@ -932,7 +933,6 @@ def test_batches_end_at_a_byte_bound():
     rows = [
         (i, f"f{i}", None, size) for i, size in enumerate([mib, None, mib])
     ]
-    assert indexer.bounded(rows, None) == rows
     assert indexer.bounded(rows, 3) == rows
     assert indexer.bounded(rows, 2) == rows
     assert indexer.bounded(rows, 1) == rows[:1]
@@ -1027,9 +1027,9 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
     real_verify = indexbackend.verify_segment
     modes = []
 
-    def track_verify(path, *, checksums_only=False):
-        modes.append(checksums_only)
-        return real_verify(path, checksums_only=checksums_only)
+    def track_verify(path, *, built=False):
+        modes.append(built)
+        return real_verify(path, built=built)
 
     monkeypatch.setattr(indexbackend, "verify_segment", track_verify)
     with pytest.raises(RuntimeError, match="stop-before-db"):
@@ -1062,12 +1062,47 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
             return True
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(indexer, "Database", lambda: None)
+    monkeypatch.setattr(indexer, "Database", MagicMock)
     monkeypatch.setattr(indexer, "step", step)
     monkeypatch.setattr(indexer, "sleep", sleeps.append)
     with pytest.raises(KeyboardInterrupt):
         indexer.indexer_main("g", Options(), 5.0, once=False)
     assert sleeps == [10.0, 20.0, 10.0]
+
+
+def test_an_add_wakes_the_idle_indexer(ursadb_env, tmp_path, monkeypatch):
+    """Files are looked for when an add ends, but one add at a time does
+    not make a segment each: an interval starts one at most."""
+    db, clock, looks = ursadb_env.db, [0.0], []
+    worked = [False, True, False, False]
+    sample = tmp_path / "sample"
+    sample.write_bytes(b"abcdef")
+
+    class Waiter(jobqueue.Waiter):
+        def wait(self, timeout):
+            self._listen()
+            if len(looks) in (1, 3):
+                indexer.main(["add", "default", str(sample), "--force"])
+            super().wait(timeout)
+
+    def step(db, group, opts):
+        looks.append(clock[0])
+        if len(looks) == len(worked):
+            raise KeyboardInterrupt
+        return worked[len(looks) - 1]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(indexer, "Database", lambda: db)
+    monkeypatch.setattr(indexer, "step", step)
+    monkeypatch.setattr(indexer, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(indexer, "sleep", sleep)
+    monkeypatch.setattr(jobqueue, "Waiter", Waiter)
+    monkeypatch.setattr(indexer.Scrubber, "tick", lambda self: None)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.indexer_main("default", Options(), 60.0, once=False)
+    assert looks == [0.0, 0.0, 0.0, 60.0]
 
 
 # --- Postgres + real ursadb tests and drills ---
@@ -1188,9 +1223,9 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
     verified = []
     real_verify = indexbackend.verify_segment
 
-    def counting_verify(path, **kwargs):
-        verified.append(path)
-        return real_verify(path, **kwargs)
+    def counting_verify(path, *, built=False):
+        verified.append((Path(path).name.split("-")[0], built))
+        return real_verify(path, built=built)
 
     monkeypatch.setattr(indexbackend, "verify_segment", counting_verify)
     opts = ursadb_env.opts(batch_size=2, min_merge=2, keep_generations=50)
@@ -1206,6 +1241,15 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
         gens = session.exec(
             select(IndexGeneration).order_by(IndexGeneration.generation)
         ).all()
+    # Only what a merge wrote is read through before it is published. The
+    # others wait for the scrub.
+    assert set(verified) == {("delta", True), ("compact", False)}
+    due = [
+        spec
+        for spec in indexer._retained_specs(ursadb_env.db, "default")
+        if not indexbackend.scrub_state(spec.path).last
+    ]
+    assert due and all("/delta-" in spec.path for spec in due)
     newest = [Path(g.manifest["base_segments"][-1]["path"]).name for g in gens]
     assert any(name.startswith("compact-") for name in newest)
     assert all(len(g.manifest["base_segments"]) <= 4 for g in gens)
@@ -1663,7 +1707,9 @@ def test_pieces_of_another_build_are_dropped(ursadb_env, tmp_path):
 
 def test_a_damaged_page_fails_the_search(ursadb_env):
     ursadb_env.add_files([("a", b"NEEDLE_1 " * 50), ("b", b"other " * 50)])
-    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    # One worker, as several write the rows in no fixed order.
+    opts = ursadb_env.opts(workers=1)
+    indexer.drain(ursadb_env.db, "default", opts)
     (spec,) = indexer._retained_specs(ursadb_env.db, "default")
     data = bytearray(Path(spec.path).read_bytes())
     data[4096:8192] = bytes(byte ^ 0xFF for byte in data[4096:8192])
@@ -2704,11 +2750,14 @@ def test_add_walks_folders(ursadb_env, tmp_path, monkeypatch, capsys):
     assert said.out == "group=default added=1\n"
     assert "bad\\nname" in said.err and "pipe" in said.err
 
-    # A bad path given by name stops the command before anything is added.
+    # A bad path given by name, or behind a link that is, stops the command
+    # before anything is added.
     (folder / "newer").write_bytes(b"newer")
-    with pytest.raises(SystemExit) as stopped:
-        indexer.main(["add", "default", str(folder), str(folder / "pipe")])
-    assert stopped.value.code == 2
+    (folder / "link to bad").symlink_to(folder / "sub" / "bad\nname")
+    for bad in ("pipe", "link to bad"):
+        with pytest.raises(SystemExit) as stopped:
+            indexer.main(["add", "default", str(folder), str(folder / bad)])
+        assert stopped.value.code == 2
     indexer.main(["add", "default", str(folder / "newer")])
     assert "added=1\n" in capsys.readouterr().out
 

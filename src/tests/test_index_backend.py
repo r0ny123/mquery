@@ -2831,6 +2831,8 @@ def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb):
         admission = threading.Thread(target=admit)
         admission.start()
         with db.engine.connect() as probe:
+            # A transaction would see the first count again and again.
+            probe.execution_options(isolation_level="AUTOCOMMIT")
             for _ in range(500):
                 waiting = probe.execute(
                     text(
