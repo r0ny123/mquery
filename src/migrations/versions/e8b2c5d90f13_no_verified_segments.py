@@ -1,14 +1,14 @@
 """Drop the record of segment files that were read through
 
 Revision ID: e8b2c5d90f13
-Revises: d1f7a4c8e260
+Revises: f4b81c6d7e92
 """
 
 from alembic import op
 import sqlalchemy as sa
 
 revision = "e8b2c5d90f13"
-down_revision = "d1f7a4c8e260"
+down_revision = "f4b81c6d7e92"
 branch_labels = None
 depends_on = None
 
