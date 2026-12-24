@@ -17,14 +17,19 @@ impl BSet {
     pub fn add(&mut self, b: u8) {
         self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
     }
-    pub fn has(&self, b: u8) -> bool {
-        self.0[(b >> 6) as usize] >> (b & 63) & 1 == 1
-    }
     pub fn len(&self) -> usize {
         self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
     pub fn values(&self) -> Vec<u8> {
-        (0..=255u8).filter(|b| self.has(*b)).collect()
+        let mut out = Vec::with_capacity(self.len());
+        for (high, word) in (0u8..).zip(self.0) {
+            let mut rest = word;
+            while rest != 0 {
+                out.push(high << 6 | rest.trailing_zeros() as u8);
+                rest &= rest - 1;
+            }
+        }
+        out
     }
 }
 
@@ -86,6 +91,13 @@ pub enum Q {
 }
 
 pub const MIN_LIT: usize = 3; // shortest literal ursadb can use (gram3)
+
+// Not format!: a file of 400 rules has 700,000 of these bytes.
+fn push_hex(to: &mut String, bytes: &[u8]) {
+    for nibble in bytes.iter().flat_map(|b| [b >> 4, b & 15]) {
+        to.push(char::from(b"0123456789abcdef"[usize::from(nibble)]));
+    }
+}
 
 impl Q {
     pub fn lit(b: Vec<u8>) -> Q {
@@ -170,20 +182,32 @@ impl Q {
     /// ursadb query text. Always fully parenthesised: the ursadb grammar is
     /// right-recursive with no operator precedence.
     pub fn render(&self) -> String {
-        match self {
-            Q::All => "{}".to_string(),
-            Q::Lit(b) => {
-                let mut s = String::with_capacity(b.len() * 2 + 2);
-                s.push('{');
-                for x in b {
-                    s.push_str(&format!("{:02x}", x));
-                }
-                s.push('}');
-                s
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        let mut list = |start: &str, v: &[Q], sep: &str, end: &str| {
+            for (i, q) in v.iter().enumerate() {
+                out.push_str(if i == 0 { start } else { sep });
+                q.write(out);
             }
+            out.push_str(end);
+        };
+        match self {
             // ursadb operators have equal precedence and group to the right.
-            // Every And/Or/Min below is bracketed, so the bound is always an
-            // operand of a bracketed chain of one operator.
+            // Every And/Or/Min is bracketed, so a bound is always an operand
+            // of a bracketed chain of one operator.
+            Q::And(v) => list("(", v, " & ", ")"),
+            Q::Or(v) => list("(", v, " | ", ")"),
+            Q::Min(k, v) => list(&format!("(min {k} of ("), v, ", ", "))"),
+            Q::All => out.push_str("{}"),
+            Q::Lit(b) => {
+                out.push('{');
+                push_hex(out, b);
+                out.push('}');
+            }
             Q::Size { op, n } => {
                 let op = match op {
                     SizeOp::Lt => "<",
@@ -191,32 +215,27 @@ impl Q {
                     SizeOp::Gt => ">",
                     SizeOp::Ge => ">=",
                 };
-                format!("filesize {op} {n}")
+                out.push_str(&format!("filesize {op} {n}"));
             }
-            Q::And(v) => format!(
-                "({})",
-                v.iter().map(|q| q.render()).collect::<Vec<_>>().join(" & ")
-            ),
-            Q::Or(v) => format!(
-                "({})",
-                v.iter().map(|q| q.render()).collect::<Vec<_>>().join(" | ")
-            ),
-            Q::Min(k, v) => format!(
-                "(min {} of ({}))",
-                k,
-                v.iter().map(|q| q.render()).collect::<Vec<_>>().join(", ")
-            ),
             // The text query has no locality: the whole file stands in for
             // the stretch, which selects a superset.
-            Q::Near(_, q) => q.render(),
+            Q::Near(_, q) => q.write(out),
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        use serde_json::json;
+        use serde_json::{json, Value};
+        // json! copies the values it is given, once more at each level.
+        let list = |v: &[Q]| Value::Array(v.iter().map(Q::to_json).collect());
+        let node =
+            |key: &str, value| Value::Object([(key.to_string(), value)].into_iter().collect());
         match self {
             Q::All => json!("all"),
-            Q::Lit(b) => json!({"lit": b.iter().map(|x| format!("{:02x}", x)).collect::<String>()}),
+            Q::Lit(b) => {
+                let mut s = String::with_capacity(b.len() * 2);
+                push_hex(&mut s, b);
+                node("lit", Value::String(s))
+            }
             Q::Size { op, n } => match op {
                 SizeOp::Lt => json!({"filesize_lt": n}),
                 SizeOp::Le => json!({"filesize_le": n}),
@@ -224,12 +243,18 @@ impl Q {
                 SizeOp::Gt => json!({"size": [[n + 1, u64::MAX]]}),
                 SizeOp::Ge => json!({"size": [[n, u64::MAX]]}),
             },
-            Q::And(v) => json!({"and": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()}),
-            Q::Or(v) => json!({"or": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()}),
+            Q::And(v) => node("and", list(v)),
+            Q::Or(v) => node("or", list(v)),
             Q::Min(k, v) => {
-                json!({"min": k, "of": v.iter().map(|q| q.to_json()).collect::<Vec<_>>()})
+                let mut min = node("of", list(v));
+                min["min"] = json!(k);
+                min
             }
-            Q::Near(span, q) => json!({"near": q.to_json(), "span": span}),
+            Q::Near(span, q) => {
+                let mut near = node("near", q.to_json());
+                near["span"] = json!(span);
+                near
+            }
         }
     }
 

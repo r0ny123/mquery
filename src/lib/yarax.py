@@ -337,27 +337,58 @@ def source_sha256(source: str) -> str:
 # YARA divides with a backslash, so a slash outside these starts one.
 _OPAQUE = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|/(?:\\.|[^/\\\n])+/'
-    r"|[$#@!]?[A-Za-z0-9_.]+",
+    r"|[$#@!]?[A-Za-z0-9_.]+"
+    # The start of a literal or a comment that has no end.
+    r'|["/]',
     re.S,
 )
 
 
-def without_meta(source: str) -> Optional[str]:
+_KEYWORDS = (
+    "all and any ascii at base64 base64wide condition contains defined"
+    " endswith entrypoint false filesize for fullword global icontains"
+    " iendswith iequals import in include istartswith matches meta nocase"
+    " none not of or private rule startswith strings them true wide xor with"
+)
+# The space YARA-X takes. \s has more.
+_WS = r"[ \t\r\n]*"
+# A meta section that is surely valid, from what comes before it: it opens
+# a rule, and has no escapes, comments or odd numbers.
+_SIMPLE_META = re.compile(
+    rf"{_WS}\{{{_WS}meta{_WS}:{_WS}"
+    rf"(?:(?!(?:{_KEYWORDS.replace(' ', '|')})\b)"
+    rf"[A-Za-z_][A-Za-z0-9_]{{0,100}}{_WS}={_WS}"
+    r'(?:"[^"\\\x00-\x1f]*"|(?:true|false|-?(?:0|[1-9][0-9]{0,17}))\b)'
+    rf"{_WS})+"
+)
+
+
+def without_meta(source: str, simple: bool = False) -> Optional[str]:
     """The source without its meta sections, or None when it has none.
 
     Metadata never changes which rules match a file, and mquery's results
     carry rule names but no metadata. `meta`, `strings` and `condition`
     are reserved words, so outside comments and literals a `meta` is a
     section header, and the section runs to the next header. Tags stay:
-    nothing was measured to gain from dropping them."""
-    cut, start = [], None
+    nothing was measured to gain from dropping them.
+
+    None as well if `simple` is asked for and a section is not simple:
+    the source may then be wrong where the rest is not."""
+    cut, start, before, end = [], None, 0, 0
     for found in _OPAQUE.finditer(source):
         word = found.group()
         if word == "meta":
-            start = found.start()
+            start, before = found.start(), end
         elif word in ("strings", "condition") and start is not None:
+            if simple and not _SIMPLE_META.fullmatch(
+                source, before, found.start()
+            ):
+                return None
             cut.append((start, found.start()))
             start = None
+        elif simple and word in ('"', "/"):
+            return None
+        end = found.end()
     if not cut or start is not None:
         return None
     kept, last = [], 0
@@ -365,6 +396,10 @@ def without_meta(source: str) -> Optional[str]:
         kept.append(source[last:begin])
         last = end
     return "".join(kept) + source[last:]
+
+
+# The codes of the warnings that compile_rules explains.
+SPEED = (rulespeed.SLOW_LOOP, *rulespeed.SLOW_PATTERN)
 
 
 def compile_rules(
@@ -377,18 +412,17 @@ def compile_rules(
     and says why each slow pattern is slow.
     """
     started = time.perf_counter()
-    compiler = yara_x.Compiler(
-        relaxed_re_syntax=options.legacy_regex,
-        error_on_slow_pattern=True,
-        includes_enabled=False,
-    )
-    for name in options.externals:
-        compiler.define_global(name, "")
+    # Unless there is something to show in the source, one compile is enough.
+    stripped = without_meta(source, simple=True) if serialize else None
+    quick = _quietly(stripped, options) if stripped else None
+    rules, warnings = quick or (None, [])
+    compiler = _compiler(options)
     try:
-        compiler.add_source(source)
-        # build() leaves the compiler empty, warnings included.
-        warnings = compiler.warnings()
-        rules = compiler.build()
+        if rules is None:
+            compiler.add_source(source)
+            # build() leaves the compiler empty, warnings included.
+            warnings = compiler.warnings()
+            rules = compiler.build()
     except yara_x.CompileError as exc:
         errors = compiler.errors()
         explained = _explained(source.encode("utf-8"), errors)
@@ -397,14 +431,13 @@ def compile_rules(
         raise RuleRejected(
             message, _editor_errors(source, message, explained), len(errors)
         ) from exc
-    speed = (rulespeed.SLOW_LOOP, *rulespeed.SLOW_PATTERN)
-    loops = [w for w in warnings if w.get("code") in speed]
+    loops = [w for w in warnings if w.get("code") in SPEED]
     slow = [(w, r) for w, r in _explained(source.encode("utf-8"), loops) if r]
     slow += _costly_xor(source)
     blob = b""
     if serialize:
         # Identity only: nothing loads the blob.
-        stripped = without_meta(source)
+        stripped = None if quick else without_meta(source)
         try:
             plain = rules if stripped is None else _plain(stripped, options)
         except yara_x.CompileError:
@@ -424,12 +457,35 @@ def compile_rules(
     )
 
 
-def _plain(source: str, options: Options) -> Any:
+def _compiler(options: Options, strict: bool = True) -> Any:
     compiler = yara_x.Compiler(
-        relaxed_re_syntax=options.legacy_regex, includes_enabled=False
+        relaxed_re_syntax=options.legacy_regex,
+        error_on_slow_pattern=strict,
+        includes_enabled=False,
     )
     for name in options.externals:
         compiler.define_global(name, "")
+    return compiler
+
+
+def _quietly(
+    source: str, options: Options
+) -> Optional[Tuple[Any, List[Dict[str, Any]]]]:
+    """The compiled rules and the warnings. None if one is an error, or
+    one that is shown in the source (see compile_rules)."""
+    compiler = _compiler(options)
+    try:
+        compiler.add_source(source)
+        warnings = compiler.warnings()
+        if any(w.get("code") in SPEED for w in warnings):
+            return None
+        return compiler.build(), warnings
+    except yara_x.CompileError:
+        return None
+
+
+def _plain(source: str, options: Options) -> Any:
+    compiler = _compiler(options, strict=False)
     compiler.add_source(source)
     return compiler.build()
 

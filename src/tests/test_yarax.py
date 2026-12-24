@@ -160,6 +160,49 @@ def test_the_compiled_identity_ignores_metadata_only():
         assert identity(source.replace(*edit)) != plain
 
 
+@pytest.mark.parametrize(
+    "meta",
+    [
+        'k = "a" k = "b\\q"',
+        "for = 1",
+        "k = 01x",
+        "k = 99999999999999999999",
+        'k = "a" "b"',
+        "k = truest",
+        "k = truex = 1",
+        "k = 1 meta: j = 2",
+        'k = 1 strings: $a = "xyzw" meta: j = 2',
+        "\x0ck = 1",
+        "k = 1\u2028",
+        "",
+    ],
+)
+def test_a_mistake_in_the_metadata_is_still_an_error(meta):
+    """The compile leaves out metadata only where it is surely valid."""
+    with pytest.raises(yarax.RuleRejected) as rejected:
+        yarax.compile_rules("rule a { meta: %s condition: true }" % meta)
+    assert rejected.value.errors
+
+
+def test_a_literal_without_an_end_does_not_hold_up_the_error():
+    source = 'rule a { condition: true }\n"' + '\\"' * 50_000
+    started = time.perf_counter()
+    assert yarax.without_meta(source, simple=True) is None
+    assert time.perf_counter() - started < 1
+
+
+def test_what_yarax_says_of_a_rule_with_metadata_is_about_its_source():
+    source = 'rule a { meta: k = "v" n = -1 b = true condition: %s }'
+    assert yarax.without_meta(source, simple=True)
+    with pytest.raises(yarax.RuleRejected) as rejected:
+        yarax.compile_rules(source % "nothing")
+    [error] = rejected.value.diagnostics()["errors"]
+    assert error["start"] == source.index("%s")
+    loop = "for all i in (0..filesize) : (uint8(i) == 0)"
+    [slow] = yarax.compile_rules(source % loop).slow
+    assert (source % loop)[slow["start"] :].startswith("(0..filesize)")
+
+
 def test_isolated_compile_gives_the_same_artifact_or_the_same_error():
     here = yarax.compile_rules(RULES)
     there = yarax.compile_isolated(RULES)

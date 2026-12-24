@@ -80,8 +80,9 @@ CAP_SLICE = 16
 CAP_UNITS = 32
 # Catalog ids looked up per statement.
 ID_CHUNK = 100_000
-# Milliseconds a submission spends on finding its own candidates.
-ADMIT_MS = 100
+# Milliseconds a submission spends on finding its own candidates: enough
+# for 400 rules. What a slower one read is in memory for the worker's try.
+ADMIT_MS = 500
 # Reads of the current generation an admission makes before giving up.
 PIN_ATTEMPTS = 3
 # Catalog inserts and generation publishes hold this transaction lock, so
