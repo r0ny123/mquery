@@ -7,6 +7,7 @@ regex and condition cases per fuzzer.
 """
 
 import base64
+import hashlib
 import itertools
 import random
 import re._constants as sre_c
@@ -1170,7 +1171,7 @@ def generate(seed=20261205, nfuzz=0, windows=(256,), avg=4096):
     for w in windows:
         cases += near_cases(SEED, w, avg)
     cases += near_fixed()
-    cases += named_cases()
+    cases += named_cases() + fact_cases()
     seen = set()
     res = []
     for cid, grp, rule, data in cases:
@@ -1540,4 +1541,94 @@ def named_cases():
             data,
         )
         for i, condition in enumerate(conditions)
+    ]
+
+
+# ---- values of the whole file ------------------------------------------------
+
+
+def fact_cases():
+    """Rules that compare a hash of the file, or of its imports, with a text,
+    each with every file it is true for: some have the value, some match by
+    the rest of the rule."""
+    pe, one, two = signed_pe.pe_file(), b"one AAAA BBBB", b"two AAAA"
+
+    def text(name, data):
+        found = getattr(hashlib, name)(data, usedforsecurity=False)
+        return f'"{found.hexdigest()}"'
+
+    def has(name, data):
+        return f"hash.{name}(0, filesize) == {text(name, data)}"
+
+    imports = text("md5", signed_pe.IMPORTS)
+    imphash = f"pe.imphash() == {imports}"
+    conditions = [
+        (condition, [data])
+        for name in ("md5", "sha1", "sha256")
+        for data in (pe, one, b"")
+        for condition in (
+            has(name, data),
+            f"{text(name, data)} == hash.{name}(0, filesize)",
+            f"hash.{name}(0, filesize) iequals {text(name, data).upper()}",
+        )
+    ]
+    conditions += [
+        (imphash, [pe]),
+        (f"{imports.upper()} iequals pe.imphash()", [pe]),
+        (f"$_a or {imphash}", [pe, one, two]),
+        (f"$_a and {has('md5', one)}", [one]),
+        (f"{has('md5', one)} or {has('sha1', two)}", [one, two]),
+        (f"filesize < 20 and ($_b or {has('md5', two)})", [one, two]),
+        (f"filesize > 20 and ($_b or {imphash})", [pe]),
+        ("uint16(0) == 0x5a4d and filesize < 500KB"
+         f" and ({imphash} or 2 of them)", [pe]),
+        # As many of the others have to hold as before.
+        (f"2 of ($_a, $_b, {has('md5', two)}, {imphash})", [one, two]),
+        (f"3 of ({has('sha1', one)}, {has('md5', one)}, $_a, $_b)", [one]),
+        (f"2 of ({imphash}, filesize > 20, $_a)", [pe]),
+        (f"any of ({has('md5', b'')}, {imphash})", [pe, b""]),
+        (f"for any n in (1..2) : ({imphash} and n == 2)", [pe]),
+        (f"for all n in (0..#_a) : ({imphash})", [pe]),
+        (f"with h = hash.md5(0, filesize) : (h == {text('md5', one)})", [one]),
+        # Not true, and that says nothing of the value.
+        (f"$_a and not {has('md5', one)}", [two]),
+        (f"({has('md5', one)} and $_b) or ($_a and not {has('md5', one)})",
+         [one, two]),
+        # Of a part of the file, or of a text.
+        (f"hash.md5(0, 3) == {text('md5', b'one')}", [one]),
+        (f"hash.sha1(4, filesize - 4) == {text('sha1', b'AAAA')}", [two]),
+        (f'$_b and hash.sha256("x") == {text("sha256", b"x")}', [one]),
+    ]  # fmt: skip
+    # Their names let a rule leave them unused.
+    strings = 'strings: $_a = "AAAA" $_b = "BBBB" condition:'
+    sources = [
+        (f"rule r {{ {strings} {c} }}", files) for c, files in conditions
+    ]
+    sources += [
+        (
+            f"private global rule g {{ {strings} $_b or {imphash} or $_a }}"
+            f" rule r {{ condition: {has('md5', one)} or filesize > 20 }}",
+            [pe, one],
+        ),
+        (
+            f"private global rule g {{ condition: {has('sha256', two)} }}"
+            f" rule r {{ {strings} $_a and not $_b }}",
+            [two],
+        ),
+        (
+            f"private rule p {{ {strings} $_b or {has('md5', two)} }}"
+            f" private rule q {{ {strings} p and $_a and #_b < 9 }}"
+            f" rule r {{ condition: q or {imphash} }}",
+            [pe, one, two],
+        ),
+        (
+            f"rule other {{ condition: {has('md5', one)} }}"
+            f" rule r {{ condition: other or {has('md5', two)} }}",
+            [one, two],
+        ),
+    ]
+    return [
+        (f"fact/{i}", "fact", f'import "hash" import "pe" {source}', data)
+        for i, (source, files) in enumerate(sources)
+        for data in files
     ]

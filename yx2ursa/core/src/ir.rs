@@ -78,10 +78,12 @@ pub enum SizeOp {
     Ge,
 }
 
-/// Query IR. `All` is "every file" (the conservative fallback).
+/// Query IR. `All` is "every file" (the conservative fallback). `Never`, "no
+/// file", is only there while facts are taken to be false (RuleCtx::known).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Q {
     All,
+    Never,
     Lit(Vec<u8>),
     Size { op: SizeOp, n: u64 },
     And(Vec<Q>),
@@ -113,6 +115,7 @@ impl Q {
         for q in v {
             match q {
                 Q::All => {}
+                Q::Never => return Q::Never,
                 Q::And(inner) => out.extend(inner),
                 q => out.push(q),
             }
@@ -128,9 +131,11 @@ impl Q {
 
     pub fn or(v: Vec<Q>) -> Q {
         let mut out: Vec<Q> = Vec::new();
+        let mut empty = Q::All;
         for q in v {
             match q {
                 Q::All => return Q::All,
+                Q::Never => empty = Q::Never,
                 Q::Or(inner) => out.extend(inner),
                 q => out.push(q),
             }
@@ -138,9 +143,9 @@ impl Q {
         let mut seen = BTreeSet::new();
         out.retain(|q| seen.insert(q.clone()));
         match out.len() {
-            // An empty OR can only come from an empty alternative list; treat
-            // it as unknown.
-            0 => Q::All,
+            // Without a Never, an empty OR can only come from an empty
+            // alternative list; treat it as unknown.
+            0 => empty,
             1 => out.pop().unwrap(),
             _ => Q::Or(out),
         }
@@ -149,12 +154,18 @@ impl Q {
     /// At least `k` of `v`. Members equal to All always count as satisfied.
     pub fn min(k: i64, v: Vec<Q>) -> Q {
         let all = v.iter().filter(|q| **q == Q::All).count() as i64;
-        let rest: Vec<Q> = v.into_iter().filter(|q| *q != Q::All).collect();
+        let mut rest: Vec<Q> = v.into_iter().filter(|q| *q != Q::All).collect();
         let k = k - all;
         if k <= 0 {
             return Q::All;
         }
         let k = k as usize;
+        // As many have to hold as before, of fewer.
+        let could = rest.len();
+        rest.retain(|q| *q != Q::Never);
+        if rest.len() < could && k > rest.len() {
+            return Q::Never;
+        }
         if k >= rest.len() {
             return Q::and(rest);
         } // k > len is unsatisfiable; AND is a superset
@@ -202,7 +213,8 @@ impl Q {
             Q::And(v) => list("(", v, " & ", ")"),
             Q::Or(v) => list("(", v, " | ", ")"),
             Q::Min(k, v) => list(&format!("(min {k} of ("), v, ", ", "))"),
-            Q::All => out.push_str("{}"),
+            // A Never is never part of an answer.
+            Q::All | Q::Never => out.push_str("{}"),
             Q::Lit(b) => {
                 out.push('{');
                 push_hex(out, b);
@@ -230,7 +242,7 @@ impl Q {
         let node =
             |key: &str, value| Value::Object([(key.to_string(), value)].into_iter().collect());
         match self {
-            Q::All => json!("all"),
+            Q::All | Q::Never => json!("all"),
             Q::Lit(b) => {
                 let mut s = String::with_capacity(b.len() * 2);
                 push_hex(&mut s, b);
@@ -261,7 +273,7 @@ impl Q {
     // Rule references can build trees much deeper than any one parsed condition.
     pub fn depth(&self) -> usize {
         match self {
-            Q::All | Q::Lit(_) | Q::Size { .. } => 1,
+            Q::All | Q::Never | Q::Lit(_) | Q::Size { .. } => 1,
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => 1 + v.iter().map(Q::depth).max().unwrap_or(0),
             Q::Near(_, q) => 1 + q.depth(),
         }
@@ -269,7 +281,7 @@ impl Q {
 
     pub fn cost(&self) -> usize {
         match self {
-            Q::All => 1,
+            Q::All | Q::Never => 1,
             Q::Size { .. } => 9,
             Q::Lit(b) => 1 + b.len(),
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => 1 + v.iter().map(Q::cost).sum::<usize>(),
@@ -279,7 +291,7 @@ impl Q {
 
     pub fn n_lits(&self) -> usize {
         match self {
-            Q::All | Q::Size { .. } => 0,
+            Q::All | Q::Never | Q::Size { .. } => 0,
             Q::Lit(_) => 1,
             Q::And(v) | Q::Or(v) | Q::Min(_, v) => v.iter().map(|q| q.n_lits()).sum(),
             Q::Near(_, q) => q.n_lits(),

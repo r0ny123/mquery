@@ -84,6 +84,8 @@ class ScanJob(NamedTuple):
     digests: Optional[Dict[str, Tuple[str, str]]] = None
     # Seconds of scanning after which to leave the rest of the files.
     share_after: float = float("inf")
+    # The values to have YARA-X tell of each file (see yarax.TOLD).
+    learns: Tuple[str, ...] = ()
 
 
 class Crowded(Exception):
@@ -120,6 +122,8 @@ class ScanResults(List[Result]):
     """Given up on a file that takes long: it and the rest are left."""
     exact = False
     """Every raw file had its registered stamp when it was scanned."""
+    told: Dict[str, Dict[str, Optional[str]]] = {}
+    """What YARA-X told of the files scanned as they were registered."""
 
 
 class InFlight(NamedTuple):
@@ -317,6 +321,7 @@ class ProcessState:
         self.journal = journal or Journal()
         self.hashed: Dict[str, Tuple[str, str]] = {}
         self.exact = True
+        self.told: Dict[str, Dict[str, Optional[str]]] = {}
 
 
 @contextmanager
@@ -341,7 +346,10 @@ def memory_limit(extra: int) -> Iterator[None]:
 
 
 def load_scanner(
-    state: ProcessState, raw_yara: str, settings: Settings
+    state: ProcessState,
+    raw_yara: str,
+    settings: Settings,
+    learns: Tuple[str, ...] = (),
 ) -> Tuple[yarax.FileScanner, Optional[frozenset]]:
     """Compile a search's rules: their scanner, and the modules a file
     record has to answer for, when the rules can be answered from one."""
@@ -350,7 +358,7 @@ def load_scanner(
     try:
         with memory_limit(config.compile_memory):
             rules = yarax.compile_rules(
-                raw_yara, settings.options, serialize=False
+                raw_yara, settings.options, serialize=False, learns=learns
             ).rules
     finally:
         state.slot.end()
@@ -359,6 +367,7 @@ def load_scanner(
         settings.options,
         timeout=config.scan_timeout,
         cap_limit=config.match_cap_limit,
+        learns=bool(learns),
     )
     modules = None
     if (
@@ -476,6 +485,18 @@ def match_digest(
     return digest
 
 
+def as_registered(
+    info: os.stat_result, raw_stamp: Optional[str], stored: bool
+) -> bool:
+    """Whether an open file has the bytes that its catalog id stands for:
+    only of those are values kept."""
+    return stored or (
+        filerecord.stamp(info) == raw_stamp
+        # One just written could change again under the same stamp.
+        and not changed_since(info.st_ctime_ns, time.time_ns())
+    )
+
+
 def verify_file(
     state: ProcessState,
     job: ScanJob,
@@ -542,6 +563,13 @@ def verify_file(
                     digest,
                     outcome.file_type,
                 )
+        if (
+            scanner.told
+            and outcome.is_verdict
+            and fetched == name
+            and as_registered(info, raw_stamp, source is not None)
+        ):
+            state.told[name] = scanner.told
         return outcome, meta
     except (CandidateChanged, StepTimeout):
         raise
@@ -557,7 +585,11 @@ def verify_file(
 
 
 Reply = Tuple[
-    List[Result], Optional[Tuple[str, str]], Dict[str, Tuple[str, str]], bool
+    List[Result],
+    Optional[Tuple[str, str]],
+    Dict[str, Tuple[str, str]],
+    bool,
+    Dict[str, Dict[str, Optional[str]]],
 ]
 
 
@@ -575,15 +607,19 @@ def scan_batch(
     results: List[Result] = []
     state.hashed = {}
     state.exact = True
+    state.told = {}
     state.slot.batch(True)
     try:
         try:
+            source = yarax.source_sha256(job.raw_yara)
             loaded = state.cache.get(
-                (yarax.source_sha256(job.raw_yara), settings.options.key()),
-                lambda: load_scanner(state, job.raw_yara, settings),
+                (source, settings.options.key(), job.learns),
+                lambda: load_scanner(
+                    state, job.raw_yara, settings, job.learns
+                ),
             )
         except yarax.RuleRejected as exc:
-            return results, ("rejected", str(exc)[:500]), {}, False
+            return results, ("rejected", str(exc)[:500]), {}, False, {}
         state.journal.start(files)
         state.plugins.pin(job.pin)
         scanning = time.monotonic()
@@ -594,7 +630,7 @@ def scan_batch(
                         state, job, loaded, name, settings, records
                     )
                 except CandidateChanged as exc:
-                    return results, ("changed", str(exc)), {}, False
+                    return results, ("changed", str(exc)), {}, False, {}
                 results.append((name, outcome, meta))
                 state.journal.add(results[-1])
                 state.slot.cpu_ns.value = time.process_time_ns() - started
@@ -603,7 +639,7 @@ def scan_batch(
         finally:
             state.plugins.cleanup()
             state.journal.finish()
-        return results, None, state.hashed, state.exact
+        return results, None, state.hashed, state.exact, state.told
     finally:
         state.slot.cpu_ns.value = time.process_time_ns() - started
         state.slot.batch(False)
@@ -733,7 +769,7 @@ class ScanProcess:
                     )
                     self.stop()
                 results.extend(settle(reply))
-                results.hashed = reply[2]
+                results.hashed, results.told = reply[2], reply[4]
                 # Not known of the files of a process that was lost.
                 results.exact = reply[3] and len(rest) == len(files)
                 return results

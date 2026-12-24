@@ -1,9 +1,11 @@
 """The evaluators decide what ursadb would select, so they get their own tests:
 a lenient evaluator would hide false negatives."""
 
+import hashlib
 import random
 
 import pytest
+from check import Report
 from crafted import plant_across_cut
 from irev import Chunker, ev_ir, ev_text, has
 
@@ -142,3 +144,24 @@ def test_window_under_the_span():
         f, _ = plant_across_cut(c, random.Random(w), lambda: b"ABCDxxxWXYZ", 1)
         assert ev_ir({"near": q, "span": 11}, f, c)
         assert ev_ir({"near": q, "span": 10}, f, c) == (w == 11)
+
+
+def test_facts():
+    """A matched file has a value they name, or is in the query left."""
+    everything = {"rule": "r", "ir": "all", "query": "{}"}
+    answer = {"combined": "{}", "combined_ir": "all", "rules": [everything]}
+
+    def failures(ir, *values):
+        report = Report("facts")
+        facts = {"ir": ir, "values": values}
+        report.yx2ursa({**answer, "facts": facts}, {"r"}, D, "")
+        return [row["kind"] for row in report.failures]
+
+    miss = ["FALSE NEGATIVE (facts)"]
+    md5, sha1 = hashlib.md5(D).hexdigest(), hashlib.sha1(D).hexdigest()
+    assert failures(None, ["md5", "0a"], ["sha1", sha1]) == []
+    assert failures({"lit": "616263"}, ["md5", "0a"]) == []
+    assert failures({"lit": "7a7a7a"}, ["md5", md5]) == []
+    assert failures({"lit": "7a7a7a"}, ["sha1", md5]) == miss
+    assert failures(None, ["md5", md5.upper()], ["imphash", md5]) == miss
+    assert failures(None, ["crc32", md5]) == ["bad query"]

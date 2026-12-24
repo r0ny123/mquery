@@ -4,7 +4,8 @@ the ursadb query that mquery builds for the same rules.
 Every run compiles each rule source with YARA-X (includes off), scans each
 sample, and checks that the query selects every file YARA-X matched: the
 combined query and each matching rule's own query, through both the JSON IR
-and the ursadb text (parsed with ursadb's grouping). Any false negative,
+and the ursadb text (parsed with ursadb's grouping), and the `facts` a search
+goes by when the hashes of the files are known. Any false negative,
 unparseable query, text/IR mismatch or translator error fails the run, and the
 rule, the sample and the query are printed.
 
@@ -68,7 +69,7 @@ from check import (  # noqa: E402
 from irev import Chunker  # noqa: E402
 
 # The fuzz generator makes no rule on a module value: only the cases do.
-CASES_ONLY = ["rdn", "ordinal"]
+CASES_ONLY = ["rdn", "ordinal", "hashpart"]
 MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size", *CASES_ONLY]
 
 

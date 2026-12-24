@@ -25,7 +25,7 @@ from sqlalchemy import text
 from sqlmodel import Session
 
 from . import lanes
-from .lib import indexbackend
+from .lib import indexbackend, learned
 
 if TYPE_CHECKING:
     from .models.agentgroup import AgentGroup
@@ -183,9 +183,11 @@ def preview(
     agents = db.get_active_agents()
     if not agents:
         return None
-    every = query.strip() == lanes.EVERY_FILE
     with db.session() as session:
         pins = {group: indexbackend.pin(session, group) for group in agents}
+        ms = int(PREVIEW_SECONDS * 1000)
+        ir = indexbackend.narrowed(session, pins, ir, ms)
+        every = query.strip() == lanes.EVERY_FILE and ir == indexbackend.ALL
         key = (
             hashlib.sha256(ir.encode()).hexdigest(),
             tuple((g, p[1:]) for g, p in sorted(pins.items())),
@@ -206,7 +208,9 @@ def preview(
             if corpus is not None:
                 if len(_counts) >= PREVIEW_ENTRIES:
                     _counts.clear()
-                retry = PREVIEW_RETRY_SECONDS if found is None else math.inf
+                # A search may tell the values of more files at any time.
+                known = found is not None and not learned.unwrap(ir)[0]
+                retry = math.inf if known else PREVIEW_RETRY_SECONDS
                 _counts[key] = (monotonic() + retry, corpus, found)
         if corpus is None:
             return None

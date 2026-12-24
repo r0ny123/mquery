@@ -12,6 +12,10 @@ SUBJECT = (
     "/1.2.3.4.5=#006800650078OU=cafe/CN=R&D a/b=c #d Tools"
 )
 SERIAL = "00:91:a2:b3:c4:d5"
+# What pe.imphash() is the md5 of. The third is a name YARA-X has for a number.
+IMPORTS = (
+    b"kernel32.createremotethread,kernel32.orderbook,ws2_32.send,plain.ord7"
+)
 
 
 def u32(*values):

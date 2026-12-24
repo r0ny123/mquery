@@ -326,7 +326,7 @@ def _search(db: Any, rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
     if admitted.ruleset_id is None or admitted.error or admitted.too_slow:
         return None, f"YARA-X: {admitted.error or admitted.too_slow}"
     plan = translator.plan(admitted)
-    if plan.slow_rules():
+    if plan.slow_rules() and not db.told(plan.columns["translation"]):
         return None, "It needs a full scan: search it by hand"
     try:
         job = db.create_search_task(

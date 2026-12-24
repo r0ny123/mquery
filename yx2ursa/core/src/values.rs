@@ -69,6 +69,34 @@ fn literal<'a>(e: &'a Expr) -> Option<&'a [u8]> {
     }
 }
 
+/// The whole-file value `e` compares with a text, by name, and the text:
+/// `hash.md5(0, filesize) == "0a1b"`, `pe.imphash() == "0a1b"`. No index
+/// has these, but who scanned the file before may know them. In lower case,
+/// as YARA-X gives them: a text in upper case equals none.
+pub fn fact(e: &Expr, scope: &Scope) -> Option<(&'static str, String)> {
+    let (Expr::Eq(b) | Expr::IEquals(b)) = e else {
+        return None;
+    };
+    let found = |value: &Expr, text: &Expr| {
+        let Expr::FuncCall(f) = value else {
+            return None;
+        };
+        let module = path(f.object.as_ref()?, scope)?;
+        let name = match (module.as_str(), f.identifier.name, f.args.as_slice()) {
+            ("pe", "imphash", []) => "imphash",
+            ("hash", name, [from, to]) => {
+                let whole = matches!(to, Expr::Filesize { .. }) || mutate("hashpart");
+                (constant(from) == Some(0) && whole).then_some(())?;
+                ["md5", "sha1", "sha256"].into_iter().find(|n| *n == name)?
+            }
+            _ => return None,
+        };
+        let text = std::str::from_utf8(literal(text)?).ok()?;
+        Some((name, text.to_ascii_lowercase()))
+    };
+    found(&b.lhs, &b.rhs).or_else(|| found(&b.rhs, &b.lhs))
+}
+
 /// What a file needs for `e` to be true (for `section_index`: defined).
 /// None when that is not known.
 pub fn find(e: &Expr, scope: &Scope) -> Option<Vec<Pat>> {

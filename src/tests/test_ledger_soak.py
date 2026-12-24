@@ -15,7 +15,7 @@ A failure prints the shortest program found that still fails, to be run
 again with MQUERY_SOAK_PROGRAM='[...]'.
 """
 
-from hashlib import sha256
+from hashlib import md5, sha256
 import json
 import os
 import random
@@ -46,9 +46,11 @@ from .test_index_backend import (  # noqa: F401 (fixtures)
     ursadb_hunt,
 )
 
+learned = indexbackend.learned
 GROUPS = ("default", "other")
-# The text each rule looks for; the last one reads every file.
-NEEDLES = (b"HIT!", b"NEE!", None)
+# The text each rule looks for. The third one reads every file, and the
+# last two ask for the hash of a file, one of them for nothing else.
+NEEDLES = (b"HIT!", b"NEE!", b"", None, b"NEE!")
 CONTENTS = (b"HIT! %d", b"NEE! %d", b"HIT! and NEE! %d", b"zzz %d")
 # Step name -> how often it is drawn.
 STEPS = dict(
@@ -99,9 +101,8 @@ class Soak:
         monkeypatch.setattr(dbmodule.Database, "_live_workers", live)
         event.listen(self.db.engine, "commit", self._on_commit)
         ursadb.select = self._select
-        monkeypatch.setattr(
-            indexbackend, "resolve_ursadb_ir", lambda job, *_: self._ir(job)
-        )
+        self.resolve = indexbackend.resolve_ursadb_ir
+        monkeypatch.setattr(indexbackend, "resolve_ursadb_ir", self._ir)
         canary = SimpleNamespace(canary=SimpleNamespace(enabled=True))
         monkeypatch.setattr(huntcertificate, "app_config", canary)
         monkeypatch.setattr(
@@ -129,6 +130,8 @@ class Soak:
         self.earlier = reuse.earlier
         monkeypatch.setattr(reuse, "earlier", self._earlier)
         self.setattr = monkeypatch.setattr
+        self.may_have = learned.may_have
+        monkeypatch.setattr(learned, "may_have", self._may_have)
         self.select_small = indexbackend.select_small
         monkeypatch.setattr(indexbackend, "select_small", self._select_small)
         now = SimpleNamespace(submit=lambda call, *args: call(*args))
@@ -143,9 +146,11 @@ class Soak:
                 self.kill_at = None
                 raise Killed
 
-    def _ir(self, job):
-        needle = NEEDLES[self._rule(job)]
-        if needle is None:
+    def _ir(self, job, admitted):
+        rule = self._rule(job)
+        if rule > 2:
+            return self.resolve(job, admitted)
+        if not (needle := NEEDLES[rule]):
             return indexbackend.ALL
         return json.dumps({"lit": needle.hex()})
 
@@ -180,6 +185,11 @@ class Soak:
         kept = self.earlier(*args)
         self.counts["raw_reused"] += len(kept)
         return kept
+
+    def _may_have(self, *args):
+        found = self.may_have(*args)
+        self.counts["told"] += found is not None
+        return found
 
     def _rows(self, sql, **params):
         with self.db.engine.connect() as conn:
@@ -436,20 +446,22 @@ class Soak:
         return path
 
     def do_submit(self, a, b):
-        rule = (0, 0, 1, 2)[a % 4]
+        rule = (0, 0, 1, 2, 3, 3, 4)[a % 7]
         meta = 'meta: v = "2" ' if b % 5 == 0 else ""
         needle = NEEDLES[rule]
-        body = (
-            f'strings: $a = "{needle.decode()}" condition: $a'
-            if needle
-            else "condition: filesize > 0"
-        )
+        body = "condition: filesize > 0" if rule == 2 else "condition: false"
+        if needle:
+            body = f'strings: $a = "{needle.decode()}" condition: $a'
+        if rule > 2:
+            digest = md5(self._pick(b).content).hexdigest()
+            body += f' or hash.md5(0, filesize) == "{digest}"'
         # Every other search that is small enough selects as it is submitted.
         self.setattr(dbmodule, "ADMIT_FILES", b // 5 % 2 * 9 - 1)
         revoked = self._revoked()
         self.jobs.append(
             self.hunt.submit(
-                f"rule r{rule} {{ {meta}{body} }}", full_run=b % 7 == 0
+                f'import "hash" rule r{rule} {{ {meta}{body} }}',
+                full_run=b % 7 == 0,
             )
         )
         self.scopes[self.jobs[-1]] = self._active()
@@ -504,6 +516,7 @@ class Soak:
             self.broken = self.was_broken
             self.slow = None  # Its steps would run in the old release.
             self._straddles(leased[1].job.id)
+            leased[1].job.learns = None  # It knows nothing of values.
             self._run(*leased)
             self._salt(salt)
             self.broken = broken
@@ -641,7 +654,8 @@ class Soak:
         hits = {
             id
             for id in rows
-            if needle is None or needle in self.files[id].content
+            if (needle is not None and needle in self.files[id].content)
+            or md5(self.files[id].content).hexdigest() in job.raw_yara
         }
         must = kept & hits
         excused = set().union(
@@ -712,7 +726,7 @@ class Soak:
                 break
         else:
             raise AssertionError("a search never ends")
-        for rule in 0, 2, 3:
+        for rule in 0, 2, 3, 4:
             self.do_submit(rule, 1)
             self.do_submit(rule, 7)
         self.do_drain(0, 0)
@@ -721,7 +735,7 @@ class Soak:
         self.checked.clear()
         self.settled = True
         self.check()
-        for job_id in self.jobs[-6:]:
+        for job_id in self.jobs[-8:]:
             if self.db.get_job(job_id).status.value != "done":
                 raise AssertionError(
                     f"no end: {self.db.get_job(job_id).error}"
@@ -805,3 +819,4 @@ def test_searches_find_what_the_model_has(soak):
     assert soak.counts["reused"] and soak.counts["revoked"]
     assert soak.counts["excused"] and soak.counts["killed"]
     assert soak.counts["admitted"] and soak.counts["raw_reused"]
+    assert soak.counts["told"]

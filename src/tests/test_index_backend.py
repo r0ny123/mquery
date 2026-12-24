@@ -435,7 +435,7 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
         state = scanworker.ProcessState(db)
         reply = scanworker.scan_batch(state, job, files, records)
         results = scanworker.ScanResults(scanworker.settle(reply))
-        results.exact = reply[3]
+        results.exact, results.told = reply[3:]
         return results
 
     monkeypatch.setattr(scanworker, "run", inline)

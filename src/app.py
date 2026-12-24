@@ -52,7 +52,7 @@ from . import quality
 from .util import mquery_version
 from .db import QUALITY_CHECK, Database, SearchTopologyError, UserRole
 from .plugins import PluginManager
-from .lib import filerecord, indexbackend, yarax
+from .lib import filerecord, indexbackend, learned, yarax
 from .lib.paths import display_path, fs_path
 from . import (
     admission,
@@ -662,7 +662,7 @@ def query(
             for rule in plan.rules
         ]
 
-    _refuse_slow(plan, data.force_slow_queries)
+    _refuse_slow(plan, data.force_slow_queries, data.full_run)
 
     active_agents = db.get_active_agents()
 
@@ -739,10 +739,14 @@ def _rule_names(plan: translator.Plan, raw_yara: str) -> List[str]:
     return names
 
 
-def _refuse_slow(plan: translator.Plan, force: bool) -> None:
+def _refuse_slow(
+    plan: translator.Plan, force: bool, full_run: bool = True
+) -> None:
     slow_rules = plan.slow_rules()
-    if slow_rules and not (
-        (allow_slow := db.config.query_allow_slow) and force
+    if (
+        slow_rules
+        and not ((allow_slow := db.config.query_allow_slow) and force)
+        and (full_run or not db.told(plan.columns["translation"]))
     ):
         if allow_slow:
             # Warning: "You can force a slow query" literal is used to
@@ -786,7 +790,8 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
         ) from exc
     if translation is not None and not answer.get("errors"):
         query = translator.usable_query(translation) or translator.EVERY_FILE
-        ir = indexbackend.query_ir(query, translation.result)
+        learns = learned.names(translation.result)
+        ir = indexbackend.query_ir(query, translation.result, learns)
         try:
             cost = costestimate.preview(db, data.raw_yara, query, ir)
         except Exception:
@@ -805,8 +810,8 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
 )
 def quick_rule(data: QuickRequestSchema = Body(...)) -> QuickResponseSchema:
     """The rule a quick search for a hex string, a text or a file hash
-    runs, to edit and submit as any other. A hash rule scans every file:
-    it needs the slow-query approval."""
+    runs, to edit and submit as any other. The first search for each kind
+    of hash scans every file, which needs the slow-query approval."""
     try:
         rule = quick.rule(
             data.kind, data.value, data.ascii, data.wide, data.nocase

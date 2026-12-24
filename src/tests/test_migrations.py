@@ -1789,3 +1789,21 @@ def test_catalog_counts_up_and_down(tmp_path):
     alembic(tmp_path, "downgrade", "c9d4f2a6b318")
     assert not inspect(engine).has_table("catalogcount")
     alembic(tmp_path, "upgrade", "head")
+
+
+def test_learned_values_up_and_down(tmp_path):
+    engine = create_engine(db_url())
+    with engine.begin() as c:
+        c.execute(text("drop schema public cascade"))
+        c.execute(text("create schema public"))
+
+    def there():
+        found = inspect(engine)
+        learns = {c["name"]: c for c in found.get_columns("job")}.get("learns")
+        return found.has_table("learnedvalue"), learns and learns["nullable"]
+
+    alembic(tmp_path, "upgrade", "a7d3e91c5b24")
+    assert there() == (True, True)
+    alembic(tmp_path, "downgrade", "e8b2c5d90f13")
+    assert there() == (False, None)
+    alembic(tmp_path, "upgrade", "head")

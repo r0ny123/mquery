@@ -68,6 +68,7 @@ def configure_db(monkeypatch):
         fake_db.config = db_module.UserModelConfig(fake_db)
         fake_db.get_config.return_value = []
         fake_db.get_valid_jobs.return_value = []
+        fake_db.told.return_value = False
         fake_db.session.return_value = MagicMock()
         monkeypatch.setattr(app.metrics, "_cache", (0.0, ""))
         monkeypatch.setattr(app, "db", fake_db)

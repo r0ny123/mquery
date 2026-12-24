@@ -79,30 +79,46 @@ fn mutation_switches_only_affect_a_debug_build_with_the_feature() {
 
 #[test]
 fn near_switches() {
-    let long = format!("\"{}\"", "A".repeat(300));
+    let rule = |pattern: &str| format!("rule r {{ strings: $a={pattern} condition: $a }}");
+    let long = rule(&format!("\"{}\"", "A".repeat(300)));
     let lit = serde_json::json!({"lit": "41".repeat(300)});
-    near_switch(
+    switched(
         "near",
         &long,
+        "combined_ir",
         lit.clone(),
         serde_json::json!({"near": lit, "span": 256}),
     );
     let lit = serde_json::json!({"lit": "41424344"});
-    near_switch(
+    switched(
         "nearshort",
-        "\"ABCD\"",
+        &rule("\"ABCD\""),
+        "combined_ir",
         serde_json::json!({"near": lit, "span": 4}),
         serde_json::json!({"near": lit, "span": 3}),
     );
 }
 
-fn near_switch(switch: &str, pattern: &str, sound: serde_json::Value, mutated: serde_json::Value) {
+#[test]
+fn fact_switch() {
+    switched(
+        "hashpart",
+        r#"import "hash" rule r { condition: hash.md5(0, 100) == "0a" }"#,
+        "facts",
+        serde_json::json!(null),
+        serde_json::json!({"ir": null, "values": [["md5", "0a"]]}),
+    );
+}
+
+fn switched(
+    switch: &str,
+    source: &str,
+    key: &str,
+    sound: serde_json::Value,
+    mutated: serde_json::Value,
+) {
     let rule = std::env::temp_dir().join(format!("yx2ursa-{switch}-{}.yar", std::process::id()));
-    fs::write(
-        &rule,
-        format!("rule r {{ strings: $a={pattern} condition: $a }}"),
-    )
-    .unwrap();
+    fs::write(&rule, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_yx2ursa"))
         .env("YX2URSA_MUTATE", switch)
         .arg("--near")
@@ -117,5 +133,5 @@ fn near_switch(switch: &str, pattern: &str, sound: serde_json::Value, mutated: s
     } else {
         sound
     };
-    assert_eq!(result["combined_ir"], expected, "{switch}");
+    assert_eq!(result[key], expected, "{switch}");
 }
