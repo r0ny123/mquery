@@ -1241,8 +1241,15 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
         gens = session.exec(
             select(IndexGeneration).order_by(IndexGeneration.generation)
         ).all()
-    # Only what a merge wrote is read through before it is published.
+    # Only what a merge wrote is read through before it is published. The
+    # others wait for the scrub.
     assert set(verified) == {("delta", True), ("compact", False)}
+    due = [
+        spec
+        for spec in indexer._retained_specs(ursadb_env.db, "default")
+        if not indexbackend.scrub_state(spec.path).last
+    ]
+    assert due and all("/delta-" in spec.path for spec in due)
     newest = [Path(g.manifest["base_segments"][-1]["path"]).name for g in gens]
     assert any(name.startswith("compact-") for name in newest)
     assert all(len(g.manifest["base_segments"]) <= 4 for g in gens)
@@ -2741,11 +2748,14 @@ def test_add_walks_folders(ursadb_env, tmp_path, monkeypatch, capsys):
     assert said.out == "group=default added=1\n"
     assert "bad\\nname" in said.err and "pipe" in said.err
 
-    # A bad path given by name stops the command before anything is added.
+    # A bad path given by name, or behind a link that is, stops the command
+    # before anything is added.
     (folder / "newer").write_bytes(b"newer")
-    with pytest.raises(SystemExit) as stopped:
-        indexer.main(["add", "default", str(folder), str(folder / "pipe")])
-    assert stopped.value.code == 2
+    (folder / "link to bad").symlink_to(folder / "sub" / "bad\nname")
+    for bad in ("pipe", "link to bad"):
+        with pytest.raises(SystemExit) as stopped:
+            indexer.main(["add", "default", str(folder), str(folder / bad)])
+        assert stopped.value.code == 2
     indexer.main(["add", "default", str(folder / "newer")])
     assert "added=1\n" in capsys.readouterr().out
 

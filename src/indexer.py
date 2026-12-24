@@ -544,8 +544,8 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
                     .order_by(col(CatalogFile.id))
                     .limit(opts.batch_size)
                 ).all()
-        # ursadb works in up to 1.6 bytes of memory per byte it reads.
-        batch = bounded(batch, opts.batch_mib or opts.memory_mib * 5 // 8)
+        # ursadb takes up to 1.7 bytes of memory per byte of malware.
+        batch = bounded(batch, opts.batch_mib or opts.memory_mib // 2)
         if not merge and not batch:
             _clean_staging(dirs[1])
             return False
@@ -589,6 +589,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             built_segment=placed if built and not merge else None,
         )
         checkpoint("after_publish")
+        if merge and placed is not None:
+            # Read through just now: the scrub takes fresh builds first.
+            indexbackend.write_scrub_receipt(placed, None)
         logging.info(
             "Published %s generation %s (%s)",
             agent_group,
@@ -1050,8 +1053,10 @@ def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
 
     for path in paths:
         if not os.path.isdir(path):
-            _check_input(path, probe_open=True)
-            files.append(os.path.realpath(path))
+            _check_manifest_path(path)
+            real = os.path.realpath(path)
+            _check_input(real, probe_open=True)
+            files.append(real)
             continue
         top = os.path.realpath(path)
         for folder, folders, names in os.walk(top, onerror=refuse):
