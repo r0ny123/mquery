@@ -11,7 +11,7 @@ RUN cd /yx2ursa/py && maturin build --release --locked --out /wheels
 # The ursadb index engine, at a pinned commit: the `ursadb` CLI and the
 # Python binding. Its compiler is pinned by rust-toolchain.toml.
 FROM ghcr.io/pyo3/maturin:v1.16.0@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c AS engine
-ARG URSADB_REF=b0e8af6b4d4a8d8333fb6a96691c054d65963683
+ARG URSADB_REF=511ed0109cc4b57f3e7db0ae10e6410fe425c537
 ADD https://github.com/r0ny123/ursadb.git#${URSADB_REF} /ursadb
 RUN cd /ursadb && cargo build --release --locked -p ursadb \
     && maturin build --release --locked -m crates/ursadb-py/Cargo.toml -i python3.12 --out /out \
