@@ -669,9 +669,9 @@ def query(
 
     _refuse_slow(plan, data.force_slow_queries, data.full_run)
 
-    active_agents = db.get_active_agents()
+    active_agents = db.get_active_agents() if data.required_plugins else None
 
-    for agent, agent_spec in active_agents.items():
+    for agent, agent_spec in (active_agents or {}).items():
         missing = set(data.required_plugins).difference(
             agent_spec.active_plugins
         )

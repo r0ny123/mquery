@@ -3113,7 +3113,8 @@ def test_ursadb_estimate_has_a_deadline_and_needs_every_candidate(
             price(session, pin, '"all"')
 
 
-def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb):
+@pytest.mark.parametrize("search", [True, False])
+def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb, search):
     """Admission pins the generation a rollback makes current, even when
     it has to wait for the rollback's row locks."""
     db = ursadb_hunt.db
@@ -3146,6 +3147,17 @@ def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb):
             # Only the pinned row stays locked, not the one it retried past.
             pinned.append((locked(old), locked(new)))
 
+    def submit():
+        ursadb_hunt.submit()
+        bound = (
+            "SELECT array_agg(dataset_id), generation_id, tail_watermark"
+            " FROM jobagent a JOIN jobdataset d ON d.job_agent_id = a.id"
+            " GROUP BY a.id"
+        )
+        with db.session() as session:
+            row = session.execute(text(bound)).one()
+        pinned.extend((indexbackend.PinnedScope(*row), (True, False)))
+
     with db.engine.connect() as rollback:
         held = rollback.begin()
         rollback.execute(
@@ -3156,7 +3168,7 @@ def test_retained_pin_waits_out_a_rollback(ursadb_hunt, fake_ursadb):
                 text("UPDATE indexgeneration SET current = :c WHERE id = :id"),
                 {"c": current, "id": gen.id},
             )
-        admission = threading.Thread(target=admit)
+        admission = threading.Thread(target=submit if search else admit)
         admission.start()
         with db.engine.connect() as probe:
             # A transaction would see the first count again and again.

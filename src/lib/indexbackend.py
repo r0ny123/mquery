@@ -53,11 +53,13 @@ from sqlalchemy import (
     delete,
     func,
     literal,
+    literal_column,
     text,
     update,
 )
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.engine import Result
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import Session, col, select
 
@@ -484,44 +486,51 @@ def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     )
 
 
-# The savepoint lets go of a lock on a row that is no longer current.
-_PIN = text(
-    """
-    SAVEPOINT pin;
-    SELECT pinned.id, pinned.top, (
+# SQL: the current generation of a group and its last catalog file, both from
+# one snapshot. A generation to `retain` until a search refers to it is locked
+# by its id: a lock on the current one would wait out a rollback and then find
+# none at all. It is `stale` when another one became current meanwhile.
+PINNED = """
+    SELECT pinned.*, {retain} AND pinned.generation_id IS NOT NULL AND (
         SELECT current FROM indexgeneration
-        WHERE id = pinned.id AND :retain FOR KEY SHARE
-    ) FROM (
+        WHERE id = pinned.generation_id AND {retain} FOR KEY SHARE
+    ) IS NOT TRUE AS stale
+    FROM (
         SELECT
             (SELECT id FROM indexgeneration
-             WHERE agent_group = :group AND current) AS id,
+             WHERE agent_group = {group} AND current) AS generation_id,
             coalesce((SELECT max(id) FROM catalogfile
-                      WHERE agent_group = :group), 0) AS top
+                      WHERE agent_group = {group}), 0) AS tail
     ) AS pinned
-    """
-)
+"""
+_PIN = text("SAVEPOINT pin;" + PINNED.format(group=":group", retain=":retain"))
+
+
+def pinned(session: Session, read: Callable[[], Result[Any]]) -> List[Any]:
+    """The rows of `read`, which has PINNED after a savepoint `pin`: to go
+    back to it lets go of the lock on a stale generation."""
+    for _ in range(PIN_ATTEMPTS):
+        rows = list(read())
+        if not any(row.stale for row in rows):
+            return rows
+        session.execute(text("ROLLBACK TO SAVEPOINT pin"))
+    raise BackendError("The current index generation kept changing")
+
+
+def scope(row: Any) -> PinnedScope:
+    """The generation and the catalog files above its watermark, from a row
+    with PINNED."""
+    generation, tail = row.generation_id, int(row.tail)
+    if generation is None and tail == 0:
+        return PinnedScope([])
+    label = "tail" if generation is None else f"gen:{generation}"
+    return PinnedScope([f"ursadb:{label}"], generation, tail)
 
 
 def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
-    """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot. Retain the row during admission
-    until the job can reference it. The row is locked by its id: a lock on
-    the current one would wait out a rollback and then find none at all."""
-    for _ in range(PIN_ATTEMPTS):
-        generation, top, still_current = session.execute(
-            _PIN, {"group": group, "retain": retain}
-        ).one()
-        if not retain or generation is None or still_current:
-            break
-        session.execute(text("ROLLBACK TO SAVEPOINT pin"))
-    else:
-        raise BackendError(f"The current generation of {group} kept changing")
-    if generation is None and top == 0:
-        return PinnedScope([])
-    label = (
-        f"ursadb:gen:{generation}" if generation is not None else "ursadb:tail"
-    )
-    return PinnedScope([label], generation, int(top))
+    """The scope of a group now (see PINNED)."""
+    given = {"group": group, "retain": retain}
+    return scope(pinned(session, lambda: session.execute(_PIN, given))[0])
 
 
 # SQL: the catalog rows of the `group` a search pinned at `generation` and
@@ -596,14 +605,15 @@ def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
     return and_(retired.is_not(None), retired <= pinned_ns)
 
 
+# SQL: the files of a group up to `last` that were retired by the `pin`, but
+# for those that a newer row took the place of.
+RETIRED = """
+    SELECT count(*) FROM catalogfile
+    WHERE agent_group = {group} AND id <= {last} AND retired_ns IS NOT NULL
+        AND retired_ns <= {pin} AND superseded_by IS NULL
+"""
 _RETIRED = Prepared(
-    "retired",
-    sa_select(func.count()).where(
-        col(CatalogFile.agent_group) == bindparam("group"),
-        col(CatalogFile.id) <= bindparam("tail"),
-        retired_at(bindparam("pin")),  # type: ignore
-        col(CatalogFile.superseded_by).is_(None),
-    ),
+    "retired", RETIRED.format(group=":group", last=":tail", pin=":pin")
 )
 
 
@@ -614,17 +624,15 @@ def retired_count(
     return found.scalar_one()
 
 
+# SQL: the last place taken in the closing order, by a range or a revocation.
+LAST_PLACE = """greatest(
+    (SELECT coalesce(max(closed_seq), 0) FROM huntrange),
+    (SELECT coalesce(max(seq), 0) FROM huntrevocation)
+)"""
+
+
 def last_place() -> Any:
-    """SQL: the last place taken in the closing order, by a range or a
-    revocation."""
-    return func.greatest(
-        sa_select(
-            func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
-        ).scalar_subquery(),
-        sa_select(
-            func.coalesce(func.max(col(HuntRevocation.seq)), 0)
-        ).scalar_subquery(),
-    )
+    return literal_column(LAST_PLACE, BigInteger)
 
 
 def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:

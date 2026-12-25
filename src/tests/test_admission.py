@@ -81,10 +81,8 @@ def submit(env, monkeypatch, raw_yara, method="query", **kwargs):
     # One pinned dataset, so the search waits for a worker.
     monkeypatch.setattr(
         indexbackend,
-        "pin",
-        lambda session, group, retain=False: indexbackend.PinnedScope(
-            ["ursadb:tail"], None, 1
-        ),
+        "scope",
+        lambda row: indexbackend.PinnedScope(["ursadb:tail"], None, 1),
     )
     env.db.register_active_agent("default", {}, [])
     request = QueryRequestSchema(raw_yara=raw_yara, method=method, **kwargs)

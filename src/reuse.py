@@ -16,7 +16,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import Row, and_, bindparam, func, text
+from sqlalchemy import Row, and_, bindparam, func, literal_column, text
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlmodel import Session, col
@@ -26,7 +26,6 @@ from .lib import filerecord, indexbackend, yarax
 from .lib.paths import fs_path
 from .lib.prepared import Prepared
 from .metadata import changed_since
-from .models.configentry import ConfigEntry
 from .models.huntrange import HuntMatch, HuntRange
 from .models.job import Job
 from .models.match import kept_row
@@ -58,36 +57,12 @@ def _deterministic(imports: Optional[Sequence[str]]) -> bool:
     return imports is not None and DETERMINISTIC_MODULES.issuperset(imports)
 
 
-# The settings of all plugins, as one value: a list of [plugin, key, value].
-_PLUGIN_CONFIG = sa_select(
-    func.coalesce(
-        func.json_agg(
-            func.json_build_array(
-                ConfigEntry.plugin, ConfigEntry.key, ConfigEntry.value
-            )
-        ),
-        text("'[]'"),
-    )
-).where(col(ConfigEntry.plugin) != "Mquery")
-_RULESET = Prepared(
-    "ruleset",
-    sa_select(
-        col(YaraxRuleset.engine_build_hash),
-        col(YaraxRuleset.compiled_sha256),
-        col(YaraxRuleset.imports),
-        col(YaraxRuleset.options),
-        col(YaraxRuleset.sweep_cost),
-        _PLUGIN_CONFIG.scalar_subquery().label("plugin_config"),
-    ).where(col(YaraxRuleset.id) == bindparam("id")),
-)
-
-
-def ruleset(session: Session, id: Optional[int]) -> Optional[Row]:
-    """What the plan of a search takes from the ruleset it was admitted
-    with, and the plugin settings, for plan_hash."""
-    if id is None:
-        return None
-    return _RULESET(session, id=id).first()
+# SQL: the settings of all plugins, as one value: a list of [plugin, key,
+# value].
+PLUGIN_CONFIG = """
+    SELECT coalesce(json_agg(json_build_array(plugin, key, value)), '[]')
+    FROM configentry WHERE plugin <> 'Mquery'
+"""
 
 
 def _verdict_settings(
@@ -97,7 +72,7 @@ def _verdict_settings(
 ) -> Dict[str, Any]:
     config, mquery = app_config.yarax, app_config.mquery
     if plugin_config is None:
-        plugin_config = session.execute(_PLUGIN_CONFIG).scalar_one()
+        plugin_config = session.execute(text(PLUGIN_CONFIG)).scalar_one()
     return {
         "scan": [
             config.scan_timeout,
@@ -159,7 +134,7 @@ _admitted = (
         col(YaraxJob.engine_build_hash),
         col(YaraxRuleset.compiled_sha256),
         col(YaraxRuleset.imports),
-        _PLUGIN_CONFIG.scalar_subquery().label("plugin_config"),
+        literal_column(f"({PLUGIN_CONFIG})").label("plugin_config"),
     )
     .join(YaraxRuleset, col(YaraxRuleset.id) == YaraxJob.ruleset_id)
     .where(col(YaraxJob.job_id) == bindparam("job"))
@@ -216,42 +191,6 @@ def reach(ledger: Any, pin: Any) -> Any:
 
 
 _BOUND_RAW = _raw(indexbackend.BOUND, bindparam("pin"))
-_reach = (
-    sa_select(
-        col(HuntRange.agent_group), func.max(HuntRange.last_id).label("last")
-    )
-    .where(_BOUND_RAW)
-    .group_by(col(HuntRange.agent_group))
-    .subquery()
-)
-_CLOSED = Prepared(
-    "closed",
-    sa_select(
-        indexbackend.last_place(),
-        sa_select(
-            func.json_object_agg(_reach.c.agent_group, _reach.c.last)
-        ).scalar_subquery(),
-    ),
-    # Waits out a close in flight, and doesn't keep the next one waiting
-    # until the search commits.
-    first="SAVEPOINT closing;"
-    f" SELECT pg_advisory_xact_lock_shared({indexbackend.CLOSE_LOCK});"
-    " ROLLBACK TO SAVEPOINT closing; RELEASE SAVEPOINT closing;",
-)
-
-
-def closed_by_now(
-    session: Session, ledger: indexbackend.Ledger, pinned_ns: int
-) -> Tuple[int, Dict[str, int]]:
-    """The last place taken in the closing order, once no close is on its
-    way, and how far the raw ranges of the `ledger` reach in each group.
-    Each close commits its place before the next takes one, so all places
-    up to it are committed."""
-    params = indexbackend.bound(ledger, pin=pinned_ns)
-    place, reach = _CLOSED(session, **params).one()
-    return place, reach or {}
-
-
 _RAW_REACH = Prepared(
     "raw_reach", sa_select(reach(indexbackend.BOUND, bindparam("pin")))
 )
