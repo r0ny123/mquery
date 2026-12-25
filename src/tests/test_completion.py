@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel, col, select, update
+from sqlmodel import SQLModel, col, delete, select, update
 
 from .. import (
     app,
@@ -31,6 +31,7 @@ from ..db import Database
 from ..jobqueue import StepTimeout
 from ..lib import indexbackend, yarax
 from ..metadata import CandidateChanged
+from ..models.agentgroup import AgentGroup
 from ..models.generation import CatalogFile
 from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
@@ -2038,12 +2039,28 @@ def test_a_search_past_its_scan_limit_keeps_its_matches(hunt, monkeypatch):
     assert job.files_matched == 50
 
 
-def test_no_groups_cannot_submit_search(hunt, monkeypatch):
-    monkeypatch.setattr(hunt.db, "get_active_agents", dict)
+def test_no_groups_cannot_submit_search(hunt):
+    hunt.files("a", 1)
+    with hunt.db.session() as session:
+        session.execute(delete(AgentGroup))
+        session.commit()
     with pytest.raises(app.HTTPException) as exc:
         hunt.submit()
     assert exc.value.status_code == 503
+    assert "No worker groups" in exc.value.detail
     assert not hunt.db.get_valid_jobs(None)
+
+
+def test_a_search_needs_its_plugins_in_every_group(hunt):
+    hunt.files("a", 1)
+    hunt.db.register_active_agent("second", {}, ["needed"])
+    with pytest.raises(app.HTTPException) as exc:
+        hunt.submit(required_plugins=["needed"])
+    assert exc.value.status_code == 409
+    assert WORKER in exc.value.detail
+    assert not hunt.db.get_valid_jobs(None)
+    hunt.db.register_active_agent(WORKER, {}, ["needed"])
+    assert hunt.submit(required_plugins=["needed"])
 
 
 def test_dataset_ids_are_scoped_to_worker_groups(hunt):

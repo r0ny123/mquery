@@ -53,12 +53,14 @@ from sqlalchemy import (
     delete,
     func,
     literal,
+    literal_column,
     text,
     update,
 )
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import Result
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from ..config import app_config
@@ -484,44 +486,51 @@ def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     )
 
 
-# The savepoint lets go of a lock on a row that is no longer current.
-_PIN = text(
-    """
-    SAVEPOINT pin;
-    SELECT pinned.id, pinned.top, (
+# SQL: the current generation of a group and its last catalog file, both from
+# one snapshot. A generation to `retain` until a search refers to it is locked
+# by its id: a lock on the current one would wait out a rollback and then find
+# none at all. It is `stale` when another one became current meanwhile.
+PINNED = """
+    SELECT pinned.*, {retain} AND pinned.generation_id IS NOT NULL AND (
         SELECT current FROM indexgeneration
-        WHERE id = pinned.id AND :retain FOR KEY SHARE
-    ) FROM (
+        WHERE id = pinned.generation_id AND {retain} FOR KEY SHARE
+    ) IS NOT TRUE AS stale
+    FROM (
         SELECT
             (SELECT id FROM indexgeneration
-             WHERE agent_group = :group AND current) AS id,
+             WHERE agent_group = {group} AND current) AS generation_id,
             coalesce((SELECT max(id) FROM catalogfile
-                      WHERE agent_group = :group), 0) AS top
+                      WHERE agent_group = {group}), 0) AS tail
     ) AS pinned
-    """
-)
+"""
+_PIN = text("SAVEPOINT pin;" + PINNED.format(group=":group", retain=":retain"))
+
+
+def pinned(session: Session, read: Callable[[], Result[Any]]) -> List[Any]:
+    """The rows of `read`, which has PINNED after a savepoint `pin`: to go
+    back to it lets go of the lock on a stale generation."""
+    for _ in range(PIN_ATTEMPTS):
+        rows = list(read())
+        if not any(row.stale for row in rows):
+            return rows
+        session.execute(text("ROLLBACK TO SAVEPOINT pin"))
+    raise BackendError("The current index generation kept changing")
+
+
+def scope(row: Any) -> PinnedScope:
+    """The generation and the catalog files above its watermark, from a row
+    with PINNED."""
+    generation, tail = row.generation_id, int(row.tail)
+    if generation is None and tail == 0:
+        return PinnedScope([])
+    label = "tail" if generation is None else f"gen:{generation}"
+    return PinnedScope([f"ursadb:{label}"], generation, tail)
 
 
 def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
-    """Pin the group's current generation and the catalog files above its
-    watermark, both from one snapshot. Retain the row during admission
-    until the job can reference it. The row is locked by its id: a lock on
-    the current one would wait out a rollback and then find none at all."""
-    for _ in range(PIN_ATTEMPTS):
-        generation, top, still_current = session.execute(
-            _PIN, {"group": group, "retain": retain}
-        ).one()
-        if not retain or generation is None or still_current:
-            break
-        session.execute(text("ROLLBACK TO SAVEPOINT pin"))
-    else:
-        raise BackendError(f"The current generation of {group} kept changing")
-    if generation is None and top == 0:
-        return PinnedScope([])
-    label = (
-        f"ursadb:gen:{generation}" if generation is not None else "ursadb:tail"
-    )
-    return PinnedScope([label], generation, int(top))
+    """The scope of a group now (see PINNED)."""
+    given = {"group": group, "retain": retain}
+    return scope(pinned(session, lambda: session.execute(_PIN, given))[0])
 
 
 # SQL: the catalog rows of the `group` a search pinned at `generation` and
@@ -556,6 +565,21 @@ ROWS_UP_TO = """
           AND id <= {last}
     ) AS t
 """
+_ROWS = Prepared("rows", ROWS_UP_TO.format(group=":group", last=":last"))
+# Of the files up to `last` but after `floor`: the ones not retired by the
+# `pin`, and whether any is a stored sample.
+_ACTIVE = Prepared(
+    "active",
+    f"""
+    SELECT t.files - f.files - (
+        SELECT count(*) FROM catalogfile
+        WHERE agent_group = :group AND id > :floor AND id <= :last
+            AND retired_ns IS NOT NULL AND coalesce(retired_ns <= :pin, true)
+    ) AS files, t.stored > f.stored AS stored
+    FROM ({ROWS_UP_TO.format(group=":group", last=":last")}) AS t,
+        ({ROWS_UP_TO.format(group=":group", last=":floor")}) AS f
+    """,
+)
 _KEEP_COUNT = text(
     "INSERT INTO catalogcount (agent_group, last_id, files, stored)"
     " SELECT :group, :last, files, stored FROM ("
@@ -581,14 +605,15 @@ def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
     return and_(retired.is_not(None), retired <= pinned_ns)
 
 
+# SQL: the files of a group up to `last` that were retired by the `pin`, but
+# for those that a newer row took the place of.
+RETIRED = """
+    SELECT count(*) FROM catalogfile
+    WHERE agent_group = {group} AND id <= {last} AND retired_ns IS NOT NULL
+        AND retired_ns <= {pin} AND superseded_by IS NULL
+"""
 _RETIRED = Prepared(
-    "retired",
-    sa_select(func.count()).where(
-        col(CatalogFile.agent_group) == bindparam("group"),
-        col(CatalogFile.id) <= bindparam("tail"),
-        retired_at(bindparam("pin")),  # type: ignore
-        col(CatalogFile.superseded_by).is_(None),
-    ),
+    "retired", RETIRED.format(group=":group", last=":tail", pin=":pin")
 )
 
 
@@ -599,17 +624,15 @@ def retired_count(
     return found.scalar_one()
 
 
+# SQL: the last place taken in the closing order, by a range or a revocation.
+LAST_PLACE = """greatest(
+    (SELECT coalesce(max(closed_seq), 0) FROM huntrange),
+    (SELECT coalesce(max(seq), 0) FROM huntrevocation)
+)"""
+
+
 def last_place() -> Any:
-    """SQL: the last place taken in the closing order, by a range or a
-    revocation."""
-    return func.greatest(
-        sa_select(
-            func.coalesce(func.max(col(HuntRange.closed_seq)), 0)
-        ).scalar_subquery(),
-        sa_select(
-            func.coalesce(func.max(col(HuntRevocation.seq)), 0)
-        ).scalar_subquery(),
-    )
+    return literal_column(LAST_PLACE, BigInteger)
 
 
 def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:
@@ -817,12 +840,8 @@ def _selected(
         return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
-        held = session.execute(
-            sa_select(func.count()).where(
-                col(CatalogFile.agent_group) == group,
-                col(CatalogFile.id) <= gen.watermark,
-            )
-        ).scalar_one()
+        # Whether all it had is still there shows as its batches are read.
+        held = _ROWS(session, group=group, last=gen.watermark).scalar_one()
         expected = gen.file_count + len(gen.not_indexed)
         if held != expected:
             raise BackendError(
@@ -909,6 +928,8 @@ _LISTED = Prepared(
     _files.where(
         col(CatalogFile.id) == any_(bindparam("ids", type_=ARRAY(BigInteger)))
     ),
+    # Postgres thinks that a plan for each list would be worth its time.
+    first="SET LOCAL plan_cache_mode = force_generic_plan;",
 )
 _TAIL = Prepared(
     "tail",
@@ -1081,16 +1102,20 @@ def candidate_count(
     if ms is not None:
         set_statement_timeout(session, ms)
     _selected(session, group, generation_id, ALL, remaining_ms)
-    active, scan = session.execute(
-        sa_select(
-            func.count().filter(to_scan(pinned_ns)),
-            func.count().filter(to_scan(pinned_ns, ledger)),
-        ).where(
+    active, stored = _ACTIVE(
+        session, group=group, floor=floor, last=tail_watermark, pin=pinned_ns
+    ).one()
+    if not stored or ledger is None:
+        return active, 0
+    known = session.execute(
+        sa_select(func.count()).where(
             col(CatalogFile.agent_group) == group,
             col(CatalogFile.id).between(floor + 1, tail_watermark),
+            ~retired_at(pinned_ns),
+            answered(ledger),
         )
-    ).one()
-    return scan, active - scan
+    ).scalar_one()
+    return active - known, known
 
 
 def candidate_bytes(
@@ -1137,31 +1162,35 @@ def candidate_bytes(
     return total
 
 
+_SEARCH_LEDGER = Prepared(
+    "search_ledger",
+    sa_select(
+        col(Job.reuse_key),
+        col(YaraxJob.engine_build_hash),
+        col(YaraxJob.translator_key),
+        col(Job.reuse_seq),
+        col(JobAgent.blind),
+    )
+    .join(JobAgent, col(JobAgent.job_id) == col(Job.internal_id))
+    .outerjoin(YaraxJob, col(YaraxJob.job_id) == col(Job.internal_id))
+    .where(col(JobAgent.id) == bindparam("binding")),
+)
+
+
 def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
     """The plan, build and translator a search reuses ranges of in the
     group of `job_agent_id`, if any, and the closing order its selects
     began at (None before they did). A group whose select ran on a worker
     whose filters change bytes (see begin_select) reuses nothing: its
     count, its batches and the matches it takes over all go without."""
-    plan = job.reuse_key
-    admitted = session.get(YaraxJob, job.internal_id) if plan else None
-    if plan and admitted and admitted.engine_build_hash:
-        seq, blind = session.execute(
-            sa_select(col(Job.reuse_seq), col(JobAgent.blind))
-            .join(JobAgent, col(JobAgent.job_id) == col(Job.internal_id))
-            .where(col(JobAgent.id) == job_agent_id)
-            .where(col(Job.internal_id) == job.internal_id)
-        ).one()
-        if blind:
-            return None
-        return (
-            plan,
-            admitted.engine_build_hash,
-            admitted.translator_key,
-            # A search not yet selecting may use no range closed later.
-            seq if seq is not None else 0,
-        )
-    return None
+    if not job.reuse_key:
+        return None
+    found = _SEARCH_LEDGER(session, binding=job_agent_id).one()
+    plan, build, translator, seq, blind = found
+    if blind or not build:
+        return None
+    # A search not yet selecting may use no range closed later.
+    return plan, build, translator, seq or 0
 
 
 _TRY = text("SAVEPOINT tried; SET LOCAL statement_timeout = :ms")
@@ -1244,6 +1273,68 @@ def select_small(
     )
 
 
+# The last search of the plan to finish without a certificate so far: if its
+# row is locked, it is about to get it, and to close its ranges. Only one: to
+# hold a row and wait for the next could deadlock with a certifier of both.
+_CLOSING = Prepared(
+    "closing",
+    # Chosen first: with a LIMIT here, one that has its certificate after the
+    # wait would stay locked while Postgres goes on to the next.
+    "SELECT 1 FROM job WHERE internal_id = (SELECT internal_id FROM job"
+    " WHERE reuse_key = :plan AND status = 'done' AND certificate IS NULL"
+    " ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
+    first="SET LOCAL lock_timeout = '10s';",
+)
+
+
+def await_close(session: Session, job: Job) -> None:
+    """Before a search of every file fixes what it takes over: wait for the
+    ranges of its plan that are about to close (see Database._certify). To
+    scan the files again takes longer, for this search and for others."""
+    if job.reuse_key and job.reuse_seq is None:
+        try:
+            _CLOSING(session, plan=job.reuse_key)
+        except OperationalError:
+            logging.info("Not waiting any longer for a range to close")
+        session.rollback()
+
+
+# Its worker may be of a release with another index than the one that took the
+# search in. Only the first select reads the closing order. Closes and
+# revocations are serialized and each commits its place before the next takes
+# one, so every place up to the committed maximum is committed; the shared
+# lock waits out a close in flight anyway.
+_BEGIN = Prepared(
+    "begin_select",
+    update(Job)
+    .where(col(Job.internal_id) == bindparam("job"))
+    .values(reuse_seq=func.coalesce(col(Job.reuse_seq), last_place()))
+    .add_cte(
+        update(JobAgent)
+        .where(col(JobAgent.id) == bindparam("binding"))
+        .values(blind=func.nullif(bindparam("unread"), False))
+        .cte("marked"),
+        delete(HuntRange)
+        .where(col(HuntRange.job_id) == bindparam("job"))
+        .where(
+            col(HuntRange.agent_group)
+            == sa_select(col(AgentGroup.name))
+            .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
+            .where(col(JobAgent.id) == bindparam("binding"))
+            .scalar_subquery()
+        )
+        .where(~col(HuntRange.closed))
+        .where(
+            bindparam("unread")
+            | (col(HuntRange.index_salt) != bindparam("salt"))
+        )
+        .cte("dropped"),
+    ),
+    first=f"SELECT pg_advisory_xact_lock_shared({CLOSE_LOCK}) FROM job"
+    " WHERE internal_id = :job AND reuse_seq IS NULL;",
+)
+
+
 def begin_select(
     session: Session, db: Any, claim: Any, job_agent_id: int, blind: bool
 ) -> bool:
@@ -1263,46 +1354,13 @@ def begin_select(
     job = claim.job
     if not db.holds_select(session, job.id, claim.token):
         return False
-    session.execute(
-        update(JobAgent)
-        .where(col(JobAgent.id) == job_agent_id)
-        .values(blind=blind or None)
+    _BEGIN(
+        session,
+        job=job.internal_id,
+        binding=job_agent_id,
+        unread=blind,
+        salt=INDEX_SALT,
     )
-    # Its worker may be of a release with another index than the one that
-    # took the search in.
-    session.execute(
-        delete(HuntRange)
-        .where(col(HuntRange.job_id) == job.internal_id)
-        .where(
-            col(HuntRange.agent_group)
-            == sa_select(col(AgentGroup.name))
-            .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
-            .where(col(JobAgent.id) == job_agent_id)
-            .scalar_subquery()
-        )
-        .where(~col(HuntRange.closed))
-        .where(literal(blind) | (col(HuntRange.index_salt) != INDEX_SALT))
-    )
-    started = session.execute(
-        sa_select(col(Job.reuse_seq)).where(
-            col(Job.internal_id) == job.internal_id
-        )
-    ).scalar_one()
-    if started is None:
-        # Only the first select reads the closing order. Closes and
-        # revocations are serialized and each commits its place before the
-        # next takes one, so every place up to the committed maximum is
-        # committed; the shared lock waits out a close in flight anyway.
-        session.execute(
-            text("SELECT pg_advisory_xact_lock_shared(:key)"),
-            {"key": CLOSE_LOCK},
-        )
-        session.execute(
-            update(Job)
-            .where(col(Job.internal_id) == job.internal_id)
-            .where(col(Job.reuse_seq).is_(None))
-            .values(reuse_seq=last_place())
-        )
     session.commit()
     return True
 
@@ -1322,7 +1380,7 @@ def select_dataset(
         raise RuntimeError("Not a dataset select")
     if claim.tail_watermark is None:
         raise BackendError("The search was not pinned on an ursadb index")
-    deadline = 0.0
+    deadline = monotonic() + claim.timeout  # As the lease has it.
 
     def progress() -> None:
         # Restart the step's timeout, here and in the database, and know
@@ -1345,7 +1403,6 @@ def select_dataset(
     index_bytes: List[int] = []
     reused: List[int] = []
     matched: List[int] = []
-    progress()
     group = agent.group_id
     blind = agent.plugins.changes_bytes
     staging_ns = 0
@@ -1360,6 +1417,8 @@ def select_dataset(
             .where(JobDataset.id == claim.dataset_pk)
         ).one()
         floor = floor or 0
+        if ir == ALL and not blind:
+            await_close(session, job)
         if not begin_select(session, agent.db, claim, binding, blind):
             return
         ledger = search_ledger(session, job, binding)

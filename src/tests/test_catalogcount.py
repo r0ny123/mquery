@@ -3,7 +3,8 @@
 from random import Random
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import func, select, text
+from sqlmodel import col
 
 from .. import huntcertificate
 from ..lib import indexbackend
@@ -115,6 +116,28 @@ def scope(session, rng, groups, last):
     return job
 
 
+def counts_every_file(session, rng, groups, last):
+    """A search of every file counts the ones it scans, and the ones that
+    the ledger answers, as a walk over the catalog does."""
+    group, pin = rng.choice(groups), rng.choice([None, 10, 30])
+    floor = rng.choice([0, 0, last // 3])
+    tail = rng.choice([floor, last, last + 9])
+    ledger = rng.choice([None, ("plan", "b", "t", rng.choice([2, 100]))])
+    counted = indexbackend.candidate_count(
+        session, group, 1, tail, pin, ledger=ledger, floor=floor
+    )
+    active, scan = session.execute(
+        select(
+            func.count().filter(indexbackend.to_scan(pin)),
+            func.count().filter(indexbackend.to_scan(pin, ledger)),
+        ).where(
+            CatalogFile.agent_group == group,
+            col(CatalogFile.id).between(floor + 1, tail),
+        )
+    ).one()
+    assert counted == (scan, active - scan)
+
+
 @pytest.mark.parametrize("step", [1, 9, 10**6])
 def test_counts_what_a_walk_over_the_catalog_finds(
     ursadb_hunt,  # noqa: F811
@@ -122,6 +145,7 @@ def test_counts_what_a_walk_over_the_catalog_finds(
     step,
 ):
     monkeypatch.setattr(indexbackend, "COUNT_STEP", step)
+    monkeypatch.setattr(indexbackend, "_selected", lambda *_: None)
     rng, groups = Random(step), ["default", "other"]
     ursadb_hunt.db.register_active_agent("other", {}, [])
     seen = set()
@@ -165,6 +189,7 @@ def test_counts_what_a_walk_over_the_catalog_finds(
                 ).all()
                 assert counted == walked
                 seen.update(row[1:6] for row in walked)
+                counts_every_file(session, rng, groups, last)
             for group in groups:
                 for upto in (0, last // 2, last, last + 9):
                     where = dict(group=group, upto=upto)

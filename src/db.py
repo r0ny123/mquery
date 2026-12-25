@@ -1,7 +1,7 @@
 from pathlib import Path
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from functools import cached_property, lru_cache
 from itertools import accumulate, repeat, zip_longest
 from typing import (
@@ -16,7 +16,9 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
+from struct import unpack
 from time import monotonic, monotonic_ns, sleep, time, time_ns
 import hashlib
 import json
@@ -97,12 +99,13 @@ from .config import app_config, database_connect_args, strict_bool
 from .lib import filerecord, indexbackend, learned, samples, yarax
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
+    decode_path,
     display_path,
     encode_path,
     encodable,
     fs_path,
 )
-from .lib.prepared import Prepared
+from .lib.prepared import Prepared, at_once
 from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
@@ -263,26 +266,26 @@ def stream_batch_files(
 
 
 def _split(
-    rows: Sequence[Any],
+    bytes: Sequence[Optional[int]],
     sizes: Iterable[int],
     limit: Optional[int],
     minimum: int = 1,
-) -> List[Sequence[Any]]:
-    """`rows` (id, size) cut into batches of `sizes` files, each cut
-    short once it holds `minimum` files and `limit` bytes."""
-    groups, start = [], 0
+) -> List[Tuple[int, int]]:
+    """Files of so many `bytes` each, cut into batches of `sizes` files:
+    where each starts and ends. It is cut short once it holds `minimum`
+    files and `limit` bytes."""
+    before = [0, *accumulate(size or 0 for size in bytes)]
+    spans, start = [], 0
     for size in sizes:
-        end, total = start, 0
-        while end < min(len(rows), start + size):
-            total += rows[end][1] or 0
-            end += 1
-            if limit is not None and total >= limit and end - start >= minimum:
-                break
-        if end == start:
+        end = min(len(bytes), start + size)
+        if limit is not None:
+            full = bisect_left(before, before[start] + limit)
+            end = min(end, max(full, start + minimum))
+        if end <= start:
             break
-        groups.append(rows[start:end])
+        spans.append((start, end))
         start = end
-    return groups
+    return spans
 
 
 def id_array(ids: Sequence[int]) -> str:
@@ -295,6 +298,11 @@ def _array(items: Iterable[Any]) -> str:
     """The text of a Postgres array of `items` that need no quotes."""
     values = ("NULL" if item is None else str(item) for item in items)
     return f"{{{','.join(values)}}}"
+
+
+def _unpacked(values: Optional[bytes]) -> Tuple[int, ...]:
+    """What int8send packed."""
+    return unpack(f">{len(values) // 8}q", values) if values else ()
 
 
 def any_id(ids: Sequence[int]) -> Any:
@@ -349,11 +357,11 @@ def sources_and_stamps(
     for id, path, source, stamp, size in rows:
         if size is None or size > yarax.SMALL_FILE:
             large.append(path)
-        if source is not None:
+        if source:
             sources[path] = source
         elif tail_watermark is None or id <= tail_watermark:
             stamps[path] = stamp
-    return sources, {p: s for p, s in stamps.items() if s is not None}, large
+    return sources, {p: s for p, s in stamps.items() if s}, large
 
 
 def lease_seconds() -> int:
@@ -411,27 +419,6 @@ ADD_MATCHES = Prepared(
 )
 
 
-# The scope of a new search in a worker group, and its datasets.
-BIND = Prepared(
-    "bind",
-    """
-    WITH bound AS (
-        INSERT INTO jobagent
-            (job_id, agent_id, generation_id, tail_watermark, raw_rechecked_ns)
-        VALUES (:job, :agent, :generation, :tail, (
-            SELECT raw_rechecked_ns FROM indexgeneration
-            WHERE id = :generation
-        ))
-        RETURNING id
-    )
-    INSERT INTO jobdataset (job_agent_id, dataset_id, expected, covered)
-    SELECT bound.id, unnest(CAST(:datasets AS text[])), :expected, 0
-    FROM bound
-    RETURNING id
-    """,
-)
-
-
 def _opening() -> Any:
     """SQL: open the range of a search (see Database._open_range)."""
     group: Any = bindparam("group", type_=String)
@@ -481,9 +468,13 @@ OPEN_RANGE = Prepared("open_range", _opening())
 # Store the certificates of done searches, and give the ranges that they may
 # close a row for each match: those opened by `works`, the searches or the
 # shared sweep that ran them. A range is dropped instead when a match has no
-# catalog id or a file has no plain verdict. The others stay open (see
-# CLOSE_RANGES): nothing reads the rows of an open range. The candidate IDs
-# of the batches go, as the certificate keeps their digest.
+# catalog id or a file has no plain verdict, or when a closed one answers for
+# all its files already, as for a search sent again: a copy of its matches
+# would only cost every later search time. A pass of a search kept live needs
+# its own (see _opening), but gets none if the first run was such a repeat.
+# The others stay open (see CLOSE_RANGES): nothing reads the rows of an open
+# range. The candidate IDs of the batches go, as the certificate keeps their
+# digest.
 CERTIFY = Prepared(
     "certify",
     f"""
@@ -502,7 +493,15 @@ CERTIFY = Prepared(
             d.plain AND NOT EXISTS (
                 SELECT 1 FROM match
                 WHERE job_id = r.job_id AND catalog_file_id IS NULL
-            ) AS whole,
+            ) AND (coalesce(b.reuse_floor, 0) > 0 OR NOT EXISTS (
+                SELECT 1 FROM huntrange o
+                WHERE o.plan_hash = r.plan_hash
+                    AND o.engine_build_hash = r.engine_build_hash
+                    AND o.translator_key IS NOT DISTINCT FROM r.translator_key
+                    AND o.index_salt = r.index_salt
+                    AND o.agent_group = r.agent_group AND o.closed AND o.raw
+                    AND o.last_id >= r.last_id AND o.pinned_ns <= r.pinned_ns
+            )) AS whole,
             -- The rows below the floor of a pass of a search kept live are
             -- in an earlier range (see _open_range), seen as that says.
             d.exact AND (coalesce(b.reuse_floor, 0) = 0 OR coalesce((
@@ -582,10 +581,7 @@ CLOSE_RANGES = Prepared(
         )
     )
     UPDATE huntrange r SET closed = true, raw = c.exact,
-        closed_seq = c.place + greatest(
-            (SELECT coalesce(max(closed_seq), 0) FROM huntrange),
-            (SELECT coalesce(max(seq), 0) FROM huntrevocation)
-        )
+        closed_seq = c.place + {indexbackend.LAST_PLACE}
     FROM closing c WHERE r.id = c.id
     """,
     first=f"SELECT pg_advisory_xact_lock_shared({indexbackend.CATALOG_LOCK});"
@@ -634,6 +630,82 @@ def manifest_digest(files: Iterable[str]) -> str:
 CLOCK = "CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)"
 SCOPE_CLOCK = (
     "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000 AS BIGINT)"
+)
+# Where a new search begins, from one snapshot once no retirement and no close
+# is on its way: the time, what its plan is made of (see reuse.plan_hash), the
+# last place in the closing order, and for each of the `groups`, all if none
+# are given, its scope. With the ids that the rows of the search get.
+START = Prepared(
+    "start",
+    f"""
+    WITH search AS (
+        SELECT {SCOPE_CLOCK} AS pinned_ns, {indexbackend.LAST_PLACE} AS place,
+            nextval('job_internal_id_seq') AS job, r.engine_build_hash,
+            r.compiled_sha256, r.imports, r.options, r.sweep_cost,
+            ({reuse.PLUGIN_CONFIG}) AS plugin_config
+        FROM (SELECT 1) AS one LEFT JOIN yaraxruleset r ON r.id = :ruleset
+    )
+    SELECT search.*, a.id, a.name, a.plugins_spec, pin.*, g.raw_rechecked_ns,
+        ({
+        indexbackend.RETIRED.format(
+            group="a.name", last="pin.tail", pin="search.pinned_ns"
+        )
+    }) AS retired,
+        nextval('jobagent_id_seq') AS binding,
+        nextval('jobdataset_id_seq') AS dataset
+    FROM search CROSS JOIN agentgroup a
+    CROSS JOIN LATERAL ({
+        indexbackend.PINNED.format(group="a.name", retain="true")
+    }) AS pin
+    LEFT JOIN indexgeneration g ON g.id = pin.generation_id
+    WHERE coalesce(a.name = ANY(CAST(:groups AS text[])), true)
+    ORDER BY a.name
+    """,
+    # The commit waits for the disk (see Database._synchronous). Retirements
+    # wait for the commit, closes don't.
+    first="SET LOCAL synchronous_commit = on;"
+    f" SELECT pg_advisory_xact_lock_shared({indexbackend.RETIRE_LOCK});"
+    " SAVEPOINT pin;"
+    f" SELECT pg_advisory_xact_lock_shared({indexbackend.CLOSE_LOCK});"
+    " ROLLBACK TO SAVEPOINT pin;",
+)
+
+
+def _columns(row: Any) -> Dict[str, Any]:
+    return {c.key: getattr(row, c.key) for c in row.__table__.columns}
+
+
+def _adding(model: Any, **given: str) -> str:
+    """SQL: add the rows that the parameter with the name of the table has,
+    as a JSON list, but for the columns `given` in SQL."""
+    table = model.__table__
+    names = table.columns.keys()
+    values = ", ".join(given.get(name, name) for name in names)
+    rows = f"CAST(NULL AS {table}), CAST(:{table} AS json)"
+    return (
+        f"INSERT INTO {table} ({', '.join(names)})"
+        f" SELECT {values} FROM json_populate_recordset({rows})"
+    )
+
+
+# Gives the id of the ruleset, or of the one that another submission of the
+# same rule has added at the same moment.
+ADD_RULESET = f"""
+    {_adding(YaraxRuleset, id="nextval('yaraxruleset_id_seq')")}
+    ON CONFLICT ON CONSTRAINT uq_yaraxruleset_build
+        DO UPDATE SET options = excluded.options
+    RETURNING id
+    """
+_NEW = "coalesce(ruleset_id, (SELECT id FROM new))"
+# The rows of a new search, but for its ranges.
+ADD_SEARCH = Prepared(
+    "add_search",
+    f"""
+    WITH new AS ({ADD_RULESET}), a AS ({_adding(Job)}),
+        b AS ({_adding(YaraxJob, ruleset_id=_NEW)}),
+        c AS ({_adding(JobAgent)}), d AS ({_adding(JobDataset)})
+    {_adding(JobDelivery, id="nextval('jobdelivery_id_seq')")}
+    """,
 )
 # Lease the first queued step that nobody else is taking right now: rows
 # locked by another worker are skipped, so workers that ask at the same time
@@ -721,22 +793,21 @@ LEASE = Prepared(
     first="SET LOCAL synchronous_commit = off;",
 )
 HUNTED = text("SELECT EXISTS (SELECT 1 FROM livehuntversion)")
-# The files of a batch, in id order, as the batch lists them. Catalog rows
-# are never deleted, and a store migration waits for queued batches.
+# The files of a batch, in id order, as the batch lists them, each column as
+# one value: a row a file took longer to read than all else of a lease. Path
+# and source, if any, have a NUL behind them, which no path holds. Catalog
+# rows are never deleted, and a store migration waits for queued batches.
 BATCH = Prepared(
     "batch",
-    select(  # type: ignore
-        CatalogFile.id,
-        CatalogFile.path,
-        CatalogFile.source,
-        CatalogFile.raw_stamp,
-        CatalogFile.size,
-    )
-    .where(
-        col(CatalogFile.id)
-        == func.any(cast(bindparam("ids", type_=String), ARRAY(BigInteger)))
-    )
-    .order_by(col(CatalogFile.id)),
+    """
+    SELECT string_agg(path || nul || coalesce(source, '') || nul, ''),
+        string_agg(coalesce(raw_stamp, ''), ' '), array_agg(size)
+    FROM (
+        SELECT * FROM catalogfile WHERE id = ANY(CAST((
+            SELECT candidate_ids FROM jobdelivery WHERE id = :step
+        ) AS bigint[])) ORDER BY id
+    ) AS c, decode('00', 'hex') AS nul
+    """,
 )
 # What save_digests kept of the files of a batch.
 HASHED = Prepared(
@@ -994,15 +1065,20 @@ def _first_difference(ids: Any, known: Any) -> Optional[int]:
     return None
 
 
-def _jit_off(connection, _) -> None:
-    """Turn JIT off, unless the user, database or connection sets it: over
-    a large catalog, Postgres took seconds to compile queries that then run
-    for milliseconds."""
+def _tune(connection, _) -> None:
+    """Settings that suit mquery, unless the user, database or connection
+    has its own. No JIT: over a large catalog, Postgres took seconds to
+    compile queries that then run for milliseconds. LZ4 for long values, if
+    this server can: its default took longer to compress the id lists of a
+    full scan than to find the files."""
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT set_config('jit', 'off', false) FROM pg_settings"
-            " WHERE name = 'jit'"
-            " AND source IN ('default', 'configuration file')"
+            "SELECT set_config(name,"
+            " CASE name WHEN 'jit' THEN 'off' ELSE 'lz4' END, false)"
+            " FROM pg_settings"
+            " WHERE source IN ('default', 'configuration file')"
+            " AND (name = 'jit' OR name = 'default_toast_compression'"
+            " AND 'lz4' = ANY(enumvals))"
         )
     connection.commit()
 
@@ -1026,7 +1102,7 @@ class Database:
             max_overflow=0,
             pool_use_lifo=True,
         )
-        event.listen(self.engine, "connect", _jit_off)
+        event.listen(self.engine, "connect", _tune)
         event.listen(self.engine, "checkin", _note_use)
         event.listen(self.engine, "checkout", self._ping_idle)
         self._ended: Deque[int] = deque()
@@ -1440,15 +1516,12 @@ class Database:
             session.execute(text(f"NOTIFY {jobqueue.FILES_ADDED}"))
             session.commit()
 
-    @staticmethod
-    def add_row(session: Session, row: Any) -> int:
-        """Add a row that is not changed before the commit, and give its id.
-        The session does not get it: to look after it takes longer."""
-        table = row.__table__
-        values = {c.key: getattr(row, c.key) for c in table.columns}
-        values = {key: v for key, v in values.items() if v is not None}
-        added = session.connection().execute(insert(table), values)
-        return added.inserted_primary_key[0]  # type: ignore
+    def add_ruleset(self, ruleset: YaraxRuleset) -> int:
+        rows = dict(yaraxruleset=json.dumps([_columns(ruleset)]))
+        with self.session() as session:
+            id = session.execute(text(ADD_RULESET), rows).scalar_one()
+            session.commit()
+            return id
 
     def _datasets(self, job: Job):
         return (
@@ -1647,9 +1720,13 @@ class Database:
                 plan = step.engine_build_hash, step.translator_key
                 ledger = job.reuse_key, *plan, job.reuse_seq or 0
             if files is None and step.part != SELECT_PART:
-                ids = id_array(step.candidate_ids or [])
-                rows: Any = BATCH(session, ids=ids).all()
-                files = [path for _, path, *_ in rows]
+                packed, stamps, sizes = BATCH(session, step=step.id).one()
+                names = decode_path(bytes(packed or b"")).split("\0")
+                files, sources = names[:-1:2], names[1::2]
+                stamps, ids = (stamps or "").split(" "), step.candidate_ids
+                # The scan refuses a batch that has lost a file.
+                columns = ids or [], files, sources, stamps, sizes or []
+                rows = zip(*columns, strict=False)
                 known = sources_and_stamps(rows, tail)
             claim = Claim(
                 job=job,
@@ -1947,7 +2024,8 @@ class Database:
             and all(bytes is not None for _, bytes in files)
         ):  # As a long full scan's first ones.
             size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
-        batches = _split(files, repeat(size), limit, BATCH_SIZE)
+        bytes = [size for _, size in files]
+        batches = _split(bytes, repeat(size), limit, BATCH_SIZE)
         with self.session() as session:
             held = self._claimed_select(session, job_id, token, end)
             if held is None:
@@ -1958,8 +2036,8 @@ class Database:
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
             rows: List[Dict[str, Any]] = []
-            for batch in batches:
-                ids = [id for id, _ in batch]
+            for first, last in batches:
+                ids = [id for id, _ in files[first:last]]
                 row = self._staged_row(held, token, part, start, ids)
                 rows.append(row)
                 part, start = part + 1, row["end_offset"]
@@ -2144,25 +2222,23 @@ class Database:
                 )
                 .execution_options(synchronize_session=False)
             )
-            self._select_done(
-                session, held, expected, lookup_ns, index_bytes, reused
-            )
+            job.candidates_reused += reused
+            self._select_done(session, held, expected, lookup_ns, index_bytes)
             session.commit()
         return True
 
-    def _queue_first(
+    def _first_steps(
         self,
         session: Session,
         held: Held,
         found: Optional[indexbackend.Selected],
         ledger: indexbackend.Ledger,
-        reach: int,
-    ) -> None:
-        """Queue the first select of a new search in a group. One that the
-        submission has done is queued as record_select leaves it: a step
-        that says it is done and the batches of the files `found`. Their
-        counts are in the job and the dataset already. Raw ranges of the
-        `ledger` have the verdicts of files up to `reach`."""
+        group: str,
+    ) -> List[Dict[str, Any]]:
+        """The first select of a new search in a group, to queue. One that
+        the submission has done is as record_select leaves it: a step that
+        says it is done and the batches of the files `found`. Their counts
+        are in the job and the dataset already."""
         job, step, dataset, _ = held
         select_step = self._staged_row(held, "", SELECT_PART, 0, [])
         select_step |= dict(
@@ -2174,13 +2250,15 @@ class Database:
             candidate_ids=None,
         )
         rows = [select_step]
-        if found is not None and found.matched:
-            matched = col(CatalogFile.id).in_(found.matched)
-            self._reuse_matches(session, job, ledger, matched)
         if found is not None and found.ids:
             expected, spans = len(found.ids), None
-            if reach < found.ids[-1]:
-                if sum(found.sizes) >= 2 * SPREAD_MIN_BYTES:
+            big = sum(found.sizes) >= 2 * SPREAD_MIN_BYTES
+            # Raw ranges of the ledger have the verdicts of files up to this.
+            reach = (big or expected > BATCH_SIZE) and reuse.raw_reach(
+                session, job, ledger, group
+            )
+            if (reach or 0) < found.ids[-1]:
+                if big:
                     workers = self._may_spread(session, held, expected)
                     spans = self._spans(found.sizes, workers)
             elif expected > BATCH_SIZE:
@@ -2201,9 +2279,7 @@ class Database:
                 ids = found.ids[start:end]
                 row = self._staged_row(held, token, part, start, ids)
                 rows.append(row | {"state": QUEUED})
-        session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
-        if found is None or found.ids:
-            self._notify(session)
+        return rows
 
     def open_stream(
         self,
@@ -2225,16 +2301,15 @@ class Database:
                 return False
             job, step, dataset, now = held
             self._drop_stale_batches(session, dataset, token)
-            dataset.expected = expected
             binding = session.get_one(JobAgent, dataset.job_agent_id)
+            job.candidates_reused += reused
+            dataset.expected = expected
             dataset.stream_next = binding.reuse_floor or 0
             dataset.stream_floor = 0
             if self._stream(
                 session, job, dataset, BATCH_WINDOW, step.timeout, now
             ):
-                self._select_done(
-                    session, held, expected, lookup_ns, reused=reused
-                )
+                self._select_done(session, held, expected, lookup_ns)
             session.commit()
         return True
 
@@ -2245,14 +2320,12 @@ class Database:
         expected: int,
         lookup_ns: int,
         index_bytes: int = 0,
-        reused: int = 0,
     ) -> None:
         """A select is done and its first batches queued: count its
         candidates and the index it read, and queue the group's next
         select."""
         job, step, dataset, now = held
         job.total_files += expected
-        job.candidates_reused += reused
         job.last_progress = now
         dataset.expected = expected
         job.lookup_ns += lookup_ns
@@ -2262,7 +2335,8 @@ class Database:
         if expected:
             self._notify(session)
         self._reserve_next_select(session, job, dataset.job_agent_id, now)
-        self._finalize(session, job, None if expected else dataset)
+        if not expected:
+            self._finalize(session, job, dataset)
 
     def _stream(
         self,
@@ -2315,6 +2389,8 @@ class Database:
         if ahead and ahead > (dataset.stream_next or 0):
             # Few files of these are scanned, unless they changed.
             pace = SWEEP_BATCH_FILES, SWEEP_BATCH_BYTES
+        if not job.candidates_reused:
+            ledger = None  # It answers none of these files.
         if job.shared_sweep:
             workers = self._live_workers(session, binding.agent_id)
             sizes = sweep_batch_files(
@@ -2344,30 +2420,36 @@ class Database:
             .limit(wanted)
             .subquery()
         )
-        # One row of two arrays: much less to decode than a row a file.
-        id = files.c.id
-        listed = session.execute(
+        # Their ids and sizes, eight bytes each: much less to decode than a
+        # row a file, or arrays.
+        size = files.c.size
+        *packed, unknown = session.execute(
             select(
-                func.array_agg(aggregate_order_by(id, id)),
-                func.array_agg(aggregate_order_by(files.c.size, id)),
+                *(
+                    func.string_agg(
+                        func.int8send(value),
+                        aggregate_order_by(literal_column("''"), files.c.id),
+                    )
+                    for value in (files.c.id, func.coalesce(size, 0))
+                ),
+                func.bool_or(size.is_(None)),
             )
         ).one()
-        found = list(zip(*listed, strict=True)) if listed[0] else []
-        if minimum > 1 and any(size is None for _, size in found):
+        ids, bytes = map(_unpacked, packed)
+        if minimum > 1 and unknown:
             sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
-        start, over = cursor, not follow and position + len(found) > expected
-        groups = [] if over else _split(found, sizes, limit, minimum)
-        taken = sum(map(len, groups))
-        if 0 < taken < len(found):
-            cursor = found[taken - 1][0]  # a batch filled up on bytes
-        elif found and (follow or len(found) == wanted):
-            cursor = found[-1][0]
+        start, over = cursor, not follow and position + len(ids) > expected
+        spans = [] if over else _split(bytes, sizes, limit, minimum)
+        taken = spans[-1][1] if spans else 0
+        if 0 < taken < len(ids):
+            cursor = ids[taken - 1]  # a batch filled up on bytes
+        elif ids and (follow or len(ids) == wanted):
+            cursor = ids[-1]
         elif not follow:
             cursor = end
         rows: List[Dict[str, Any]] = []
-        for group_rows in groups:
-            count = len(group_rows)
-            ids = [id for id, _ in group_rows]
+        for first, last in spans:
+            count, names = last - first, [*map(str, ids[first:last])]
             rows.append(
                 dict(
                     dataset_id=dataset.id,
@@ -2387,8 +2469,8 @@ class Database:
                     start_offset=position,
                     end_offset=position + count,
                     # Its ids name the files (see lease).
-                    manifest_sha256=manifest_digest(map(str, ids)),
-                    ids=id_array(ids),
+                    manifest_sha256=manifest_digest(names),
+                    ids=f"{{{','.join(names)}}}",
                     filtered=0,
                     matched=0,
                 )
@@ -3537,10 +3619,10 @@ class Database:
         raw_yara: str,
         files_limit: int,
         reference: str,
-        agents: Dict[str, AgentGroup],
+        groups: Optional[Iterable[str]],
         ursadb_query: str,
         required_plugins: List[str],
-        yarax_ruleset: Optional[int] = None,
+        yarax_ruleset: Union[int, YaraxRuleset, None] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
         lane: Optional[str] = lanes.BATCH,
         lane_reason: Optional[str] = None,
@@ -3552,8 +3634,9 @@ class Database:
         translate_ns: Optional[int] = None,
         later: Optional[Callable[..., Any]] = None,
     ) -> JobId:
-        """Pin submission-time coverage and queue the first selects, in one
-        transaction.
+        """Pin submission-time coverage of the worker `groups`, or of all,
+        and queue the first selects, in one transaction, which stores a new
+        `yarax_ruleset` too.
 
         With `later`, which takes a call to make once the caller has
         answered, a select that finds at most ADMIT_FILES candidates is
@@ -3572,37 +3655,38 @@ class Database:
         Job ids double as the only handle to a job's results, so they come
         from the OS CSPRNG, not the seeded `random` module.
         """
-        if not agents:
-            raise SearchTopologyError("No worker groups are registered")
         shared_sweep = sweep_members is not None
 
-        pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
-            # Keep retirement commits ordered with the time that pins scope:
-            # the clock is read once the lock is held. The commit waits for
-            # the disk (see _synchronous).
-            pinned_ns = session.execute(
-                text(
-                    f"SET LOCAL synchronous_commit = on; SELECT {SCOPE_CLOCK}"
-                    " FROM (SELECT pg_advisory_xact_lock_shared(:key)"
-                    " OFFSET 0) AS held"
-                ),
-                {"key": indexbackend.RETIRE_LOCK},
-            ).scalar_one()
+            names = None if groups is None else list(groups)
+            new = isinstance(yarax_ruleset, YaraxRuleset)
+            known = None if new else yarax_ruleset
+            wanted = dict(ruleset=known, groups=names)
+            try:
+                rows = indexbackend.pinned(
+                    session, lambda: START(session, **wanted)
+                )
+            except Exception as exc:
+                raise SearchTopologyError(
+                    f"Cannot pin the worker groups: {exc}"
+                ) from exc
+            if not rows:
+                raise SearchTopologyError("No worker groups are registered")
             pinned_at = monotonic_ns()
-            compiled = reuse.ruleset(session, yarax_ruleset)
-            build = compiled.engine_build_hash if compiled else None
-            plan_hash = None
-            if compiled is not None and build is not None:
+            start, agents = rows[0], {row.name: row for row in rows}
+            pinned_ns, internal_id = start.pinned_ns, start.job
+            ruleset: Any = yarax_ruleset if new else start
+            build, plan_hash = ruleset.engine_build_hash, None
+            if build is not None:
                 plan_hash = reuse.plan_hash(
                     session,
-                    compiled.compiled_sha256,
-                    compiled.imports,
-                    compiled.options,
+                    ruleset.compiled_sha256,
+                    ruleset.imports,
+                    ruleset.options,
                     rule_author,
                     files_limit=files_limit,
                     required_plugins=required_plugins,
-                    plugin_config=compiled.plugin_config,
+                    plugin_config=start.plugin_config,
                 )
             ledger = None
             if reuse_results and plan_hash and build:
@@ -3611,22 +3695,12 @@ class Database:
                     build,
                     (yarax_translator or {}).get("translator_key"),
                 )
-            ursadb_pins = {}
-            if lane != lanes.SWEEP or shared_sweep:
-                for group in sorted(agents):
-                    try:
-                        ursadb_pins[group] = indexbackend.pin(
-                            session, group, retain=True
-                        )
-                    except Exception as exc:
-                        raise SearchTopologyError(
-                            f"Cannot pin datasets for worker group {group}: {exc}"
-                        ) from exc
+            pinned = {row.name: indexbackend.scope(row) for row in rows}
             translation = (yarax_translator or {}).get("translation")
             learns = learned.names(translation) if reuse_results else None
             ir = indexbackend.narrowed(
                 session,
-                ursadb_pins,
+                pinned,
                 indexbackend.query_ir(
                     ursadb_query, translation, learns, pinned_ns
                 ),
@@ -3638,7 +3712,7 @@ class Database:
                     files_limit,
                     ursadb=lanes.UrsadbScope(
                         session,
-                        ursadb_pins,
+                        pinned,
                         ir,
                         ledger,
                         pinned_ns,
@@ -3651,15 +3725,13 @@ class Database:
                             estimate,
                             lane,
                             lanes.rule_count(raw_yara),
-                            compiled.sweep_cost if compiled else None,
+                            ruleset.sweep_cost,
                             costestimate.workers(self, session, agents, lane),
                         )
                     )
             waits = lane == lanes.SWEEP and not shared_sweep
-            for group in agents:
-                pinned[group] = (
-                    PinnedScope([]) if waits else ursadb_pins[group]
-                )
+            if waits:
+                pinned = {group: PinnedScope([]) for group in agents}
 
             job = "".join(
                 secrets.choice(string.ascii_uppercase + string.digits)
@@ -3671,21 +3743,12 @@ class Database:
                 raise SearchTopologyError(
                     "The worker groups have no ursadb index"
                 )
-            files_retired = sum(
-                indexbackend.retired_count(
-                    session, group, scope.tail_watermark, pinned_ns
-                )
-                for group, scope in pinned.items()
-                if scope.tail_watermark is not None
-            )
-            reuse_seq, reach = None, {}
+            reuse_seq = None
             found: Dict[str, indexbackend.Selected] = {}
             if later and lane != lanes.SWEEP and self._narrowed(agents):
                 if ledger is not None:
                     # As begin_select reads it.
-                    reuse_seq, reach = reuse.closed_by_now(
-                        session, ledger, pinned_ns
-                    )
+                    reuse_seq = start.place
                     ledger = (*ledger, reuse_seq)
                 for group, scope in pinned.items():
                     selected = indexbackend.select_small(
@@ -3714,6 +3777,7 @@ class Database:
             # An object that no session knows, made in a tenth of the time.
             obj = Job.model_construct(
                 id=job,
+                internal_id=internal_id,
                 status=JobStatus.done if over else JobStatus.processing,
                 finished=now if over else None,
                 wall_ns=monotonic_ns() - pinned_at if over else None,
@@ -3736,7 +3800,9 @@ class Database:
                 files_processed=0,
                 files_matched=0,
                 files_errored=0,
-                files_retired=files_retired,
+                files_retired=0
+                if waits
+                else sum(a.retired for a in agents.values()),
                 total_files=sum(len(s.ids) for s in found.values()),
                 candidates_reused=sum(s.reused for s in found.values()),
                 index_bytes=sum(s.index_bytes for s in found.values()),
@@ -3755,8 +3821,72 @@ class Database:
                 reuse_seq=reuse_seq if found else None,
                 learns=learns,
             )
-            internal_id = self.add_row(session, obj)
-            obj = obj.model_copy(update={"internal_id": internal_id})
+            # Tie the job to the exact YARA-X compile it was admitted with
+            # and to the query the translator made for it, in the same commit
+            # that creates it.
+            admitted = YaraxJob.model_construct(
+                job_id=internal_id,
+                ruleset_id=known,
+                plan_hash=plan_hash,
+                engine_build_hash=build,
+                **(yarax_translator or {}),
+            )
+            bindings, datasets, steps, ranges = [], [], [], []
+            for group, agent in agents.items():
+                scope, selected = pinned[group], found.get(group)
+                bindings.append(
+                    dict(
+                        id=agent.binding,
+                        job_id=internal_id,
+                        agent_id=agent.id,
+                        generation_id=scope.generation_id,
+                        tail_watermark=scope.tail_watermark,
+                        raw_rechecked_ns=scope.generation_id
+                        and agent.raw_rechecked_ns,
+                    )
+                )
+                ranges += self._open_range(session, internal_id, group, scope)
+                for dataset in scope.datasets:
+                    datasets.append(
+                        dict(
+                            id=agent.dataset,
+                            job_agent_id=agent.binding,
+                            dataset_id=dataset,
+                            expected=len(selected.ids) if selected else None,
+                            covered=0,
+                        )
+                    )
+                    timeout = app_config.queue.job_timeout
+                    step = JobDelivery.model_construct(
+                        agent_id=agent.id, timeout=timeout
+                    )
+                    found_in = JobDataset.model_construct(id=agent.dataset)
+                    held = Held(obj, step, found_in, now)
+                    steps += self._first_steps(
+                        session, held, selected, ledger, group
+                    )
+            tied = yarax_ruleset is not None or yarax_translator
+            queued = any(step["state"] == QUEUED for step in steps)
+            added = dict(
+                yaraxruleset=[_columns(yarax_ruleset)] if new else [],
+                job=[_columns(obj) | {"status": obj.status.name}],
+                yaraxjob=[_columns(admitted)] if tied else [],
+                jobagent=bindings,
+                jobdataset=datasets,
+                jobdelivery=steps,
+            )
+            at_once(
+                session,
+                ADD_SEARCH.sql(
+                    session, **{k: json.dumps(v) for k, v in added.items()}
+                ),
+                *ranges,
+                *[f"NOTIFY {jobqueue.CHANNEL}"] * queued,
+            )
+            for selected in found.values():
+                if selected.matched:
+                    matched = col(CatalogFile.id).in_(selected.matched)
+                    self._reuse_matches(session, obj, ledger, matched)
             if sweep_members:
                 obj = session.get_one(Job, internal_id)
                 for member in session.exec(
@@ -3769,42 +3899,8 @@ class Database:
                 ).all():
                     self._reset_member(session, obj, member, now)
                     # Its select moves the watermarks of what they learn.
-                    names = {*(obj.learns or ()), *(member.learns or ())}
-                    obj.learns = sorted(names) or None
-            if yarax_ruleset is not None or yarax_translator:
-                # Tie the job to the exact YARA-X compile it was admitted
-                # with and to the query the translator made for it, in the
-                # same commit that creates it.
-                admitted = YaraxJob.model_construct(
-                    job_id=internal_id,
-                    ruleset_id=yarax_ruleset,
-                    plan_hash=plan_hash,
-                    engine_build_hash=build,
-                    **(yarax_translator or {}),
-                )
-                self.add_row(session, admitted)
-            for group, agent in agents.items():
-                scope, selected = pinned[group], found.get(group)
-                dataset = BIND(
-                    session,
-                    job=internal_id,
-                    agent=agent.id,
-                    generation=scope.generation_id,
-                    tail=scope.tail_watermark,
-                    datasets=scope.datasets,
-                    expected=len(selected.ids) if selected else None,
-                ).scalar()
-                self._open_range(session, internal_id, group, scope)
-                if dataset is not None:
-                    timeout = app_config.queue.job_timeout
-                    step = JobDelivery.model_construct(
-                        agent_id=agent.id, timeout=timeout
-                    )
-                    found_in = JobDataset.model_construct(id=dataset)
-                    held = Held(obj, step, found_in, now)
-                    self._queue_first(
-                        session, held, selected, ledger, reach.get(group, 0)
-                    )
+                    learn = {*(obj.learns or ()), *(member.learns or ())}
+                    obj.learns = sorted(learn) or None
             session.commit()
         if over and later:
             self._ended.append(internal_id)
@@ -3814,22 +3910,24 @@ class Database:
     @staticmethod
     def _open_range(
         session: Session, job: int, group: str, scope: PinnedScope, floor=0
-    ) -> None:
-        """The range the search closes in the group when it is done. A
-        pass above a `floor` gets one only if the search's range up to the
-        floor is closed under the same plan, build and salt: it holds the
-        match rows below (see CERTIFY). None once a canary miss revoked
-        the ledger: it would not close (see CLOSE_RANGES)."""
-        if scope.tail_watermark:
-            params = dict(
-                job=job,
-                group=group,
-                generation=scope.generation_id,
-                tail=scope.tail_watermark,
-                floor=floor,
-                salt=reuse.INDEX_SALT,
-            )
-            OPEN_RANGE(session, **params)
+    ) -> List[str]:
+        """The call, for at_once, that opens the range the search closes in
+        the group when it is done, if there are files. A pass above a
+        `floor` gets one only if the search's range up to the floor is
+        closed under the same plan, build and salt: it holds the match rows
+        below (see CERTIFY). None once a canary miss revoked the ledger: it
+        would not close (see CLOSE_RANGES)."""
+        if not scope.tail_watermark:
+            return []
+        params = dict(
+            job=job,
+            group=group,
+            generation=scope.generation_id,
+            tail=scope.tail_watermark,
+            floor=floor,
+            salt=reuse.INDEX_SALT,
+        )
+        return [OPEN_RANGE.sql(session, **params)]
 
     @staticmethod
     def _kept_live(session: Session, job: Job) -> bool:
@@ -4035,9 +4133,10 @@ class Database:
                     session, name, scope.tail_watermark or 0, pinned_ns
                 )
                 session.flush()
-                self._open_range(
+                opened = self._open_range(
                     session, internal_id, name, scope, floors[binding.id]
                 )
+                at_once(session, *opened)
             pins = {b.id: scopes[b.id].datasets for b, _ in bindings}
             # Its budget may move it to the batch lane, never to the sweep.
             self._restart(session, job, pinned_ns // 10**9, pins, True)

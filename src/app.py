@@ -646,7 +646,8 @@ def query(
     # YARA-X compiles the rule once, here, in a bounded child process, and
     # yx2ursa (on YARA-X's parser) plans its ursadb query.
     started = monotonic_ns()
-    admitted = _admitted(data.raw_yara)
+    parse = data.method == RequestQueryMethod.parse
+    admitted = _admitted(data.raw_yara, store=parse)
     planning = monotonic_ns()
     plan = translator.plan(admitted)
     translate_ns = monotonic_ns() - planning
@@ -654,7 +655,7 @@ def query(
         translate_ns += admitted.translation.elapsed_ns
     names = _rule_names(plan, data.raw_yara)
 
-    if data.method == RequestQueryMethod.parse:
+    if parse:
         return [
             ParseResponseSchema(
                 rule_name=rule["rule"],
@@ -667,11 +668,13 @@ def query(
             for rule in plan.rules
         ]
 
+    if plan.slow_rules():  # If it is refused, it may come back with force.
+        admitted = admission.stored(db, admitted)
     _refuse_slow(plan, data.force_slow_queries, data.full_run)
 
-    active_agents = db.get_active_agents()
+    active_agents = db.get_active_agents() if data.required_plugins else None
 
-    for agent, agent_spec in active_agents.items():
+    for agent, agent_spec in (active_agents or {}).items():
         missing = set(data.required_plugins).difference(
             agent_spec.active_plugins
         )
@@ -692,7 +695,7 @@ def query(
             active_agents,
             plan.query,
             data.required_plugins,
-            yarax_ruleset=admitted.ruleset_id,
+            yarax_ruleset=admitted.new or admitted.ruleset_id,
             yarax_translator=plan.columns,
             lane=None,
             reuse_results=not data.full_run,
@@ -708,9 +711,9 @@ def query(
     )
 
 
-def _admitted(raw_yara: str) -> admission.Admission:
+def _admitted(raw_yara: str, store: bool = True) -> admission.Admission:
     """YARA-X's compile of a rule to search for, or why there is none."""
-    admitted = admission.admit_quietly(db, raw_yara)
+    admitted = admission.admit_quietly(db, raw_yara, store)
     if admitted.too_slow:
         raise HTTPException(
             status_code=422,

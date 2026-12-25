@@ -6,10 +6,12 @@ from typing import Any
 
 from sqlalchemy import event, text
 from sqlalchemy.dialects.postgresql import asyncpg, psycopg2
-from sqlalchemy.engine import Engine, Result
+from sqlalchemy.engine import Connection, Engine, Result
 from sqlalchemy.exc import NotSupportedError
 from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
+
+PLAIN = {"no_parameters": True}  # A "%" is one.
 
 
 class Prepared:
@@ -38,14 +40,7 @@ class Prepared:
         if some:
             plain = self.statement.execution_options(yield_per=some)
             return connection.execute(plain, values)
-        if self.name not in connection.info:
-            plain = {"no_parameters": True}  # A "%" is one.
-            try:
-                connection.exec_driver_sql(self.prepare, None, plain)
-                connection.info[self.name] = True
-            except BaseException:  # A timeout, maybe: is it prepared?
-                connection.detach()  # Closed after this session.
-                raise
+        self._plan(connection)
         try:
             if not self.models:
                 return connection.exec_driver_sql(
@@ -61,6 +56,29 @@ class Prepared:
         except NotSupportedError:  # A migration changed what it returns.
             connection.detach()
             raise
+
+    def _plan(self, connection: Connection) -> None:
+        if self.name not in connection.info:
+            try:
+                connection.exec_driver_sql(self.prepare, None, PLAIN)
+                connection.info[self.name] = True
+            except BaseException:  # A timeout, maybe: is it prepared?
+                connection.detach()  # Closed after this session.
+                raise
+
+    def sql(self, session: Session, **values: Any) -> str:
+        """The call, for `at_once`."""
+        connection = session.connection()
+        self._plan(connection)
+        cursor: Any = connection.connection.cursor()
+        return cursor.mogrify(self.run, {**self.fixed, **values}).decode()
+
+
+def at_once(session: Session, *calls: str) -> None:
+    """Run the calls, if any, in one round trip, each with a snapshot of its
+    own. What they return is lost."""
+    if calls:
+        session.connection().exec_driver_sql("; ".join(calls), None, PLAIN)
 
 
 @event.listens_for(Engine, "before_cursor_execute", retval=True)

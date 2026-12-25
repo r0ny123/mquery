@@ -9,7 +9,7 @@ from threading import Event, Thread
 import pytest
 from sqlalchemy import text
 
-from .. import app, huntcertificate, library
+from .. import app, huntcertificate, jobqueue, library
 from .. import db as dbmodule
 from ..config import app_config
 from ..lib import indexbackend
@@ -256,21 +256,55 @@ def test_a_close_waits_for_a_revocation_in_flight(small):
         assert connection.execute(ranges).scalar() == 0
 
 
-def test_a_submission_holds_up_no_close(small, monkeypatch):
-    """Nor a revocation: it reads the closing order and is done with it."""
+def test_a_submission_holds_up_a_retirement_but_no_close(small, monkeypatch):
+    """Nor a revocation: it reads the closing order and is done with it. A
+    file is retired before the search is pinned, or after it is added."""
     free, select = [], indexbackend.select_small
 
     def selecting(*args):
         with small.db.session() as other:
             lock = text("SELECT pg_try_advisory_xact_lock(:key)")
-            free.append(
-                other.execute(lock, {"key": indexbackend.CLOSE_LOCK}).scalar()
-            )
+            for key in indexbackend.CLOSE_LOCK, indexbackend.RETIRE_LOCK:
+                free.append(other.execute(lock, {"key": key}).scalar())
         return select(*args)
 
     monkeypatch.setattr(indexbackend, "select_small", selecting)
     small.submit(HIT)
-    assert free == [True]
+    assert free == [True, False]
+
+
+def test_workers_are_woken_for_a_search_with_files_to_scan(small):
+    waiter = jobqueue.Waiter(small.db.engine)
+
+    def woken(seconds):
+        start = time.monotonic()
+        waiter.wait(seconds)
+        return time.monotonic() - start < seconds
+
+    assert not woken(0.1)
+    small.submit(HIT)
+    assert woken(10)
+    small.db.retire_catalog_files(list(small.hits))
+    small.submit(MISS)
+    assert not woken(0.1)
+    waiter.close()
+
+
+def test_a_submission_waits_for_the_disk(small, monkeypatch):
+    """Whatever the server does by itself."""
+    seen, select = [], indexbackend.select_small
+
+    def selecting(session, *args):
+        setting = text(
+            "SELECT setting || ' in ' || source FROM pg_settings"
+            " WHERE name = 'synchronous_commit'"
+        )
+        seen.append(session.execute(setting).scalar())
+        return select(session, *args)
+
+    monkeypatch.setattr(indexbackend, "select_small", selecting)
+    small.submit(HIT)
+    assert seen == ["on in session"]
 
 
 def test_a_file_moved_after_the_submission_is_scanned_where_it_is(small):
