@@ -1387,10 +1387,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     setup_logging(logging.INFO)
     if args.command == "add":
         db, added = Database(), 0
-        bad: List[str] = []
+        left_out: List[str] = []
 
         def refuse(problem: str) -> None:
-            bad.append(problem)
+            left_out.append(problem)
             print(problem, file=sys.stderr)
 
         try:
@@ -1418,7 +1418,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             add_p.error(f"{exc} (added {added} files before it)")
         db.wake_indexers()
         print(f"group={args.group_id} added={added}")
-        if bad:
+        if left_out:
             sys.exit(1)
     elif args.command == "retire":
         paths = list(
