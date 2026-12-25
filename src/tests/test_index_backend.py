@@ -1502,6 +1502,45 @@ def test_a_rerun_reuses_final_outcomes_of_stored_samples(
     }
 
 
+def test_a_batch_knows_its_files_whatever_their_names(
+    ursadb_hunt, fake_ursadb
+):
+    """Names, sources and stamps of a batch are read as a few long values:
+    no byte of a name moves another file's, and what a file lacks stays
+    its own."""
+    names = "a b", "new\nline", '{"x",\\y}', "\udcff\udcfe", "é", "NULL", "''"
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    _, raw = hunt.add_files([(name, b"r") for name in names])
+    _, stored = hunt.add_files([(f"s{n}", b"s") for n in names], stored=True)
+    ids, paths = hunt.add_files([("old", b"o"), ("large", b"l")])
+    change = "UPDATE catalogfile SET {} WHERE id = {}"
+    with db.engine.begin() as conn:
+        lost = "raw_stamp = NULL, size = NULL"
+        conn.execute(text(change.format(lost, ids[0])))
+        conn.execute(text(change.format("size = 1000000000", ids[1])))
+    hunt.submit(SCAN_ALL)
+    tasks.run_claim(db, "default", db.lease("default"))
+    claim = db.lease("default")
+    assert claim.files == raw + stored + paths
+    sources, stamps, large = claim.known
+    assert claim.known == db.sources_and_stamps(claim.files, "default")
+    assert sources == {path: path.removesuffix(".zst") for path in stored}
+    assert list(stamps) == [*raw, paths[1]] and large == paths
+    assert stamps == {path: filerecord.stamp(os.stat(path)) for path in stamps}
+
+
+def test_batches_are_cut_by_files_and_bytes():
+    split = dbmodule._split
+    bytes = [5, 0, None, 5, 9, 1, 1, 30, 1]
+    assert split(bytes, [4, 4, 4], None) == [(0, 4), (4, 8), (8, 9)]
+    assert split(bytes, [4, 2], None) == [(0, 4), (4, 6)]
+    # Full with 10 bytes, but with no fewer files than asked for.
+    assert split(bytes, [9] * 9, 10) == [(0, 4), (4, 6), (6, 8), (8, 9)]
+    assert split(bytes, [9] * 9, 10, 3) == [(0, 4), (4, 7), (7, 9)]
+    assert split(bytes, [3] * 9, 10, 5) == [(0, 3), (3, 6), (6, 9)]
+    assert split([], [4], 10) == split(bytes, [], 10) == []
+
+
 def scans(monkeypatch):
     """The names given to scan processes from here on."""
     real, seen = tasks.Agent.execute_yara, []

@@ -4300,17 +4300,33 @@ def test_a_superseded_raw_row_is_no_retirement(ursadb_env):
     assert ursadb_env.matched(second) == set(paths)
 
 
-def test_jit_is_off_unless_asked_for(pg_database_url):
+@pytest.mark.parametrize(
+    "options, jit, toast",
+    [
+        ("", "off", "lz4"),
+        ("-c jit=on", "on", "lz4"),
+        ("-c default_toast_compression=pglz", "off", "pglz"),
+    ],
+)
+def test_postgres_is_tuned_unless_asked_not_to(
+    pg_database_url, options, jit, toast
+):
     engine = dbmodule.Database().engine
-    assert event.contains(engine, "connect", dbmodule._jit_off)
-    for options, jit in ("", "off"), ("-c jit=on", "on"):
-        engine = create_engine(
-            pg_database_url, connect_args={"options": options}
-        )
-        event.listen(engine, "connect", dbmodule._jit_off)
-        with engine.connect() as connection:
-            assert connection.scalar(text("SHOW jit")) == jit
-        engine.dispose()
+    assert event.contains(engine, "connect", dbmodule._tune)
+    engine = create_engine(pg_database_url, connect_args={"options": options})
+    event.listen(engine, "connect", dbmodule._tune)
+    with engine.connect() as connection:
+        connection.rollback()
+        assert connection.scalar(text("SHOW jit")) == jit
+        setting = connection.execute(
+            text(
+                "SELECT setting, enumvals FROM pg_settings"
+                " WHERE name = 'default_toast_compression'"
+            )
+        ).first()
+    engine.dispose()
+    if setting is not None:  # None before Postgres 14.
+        assert setting[0] == (toast if "lz4" in setting[1] else "pglz")
 
 
 def test_adding_files_stays_fast_before_postgres_has_statistics(ursadb_env):

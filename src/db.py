@@ -1,7 +1,7 @@
 from pathlib import Path
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from functools import cached_property, lru_cache
 from itertools import accumulate, repeat, zip_longest
 from typing import (
@@ -17,6 +17,7 @@ from typing import (
     Set,
     Tuple,
 )
+from struct import unpack
 from time import monotonic, monotonic_ns, sleep, time, time_ns
 import hashlib
 import json
@@ -97,6 +98,7 @@ from .config import app_config, database_connect_args, strict_bool
 from .lib import filerecord, indexbackend, learned, samples, yarax
 from .lib.indexbackend import PinnedScope, SegmentSpec
 from .lib.paths import (
+    decode_path,
     display_path,
     encode_path,
     encodable,
@@ -263,26 +265,26 @@ def stream_batch_files(
 
 
 def _split(
-    rows: Sequence[Any],
+    bytes: Sequence[Optional[int]],
     sizes: Iterable[int],
     limit: Optional[int],
     minimum: int = 1,
-) -> List[Sequence[Any]]:
-    """`rows` (id, size) cut into batches of `sizes` files, each cut
-    short once it holds `minimum` files and `limit` bytes."""
-    groups, start = [], 0
+) -> List[Tuple[int, int]]:
+    """Files of so many `bytes` each, cut into batches of `sizes` files:
+    where each starts and ends. It is cut short once it holds `minimum`
+    files and `limit` bytes."""
+    before = [0, *accumulate(size or 0 for size in bytes)]
+    spans, start = [], 0
     for size in sizes:
-        end, total = start, 0
-        while end < min(len(rows), start + size):
-            total += rows[end][1] or 0
-            end += 1
-            if limit is not None and total >= limit and end - start >= minimum:
-                break
-        if end == start:
+        end = min(len(bytes), start + size)
+        if limit is not None:
+            full = bisect_left(before, before[start] + limit)
+            end = min(end, max(full, start + minimum))
+        if end <= start:
             break
-        groups.append(rows[start:end])
+        spans.append((start, end))
         start = end
-    return groups
+    return spans
 
 
 def id_array(ids: Sequence[int]) -> str:
@@ -295,6 +297,11 @@ def _array(items: Iterable[Any]) -> str:
     """The text of a Postgres array of `items` that need no quotes."""
     values = ("NULL" if item is None else str(item) for item in items)
     return f"{{{','.join(values)}}}"
+
+
+def _unpacked(values: Optional[bytes]) -> Tuple[int, ...]:
+    """What int8send packed."""
+    return unpack(f">{len(values) // 8}q", values) if values else ()
 
 
 def any_id(ids: Sequence[int]) -> Any:
@@ -349,11 +356,11 @@ def sources_and_stamps(
     for id, path, source, stamp, size in rows:
         if size is None or size > yarax.SMALL_FILE:
             large.append(path)
-        if source is not None:
+        if source:
             sources[path] = source
         elif tail_watermark is None or id <= tail_watermark:
             stamps[path] = stamp
-    return sources, {p: s for p, s in stamps.items() if s is not None}, large
+    return sources, {p: s for p, s in stamps.items() if s}, large
 
 
 def lease_seconds() -> int:
@@ -721,22 +728,21 @@ LEASE = Prepared(
     first="SET LOCAL synchronous_commit = off;",
 )
 HUNTED = text("SELECT EXISTS (SELECT 1 FROM livehuntversion)")
-# The files of a batch, in id order, as the batch lists them. Catalog rows
-# are never deleted, and a store migration waits for queued batches.
+# The files of a batch, in id order, as the batch lists them, each column as
+# one value: a row a file took longer to read than all else of a lease. Path
+# and source, if any, have a NUL behind them, which no path holds. Catalog
+# rows are never deleted, and a store migration waits for queued batches.
 BATCH = Prepared(
     "batch",
-    select(  # type: ignore
-        CatalogFile.id,
-        CatalogFile.path,
-        CatalogFile.source,
-        CatalogFile.raw_stamp,
-        CatalogFile.size,
-    )
-    .where(
-        col(CatalogFile.id)
-        == func.any(cast(bindparam("ids", type_=String), ARRAY(BigInteger)))
-    )
-    .order_by(col(CatalogFile.id)),
+    """
+    SELECT string_agg(path || '\\x00' || coalesce(source, '') || '\\x00', ''),
+        string_agg(coalesce(raw_stamp, ''), ' '), array_agg(size)
+    FROM (
+        SELECT * FROM catalogfile WHERE id = ANY(CAST((
+            SELECT candidate_ids FROM jobdelivery WHERE id = :step
+        ) AS bigint[])) ORDER BY id
+    ) AS c
+    """,
 )
 # What save_digests kept of the files of a batch.
 HASHED = Prepared(
@@ -994,15 +1000,20 @@ def _first_difference(ids: Any, known: Any) -> Optional[int]:
     return None
 
 
-def _jit_off(connection, _) -> None:
-    """Turn JIT off, unless the user, database or connection sets it: over
-    a large catalog, Postgres took seconds to compile queries that then run
-    for milliseconds."""
+def _tune(connection, _) -> None:
+    """Settings that suit mquery, unless the user, database or connection
+    has its own. No JIT: over a large catalog, Postgres took seconds to
+    compile queries that then run for milliseconds. LZ4 for long values, if
+    this server can: its default took longer to compress the id lists of a
+    full scan than to find the files."""
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT set_config('jit', 'off', false) FROM pg_settings"
-            " WHERE name = 'jit'"
-            " AND source IN ('default', 'configuration file')"
+            "SELECT set_config(name,"
+            " CASE name WHEN 'jit' THEN 'off' ELSE 'lz4' END, false)"
+            " FROM pg_settings"
+            " WHERE source IN ('default', 'configuration file')"
+            " AND (name = 'jit' OR name = 'default_toast_compression'"
+            " AND 'lz4' = ANY(enumvals))"
         )
     connection.commit()
 
@@ -1026,7 +1037,7 @@ class Database:
             max_overflow=0,
             pool_use_lifo=True,
         )
-        event.listen(self.engine, "connect", _jit_off)
+        event.listen(self.engine, "connect", _tune)
         event.listen(self.engine, "checkin", _note_use)
         event.listen(self.engine, "checkout", self._ping_idle)
         self._ended: Deque[int] = deque()
@@ -1647,9 +1658,11 @@ class Database:
                 plan = step.engine_build_hash, step.translator_key
                 ledger = job.reuse_key, *plan, job.reuse_seq or 0
             if files is None and step.part != SELECT_PART:
-                ids = id_array(step.candidate_ids or [])
-                rows: Any = BATCH(session, ids=ids).all()
-                files = [path for _, path, *_ in rows]
+                packed, stamps, sizes = BATCH(session, step=step.id).one()
+                names = decode_path(bytes(packed or b"")).split("\0")
+                files, sources = names[:-1:2], names[1::2]
+                stamps, ids = (stamps or "").split(" "), step.candidate_ids
+                rows = zip(ids, files, sources, stamps, sizes, strict=True)
                 known = sources_and_stamps(rows, tail)
             claim = Claim(
                 job=job,
@@ -1947,7 +1960,8 @@ class Database:
             and all(bytes is not None for _, bytes in files)
         ):  # As a long full scan's first ones.
             size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
-        batches = _split(files, repeat(size), limit, BATCH_SIZE)
+        bytes = [size for _, size in files]
+        batches = _split(bytes, repeat(size), limit, BATCH_SIZE)
         with self.session() as session:
             held = self._claimed_select(session, job_id, token, end)
             if held is None:
@@ -1958,8 +1972,8 @@ class Database:
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
             rows: List[Dict[str, Any]] = []
-            for batch in batches:
-                ids = [id for id, _ in batch]
+            for first, last in batches:
+                ids = [id for id, _ in files[first:last]]
                 row = self._staged_row(held, token, part, start, ids)
                 rows.append(row)
                 part, start = part + 1, row["end_offset"]
@@ -2344,30 +2358,36 @@ class Database:
             .limit(wanted)
             .subquery()
         )
-        # One row of two arrays: much less to decode than a row a file.
-        id = files.c.id
-        listed = session.execute(
+        # Their ids and sizes, eight bytes each: much less to decode than a
+        # row a file, or arrays.
+        size = files.c.size
+        *packed, unknown = session.execute(
             select(
-                func.array_agg(aggregate_order_by(id, id)),
-                func.array_agg(aggregate_order_by(files.c.size, id)),
+                *(
+                    func.string_agg(
+                        func.int8send(value),
+                        aggregate_order_by(literal_column("''"), files.c.id),
+                    )
+                    for value in (files.c.id, func.coalesce(size, 0))
+                ),
+                func.bool_or(size.is_(None)),
             )
         ).one()
-        found = list(zip(*listed, strict=True)) if listed[0] else []
-        if minimum > 1 and any(size is None for _, size in found):
+        ids, bytes = map(_unpacked, packed)
+        if minimum > 1 and unknown:
             sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
-        start, over = cursor, not follow and position + len(found) > expected
-        groups = [] if over else _split(found, sizes, limit, minimum)
-        taken = sum(map(len, groups))
-        if 0 < taken < len(found):
-            cursor = found[taken - 1][0]  # a batch filled up on bytes
-        elif found and (follow or len(found) == wanted):
-            cursor = found[-1][0]
+        start, over = cursor, not follow and position + len(ids) > expected
+        spans = [] if over else _split(bytes, sizes, limit, minimum)
+        taken = spans[-1][1] if spans else 0
+        if 0 < taken < len(ids):
+            cursor = ids[taken - 1]  # a batch filled up on bytes
+        elif ids and (follow or len(ids) == wanted):
+            cursor = ids[-1]
         elif not follow:
             cursor = end
         rows: List[Dict[str, Any]] = []
-        for group_rows in groups:
-            count = len(group_rows)
-            ids = [id for id, _ in group_rows]
+        for first, last in spans:
+            count, names = last - first, [*map(str, ids[first:last])]
             rows.append(
                 dict(
                     dataset_id=dataset.id,
@@ -2387,8 +2407,8 @@ class Database:
                     start_offset=position,
                     end_offset=position + count,
                     # Its ids name the files (see lease).
-                    manifest_sha256=manifest_digest(map(str, ids)),
-                    ids=id_array(ids),
+                    manifest_sha256=manifest_digest(names),
+                    ids=f"{{{','.join(names)}}}",
                     filtered=0,
                     matched=0,
                 )
