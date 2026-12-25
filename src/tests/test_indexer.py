@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -502,11 +503,8 @@ def test_compacts_compatible_segment_runs(
     db = MagicMock()
     session = db.session.return_value.__enter__.return_value
     current = SimpleNamespace(id=1, watermark=len(files), manifest=manifest)
-    session.exec.side_effect = [
-        SimpleNamespace(one_or_none=lambda: current),
-        [manifest],
-    ]
-    session.execute.return_value.all.return_value = []
+    session.exec.return_value.one_or_none.return_value = current
+    monkeypatch.setattr(indexer, "_index_batch", lambda *args: (0, False))
     monkeypatch.setattr(indexer, "gc_generations", MagicMock())
     compact = MagicMock(wraps=indexer._run_ursadb)
     monkeypatch.setattr(indexer, "_run_ursadb", compact)
@@ -532,8 +530,8 @@ def test_compacts_compatible_segment_runs(
         data_dir=tmp_path, ursadb_bin=ursadb_bin, min_merge=2, recheck_limit=0
     )
     assert indexer.step(db, "default", opts)
-    cmd, _ = compact.call_args.args
-    assert cmd[1] == "compact"
+    (cmd, *_), (check, *_) = [call.args for call in compact.call_args_list]
+    assert (cmd[1], check[1:]) == ("compact", ["verify", cmd[2]])
     assert cmd[3:-2] == [specs[n].path for n in picked]
     (group, watermark, published), kwargs = db.publish_generation.call_args
     assert (group, watermark, kwargs["expected"]) == ("default", len(files), 1)
@@ -1073,7 +1071,7 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
         db.publish_generation("default", 1, [seg])
 
 
-def test_indexer_main_backs_off_on_errors(monkeypatch):
+def test_indexer_main_backs_off_on_errors(monkeypatch, tmp_path):
     calls, sleeps = [], []
 
     def step(db, group, opts):
@@ -1088,7 +1086,8 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
     monkeypatch.setattr(indexer, "step", step)
     monkeypatch.setattr(indexer, "sleep", sleeps.append)
     with pytest.raises(KeyboardInterrupt):
-        indexer.indexer_main("g", Options(), 5.0, once=False)
+        opts = Options(data_dir=tmp_path)
+        indexer.indexer_main("g", opts, 5.0, once=False)
     assert sleeps == [10.0, 20.0, 10.0]
 
 
@@ -1127,7 +1126,7 @@ def test_an_add_wakes_the_idle_indexer(
     monkeypatch.setattr(jobqueue, "Waiter", Waiter)
     monkeypatch.setattr(indexer.Scrubber, "tick", lambda self: None)
     with pytest.raises(KeyboardInterrupt):
-        indexer.indexer_main("default", Options(), 60.0, once=False)
+        indexer.indexer_main("default", ursadb_env.opts(), 60.0, once=False)
     assert looks == [0.0, 0.0, 0.0, pause]
 
 
@@ -1254,22 +1253,23 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
         return real_verify(path, built=built)
 
     monkeypatch.setattr(indexbackend, "verify_segment", counting_verify)
+    run = MagicMock(wraps=indexer._run_ursadb)
+    monkeypatch.setattr(indexer, "_run_ursadb", run)
     opts = ursadb_env.opts(batch_size=2, min_merge=2, keep_generations=50)
-    while True:
-        before = len(verified)
-        if not indexer.step(ursadb_env.db, "default", opts):
-            break
+    while indexer.step(ursadb_env.db, "default", opts):
         # Publishing verifies the new segment once, never the kept ones.
-        assert len(verified) == before + 1
+        assert len(verified) == _current(ursadb_env.db).generation
         report = check_inventory(ursadb_env.db)
         assert report["segment_files"] + report["tail_files"] == 18
     with ursadb_env.db.session() as session:
         gens = session.exec(
             select(IndexGeneration).order_by(IndexGeneration.generation)
         ).all()
-    # Only what a merge wrote is read through before it is published. The
-    # others wait for the scrub.
-    assert set(verified) == {("delta", True), ("compact", False)}
+    # Only what a merge wrote is read through before it is published, by
+    # ursadb. The others wait for the scrub.
+    assert set(verified) == {("delta", True), ("compact", True)}
+    ran = [call.args[0][1] for call in run.call_args_list]
+    assert ran.count("verify") == ran.count("compact") > 0
     due = [
         spec
         for spec in indexer._retained_specs(ursadb_env.db, "default")
@@ -1278,7 +1278,7 @@ def test_compaction_and_inventory_invariant(ursadb_env, monkeypatch):
     assert due and all("/delta-" in spec.path for spec in due)
     newest = [Path(g.manifest["base_segments"][-1]["path"]).name for g in gens]
     assert any(name.startswith("compact-") for name in newest)
-    assert all(len(g.manifest["base_segments"]) <= 4 for g in gens)
+    assert len(gens[-1].manifest["base_segments"]) <= 4
     assert gens[-1].current and gens[-1].file_count == 18
 
 
@@ -1802,17 +1802,6 @@ def test_staging_leftovers_and_finished_output_are_reused(
     assert not indexer.step(ursadb_env.db, "default", opts)
     assert not any(staging.iterdir())
 
-    # A segment placed but not published before a kill is reused.
-    more, more_paths = ursadb_env.add_files([("c", b"GAMMA")])
-    key = f"delta-{ids[-1]}-{more[0]}"
-    manifest = staging / f"{key}.manifest"
-    indexer._write_manifest(manifest, list(zip(more, more_paths, strict=True)))
-    placed = segments / f"{key}-0123456789ab.s2seg"
-    _build(ursadb_env.ursadb_bin, placed, manifest)
-    assert indexer.step(ursadb_env.db, "default", opts)
-    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
-    assert specs[-1].path == str(placed)
-
 
 def test_a_compaction_whose_input_changed_is_not_published(
     ursadb_env, monkeypatch
@@ -1839,6 +1828,339 @@ def test_a_compaction_whose_input_changed_is_not_published(
         indexer.step(ursadb_env.db, "default", opts)
     assert not placed[-1].exists()
     assert _current(ursadb_env.db).generation == 2
+
+
+@pytest.fixture
+def merging(ursadb_env, monkeypatch, tmp_path):
+    """Two segments to merge. Gives what runs a step with an ursadb that
+    writes the merged one only once `during` has returned."""
+    ids, _ = ursadb_env.add_files([("a", b"ALPHA"), ("b", b"BETA")])
+    opts = ursadb_env.opts(batch_size=1, min_merge=100, keep_generations=9)
+    indexer.drain(ursadb_env.db, "default", opts)
+    monkeypatch.setattr(indexer, "MERGE_POLL", 0.05)
+    slow = tmp_path / "slow-ursadb"
+    slow.write_text(
+        f"""#!/bin/sh
+if [ "$1" = compact ]; then
+    touch "{tmp_path}/merging"
+    for n in $(seq 200); do [ -e "{tmp_path}/go" ] || sleep .05; done
+fi
+exec "{ursadb_env.ursadb_bin}" "$@"
+"""
+    )
+    slow.chmod(0o755)
+
+    def run(during, ursadb_bin=slow):
+        def wait():
+            while not (tmp_path / "merging").exists():
+                time.sleep(0.01)
+            try:
+                return during()
+            finally:
+                (tmp_path / "go").touch()
+
+        with ThreadPoolExecutor() as pool:
+            waited = pool.submit(wait)
+            indexer.step(
+                ursadb_env.db,
+                "default",
+                replace(env.opts, min_merge=2, ursadb_bin=str(ursadb_bin)),
+            )
+            return waited.result()
+
+    env = SimpleNamespace(ids=ids, opts=opts, run=run, slow=slow)
+    return env
+
+
+def _add_one_and_wait(ursadb_env, name="late"):
+    """Whether a file added now is published within 5 seconds."""
+    ((cid,), _) = ursadb_env.add_files([(name, name.encode() * 9)])
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if _current(ursadb_env.db).watermark >= cid:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _published_names(ursadb_env):
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
+    return [Path(spec.path).name.split("-")[0] for spec in specs]
+
+
+def test_files_that_arrive_during_a_merge_do_not_wait_for_it(
+    ursadb_env, merging
+):
+    def during():
+        assert _add_one_and_wait(ursadb_env, "one")
+        assert _add_one_and_wait(ursadb_env, "two")
+        assert _published_names(ursadb_env) == ["delta"] * 4
+        return check_inventory(ursadb_env.db)["segment_files"]
+
+    assert merging.run(during) == 4
+    assert _published_names(ursadb_env) == ["delta", "delta", "compact"]
+    assert check_inventory(ursadb_env.db)["segment_files"] == 4
+    assert not indexer.step(ursadb_env.db, "default", merging.opts)
+    assert not any((ursadb_env.data_dir / "default" / "staging").iterdir())
+
+
+@pytest.mark.parametrize("target, left", [(2, ["compact"]), (1, ["delta"])])
+def test_a_merge_after_a_rollback_replaces_only_what_is_listed(
+    ursadb_env, merging, monkeypatch, target, left
+):
+    """Rolled back during it to a generation with both inputs, or one."""
+    ursadb_env.add_files([("early", b"EARLY")])
+    indexer.drain(ursadb_env.db, "default", merging.opts)
+
+    def during():
+        assert _add_one_and_wait(ursadb_env)
+        monkeypatch.setattr(indexer, "_index_batch", lambda *args: (0, False))
+        indexer.rollback_generation(ursadb_env.db, "default", target)
+
+    build = indexer._index_batch
+    merging.run(during)
+    monkeypatch.setattr(indexer, "_index_batch", build)
+    assert _published_names(ursadb_env) == left
+    assert _current(ursadb_env.db).watermark == merging.ids[target - 1]
+    check_inventory(ursadb_env.db)
+    indexer.drain(ursadb_env.db, "default", merging.opts)
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+
+
+def test_a_merge_goes_first_once_too_many_segments_wait(
+    ursadb_env, merging, monkeypatch
+):
+    monkeypatch.setattr(indexer, "MOST_WAITING", 1)
+    assert not merging.run(lambda: _add_one_and_wait(ursadb_env))
+    assert _published_names(ursadb_env) == ["compact"]
+    indexer.drain(ursadb_env.db, "default", merging.opts)
+    assert check_inventory(ursadb_env.db)["segment_files"] == 3
+
+
+@pytest.mark.parametrize(
+    "broken, most, names",
+    [
+        ("compact", 4, ["delta"] * 3),
+        # The cap must not keep new files waiting for ever.
+        ("compact", 1, ["delta"] * 3),
+        ("build", 4, ["compact"]),
+    ],
+)
+def test_a_merge_and_the_builds_beside_it_fail_alone(
+    ursadb_env, merging, monkeypatch, tmp_path, broken, most, names
+):
+    monkeypatch.setattr(indexer, "MOST_WAITING", most)
+    ursadb = tmp_path / "broken-ursadb"
+    ursadb.write_text(
+        f'#!/bin/sh\n[ "$1" = {broken} ] && exit 9\nexec "{merging.slow}" "$@"\n'
+    )
+    ursadb.chmod(0o755)
+    (tmp_path / "go").touch()
+    (tmp_path / "merging").touch()
+    ursadb_env.add_files([("late", b"LATE")])
+    if broken == "compact":
+        with pytest.raises(BackendError, match="compact failed"):
+            merging.run(lambda: None, ursadb)
+    else:
+        merging.run(lambda: None, ursadb)
+    assert _published_names(ursadb_env) == names
+    indexer.drain(ursadb_env.db, "default", merging.opts)
+    assert check_inventory(ursadb_env.db)["tail_files"] == 0
+
+
+def test_a_merge_whose_inputs_cannot_be_read_lets_files_through(
+    ursadb_env, merging, monkeypatch
+):
+    def refuse(what, call):
+        raise BackendError("cannot read")
+
+    ursadb_env.add_files([("late", b"LATE")])
+    real = indexer._merge
+
+    def merge(*args):
+        with monkeypatch.context() as patch:
+            patch.setattr(indexbackend, "call_ursadb", refuse)
+            real(*args)
+
+    monkeypatch.setattr(indexer, "_merge", merge)
+    with pytest.raises(BackendError, match="cannot read"):
+        indexer.step(
+            ursadb_env.db, "default", replace(merging.opts, min_merge=2)
+        )
+    assert _published_names(ursadb_env) == ["delta"] * 3
+
+
+def test_a_publication_that_outlives_its_indexer_keeps_its_segment(
+    ursadb_env, merging, monkeypatch, tmp_path
+):
+    """The commit of a killed indexer arrives while the next one merges the
+    same segments again."""
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    specs = indexbackend.parse_manifest(_current(ursadb_env.db).manifest)
+    placed = segments / f"{indexer._merge_key(specs)}-0123456789ab.s2seg"
+    indexer._run_ursadb(
+        [ursadb_env.ursadb_bin, "compact", str(placed)]
+        + [spec.path for spec in specs]
+    )
+    real = indexer._make_segment
+
+    def make(*args):
+        made = real(*args)
+        current = _current(ursadb_env.db)
+        ursadb_env.db.publish_generation(
+            "default", current.watermark, [placed], expected=current.id
+        )
+        return made
+
+    monkeypatch.setattr(indexer, "_make_segment", make)
+    (tmp_path / "go").touch()
+    indexer.step(ursadb_env.db, "default", replace(merging.opts, min_merge=2))
+    assert check_inventory(ursadb_env.db)["segment_files"] == 2
+    assert {path.name for path in segments.glob("compact-*")} == {placed.name}
+
+
+def test_builds_beside_a_merge_that_are_not_published_do_not_pile_up(
+    ursadb_env, merging, monkeypatch
+):
+    monkeypatch.setattr(indexer, "MERGE_RETRY", 0.05)
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    publish, refused = ursadb_env.db.publish_generation, []
+
+    def refuse(*args, **checks):
+        if "not_indexed" not in checks:
+            return publish(*args, **checks)
+        refused.append(len(list(segments.glob("delta-*"))))
+        raise BackendError("refused")
+
+    def during():
+        deadline = time.monotonic() + 10
+        while len(refused) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(ursadb_env.db, "publish_generation", refuse)
+    ursadb_env.add_files([("late", b"LATE")])
+    merging.run(during)
+    assert len(refused) >= 4 and set(refused) == {3}
+    assert _published_names(ursadb_env) == ["compact"]
+
+
+def test_files_added_one_by_one_during_a_merge_share_a_segment(
+    ursadb_env, merging, monkeypatch
+):
+    monkeypatch.setattr(indexer, "MERGE_POLL", 2.0)
+    merging.opts = replace(merging.opts, batch_size=100)
+
+    def during():
+        assert _add_one_and_wait(ursadb_env, "one")
+        for i in range(5):
+            ursadb_env.add_files([(f"t{i}", f"TRICKLE_{i}".encode())])
+            time.sleep(0.2)
+        return _published_names(ursadb_env)
+
+    assert merging.run(during) == ["delta"] * 3
+
+
+def test_batches_that_wait_during_a_merge_follow_each_other(
+    ursadb_env, merging, monkeypatch
+):
+    monkeypatch.setattr(indexer, "MERGE_POLL", 60.0)
+    ids, _ = ursadb_env.add_files([(f"w{i}", b"WAITS") for i in range(3)])
+
+    def during():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if _current(ursadb_env.db).watermark == ids[-1]:
+                return True
+            time.sleep(0.01)
+
+    assert merging.run(during)
+
+
+def test_a_merge_has_a_low_priority(tmp_path):
+    """Relative to an indexer that has one itself."""
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "idx = __import__(sys.argv[2] + '.indexer', fromlist=['step'])\n"
+        "show = ['/bin/sh', '-c', 'nice > \"$0\"', sys.argv[3]]\n"
+        "idx._run_ursadb(show, None, lambda: 1.0)\n"
+    )
+    for own in (3, 15):
+        shown = tmp_path / str(own)
+        subprocess.run(
+            ["nice", "-n", str(own), sys.executable, "-c", code]
+            + [str(_src.parent), _pkg, str(shown)],
+            check=True,
+        )
+        base = own + os.nice(0)
+        assert int(shown.read_text()) == min(base + 10, 19)
+
+
+def test_a_merge_that_outlives_its_indexer_is_waited_for(
+    ursadb_env, merging, tmp_path
+):
+    ursadb_env.add_files([("late", b"LATE")])
+    proc = _start_indexer(ursadb_env, str(merging.slow))
+    deadline = time.monotonic() + 15
+    while _current(ursadb_env.db).generation < 3:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    with ThreadPoolExecutor() as pool:
+        next_one = pool.submit(
+            indexer.drain,
+            ursadb_env.db,
+            "default",
+            replace(merging.opts, min_merge=2),
+        )
+        time.sleep(0.5)
+        assert _current(ursadb_env.db).generation == 3  # Holds the lock.
+        (tmp_path / "go").touch()
+        next_one.result()
+    assert check_inventory(ursadb_env.db)["segment_files"] == 3
+    staging = ursadb_env.data_dir / "default" / "staging"
+    assert not any(staging.iterdir())
+
+
+def test_a_merge_that_wrote_a_bad_segment_is_not_published(
+    ursadb_env, merging, tmp_path
+):
+    bad = tmp_path / "bad-ursadb"
+    bad.write_text(
+        f"""#!/bin/sh
+"{ursadb_env.ursadb_bin}" "$@" || exit
+[ "$1" = compact ] || exit 0
+chmod u+w "$2"
+printf XXXXXXXX | dd of="$2" bs=1 seek=4100 conv=notrunc 2>/dev/null
+"""
+    )
+    bad.chmod(0o755)
+    (tmp_path / "merging").touch()
+    with pytest.raises(BackendError, match="verify failed"):
+        merging.run(lambda: None, bad)
+    assert _published_names(ursadb_env) == ["delta", "delta"]
+    # The next run does not take it for a finished one.
+    merging.run(lambda: None, ursadb_env.ursadb_bin)
+    assert _published_names(ursadb_env) == ["compact"]
+    assert check_inventory(ursadb_env.db)["segment_files"] == 2
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["before_publish", "after_publish", "before_gc_commit", "after_gc_commit"],
+)
+def test_kill9_in_a_build_beside_a_merge(ursadb_env, merging, tmp_path, stage):
+    ursadb_env.add_files([(f"k{i}", f"KILL_{i}".encode()) for i in range(6)])
+    proc = _start_indexer(ursadb_env, str(merging.slow), stage)
+    assert proc.wait() == -signal.SIGKILL
+    staging = ursadb_env.data_dir / "default" / "staging"
+    assert (tmp_path / "merging").exists()
+    report = check_inventory(ursadb_env.db)
+    assert report["segment_files"] == (2 if stage == "before_publish" else 3)
+    assert "compact" not in _published_names(ursadb_env)
+    indexer.drain(ursadb_env.db, "default", replace(merging.opts, min_merge=2))
+    assert check_inventory(ursadb_env.db)["segment_files"] == 8
+    assert not any(staging.iterdir())
 
 
 def test_live_segments_keep_their_identity(ursadb_env):
@@ -1997,6 +2319,105 @@ def test_rollback_while_a_publish_lands_during_its_check(
     with pytest.raises(BackendError, match="deleted meanwhile"):
         indexer.rollback_generation(ursadb_env.db, "default", 2)
     assert not armed
+
+
+def test_gc_waits_for_a_publication_that_is_being_committed(ursadb_env):
+    """As one does that a killed indexer left to the database."""
+    ursadb_env.add_files([("a", b"ALPHA")])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    (old,) = segments.glob("*.s2seg")
+    new = segments / "compact-new.s2seg"
+    shutil.copy(old, new)
+    spec, _ = indexbackend.verify_segment(new)
+    with ThreadPoolExecutor() as pool, ursadb_env.db.session() as session:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CATALOG_LOCK},
+        )
+        session.execute(update(IndexGeneration).values(current=False))
+        session.add(
+            IndexGeneration(
+                agent_group="default",
+                generation=2,
+                watermark=1,
+                manifest={
+                    "version": indexbackend.MANIFEST_VERSION,
+                    "base_segments": [spec._asdict()],
+                    "delta_segments": [],
+                },
+                current=True,
+            )
+        )
+        session.flush()
+        gc = pool.submit(
+            indexer.gc_generations, ursadb_env.db, "default", segments, 1
+        )
+        time.sleep(0.5)
+        session.commit()
+        gc.result()
+    assert new.exists()
+    check_inventory(ursadb_env.db)
+
+
+def test_the_indexer_deletes_what_a_killed_or_failed_step_left(
+    ursadb_env, monkeypatch
+):
+    """It would else fill the disk until something is published."""
+    ursadb_env.add_files([("a", b"ALPHA")])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    left = segments / "compact-left.s2seg"
+    left.write_bytes(b"x")
+    monkeypatch.setattr(indexer, "Database", lambda: ursadb_env.db)
+    monkeypatch.setattr(indexer, "sleep", lambda seconds: None)
+
+    found = []
+
+    def full(*args):
+        found.append(left.exists())
+        if len(found) == 2:
+            raise KeyboardInterrupt
+        left.write_bytes(b"x")
+        raise OSError("no space left")
+
+    monkeypatch.setattr(indexer, "step", full)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.indexer_main("default", ursadb_env.opts(), 5.0, once=False)
+    assert found == [False, False]
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_the_indexer_works_though_its_first_collection_fails(
+    monkeypatch, tmp_path, once
+):
+    monkeypatch.setattr(indexer, "Database", MagicMock)
+    monkeypatch.setattr(
+        indexer, "gc_generations", MagicMock(side_effect=OSError("no"))
+    )
+    step = MagicMock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr(indexer, "step", step)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.indexer_main("g", Options(data_dir=tmp_path), 5.0, once)
+
+
+def test_gc_that_waits_for_a_search_does_not_stop_other_groups(
+    ursadb_env, tmp_path
+):
+    ursadb_env.add_files([("a", b"ALPHA")])
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts())
+    segments, _ = indexer.group_dirs(ursadb_env.data_dir, "default")
+    db = ursadb_env.db
+    with ThreadPoolExecutor() as pool, db.session() as session:
+        indexbackend.pin(session, "default", retain=True)
+        gc = pool.submit(indexer.gc_generations, db, "default", segments, 1)
+        time.sleep(0.3)
+        add = pool.submit(ursadb_env.add_files, [("b", b"BETA")], "other")
+        try:
+            add.result(timeout=5)
+            assert not gc.done()
+        finally:
+            session.rollback()
 
 
 def test_gc_without_generations_sweeps_nothing(ursadb_env):
