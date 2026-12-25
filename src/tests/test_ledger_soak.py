@@ -31,6 +31,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import SQLModel
 
+from .conftest import move_clock
 from .test_index_backend import (  # noqa: F401 (fixtures)
     app,
     dbmodule,
@@ -96,7 +97,7 @@ class Soak:
         self.kill_at = None
         self.blind = False
         self.log = caplog
-        monkeypatch.setattr(dbmodule.Database, "_clock", lambda *_: self.now)
+        move_clock(self.db.engine, lambda _: self.now)
         live = staticmethod(lambda *_, **__: 3)  # Small selects spread.
         monkeypatch.setattr(dbmodule.Database, "_live_workers", live)
         event.listen(self.db.engine, "commit", self._on_commit)

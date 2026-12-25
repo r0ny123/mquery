@@ -260,6 +260,24 @@ def test_compiles_in_flight_are_bounded(env, monkeypatch):
         admission.compile_slots().release()
 
 
+def test_legacy_admission_uses_cached_translation_when_compiles_are_busy(
+    env, monkeypatch
+):
+    submit(env, monkeypatch, RULE)
+    with env.db.session() as session:
+        for ruleset in session.exec(select(YaraxRuleset)).all():
+            ruleset.engine_build_hash = None
+        session.commit()
+    busy = SimpleNamespace(acquire=lambda **_: False)
+    monkeypatch.setattr(admission, "compile_slots", lambda: busy)
+    result = admission.admit(env.db, RULE)
+    assert result.unavailable is None
+    ((ruleset,), (link,)) = env.rows(YaraxRuleset), env.rows(YaraxJob)
+    assert result.ruleset_id == ruleset.id == link.ruleset_id
+    assert ruleset.engine_build_hash is None
+    assert result.translation.result == link.translation
+
+
 def test_compile_child_has_a_cpu_limit(monkeypatch):
     seen = {}
     real_run = yarax.subprocess.run

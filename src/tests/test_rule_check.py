@@ -130,7 +130,7 @@ def test_old_rejected_verdict_is_checked_with_structured_diagnostics(db):
 
 
 def test_many_errors_give_a_small_reply(monkeypatch):
-    monkeypatch.setattr(admission, "_known", lambda *args: None)
+    monkeypatch.setattr(admission, "_known", lambda *args: (None, None))
     source = "".join(f"rule r{i}{{condition:x}}\n" for i in range(30_000))
     result = check(source.ljust(MAX_RULE_BYTES))
     assert result["error_count"] == 30_000

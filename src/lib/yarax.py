@@ -80,9 +80,15 @@ CONTEXT_BYTES = 32
 CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 
+@cache
+def _version() -> str:
+    """Of the binding this process runs: one installed later is another."""
+    return metadata.version("yara-x")
+
+
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
-    return metadata.version("yara-x").partition("+mquery.")[0]
+    return _version().partition("+mquery.")[0]
 
 
 @cache
@@ -99,7 +105,7 @@ def _engine_build_hash(version: str) -> str:
 
 def engine_build_hash() -> str:
     """Fingerprint the native binding and its full distribution version."""
-    return _engine_build_hash(metadata.version("yara-x"))
+    return _engine_build_hash(_version())
 
 
 class Options(NamedTuple):
