@@ -3,16 +3,16 @@
 Each group's state lives in PostgreSQL (`catalogfile` and `indexgeneration`)
 and on disk under `<data_dir>/<group>/` on one filesystem: `segments/` holds
 the immutable `.s2seg` files that published generations list, `staging/`
-holds the manifest, scratch and output of the one build or compaction in
+holds the manifest, scratch and output of the build and the compaction in
 progress, and `lock` serializes the indexer and GC of the group. The data
 dir must be local: the lock is an flock, which NFS does not keep reliably.
 
 Every step is safe to kill with SIGKILL and restart: `ursadb build` resumes from
-its scratch directory, a finished staged or placed segment is checked and
-reused, and publishing a generation is one PostgreSQL transaction that
-refuses if another generation became current (say, by a rollback) since the
-step read it. The `ursadb` child inherits the group lock, so an orphaned child
-keeps the group locked until it exits.
+its scratch directory, a finished staged segment is checked and reused, one
+that was placed but not published is deleted, and publishing a generation is
+one PostgreSQL transaction that refuses if another generation became current
+(say, by a rollback) since the step read it. The `ursadb` child inherits the
+group lock, so an orphaned child keeps the group locked until it exits.
 """
 
 import argparse
@@ -201,17 +201,36 @@ class _UrsadbCommandError(BackendError):
         )
 
 
-def _run_ursadb(cmd: List[str], lock_fd: Optional[int] = None) -> None:
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
+def _run_ursadb(
+    cmd: List[str],
+    lock_fd: Optional[int] = None,
+    meanwhile: Optional[Callable[[], float]] = None,
+) -> None:
+    """Run `cmd`. With `meanwhile` it gets a low priority, and that is called
+    until it ends, each time after the seconds that the last call gave."""
+    with subprocess.Popen(
+        ["nice", "-n", "10", *cmd] if meanwhile else cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        check=False,
         pass_fds=() if lock_fd is None else (lock_fd,),
-    )
+    ) as proc:
+        try:
+            while True:
+                wait = None
+                if meanwhile and proc.poll() is None:
+                    wait = meanwhile()
+                try:
+                    out, err = proc.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            proc.kill()
+            raise
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
+        detail = err.strip() or out.strip()
         raise _UrsadbCommandError(cmd, proc.returncode, detail)
 
 
@@ -238,16 +257,17 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _clean_staging(staging: Path, key: Optional[str] = None) -> None:
+def _clean_staging(staging: Path, *keys: str) -> None:
     # A build that left inputs out has more in its key: a killed one is
     # found again once ursadb has named them again.
     ours = tuple(
         f"{kind}{key}{end}"
+        for key in keys
         for kind in ("", "s2-build-", "s2-compact-")
         for end in ".-"
     )
     for entry in staging.iterdir():
-        if key is None or not entry.name.startswith(ours):
+        if not entry.name.startswith(ours):
             _remove(entry)
 
 
@@ -256,6 +276,13 @@ def _clean_staging(staging: Path, key: Optional[str] = None) -> None:
 # leave hundreds of tiny segments, each with its own fixed overhead.
 SMALL_MERGE_COUNT = 4
 SMALL_MERGE_BYTES = 1 << 30
+# New files are indexed during a merge until min_merge times this many
+# segments are of its size class or smaller: each costs a rule's first
+# search about 1.4 ms.
+MOST_WAITING = 3
+# Seconds between looks for new files during a merge, and after a failure.
+MERGE_POLL = 5.0
+MERGE_RETRY = 60.0
 
 
 def compaction_inputs(
@@ -362,16 +389,14 @@ def _make_segment(
     key: str,
     ids: List[int],
     dirs: Tuple[Path, Path, int],
-    listed: Set[str],
+    meanwhile: Optional[Callable[[], float]] = None,
 ) -> Tuple[Path, bool]:
     """Run `ursadb <args[0]> <staged> <args[1:]>` and move its output into
-    the segments dir, reusing what a killed run of `key` finished. Never
-    reuses a segment a generation lists: it may be one rolled back.
+    the segments dir, reusing what a killed run of `key` left in staging,
+    but nothing it placed: its publication may still be on its way. With
+    `meanwhile` (see _run_ursadb) the output is also read back.
     Returns the path and whether `ursadb` built it during this step."""
     segments_dir, staging_dir, lock_fd = dirs
-    for placed in sorted(segments_dir.glob(f"{key}-*.s2seg")):
-        if str(placed) not in listed and _holds(placed, ids):
-            return placed, False
     staged = staging_dir / f"{key}.s2seg"
     if staged.exists():
         # ursadb renames its output into place, so it is complete; a killed
@@ -384,14 +409,16 @@ def _make_segment(
         cmd = [exe, args[0], str(staged), *args[1:]]
         cmd += ["--scratch", str(staging_dir)]
         try:
-            _run_ursadb(cmd, lock_fd)
+            _run_ursadb(cmd, lock_fd, meanwhile)
         except _UrsadbCommandError as exc:
             # What a killed run left is of no use once an input or an
             # option changed.
             if "belongs to another build" not in exc.detail:
                 raise
             _remove(staging_dir / f"s2-{args[0]}-{staged.name}")
-            _run_ursadb(cmd, lock_fd)
+            _run_ursadb(cmd, lock_fd, meanwhile)
+        if meanwhile:
+            _run_ursadb([exe, "verify", str(staged)], lock_fd, meanwhile)
     # One filesystem: the rename is atomic and leaves the file unchanged.
     placed = segments_dir / f"{key}-{os.urandom(6).hex()}.s2seg"
     os.rename(fs_path(str(staged)), fs_path(str(placed)))
@@ -421,8 +448,8 @@ def _build_batch(
     batch: Sequence[Any],
     following: Sequence[Any],
     dirs: Tuple[Path, Path, int],
-    listed: Set[str],
     opts: Options,
+    keep: Sequence[str],
 ) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
@@ -448,7 +475,7 @@ def _build_batch(
         if skipped:
             digest = hashlib.sha256(str(sorted(skipped)).encode())
             build_key += f"-{digest.hexdigest()[:12]}"
-        _clean_staging(staging, build_key)
+        _clean_staging(staging, build_key, *keep)
         manifest = staging / f"{build_key}.manifest"
         _write_manifest(manifest, list(inputs.items()), stored)
         args = ["build", str(manifest)]
@@ -462,7 +489,7 @@ def _build_batch(
         try:
             with _reading_ahead([*batch, *following], opts.memory_mib):
                 placed, built = _make_segment(
-                    exe, args, build_key, list(inputs), dirs, listed
+                    exe, args, build_key, list(inputs), dirs
                 )
         except _UrsadbCommandError as exc:
             # ursadb prefixes open, read and decode errors with the input path,
@@ -486,7 +513,7 @@ def _build_batch(
             )
         else:
             return placed, built, sorted(skipped)
-    _clean_staging(staging)
+    _clean_staging(staging, *keep)
     return None, False, sorted(skipped)
 
 
@@ -568,33 +595,186 @@ _NEW_FILES = text(
 )
 
 
-def step(db: Database, agent_group: str, opts: Options) -> int:
-    """Publish one compaction, or else one batch of new catalog files, as
-    the group's next generation, then collect garbage. Gives the number of
-    new files, 1 for a compaction, or 0 if there was nothing to do."""
+def _published(
+    db: Database, agent_group: str
+) -> Tuple[Optional[IndexGeneration], List[SegmentSpec]]:
+    """The group's current generation and its segments."""
+    with db.session() as session:
+        current = session.exec(
+            select(IndexGeneration)
+            .where(IndexGeneration.agent_group == agent_group)
+            .where(IndexGeneration.current)
+        ).one_or_none()
+    return (
+        current,
+        indexbackend.parse_manifest(current.manifest) if current else [],
+    )
+
+
+def _publish(
+    db: Database,
+    agent_group: str,
+    opts: Options,
+    segments_dir: Path,
+    key: str,
+    current: Optional[IndexGeneration],
+    watermark: int,
+    segments: Sequence[Path | SegmentSpec],
+    **checks: Any,
+) -> None:
+    """Publish a step's work in place of `current`, then collect garbage,
+    which is the new segment if that failed."""
+    checkpoint("before_publish")
+    try:
+        gen = db.publish_generation(
+            agent_group,
+            watermark,
+            segments,
+            expected=current.id if current is not None else 0,
+            **checks,
+        )
+    except Exception:
+        gc_generations(db, agent_group, segments_dir, opts.keep_generations)
+        raise
+    checkpoint("after_publish")
+    logging.info(
+        "Published %s generation %s (%s)", agent_group, gen.generation, key
+    )
+    gc_generations(db, agent_group, segments_dir, opts.keep_generations)
+
+
+def _index_batch(
+    db: Database,
+    agent_group: str,
+    opts: Options,
+    dirs: Tuple[Path, Path, int],
+    merge: Sequence[SegmentSpec] = (),
+) -> Tuple[int, bool]:
+    """Publish one batch of new catalog files. While `merge` is merged, only
+    if not too many segments wait for a merge. Gives the number of files and
+    whether more may wait."""
     exe = resolve_ursadb_bin(opts.ursadb_bin)
+    current, specs = _published(db, agent_group)
+    prev = current.watermark if current is not None else 0
+    if merge:
+        classes = [(spec.size or 0).bit_length() for spec in specs]
+        largest = max((spec.size or 0).bit_length() for spec in merge)
+        waiting = sum(size <= largest for size in classes)
+        if waiting >= MOST_WAITING * opts.min_merge:
+            return 0, False
+    recheck_raw(db, agent_group, prev, opts.recheck_limit)
+    with db.session() as session:
+        added = _NEW_FILES.bindparams(
+            group=agent_group, after=prev, limit=opts.batch_size
+        )
+        rows = [
+            (id, decode_path(bytes(path)), *rest)
+            for id, path, *rest in session.execute(added)
+        ]
+    # ursadb takes up to 1.7 bytes of memory per byte of malware.
+    batch_mib = opts.batch_mib or opts.memory_mib // 2
+    batch = bounded(rows, batch_mib)
+    if not batch:
+        return 0, False
+    watermark = batch[-1][0]
+    key = f"delta-{prev}-{watermark}"
+    following = bounded(rows[len(batch) :], batch_mib)
+    placed, built, skipped = _build_batch(
+        exe,
+        key,
+        batch,
+        following,
+        dirs,
+        opts,
+        [_merge_key(merge)] if merge else [],
+    )
+    if placed is not None:
+        _make_fast_copy(exe, placed, dirs[2])
+    _publish(
+        db,
+        agent_group,
+        opts,
+        dirs[0],
+        key,
+        current,
+        watermark,
+        specs if placed is None else [*specs, placed],
+        not_indexed=skipped,
+        built_segment=placed if built else None,
+    )
+    return len(batch), len(batch) == opts.batch_size or len(batch) < len(rows)
+
+
+def _merge_key(merge: Sequence[SegmentSpec]) -> str:
+    digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
+    return f"compact-{digest.hexdigest()[:12]}"
+
+
+def _merge(
+    db: Database,
+    agent_group: str,
+    opts: Options,
+    dirs: Tuple[Path, Path, int],
+    merge: List[SegmentSpec],
+) -> None:
+    """Publish one segment in place of those in `merge`. Files that arrive
+    while it is written are indexed and published at once."""
+
+    def index_new() -> float:
+        try:
+            _, more = _index_batch(db, agent_group, opts, dirs, merge)
+        except Exception:
+            logging.exception("Indexing %s failed", agent_group)
+            return MERGE_RETRY
+        return 0.0 if more else MERGE_POLL
+
+    exe = resolve_ursadb_bin(opts.ursadb_bin)
+    key = _merge_key(merge)
+    _clean_staging(dirs[1], key)
+    inputs = indexbackend.open_segments(merge)
+    ids, _ = indexbackend.call_ursadb(
+        "select", lambda m: m.select(inputs, '"all"')
+    )
+    args = ["compact", *(s.path for s in merge)]
+    placed, _ = _make_segment(exe, args, key, ids, dirs, index_new)
+    current, specs = _published(db, agent_group)
+    if current is None or not set(merge) <= set(specs):
+        placed.unlink()  # Rolled back meanwhile.
+        return
+    # Check that compact opened the same inputs we verified.
+    try:
+        same = indexbackend.open_segments(merge) == inputs
+    except BackendError:
+        same = False
+    if not same:
+        placed.unlink()
+        raise BackendError("A segment changed while it was merged")
+    _make_fast_copy(exe, placed, dirs[2])
+    _publish(
+        db,
+        agent_group,
+        opts,
+        dirs[0],
+        key,
+        current,
+        current.watermark,
+        [*(spec for spec in specs if spec not in merge), placed],
+        # The inputs go, so what ursadb wrote was read back already.
+        built_segment=placed,
+    )
+    # Read through just now: the scrub takes fresh builds first.
+    indexbackend.write_scrub_receipt(placed, None)
+
+
+def step(db: Database, agent_group: str, opts: Options) -> int:
+    """Publish one compaction, and beside it the batches of new catalog
+    files that wait, or else one such batch, each as the group's next
+    generation, then collect garbage. Gives the number of new files, 1 for a
+    compaction, or 0 if there was nothing to do."""
     with group_lock(opts.data_dir, agent_group) as dirs:
-        with db.session() as session:
-            current = session.exec(
-                select(IndexGeneration)
-                .where(IndexGeneration.agent_group == agent_group)
-                .where(IndexGeneration.current)
-            ).one_or_none()
-            prev = current.watermark if current is not None else 0
-            specs = []
-            if current is not None:
-                specs = indexbackend.parse_manifest(current.manifest)
-            listed = {
-                spec.path
-                for manifest in session.exec(
-                    select(IndexGeneration.manifest).where(
-                        IndexGeneration.agent_group == agent_group
-                    )
-                )
-                for spec in indexbackend.parse_manifest(manifest)
-            }
+        _, specs = _published(db, agent_group)
         opened = indexbackend.open_segments(specs)
-        merge = []
+        merge: List[SegmentSpec] = []
         for _, run in groupby(
             zip(specs, opened, strict=True),
             key=lambda entry: entry[1].chunking,
@@ -604,75 +784,18 @@ def step(db: Database, agent_group: str, opts: Options) -> int:
             )
             if merge:
                 break
-        rows: Sequence[Any] = []
-        if not merge:
-            recheck_raw(db, agent_group, prev, opts.recheck_limit)
-            with db.session() as session:
-                added = _NEW_FILES.bindparams(
-                    group=agent_group, after=prev, limit=opts.batch_size
-                )
-                rows = [
-                    (id, decode_path(bytes(path)), *rest)
-                    for id, path, *rest in session.execute(added)
-                ]
-        # ursadb takes up to 1.7 bytes of memory per byte of malware.
-        batch_mib = opts.batch_mib or opts.memory_mib // 2
-        batch = bounded(rows, batch_mib)
-        if not merge and not batch:
-            _clean_staging(dirs[1])
-            return 0
-        skipped: List[int] = []
         if merge:
-            digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
-            key = f"compact-{prev}-{digest.hexdigest()[:12]}"
-            _clean_staging(dirs[1], key)
-            inputs = indexbackend.open_segments(merge)
-            ids, _ = indexbackend.call_ursadb(
-                "select", lambda m: m.select(inputs, '"all"')
-            )
-            args = ["compact", *(s.path for s in merge)]
-            merged = set(merge)
-            watermark, kept = prev, [s for s in specs if s not in merged]
-            placed, built = _make_segment(exe, args, key, ids, dirs, listed)
-            # Check that compact opened the same inputs we verified.
             try:
-                same = indexbackend.open_segments(merge) == inputs
-            except BackendError:
-                same = False
-            if not same:
-                placed.unlink()
-                raise BackendError("A segment changed while it was merged")
-        else:
-            watermark, kept = batch[-1][0], specs
-            key = f"delta-{prev}-{watermark}"
-            following = bounded(rows[len(batch) :], batch_mib)
-            placed, built, skipped = _build_batch(
-                exe, key, batch, following, dirs, listed, opts
-            )
-        if placed is not None:
-            _make_fast_copy(exe, placed, dirs[2])
-        checkpoint("before_publish")
-        gen = db.publish_generation(
-            agent_group,
-            watermark,
-            kept if placed is None else [*kept, placed],
-            expected=current.id if current is not None else 0,
-            not_indexed=skipped,
-            # The inputs of a merge go, so what it wrote is read back.
-            built_segment=placed if built and not merge else None,
-        )
-        checkpoint("after_publish")
-        if merge and placed is not None:
-            # Read through just now: the scrub takes fresh builds first.
-            indexbackend.write_scrub_receipt(placed, None)
-        logging.info(
-            "Published %s generation %s (%s)",
-            agent_group,
-            gen.generation,
-            key,
-        )
-        gc_generations(db, agent_group, dirs[0], opts.keep_generations)
-        return len(batch) or 1
+                _merge(db, agent_group, opts, dirs, merge)
+            except Exception:
+                # One that always fails must not keep new files waiting.
+                _index_batch(db, agent_group, opts, dirs)
+                raise
+            return 1
+        done, _ = _index_batch(db, agent_group, opts, dirs)
+        if not done:
+            _clean_staging(dirs[1])
+        return done
 
 
 def drain(db: Database, agent_group: str, opts: Options) -> int:
@@ -959,6 +1082,12 @@ def gc_generations(
     if keep < 1:
         raise ValueError("keep must be at least 1")
     with db.session() as session:
+        # A killed indexer's publication may still be committing.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CATALOG_LOCK},
+        )
+        session.commit()  # Every group needs that lock: only wait for it.
         # Same lock order as rollback_generation.
         gens = session.exec(
             select(IndexGeneration)
@@ -1199,6 +1328,17 @@ def indexer_main(
     group_id: str, opts: Options, poll_interval: float, once: bool
 ) -> None:
     db = Database()
+
+    def collect() -> None:
+        # What a killed or failed step left could fill the disk before one
+        # publishes.
+        try:
+            with group_lock(opts.data_dir, group_id) as (segments, _, _):
+                gc_generations(db, group_id, segments, opts.keep_generations)
+        except Exception:
+            logging.exception("Collecting garbage of %s failed", group_id)
+
+    collect()
     if once:
         drain(db, group_id, opts)
         return
@@ -1224,6 +1364,7 @@ def indexer_main(
             logging.exception("Indexing %s failed", group_id)
             delay = min(delay * 2, 300.0)
             sleep(delay)
+            collect()
             continue
         waiter.wait(delay)
         # Files added one by one still share a segment per interval.
