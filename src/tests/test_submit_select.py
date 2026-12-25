@@ -96,6 +96,7 @@ def test_workers_get_batches_at_once(small):
     assert small.db.get_job(job_id).total_files == 4
     claim = small.db.lease("default")
     assert claim.part == 0 and len(claim.files) == 4
+    assert small.db.get_job_detail(job_id).files_in_progress == 4
 
 
 def test_a_search_without_candidates_is_done_when_it_is_answered(small):
@@ -242,6 +243,23 @@ def test_a_close_waits_for_a_revocation_in_flight(small):
     with small.db.engine.connect() as connection:
         ranges = text("SELECT count(*) FROM huntrange")
         assert connection.execute(ranges).scalar() == 0
+
+
+def test_a_submission_holds_up_no_close(small, monkeypatch):
+    """Nor a revocation: it reads the closing order and is done with it."""
+    free, select = [], indexbackend.select_small
+
+    def selecting(*args):
+        with small.db.session() as other:
+            lock = text("SELECT pg_try_advisory_xact_lock(:key)")
+            free.append(
+                other.execute(lock, {"key": indexbackend.CLOSE_LOCK}).scalar()
+            )
+        return select(*args)
+
+    monkeypatch.setattr(indexbackend, "select_small", selecting)
+    small.submit(HIT)
+    assert free == [True]
 
 
 def test_a_file_moved_after_the_submission_is_scanned_where_it_is(small):

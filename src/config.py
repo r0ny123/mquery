@@ -1,7 +1,7 @@
-from typedconfig import Config, key, section, group_key  # type: ignore
+from typedconfig import Config, key, section  # type: ignore
 from typedconfig.source import EnvironmentConfigSource, IniFileConfigSource  # type: ignore
 import os
-from typing import Tuple
+from typing import Any, List, Tuple
 from urllib.parse import urlsplit
 
 
@@ -267,15 +267,18 @@ class QualityConfig(Config):
 
 
 class AppConfig(Config):
-    database = group_key(DatabaseConfig)
-    queue = group_key(QueueConfig)
-    mquery = group_key(MqueryConfig)
-    yarax = group_key(YaraxConfig)
-    lanes = group_key(LanesConfig)
-    canary = group_key(CanaryConfig)
-    webhook = group_key(WebhookConfig)
-    library = group_key(LibraryConfig)
-    quality = group_key(QualityConfig)
+    def __init__(self, sources: List[Any]) -> None:
+        super().__init__(sources=sources)
+        # Not as group_key: that looks up its own name at each read.
+        self.database = DatabaseConfig(provider=self.provider)
+        self.queue = QueueConfig(provider=self.provider)
+        self.mquery = MqueryConfig(provider=self.provider)
+        self.yarax = YaraxConfig(provider=self.provider)
+        self.lanes = LanesConfig(provider=self.provider)
+        self.canary = CanaryConfig(provider=self.provider)
+        self.webhook = WebhookConfig(provider=self.provider)
+        self.library = LibraryConfig(provider=self.provider)
+        self.quality = QualityConfig(provider=self.provider)
 
 
 def _config_sources():

@@ -117,7 +117,7 @@ def test_signed_in_user_without_default_roles_uses_token_roles(configure_db):
     user = app.User({"resource_access": {"mquery": {"roles": ["user"]}}})
     assert app.UserRole.can_manage_queries in app.get_user_roles(user)
     with pytest.raises(HTTPException) as caught:
-        app.is_admin(user)
+        asyncio.run(app.is_admin(user=user))
     assert caught.value.status_code == 403
 
 

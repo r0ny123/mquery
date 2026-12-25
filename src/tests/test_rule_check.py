@@ -482,7 +482,7 @@ def test_a_check_needs_the_rights_to_read_what_it_finds(sets, monkeypatch):
         raise app.HTTPException(403)
 
     # Without the right to explanations, no search is kept for them.
-    monkeypatch.setattr(app, "can_download_files", forbidden)
+    monkeypatch.setattr(app.can_download_files, "check", forbidden)
     found = quality_check()["family"]
     assert found["misses"] and "job" not in found
     assert jobs_left(sets) == []

@@ -17,7 +17,7 @@ from typing import (
     Set,
     Tuple,
 )
-from time import monotonic, monotonic_ns, time, time_ns
+from time import monotonic, monotonic_ns, sleep, time, time_ns
 import hashlib
 import json
 import logging
@@ -48,6 +48,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import BYTEA, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
+from sqlalchemy.exc import InvalidatePoolError
 from sqlalchemy.orm import defer, object_session
 from sqlmodel import (
     Session,
@@ -733,6 +734,12 @@ BATCH = Prepared(
     )
     .order_by(col(CatalogFile.id)),
 )
+# What save_digests kept of the files of a batch.
+HASHED = Prepared(
+    "hashed",
+    "SELECT path, stamp, sha256 FROM yaraxfilepath"
+    " WHERE path = ANY(CAST(:paths AS varchar[]))",
+)
 
 
 class Claim(NamedTuple):
@@ -805,6 +812,23 @@ HOLD = Prepared(
 )
 
 
+# Whether a search is kept live.
+_LIVE = literal_column(
+    "EXISTS (SELECT 1 FROM jobagent"
+    " WHERE job_id = job.internal_id AND start_id IS NOT NULL)"
+).label("live")
+DETAIL = Prepared(
+    "detail", select(Job, _LIVE).where(Job.id == bindparam("id"))
+)
+# How many files the batches hold that workers have right now, by search.
+IN_PROGRESS = Prepared(
+    "in_progress",
+    """
+    SELECT job_id, CAST(sum(count) AS bigint) FROM jobdelivery
+    WHERE job_id = ANY(CAST(:jobs AS int[])) AND state = 'claimed'
+    GROUP BY job_id
+    """,
+)
 # Done searches to certify, each with its rule and whether it is kept live.
 # Long columns load on demand. What runs in this transaction depends little
 # on its parameters: one plan does.
@@ -813,10 +837,7 @@ ENDED = Prepared(
     select(
         Job,
         YaraxJob,
-        literal_column(
-            "EXISTS (SELECT 1 FROM jobagent"
-            " WHERE job_id = job.internal_id AND start_id IS NOT NULL)"
-        ).label("live"),
+        _LIVE,
     )
     .outerjoin(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
     .where(
@@ -828,6 +849,9 @@ ENDED = Prepared(
     .with_for_update(of=Job),
     first="SET LOCAL plan_cache_mode = force_generic_plan;",
 )
+
+# Seconds between two rounds of certificates for a burst of searches.
+CERTIFY_PAUSE = 0.2
 
 # A search that may be over, as its batches left it, with the rest that its
 # end depends on: its datasets, those not drained yet, and how many of them
@@ -979,17 +1003,40 @@ def _jit_off(connection, _) -> None:
     connection.commit()
 
 
+# Seconds a pooled connection is trusted to be alive without a ping.
+PING_IDLE = 0.25
+
+
+def _note_use(connection: Any, record: Any) -> None:
+    record.info["used"] = monotonic()
+
+
 class Database:
     def __init__(self) -> None:
-        # pre_ping: a Postgres restart leaves dead pooled connections,
-        # which would fail one request each without it.
         self.engine = create_engine(
             app_config.database.url,
             connect_args=database_connect_args(),
-            pool_pre_ping=True,
+            # All are kept: a new one plans every statement again. The last
+            # used goes out first, the others are for a burst.
+            pool_size=15,
+            max_overflow=0,
+            pool_use_lifo=True,
         )
         event.listen(self.engine, "connect", _jit_off)
+        event.listen(self.engine, "checkin", _note_use)
+        event.listen(self.engine, "checkout", self._ping_idle)
         self._ended: Deque[int] = deque()
+        self._certified = 0.0
+
+    def _ping_idle(self, connection: Any, record: Any, _: Any) -> None:
+        """A Postgres restart leaves dead pooled connections, which would
+        fail one request each. Those that were just used need no ping."""
+        now = monotonic()
+        if now - record.info.get("used", now) >= PING_IDLE:
+            try:
+                self.engine.dialect.do_ping(connection)
+            except Exception as exc:
+                raise InvalidatePoolError() from exc  # Connects anew.
 
     @cached_property
     def exports(self) -> Engine:
@@ -1027,7 +1074,7 @@ class Database:
         this returns, the certificate stays NULL."""
         idle: Set[int] = set()
         try:
-            with Session(self.engine) as session:
+            with Session(self.engine, expire_on_commit=False) as session:
                 ended = ENDED(session, jobs=list(job_ids)).all()
                 works: Dict[
                     int, Tuple[Job, huntcertificate.ScopeEvidence]
@@ -1065,11 +1112,17 @@ class Database:
                 self._catch_up(passing)
 
     def _certify_ended(self) -> None:
-        """Certify the searches that submissions finished, all that wait."""
+        """Certify the searches that submissions finished, all that wait.
+        A burst waits for CERTIFY_PAUSE between two rounds: a round for
+        many takes little longer than for one."""
+        if not self._ended:
+            return
+        sleep(max(0.0, self._certified + CERTIFY_PAUSE - monotonic()))
         waiting = [self._ended.popleft() for _ in range(len(self._ended))]
-        if waiting and not self._certify(waiting) and len(waiting) > 1:
+        if not self._certify(waiting) and len(waiting) > 1:
             for job_id in waiting:  # Only one that fails goes without.
                 self._certify([job_id])
+        self._certified = monotonic()
 
     @staticmethod
     def _unnamed_match(session: Session, job: Job) -> bool:
@@ -1130,17 +1183,7 @@ class Database:
         ]
         held: Dict[int, int] = {}
         if running:
-            held = {
-                job_id: int(files)  # A sum of integers is a Decimal.
-                for job_id, files in session.execute(
-                    select(  # type: ignore
-                        JobDelivery.job_id, func.sum(JobDelivery.count)
-                    )
-                    .where(col(JobDelivery.job_id).in_(running))
-                    .where(JobDelivery.state == CLAIMED)
-                    .group_by(col(JobDelivery.job_id))
-                )
-            }
+            held = dict(IN_PROGRESS(session, jobs=running).tuples().all())
         # A search in a shared sweep shows the sweep's progress.
         sweeps = {
             job.sweep_id
@@ -1182,13 +1225,13 @@ class Database:
         totals the acknowledgements keep. A search in a shared sweep gets
         the sweep's work, and the timeouts of its own scans."""
         with self.session() as session:
-            job = self.__get_job(session, job_id)
+            job, live = DETAIL(session, id=job_id).one()
             self._with_progress(session, [job])
             work = session.get(Job, job.sweep_id) if job.sweep_id else job
             assert work is not None
             return JobDetail(
                 **job.model_dump(),
-                live=self._kept_live(session, job),
+                live=live and not job.livehunt,
                 new_matches=self._new_matches(session, job),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
@@ -3664,7 +3707,8 @@ class Database:
             }
             # Nothing to scan: the search is over before it is queued.
             over = total and not left
-            obj = Job(
+            # An object that no session knows, made in a tenth of the time.
+            obj = Job.model_construct(
                 id=job,
                 status=JobStatus.done if over else JobStatus.processing,
                 finished=now if over else None,
@@ -3707,7 +3751,8 @@ class Database:
                 reuse_seq=reuse_seq if found else None,
                 learns=learns,
             )
-            obj.internal_id = internal_id = self.add_row(session, obj)
+            internal_id = self.add_row(session, obj)
+            obj = obj.model_copy(update={"internal_id": internal_id})
             if sweep_members:
                 obj = session.get_one(Job, internal_id)
                 for member in session.exec(
@@ -3726,7 +3771,7 @@ class Database:
                 # Tie the job to the exact YARA-X compile it was admitted
                 # with and to the query the translator made for it, in the
                 # same commit that creates it.
-                admitted = YaraxJob(
+                admitted = YaraxJob.model_construct(
                     job_id=internal_id,
                     ruleset_id=yarax_ruleset,
                     plan_hash=plan_hash,
@@ -3748,8 +3793,11 @@ class Database:
                 self._open_range(session, internal_id, group, scope)
                 if dataset is not None:
                     timeout = app_config.queue.job_timeout
-                    step = JobDelivery(agent_id=agent.id, timeout=timeout)  # type: ignore
-                    held = Held(obj, step, JobDataset(id=dataset), now)  # type: ignore
+                    step = JobDelivery.model_construct(
+                        agent_id=agent.id, timeout=timeout
+                    )
+                    found_in = JobDataset.model_construct(id=dataset)
+                    held = Held(obj, step, found_in, now)
                     self._queue_first(
                         session, held, selected, ledger, reach.get(group, 0)
                     )
@@ -4519,16 +4567,7 @@ class Database:
     def digests(self, paths: List[str]) -> Dict[str, Tuple[str, str]]:
         """The stamps and hashes save_digests kept of `paths`."""
         with self.session() as session:
-            rows = session.exec(
-                select(
-                    YaraxFilePath.path,
-                    YaraxFilePath.stamp,
-                    YaraxFilePath.sha256,
-                ).where(
-                    col(YaraxFilePath.path)
-                    == func.any([p for p in paths if encodable(p)])
-                )
-            )
+            rows = HASHED(session, paths=[p for p in paths if encodable(p)])
             return {path: (stamp, sha256) for path, stamp, sha256 in rows}
 
     def save_digests(self, digests: Dict[str, Tuple[str, str]]) -> None:

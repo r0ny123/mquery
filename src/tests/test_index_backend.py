@@ -126,6 +126,15 @@ def price(session, pin, ir, ledger=None):
     )
 
 
+def answers(session, read):
+    """Have a fake session answer its statements by `read`, those that a
+    connection prepares too."""
+    connection = session.connection.return_value
+    connection.info.__contains__.return_value = True
+    connection.exec_driver_sql.side_effect = read
+    session.execute.side_effect = read
+
+
 def write_golden_segment(path: Path) -> Path:
     """A real segment that holds GOLDEN_FILES."""
     manifest = path.with_suffix(".manifest")
@@ -337,6 +346,7 @@ def test_admission_and_worker_share_one_open(fake_ursadb, tmp_path):
     entry = spec._asdict()
     opened = _count_opens(fake_ursadb)
     session = MagicMock()
+    answers(session, lambda *_: session.execute.return_value)
     session.execute.return_value.first.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
@@ -2733,7 +2743,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
         result.all.return_value = [(2, 5, True, None)] if unindexed else []
         return result
 
-    session.execute.side_effect = read
+    answers(session, read)
     assert list(
         indexbackend.candidate_rows(
             session,
@@ -2829,7 +2839,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         return 1
 
     session.exec.side_effect = lookup
-    session.execute.side_effect = read
+    answers(session, read)
     agent.db.stage_batches.side_effect = stage
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [

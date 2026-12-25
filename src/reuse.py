@@ -232,7 +232,11 @@ _CLOSED = Prepared(
             func.json_object_agg(_reach.c.agent_group, _reach.c.last)
         ).scalar_subquery(),
     ),
-    first=f"SELECT pg_advisory_xact_lock_shared({indexbackend.CLOSE_LOCK});",
+    # Waits out a close in flight, and doesn't keep the next one waiting
+    # until the search commits.
+    first="SAVEPOINT closing;"
+    f" SELECT pg_advisory_xact_lock_shared({indexbackend.CLOSE_LOCK});"
+    " ROLLBACK TO SAVEPOINT closing; RELEASE SAVEPOINT closing;",
 )
 
 

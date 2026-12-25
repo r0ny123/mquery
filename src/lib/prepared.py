@@ -4,11 +4,10 @@ run it."""
 
 from typing import Any
 
-from sqlalchemy import text
-from sqlalchemy.dialects.postgresql import asyncpg
-from sqlalchemy.engine import Result
+from sqlalchemy import event, text
+from sqlalchemy.dialects.postgresql import asyncpg, psycopg2
+from sqlalchemy.engine import Engine, Result
 from sqlalchemy.exc import NotSupportedError
-from sqlalchemy.sql.selectable import LABEL_STYLE_TABLENAME_PLUS_COL
 from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
@@ -21,23 +20,14 @@ class Prepared:
         waited for."""
         if isinstance(statement, str):
             statement = text(statement)
-        # Of models. What is no column of one needs a name.
-        selects = isinstance(statement, (Select, SelectOfScalar))
-        if selects:
-            labels = LABEL_STYLE_TABLENAME_PLUS_COL
-            statement = statement.set_label_style(labels)
         # This dialect numbers the parameters, as PREPARE needs them.
         sql: Any = statement.compile(dialect=asyncpg.dialect())
-        fixed = {k: v for k, v in sql.params.items() if v is not None}
-        given = [f"fixed_{k}" if k in fixed else k for k in sql.positiontup]
-        run: Any = text(f"{first} EXECUTE {name}(:{', :'.join(given)})")
-        run = run.bindparams(**{f"fixed_{k}": v for k, v in fixed.items()})
-        if selects:
-            options = statement.get_execution_options()
-            query: Any = statement
-            run = query.from_statement(run).execution_options(**options)
-        self.name, self.run, self.plain = name, run, statement
+        self.name, self.statement = name, statement
         self.prepare = f"PREPARE {name} AS {sql}"
+        run = text(f"{first} EXECUTE {name}(:{', :'.join(sql.positiontup)})")
+        self.run = str(run.compile(dialect=psycopg2.dialect()))
+        self.fixed = {k: v for k, v in sql.params.items() if v is not None}
+        self.models = isinstance(statement, (Select, SelectOfScalar))
 
     def __call__(
         self, session: Session, some: int = 0, /, **values: Any
@@ -46,7 +36,7 @@ class Prepared:
         a cursor, which can't take the kept plan."""
         connection = session.connection()
         if some:
-            plain = self.plain.execution_options(yield_per=some)
+            plain = self.statement.execution_options(yield_per=some)
             return connection.execute(plain, values)
         if self.name not in connection.info:
             plain = {"no_parameters": True}  # A "%" is one.
@@ -57,7 +47,24 @@ class Prepared:
                 connection.detach()  # Closed after this session.
                 raise
         try:
-            return session.execute(self.run, values)
+            if not self.models:
+                return connection.exec_driver_sql(
+                    self.run, {**self.fixed, **values}
+                )
+            # SQLAlchemy knows how to read the rows of its own statement
+            # from the last time.
+            return session.execute(
+                self.statement,
+                values,
+                execution_options={"prepared": self.run},
+            )
         except NotSupportedError:  # A migration changed what it returns.
             connection.detach()
             raise
+
+
+@event.listens_for(Engine, "before_cursor_execute", retval=True)
+def _run_prepared(
+    connection: Any, cursor: Any, sql: str, given: Any, context: Any, _: bool
+) -> Any:
+    return context.execution_options.get("prepared", sql), given
