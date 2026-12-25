@@ -13,6 +13,7 @@ from sqlmodel import Session, col, select
 
 from .config import app_config
 from .lib import indexbackend, yarax
+from .lib.prepared import Prepared
 from .reuse import INDEX_SALT
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
@@ -176,6 +177,53 @@ ALIKE = f"""
 """
 SCOPE = _SCOPE.format(rows=EACH)
 COUNTED_SCOPE = _SCOPE.format(rows=ALIKE)
+_COUNTS = """
+    SELECT coalesce(sum(n) FILTER (WHERE NOT retired), 0)::bigint,
+           coalesce(sum(n) FILTER (WHERE NOT retired AND raw),
+                    0)::bigint,
+           coalesce(sum(n) FILTER (WHERE retired), 0)::bigint,
+           coalesce(sum(n) FILTER (WHERE NOT retired AND inherited),
+                    0)::bigint,
+           coalesce(sum(n) FILTER (WHERE NOT retired AND mandatory
+                                   AND NOT inherited), 0)::bigint,
+           coalesce(sum(n) FILTER (WHERE NOT retired AND unindexed
+                                   AND NOT inherited), 0)::bigint,
+           (SELECT json_agg(json_build_array(
+                name, manifest, not_indexed, raw_rechecked_ns
+            )) FROM pins)
+    FROM scope
+"""
+_COUNTED = Prepared("counted_scope", COUNTED_SCOPE + _COUNTS)
+_EACH = Prepared("each_scope", SCOPE + _COUNTS)
+_BATCHES = Prepared(
+    "done_batches",
+    "SELECT count, cardinality(candidate_ids), outcome_counts "
+    "FROM jobdelivery WHERE job_id = :work AND part >= 0 AND state = 'done'",
+)
+_CHOSEN = Prepared(
+    "chosen",
+    SCOPE
+    + f"""
+    , chosen AS (
+        SELECT DISTINCT ON (n.id) n.id, s.id IS NOT NULL AS valid,
+               s.mandatory AND NOT s.inherited AS required, s.inherited
+        FROM jobdelivery d
+        CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
+        LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
+                          AND NOT s.retired
+        WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
+          AND n.id IS NOT NULL
+        ORDER BY n.id
+    )
+    SELECT count(*), count(*) FILTER (WHERE valid),
+           count(*) FILTER (WHERE required),
+           count(*) FILTER (WHERE inherited),
+           string_agg(int8send(id), '' ORDER BY id)
+    FROM (SELECT *, (row_number() OVER (ORDER BY id) - 1) / {DIGEST_IDS}
+              AS part FROM chosen) AS parts
+    GROUP BY part ORDER BY part
+    """,
+)
 
 
 class ScopeEvidence(NamedTuple):
@@ -190,39 +238,15 @@ class ScopeEvidence(NamedTuple):
 
 
 def catalog_evidence(
-    session: Session, work: Job, scope: str = COUNTED_SCOPE
+    session: Session, work: Job, scope: Prepared = _COUNTED
 ) -> tuple[dict[str, Any], int, int, int]:
     """The catalog side of the certificate, read as of the scope pin:
     its fields, the inherited, the required and the active unindexed
     file counts."""
     params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
-    connection = session.connection()
-    pins = connection.execute(
-        text(
-            SCOPE
-            + "SELECT name, manifest, not_indexed, raw_rechecked_ns FROM pins"
-        ),
-        params,
-    ).all()
-    catalog, raw, retired, inherited, required, unindexed = connection.execute(
-        text(
-            scope
-            + """
-            SELECT coalesce(sum(n) FILTER (WHERE NOT retired), 0)::bigint,
-                   coalesce(sum(n) FILTER (WHERE NOT retired AND raw),
-                            0)::bigint,
-                   coalesce(sum(n) FILTER (WHERE retired), 0)::bigint,
-                   coalesce(sum(n) FILTER (WHERE NOT retired AND inherited),
-                            0)::bigint,
-                   coalesce(sum(n) FILTER (WHERE NOT retired AND mandatory
-                                           AND NOT inherited), 0)::bigint,
-                   coalesce(sum(n) FILTER (WHERE NOT retired AND unindexed
-                                           AND NOT inherited), 0)::bigint
-            FROM scope
-            """
-        ),
-        params,
-    ).one()
+    *counts, pins = scope(session, **params).one()
+    catalog, raw, retired, inherited, required, unindexed = counts
+    pins = pins or []
     omitted_ids = sorted(
         id for _, _, omitted, _ in pins for id in omitted or []
     )
@@ -244,61 +268,32 @@ def catalog_evidence(
 def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
     """Check the actual queued IDs against the catalog as of the scope pin."""
     params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
-    connection = session.connection()
     fields, inherited, required, unindexed = catalog_evidence(session, work)
     catalog = fields["catalog_files"]
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     covered_batches: Counter[str] = Counter()
-    batches = 0
-    with connection.execute(
-        text(
-            "SELECT count, cardinality(candidate_ids), outcome_counts "
-            "FROM jobdelivery WHERE job_id = :work AND part >= 0 AND state = 'done'"
-        ).execution_options(yield_per=1024),
-        params,
-    ) as rows:
-        for count, id_count, outcomes in rows:
-            batches += 1
-            for member, tally in (outcomes or {}).items():
-                counts[member].update(tally)
-                if count == id_count == sum(tally.values()):
-                    covered_batches[member] += 1
+    batches = queued = 0
+    many = work.shared_sweep or work.total_files > DIGEST_IDS
+    for count, id_count, outcomes in _BATCHES(
+        session, 1024 if many else 0, work=work.internal_id
+    ):
+        batches += 1
+        queued += id_count or 0
+        for member, tally in (outcomes or {}).items():
+            counts[member].update(tally)
+            if count == id_count == sum(tally.values()):
+                covered_batches[member] += 1
 
     # The bytes of candidate_digest, some at a time.
     selected = valid = required_seen = inherited_seen = 0
     digest = sha256()
-    with connection.execute(
-        text(
-            SCOPE
-            + """
-            , chosen AS (
-                SELECT DISTINCT ON (n.id) n.id, s.id IS NOT NULL AS valid,
-                       s.mandatory AND NOT s.inherited AS required, s.inherited
-                FROM jobdelivery d
-                CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
-                LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
-                                  AND NOT s.retired
-                WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
-                  AND n.id IS NOT NULL
-                ORDER BY n.id
-            )
-            SELECT count(*), count(*) FILTER (WHERE valid),
-                   count(*) FILTER (WHERE required),
-                   count(*) FILTER (WHERE inherited),
-                   string_agg(int8send(id), '' ORDER BY id)
-            FROM (SELECT *, (row_number() OVER (ORDER BY id) - 1) / :packed
-                      AS part FROM chosen) AS parts
-            GROUP BY part ORDER BY part
-            """
-        ).execution_options(yield_per=1),
-        dict(params, packed=DIGEST_IDS),
-    ) as rows:
-        for count, in_scope, required_ids, reused, ids in rows:
-            selected += count
-            valid += in_scope
-            required_seen += required_ids
-            inherited_seen += reused
-            digest.update(ids)
+    chosen = _CHOSEN(session, int(many), **params) if queued else ()
+    for count, in_scope, required_ids, reused, ids in chosen:
+        selected += count
+        valid += in_scope
+        required_seen += required_ids
+        inherited_seen += reused
+        digest.update(ids)
     # An id counts once even if two batches hold it.
     inherited -= inherited_seen
     return ScopeEvidence(
@@ -320,9 +315,8 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
 
 
 def build(
-    session: Session, job: Job, work: Job, scope: ScopeEvidence | None = None
+    session: Session, job: Job, work: Job, scope: ScopeEvidence
 ) -> dict[str, Any]:
-    scope = scope if scope is not None else scope_evidence(session, work)
     assert job.internal_id is not None
     admitted = session.get(YaraxJob, job.internal_id)
     plan_hash = admitted.plan_hash if admitted else None
@@ -444,7 +438,7 @@ def verify(session: Session, job_id: str) -> bool:
     if work is None:
         return False
     cert = job.certificate
-    fields, *_ = catalog_evidence(session, work, SCOPE)
+    fields, *_ = catalog_evidence(session, work, _EACH)
     counts = cert["outcome_counts"]
     reused, excluded = counts["reused"], counts["index_excluded"]
     return (

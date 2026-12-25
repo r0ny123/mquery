@@ -1103,8 +1103,8 @@ def test_a_miss_revokes_the_salt_its_pass_selected_with(
 def _wait_for_blocked(holder, thread):
     """Until `thread` waits for a lock of the connection `holder`."""
     waiting = text(
-        "SELECT count(*) FROM pg_stat_activity"
-        " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+        "SELECT count(*) FROM pg_locks WHERE NOT granted"
+        " AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
     )
     deadline = time.monotonic() + 10
     while not holder.execute(waiting).scalar_one():
@@ -2018,7 +2018,12 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
         "default", more[-1], [ursadb_hunt.segment("g2", ids + more)]
     )
     racing = ursadb_hunt.submit()
-    with ursadb_hunt.db.session() as session:  # Committed under the pin.
+    with ursadb_hunt.db.session() as session:
+        # Under the pin, and not committed yet when the range would close.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CATALOG_LOCK},
+        )
         session.execute(
             text(
                 "INSERT INTO catalogfile (id, agent_group, path, source)"
@@ -2026,8 +2031,11 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
             ),
             {"path": os.fsencode(late)},
         )
+        worker = threading.Thread(target=ursadb_hunt.drain)
+        worker.start()
+        _wait_for_blocked(session, worker)
         session.commit()
-    ursadb_hunt.drain()
+    worker.join()
     assert ursadb_hunt.db.get_job(racing).status == JobStatus.done
     assert ledger(ursadb_hunt.db, racing) == []
     ursadb_hunt.db.publish_generation(
@@ -2042,6 +2050,33 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
         0,
     )
     assert ursadb_hunt.matched(rerun) == {paths[1], str(late)}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "match SET catalog_file_id = NULL",
+        "jobdelivery SET candidate_ids = NULL",
+        """jobdelivery SET exceptions = '[[1, "timeout"]]'""",
+    ],
+)
+def test_a_range_without_a_verdict_for_each_file_is_dropped(
+    ursadb_hunt, fake_ursadb, monkeypatch, change
+):
+    """What a worker of an older release leaves, or a file that failed."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    assert ledger(db, job_id) == [(ids[-1], False, [])]
+    with db.session() as session:
+        session.execute(text(f"UPDATE {change}"))
+        session.commit()
+    dbmodule.Database._certify(db, ended)
+    assert ledger(db, job_id) == []
 
 
 def test_a_rule_admitted_before_the_ledger_is_run_local(
@@ -2386,6 +2421,29 @@ def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
     dbmodule.Database._certify(db, ended)
     hunt.drain()
     assert hunt.matched(second) == set(paths[:1])
+
+
+def test_a_search_that_runs_again_gets_no_certificate_yet(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Kept live between its end and its certificate, with a file to add."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    more, _ = hunt.add_files([("b", b"HIT b")], stored=True)
+    both = [hunt.segment("g2", ids + more)]
+    db.publish_generation("default", more[-1], both)
+    db.keep_live(job_id, True)
+    for certified in False, True:
+        dbmodule.Database._certify(db, ended)
+        job = db.get_job(job_id)
+        assert (job.status == JobStatus.done) == certified
+        assert bool(job.certificate) == certified
+        hunt.drain()
 
 
 def test_a_pass_that_waits_for_its_search_holds_no_retire_lock(

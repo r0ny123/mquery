@@ -36,11 +36,18 @@ class Prepared:
             options = statement.get_execution_options()
             query: Any = statement
             run = query.from_statement(run).execution_options(**options)
-        self.name, self.run = name, run
+        self.name, self.run, self.plain = name, run, statement
         self.prepare = f"PREPARE {name} AS {sql}"
 
-    def __call__(self, session: Session, **values: Any) -> Result[Any]:
+    def __call__(
+        self, session: Session, some: int = 0, /, **values: Any
+    ) -> Result[Any]:
+        """All rows at once, or, of a text with many, `some` at a time from
+        a cursor, which can't take the kept plan."""
         connection = session.connection()
+        if some:
+            plain = self.plain.execution_options(yield_per=some)
+            return connection.execute(plain, values)
         if self.name not in connection.info:
             plain = {"no_parameters": True}  # A "%" is one.
             try:
