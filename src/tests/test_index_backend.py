@@ -1892,6 +1892,76 @@ def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
         assert search() == (found, [])
 
 
+@pytest.mark.parametrize("patience", ("10s", "50ms"))
+def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
+    ursadb_hunt, fake_ursadb, monkeypatch, patience
+):
+    """Sent while the certificate of the first is being stored, it takes
+    over the verdicts then. When that takes too long, it scans the files."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    time.sleep(0.05)
+    seen, store = scans(monkeypatch), dbmodule.CERTIFY
+    storing, go = threading.Event(), threading.Event()
+
+    def slowly(*args, **values):
+        storing.set()
+        assert go.wait(30)
+        return store(*args, **values)
+
+    monkeypatch.setattr(dbmodule, "CERTIFY", slowly)
+    waiting = indexbackend._CLOSING
+    run = waiting.run.replace("10s", patience)
+    monkeypatch.setattr(waiting, "run", run)
+    first = hunt.submit(SCAN_ALL)
+    workers = [threading.Thread(target=hunt.drain)]
+    workers[0].start()
+    assert storing.wait(30) and seen == paths
+    again = hunt.submit(SCAN_ALL)
+    workers.append(threading.Thread(target=hunt.drain))
+    workers[1].start()
+    time.sleep(0.5)
+    selected = db.get_job(again).total_files > 0
+    go.set()
+    for worker in workers:
+        worker.join(30)
+    waited = patience == "10s"
+    assert selected == (not waited)
+    assert seen == paths * (1 if waited else 2)
+    assert db.get_job(again).status == JobStatus.done
+    assert hunt.matched(again) == hunt.matched(first) == {paths[0]}
+
+
+def test_a_repeat_that_waits_for_a_close_holds_no_lock(
+    ursadb_hunt, fake_ursadb
+):
+    """The certificates of a sweep's searches may need one after another."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    first, last = hunt.submit(SCAN_ALL), hunt.submit(SCAN_ALL)
+    hunt.drain()
+    again = hunt.submit(SCAN_ALL)
+    lock = text("SELECT 1 FROM job WHERE id = :id FOR UPDATE NOWAIT")
+    with db.session() as session, db.session() as repeat:
+        session.execute(
+            text("UPDATE job SET certificate = NULL, finished = internal_id")
+        )
+        session.commit()
+        session.execute(lock, {"id": last})
+        job = repeat.exec(select(Job).where(Job.id == again)).one()
+        waiting = threading.Thread(
+            target=indexbackend.await_close, args=(repeat, job)
+        )
+        waiting.start()
+        _wait_for_blocked(session, waiting)
+        session.execute(lock, {"id": first})
+        session.commit()
+        waiting.join(30)
+    assert not waiting.is_alive()
+
+
 def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):
     """Metadata changes no verdict, so a search whose rule differs only
     in its meta section takes over every outcome, scanning nothing. A

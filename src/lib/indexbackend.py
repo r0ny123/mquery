@@ -58,7 +58,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from ..config import app_config
@@ -1263,6 +1263,29 @@ def select_small(
     )
 
 
+# The last search of the plan to finish without a certificate so far: if its
+# row is locked, it is about to get it, and to close its ranges. Only one: to
+# hold a row and wait for the next could deadlock with a certifier of both.
+_CLOSING = Prepared(
+    "closing",
+    "SELECT 1 FROM job WHERE reuse_key = :plan AND status = 'done'"
+    " AND certificate IS NULL ORDER BY finished DESC LIMIT 1 FOR KEY SHARE",
+    first="SET LOCAL lock_timeout = '10s';",
+)
+
+
+def await_close(session: Session, job: Job) -> None:
+    """Before a search of every file fixes what it takes over: wait for the
+    ranges of its plan that are about to close (see Database._certify). To
+    scan the files again takes longer, for this search and for others."""
+    if job.reuse_key and job.reuse_seq is None:
+        try:
+            _CLOSING(session, plan=job.reuse_key)
+        except OperationalError:
+            logging.info("Not waiting any longer for a range to close")
+        session.rollback()
+
+
 # Its worker may be of a release with another index than the one that took the
 # search in. Only the first select reads the closing order. Closes and
 # revocations are serialized and each commits its place before the next takes
@@ -1381,6 +1404,8 @@ def select_dataset(
             .where(JobDataset.id == claim.dataset_pk)
         ).one()
         floor = floor or 0
+        if ir == ALL and not blind:
+            await_close(session, job)
         if not begin_select(session, agent.db, claim, binding, blind):
             return
         ledger = search_ledger(session, job, binding)
