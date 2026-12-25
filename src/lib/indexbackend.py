@@ -928,6 +928,8 @@ _LISTED = Prepared(
     _files.where(
         col(CatalogFile.id) == any_(bindparam("ids", type_=ARRAY(BigInteger)))
     ),
+    # Postgres thinks that a plan for each list would be worth its time.
+    first="SET LOCAL plan_cache_mode = force_generic_plan;",
 )
 _TAIL = Prepared(
     "tail",
