@@ -324,22 +324,11 @@ def test_a_decoding_error_does_not_block_the_rest_of_a_build(tmp_path):
     db = MagicMock()
     db._clock.return_value = 0
     session = db.session.return_value.__enter__.return_value
-    batch = [
-        (1, str(bad), str(tmp_path / "original"), 10, None),
-        (2, str(good), None, 11, None),
+    session.exec.return_value.one_or_none.return_value = None
+    session.execute.return_value = [
+        (1, os.fsencode(bad), os.fsencode(tmp_path / "original"), 10, None),
+        (2, os.fsencode(good), None, 11, None),
     ]
-
-    def select_rows(query):
-        result = MagicMock()
-        result.one_or_none.return_value = None
-        width = len(query.selected_columns)
-        result.all.return_value = (
-            [row[:width] for row in batch] if width in (4, 5) else []
-        )
-        return result
-
-    session.exec.side_effect = select_rows
-    session.execute.side_effect = select_rows
     opts = Options(data_dir=tmp_path, ursadb_bin=ursadb_bin, workers=1)
     assert indexer.step(db, "default", opts)
     args, kwargs = db.publish_generation.call_args
@@ -940,6 +929,39 @@ def test_batches_end_at_a_byte_bound():
     assert indexer.bounded([], 1) == []
 
 
+@pytest.mark.parametrize("room", [True, False])
+def test_files_of_the_next_batch_are_read_during_a_build(
+    tmp_path, monkeypatch, room
+):
+    size = indexer.READ_AHEAD_BYTES
+    whole, pack = tmp_path / "whole", tmp_path / "a.pack"
+    whole.write_bytes(bytes(2 * size + 1))
+    pack.write_bytes(bytes(300))
+    rows = [
+        (1, str(whole), None, 2 * size + 1, None),
+        (2, str(tmp_path / "gone"), None, 5, None),
+        (3, f"{pack}/100+50/name", b"source", 50, None),
+    ]
+    asked, last = [], threading.Event()
+
+    def advise(fd, start, length, advice):
+        assert advice == os.POSIX_FADV_WILLNEED
+        name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+        asked.append((name, start))
+        if name == "a.pack":
+            last.set()
+
+    monkeypatch.setattr(os, "posix_fadvise", advise)
+    need = (1 << 20) + 2 * sum(row[3] for row in rows)
+    monkeypatch.setattr(
+        indexer, "_memory_limit", lambda: need if room else need - 1
+    )
+    with indexer._reading_ahead(rows, 1):
+        assert not room or last.wait(10)
+    whole_parts = [("whole", 0), ("whole", size), ("whole", 2 * size)]
+    assert asked == ([*whole_parts, ("a.pack", 100)] if room else [])
+
+
 def test_ursadb_build_resumes_after_sigkill(tmp_path):
     ursadb_bin = _find_ursadb()
     ursadb = conftest.ursadb_or_skip()
@@ -1070,11 +1092,15 @@ def test_indexer_main_backs_off_on_errors(monkeypatch):
     assert sleeps == [10.0, 20.0, 10.0]
 
 
-def test_an_add_wakes_the_idle_indexer(ursadb_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("files, pause", [(1, 60.0), (indexer.ADD_BATCH, 0.0)])
+def test_an_add_wakes_the_idle_indexer(
+    ursadb_env, tmp_path, monkeypatch, files, pause
+):
     """Files are looked for when an add ends, but one add at a time does
-    not make a segment each: an interval starts one at most."""
+    not make a segment each: an interval starts one at most. Many files
+    added at once do not wait for it."""
     db, clock, looks = ursadb_env.db, [0.0], []
-    worked = [False, True, False, False]
+    worked = [0, files, 0, 0]
     sample = tmp_path / "sample"
     sample.write_bytes(b"abcdef")
 
@@ -1102,7 +1128,7 @@ def test_an_add_wakes_the_idle_indexer(ursadb_env, tmp_path, monkeypatch):
     monkeypatch.setattr(indexer.Scrubber, "tick", lambda self: None)
     with pytest.raises(KeyboardInterrupt):
         indexer.indexer_main("default", Options(), 60.0, once=False)
-    assert looks == [0.0, 0.0, 0.0, 60.0]
+    assert looks == [0.0, 0.0, 0.0, pause]
 
 
 # --- Postgres + real ursadb tests and drills ---
@@ -2729,7 +2755,8 @@ def test_add_walks_folders(ursadb_env, tmp_path, monkeypatch, capsys):
     outside.write_bytes(b"outside")
     (folder / "link").symlink_to(outside)
     (folder / "folder link").symlink_to(tmp_path)
-    args = ["add", "default", str(folder), str(outside)]
+    # A folder in one that is given as well adds nothing.
+    args = ["add", "default", str(folder), str(folder / "sub"), str(outside)]
     indexer.main(args)
     assert capsys.readouterr().out == "group=default added=6\n"
     with db.session() as session:
@@ -2762,6 +2789,83 @@ def test_add_walks_folders(ursadb_env, tmp_path, monkeypatch, capsys):
     assert "added=1\n" in capsys.readouterr().out
 
 
+def test_a_long_add_keeps_up_with_what_changes(
+    ursadb_env, tmp_path, monkeypatch, capsys
+):
+    """What the store wrote is not added, a file given by name is looked at
+    when its turn comes, and a failed add still names what it left out."""
+    db = ursadb_env.db
+    monkeypatch.setattr(indexer, "Database", lambda: db)
+    monkeypatch.setattr(indexer, "ADD_BATCH", 1)
+    folder, store = tmp_path / "folder", tmp_path / "folder" / "store"
+    (folder / "sub").mkdir(parents=True)
+    for name in ("a", "sub/b"):
+        (folder / name).write_bytes(name.encode())
+    indexer.main(["add", "default", str(folder), "--store", str(store)])
+    assert capsys.readouterr().out == "group=default added=2\n"
+
+    named, raw = tmp_path / "named", tmp_path / "raw"
+    named.write_bytes(b"old")
+    indexer.main(["add", "default", str(named)])
+    raw.mkdir()
+    (raw / "bad\nname").write_bytes(b"bad")
+    (raw / "c").write_bytes(b"c")
+    capsys.readouterr()
+    for change, code, said in (
+        (lambda: named.write_bytes(b"new!"), 1, "added=2"),
+        (lambda: named.unlink(missing_ok=True), 2, "(added 0 files"),
+    ):
+        monkeypatch.setattr(db, "wake_indexers", change)
+        with pytest.raises(SystemExit) as stopped:
+            indexer.main(["add", "default", str(raw), str(named)])
+        assert stopped.value.code == code
+        out, err = capsys.readouterr()
+        assert said in out + err and "bad\\nname" in err
+
+
+def test_inputs_that_are_gone_cost_one_more_build(
+    ursadb_env, tmp_path, monkeypatch
+):
+    """Also after a kill, and with a path that starts like another line."""
+    db, store = ursadb_env.db, tmp_path / "store"
+    names = ["a", "a: b", "c", "d", "stay"]
+    ids, paths = ursadb_env.add_files([(name, b"NEEDLE") for name in names])
+    ids += indexer.add_files(db, "default", paths[4:], str(store))
+    for path in paths[1:4]:
+        os.unlink(path)
+    shutil.rmtree(store)
+    builds, real, kill = [], indexer._run_ursadb, [True]
+
+    def run(cmd, *args):
+        builds.append(cmd[1])
+        real(cmd, *args)
+        if kill.pop():
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(indexer, "_run_ursadb", run)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.step(db, "default", ursadb_env.opts())
+    assert builds == ["build", "build"]
+    indexer.step(db, "default", ursadb_env.opts())
+    assert builds == ["build"] * 3
+    assert _current(db).not_indexed == [*ids[1:4], ids[5]]
+
+
+def test_a_step_reads_ahead(ursadb_env, monkeypatch):
+    ids, _ = ursadb_env.add_files(
+        [(f"f{i}", bytes(600 << 10)) for i in range(5)]
+    )
+    asked, real = [], indexer._reading_ahead
+
+    def reading(rows, memory_mib):
+        asked.append([row[0] for row in rows])
+        return real(rows, memory_mib)
+
+    monkeypatch.setattr(indexer, "_reading_ahead", reading)
+    indexer.drain(ursadb_env.db, "default", ursadb_env.opts(batch_mib=1))
+    assert asked == [ids[:4], ids[2:], ids[4:]]
+
+
 def test_raw_add_registers_changes_per_group(ursadb_env, tmp_path):
     db = ursadb_env.db
     raw = tmp_path / "raw"
@@ -2785,6 +2889,8 @@ def test_raw_add_registers_changes_per_group(ursadb_env, tmp_path):
     os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
     assert len(indexer.add_files(db, "default", [path])) == 1
     assert len(indexer.add_files(db, "default", [path], force=True)) == 1
+    assert db.retire_catalog_files([path]) == 2
+    assert len(indexer.add_files(db, "default", [path])) == 1
 
     raw.write_bytes(b"changed size")
     assert len(indexer.add_files(db, "default", [path])) == 1

@@ -16,6 +16,7 @@ keeps the group locked until it exits.
 """
 
 import argparse
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -29,9 +30,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from time import monotonic, sleep, time, time_ns
 from typing import (
     Any,
+    Callable,
     Collection,
     Dict,
     Iterator,
@@ -40,10 +43,11 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 import urllib.parse
 
-from sqlalchemy import and_, or_, select as sa_select, text
+from sqlalchemy import and_, or_, text
 from sqlmodel import col, delete, select, update
 
 from .config import app_config
@@ -51,7 +55,7 @@ from .db import Database, unfinished
 from . import jobqueue, samplestore
 from .lib import filerecord, indexbackend, samples
 from .lib.indexbackend import BackendError, SegmentSpec
-from .lib.paths import encodable, fs_path
+from .lib.paths import decode_path, encodable, fs_path
 from .models.generation import CatalogFile, IndexGeneration
 from .models.job import Job, JobStatus
 from .models.jobagent import JobAgent
@@ -175,21 +179,18 @@ def _check_manifest_path(path: str) -> None:
         raise BackendError(f"Path {path!r} is not valid UTF-8")
 
 
-def _check_input(path: str, *, probe_open: bool = False) -> None:
+def _check_input(path: str) -> os.stat_result:
+    """The stat of the regular file at a real path that can be read."""
     _check_manifest_path(path)
     try:
-        if not stat.S_ISREG(os.stat(fs_path(path)).st_mode):
+        info = os.lstat(fs_path(path))
+        if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
-        if probe_open:
-            # A path replaced by a pipe after stat must not block add.
-            fd = os.open(fs_path(path), os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError("not a regular file")
-            finally:
-                os.close(fd)
+        if not os.access(fs_path(path), os.R_OK):
+            raise OSError("no permission to read it")
     except OSError as exc:
         raise BackendError(f"Cannot open {path!r}: {exc}") from exc
+    return info
 
 
 class _UrsadbCommandError(BackendError):
@@ -238,10 +239,15 @@ def _remove(path: Path) -> None:
 
 
 def _clean_staging(staging: Path, key: Optional[str] = None) -> None:
-    ours = {f"{key}.manifest", f"{key}.s2seg"}
-    ours |= {f"s2-build-{key}.s2seg", f"s2-compact-{key}.s2seg"}
+    # A build that left inputs out has more in its key: a killed one is
+    # found again once ursadb has named them again.
+    ours = tuple(
+        f"{kind}{key}{end}"
+        for kind in ("", "s2-build-", "s2-compact-")
+        for end in ".-"
+    )
     for entry in staging.iterdir():
-        if key is None or entry.name not in ours:
+        if key is None or not entry.name.startswith(ours):
             _remove(entry)
 
 
@@ -290,6 +296,64 @@ def bounded(batch: Sequence[Any], mib: int) -> List[Any]:
         if total >= mib << 20:
             return list(batch[: n + 1])
     return list(batch)
+
+
+def _memory_limit() -> int:
+    """The bytes of memory this process may use: its container's, if that
+    has a limit, else the machine's."""
+    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    for name in ("memory.max", "memory/memory.limit_in_bytes"):  # v2, v1
+        try:
+            return min(total, int(Path("/sys/fs/cgroup", name).read_text()))
+        except (OSError, ValueError):  # Not there, or "max".
+            continue
+    return total
+
+
+# The least the kernel takes in one request for reading ahead.
+READ_AHEAD_BYTES = 128 << 10
+
+
+def _ask_for(rows: Sequence[Any], done: threading.Event) -> None:
+    for _, path, source, *_ in rows:
+        packed = samples.locate(path) if source is not None else None
+        path, start, length = packed or (path, 0, None)
+        try:
+            fd = os.open(fs_path(path), os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            end = os.fstat(fd).st_size if length is None else start + length
+            for at in range(start, end, READ_AHEAD_BYTES):
+                if done.is_set():
+                    return
+                os.posix_fadvise(
+                    fd, at, READ_AHEAD_BYTES, os.POSIX_FADV_WILLNEED
+                )
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _reading_ahead(rows: Sequence[Any], memory_mib: int) -> Iterator[None]:
+    """Have the kernel read the files of `rows`, a batch that is built and
+    the one after it, so that neither build waits long for the disk. Not
+    where memory is short: the files would be dropped again too early."""
+    # A build writes about as much as it reads, and that is held as well.
+    held = 2 * sum(row[3] or 0 for row in rows)
+    if (memory_mib << 20) + held > _memory_limit():
+        yield
+        return
+    done = threading.Event()
+    reader = threading.Thread(target=_ask_for, args=(rows, done))
+    reader.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reader.join()
 
 
 def _make_segment(
@@ -355,20 +419,21 @@ def _build_batch(
     exe: str,
     key: str,
     batch: Sequence[Any],
+    following: Sequence[Any],
     dirs: Tuple[Path, Path, int],
     listed: Set[str],
     opts: Options,
 ) -> Tuple[Optional[Path], bool, List[int]]:
     """Leave unreadable inputs for the scanner and advance past the batch."""
     inputs, skipped, stored = {}, [], set()
-    names: Dict[int, str] = {}
+    names: Dict[str, Set[int]] = defaultdict(set)  # As ursadb prints them.
     for cid, path, source, _, retired_ns in batch:
         if retired_ns is not None:
             skipped.append(cid)
             continue
         packed = samples.locate(path) if source is not None else None
         try:
-            _check_input(path if packed is None else packed[0])
+            _check_manifest_path(path if packed is None else packed[0])
         except BackendError as exc:
             logging.warning("Skipping index input %d: %s", cid, exc)
             skipped.append(cid)
@@ -376,9 +441,7 @@ def _build_batch(
         inputs[cid] = path
         if source is not None:
             stored.add(cid)
-        if packed is not None:
-            # How ursadb names a range of a pack in its errors.
-            names[cid] = "{}@{}+{}".format(*packed)
+        names[path if packed is None else "{}@{}+{}".format(*packed)].add(cid)
     staging = dirs[1]
     while inputs:
         build_key = key
@@ -397,24 +460,30 @@ def _build_batch(
             if value is not None:
                 args += [flag, str(value)]
         try:
-            placed, built = _make_segment(
-                exe, args, build_key, list(inputs), dirs, listed
-            )
+            with _reading_ahead([*batch, *following], opts.memory_mib):
+                placed, built = _make_segment(
+                    exe, args, build_key, list(inputs), dirs, listed
+                )
         except _UrsadbCommandError as exc:
-            # ursadb prefixes open, read and decode errors with the input path.
-            # Scratch, output and configuration failures must still fail the step.
-            detail = exc.detail.removeprefix("ursadb: ")
-            bad = [
-                cid
-                for cid, path in inputs.items()
-                if detail.startswith(f"{names.get(cid, path)}: ")
-            ]
+            # ursadb prefixes open, read and decode errors with the input path,
+            # and names all inputs that are gone, one a line. Scratch, output
+            # and configuration failures must still fail the step.
+            bad: Set[int] = set()
+            for line in exc.detail.removeprefix("ursadb: ").split("\n"):
+                # A path can hold ": " too, so the longest that fits is meant.
+                while ": " in line:
+                    line = line.rpartition(": ")[0]
+                    if line in names:
+                        bad |= names[line] & inputs.keys()
+                        break
             if not bad:
                 raise
             for cid in bad:
                 del inputs[cid]
             skipped.extend(bad)
-            logging.warning("Skipping index input ids %s: %s", bad, exc)
+            logging.warning(
+                "Skipping index input ids %s: %s", sorted(bad), exc
+            )
         else:
             return placed, built, sorted(skipped)
     _clean_staging(staging)
@@ -492,9 +561,17 @@ def recheck_raw(
     return len(registered)
 
 
-def step(db: Database, agent_group: str, opts: Options) -> bool:
+# Plain SQL: the model's types took longer than the query.
+_NEW_FILES = text(
+    "SELECT id, path, source, size, retired_ns FROM catalogfile"
+    " WHERE agent_group = :group AND id > :after ORDER BY id LIMIT :limit"
+)
+
+
+def step(db: Database, agent_group: str, opts: Options) -> int:
     """Publish one compaction, or else one batch of new catalog files, as
-    the group's next generation, then collect garbage. True if it did."""
+    the group's next generation, then collect garbage. Gives the number of
+    new files, 1 for a compaction, or 0 if there was nothing to do."""
     exe = resolve_ursadb_bin(opts.ursadb_bin)
     with group_lock(opts.data_dir, agent_group) as dirs:
         with db.session() as session:
@@ -527,28 +604,23 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             )
             if merge:
                 break
-        batch: Sequence[Any] = []
+        rows: Sequence[Any] = []
         if not merge:
             recheck_raw(db, agent_group, prev, opts.recheck_limit)
             with db.session() as session:
-                batch = session.execute(
-                    sa_select(
-                        col(CatalogFile.id),
-                        col(CatalogFile.path),
-                        col(CatalogFile.source),
-                        col(CatalogFile.size),
-                        col(CatalogFile.retired_ns),
-                    )
-                    .where(col(CatalogFile.agent_group) == agent_group)
-                    .where(col(CatalogFile.id) > prev)
-                    .order_by(col(CatalogFile.id))
-                    .limit(opts.batch_size)
-                ).all()
+                added = _NEW_FILES.bindparams(
+                    group=agent_group, after=prev, limit=opts.batch_size
+                )
+                rows = [
+                    (id, decode_path(bytes(path)), *rest)
+                    for id, path, *rest in session.execute(added)
+                ]
         # ursadb takes up to 1.7 bytes of memory per byte of malware.
-        batch = bounded(batch, opts.batch_mib or opts.memory_mib // 2)
+        batch_mib = opts.batch_mib or opts.memory_mib // 2
+        batch = bounded(rows, batch_mib)
         if not merge and not batch:
             _clean_staging(dirs[1])
-            return False
+            return 0
         skipped: List[int] = []
         if merge:
             digest = hashlib.sha256(",".join(s.sha256 for s in merge).encode())
@@ -573,8 +645,9 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
         else:
             watermark, kept = batch[-1][0], specs
             key = f"delta-{prev}-{watermark}"
+            following = bounded(rows[len(batch) :], batch_mib)
             placed, built, skipped = _build_batch(
-                exe, key, batch, dirs, listed, opts
+                exe, key, batch, following, dirs, listed, opts
             )
         if placed is not None:
             _make_fast_copy(exe, placed, dirs[2])
@@ -599,7 +672,7 @@ def step(db: Database, agent_group: str, opts: Options) -> bool:
             key,
         )
         gc_generations(db, agent_group, dirs[0], opts.keep_generations)
-        return True
+        return len(batch) or 1
 
 
 def drain(db: Database, agent_group: str, opts: Options) -> int:
@@ -990,31 +1063,28 @@ ADD_BATCH = 10_000
 def add_files(
     db: Database,
     agent_group: str,
-    paths: Sequence[str],
+    paths: Union[Sequence[str], Dict[str, os.stat_result]],
     store_dir: Optional[str] = None,
     *,
     force: bool = False,
-    listed: bool = False,
 ) -> List[int]:
-    """Register files in the group's catalog, `listed` if list_files gave
-    their paths, which are real and were checked then. With `store_dir` the files
+    """Register files in the group's catalog, given as paths, or as
+    list_files gave them, which checked them. With `store_dir` the files
     are written into the sample store, and the stored samples registered
     in their place, once per group and source path. Gives the ids of the
     new rows. For raw files, skip unchanged paths unless forced."""
-    raw = list(paths)
-    if not listed:
+    if not isinstance(paths, dict):
         for path in paths:
             _check_manifest_path(path)
-        raw = list(dict.fromkeys(_real_paths(paths)))
-        for path in raw:
-            _check_input(path, probe_open=True)
+        paths = {path: _check_input(path) for path in _real_paths(paths)}
+    raw = list(paths)
     if store_dir is None:
         stored = db.stored_sources(raw)
         if stored:
             # One path is either a stored sample or a raw file, never both.
             raise BackendError(f"{next(iter(stored))!r} is a stored sample")
         ids = db.register_catalog_files(
-            agent_group, raw, skip_unchanged=not force
+            agent_group, raw, stats=paths, skip_unchanged=not force
         )
         if ids and app_config.yarax.file_records and filerecord.usable():
             with db.session() as session:
@@ -1043,35 +1113,40 @@ def _real_paths(paths: Sequence[str]) -> Iterator[str]:
         yield real
 
 
-def list_files(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
-    """`paths` with each folder replaced by the files under it, and what
-    under those folders cannot be added. Symlinks in them are skipped."""
-    files, bad = [], []
+def list_files(
+    paths: Sequence[str], ours: Set[str], refuse: Callable[[str], None]
+) -> Iterator[Tuple[str, os.stat_result]]:
+    """`paths` with each folder replaced by the files under it, and the stat
+    of each, as they are found. Folders under them that are in `ours` and
+    symlinks are skipped; what else cannot be added goes to `refuse`."""
 
-    def refuse(exc: OSError) -> None:
-        bad.append(str(BackendError(f"Cannot list folder: {exc}")))
+    def unlisted(exc: OSError) -> None:
+        refuse(str(BackendError(f"Cannot list folder: {exc}")))
 
+    # A bad path given by name is an error before anything is added.
+    named = {}
     for path in paths:
         if not os.path.isdir(path):
             _check_manifest_path(path)
-            real = os.path.realpath(path)
-            _check_input(real, probe_open=True)
-            files.append(real)
+            named[path] = os.path.realpath(path)
+            _check_input(named[path])
+    for path in paths:
+        if path in named:
+            yield named[path], _check_input(named[path])
             continue
         top = os.path.realpath(path)
-        for folder, folders, names in os.walk(top, onerror=refuse):
-            folders.sort()
+        for folder, folders, names in os.walk(top, onerror=unlisted):
+            folder = os.path.join(folder, "")
+            folders[:] = sorted(f for f in folders if folder + f not in ours)
             for name in sorted(names):
-                file = os.path.join(folder, name)
-                if os.path.islink(file):
-                    continue
+                file = folder + name
                 try:
-                    _check_input(file, probe_open=True)
+                    info = _check_input(file)
                 except BackendError as exc:
-                    bad.append(str(exc))
+                    if not os.path.islink(file):
+                        refuse(str(exc))
                 else:
-                    files.append(file)
-    return list(dict.fromkeys(files)), bad
+                    yield file, info
 
 
 def pick_sample_group(sample_roots: dict[str, str]) -> str:
@@ -1141,7 +1216,9 @@ def indexer_main(
             did_work = step(db, group_id, opts)
             delay = poll_interval
             if did_work:
-                worked = started
+                # Of many files added at once no batch has to wait.
+                if did_work < ADD_BATCH:
+                    worked = started
                 continue
         except Exception:
             logging.exception("Indexing %s failed", group_id)
@@ -1310,21 +1387,33 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     setup_logging(logging.INFO)
     if args.command == "add":
         db, added = Database(), 0
+        bad: List[str] = []
+
+        def refuse(problem: str) -> None:
+            bad.append(problem)
+            print(problem, file=sys.stderr)
+
         try:
-            paths, bad = list_files(args.paths)
-            for problem in bad:
-                print(problem, file=sys.stderr)
-            for batch in batched(paths, ADD_BATCH):
+            # What the indexer and the store write is no input.
+            ours = {
+                os.path.realpath(path)
+                for path in (defaults.data_dir, args.store)
+                if path
+            }
+            files = list_files(args.paths, ours, refuse)
+            for batch in batched(files, ADD_BATCH):
                 added += len(
                     add_files(
                         db,
                         args.group_id,
-                        batch,
+                        dict(batch),
                         args.store,
                         force=args.force,
-                        listed=True,
                     )
                 )
+                # What follows is added while these are indexed.
+                if len(batch) == ADD_BATCH:
+                    db.wake_indexers()
         except (BackendError, OSError) as exc:
             add_p.error(f"{exc} (added {added} files before it)")
         db.wake_indexers()
