@@ -172,12 +172,12 @@ def vouches(
 ) -> bool:
     """Whether this worker scans `job` with the plan and engine build it
     was `admitted` with (as `earlier` read them, or read here), so the
-    search's ranges can close."""
+    search's ranges can close. Of a batch, ask it after the scan."""
     from .admission import options
 
     if admitted is None:
         admitted = _ADMITTED(session, job=job.internal_id).first()
-    if admitted is None:
+    if admitted is None or yarax.engine_replaced():
         return False
     return admitted.engine_build_hash == yarax.engine_build_hash() and (
         job.reuse_key

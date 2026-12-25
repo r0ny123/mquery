@@ -2,7 +2,7 @@
 
 import pytest
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import NotSupportedError, OperationalError
 
 from ..config import app_config
 from ..db import Database
@@ -85,4 +85,23 @@ def test_a_statement_that_was_interrupted_is_prepared_anew(db, other):
     finally:
         other.rollback()
         other.execute(text("DROP TABLE interrupted"))
+        other.commit()
+
+
+def test_a_migration_costs_a_connection_one_statement(db, other):
+    """One that changes the type of a column which the statement returns."""
+    total = Prepared("totals", "SELECT total FROM migrated WHERE total < :end")
+    other.execute(text("CREATE TABLE migrated AS SELECT 1 AS total"))
+    other.commit()
+    try:
+        with db.session() as session:
+            assert total(session, end=2).scalar() == 1
+        other.execute(text("ALTER TABLE migrated ALTER total TYPE bigint"))
+        other.commit()
+        with pytest.raises(NotSupportedError), db.session() as session:
+            total(session, end=2)
+        with db.session() as session:
+            assert total(session, end=2).scalar() == 1
+    finally:
+        other.execute(text("DROP TABLE migrated"))
         other.commit()

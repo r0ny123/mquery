@@ -2387,7 +2387,7 @@ def test_hunt_records_timeouts_once_under_the_current_lease(hunt, monkeypatch):
     assert step.attempts == 2
 
 
-def test_hunt_batch_reads_skip_unused_large_columns(hunt):
+def test_hunt_batch_reads_skip_unused_large_columns(hunt, monkeypatch):
     """Lock and vouch reads skip large columns they do not use."""
     hunt.files("a", 2)
     job_id = hunt.submit()
@@ -2426,6 +2426,11 @@ def test_hunt_batch_reads_skip_unused_large_columns(hunt):
         assert not any("translation" in s for s in statements)
         assert not any("diagnostics" in s for s in statements)
         assert sum("EXECUTE" in s for s in statements) == 1
+
+        # The scan process may run a build that was installed meanwhile.
+        with monkeypatch.context() as patch, hunt.db.session() as session:
+            patch.setattr(yarax, "_LOADED", (0,))
+            assert reuse.vouches(session, scan_claim.job) is False
 
         # Mismatched engine build still returns False.
         with hunt.db.session() as session:

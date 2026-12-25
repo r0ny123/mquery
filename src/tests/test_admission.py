@@ -216,6 +216,13 @@ def test_compiler_that_cannot_be_started_is_unavailable(env, monkeypatch):
     assert "could not start" in admission.admit(env.db, RULE).unavailable
 
 
+def test_no_verdict_is_kept_of_an_engine_installed_meanwhile(env, monkeypatch):
+    """The compile child runs the new one, and the key names the old."""
+    monkeypatch.setattr(yarax, "_LOADED", (0,))
+    assert "restart" in admission.admit(env.db, RULE).unavailable
+    assert env.rows(YaraxRuleset) == []
+
+
 def test_a_submission_waits_for_a_compile_to_end(env, monkeypatch):
     configure(monkeypatch, compile_concurrency=1)
     slots = admission.compile_slots()

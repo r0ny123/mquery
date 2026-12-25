@@ -80,6 +80,28 @@ CONTEXT_BYTES = 32
 CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 
+_NATIVE: Any = importlib.import_module("yara_x.yara_x").__file__
+
+
+def _installed() -> Tuple[int, ...]:
+    """Which build of YARA-X is installed, to compare."""
+    try:
+        info = os.stat(_NATIVE)
+    except OSError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+_LOADED = _installed()
+
+
+def engine_replaced() -> bool:
+    """Whether another YARA-X was installed since this process loaded its
+    own. The processes it starts load that one, so what they say must not
+    be kept under the build hash of this one."""
+    return _installed() != _LOADED
+
+
 @cache
 def _version() -> str:
     """Of the binding this process runs: one installed later is another."""
@@ -763,6 +785,11 @@ def warm_compiler() -> Generator[None, None, None]:
                 child.kill()
 
 
+def _same_engine() -> None:
+    if engine_replaced():
+        raise CompileUnavailable("YARA-X was replaced: restart mquery")
+
+
 def _run_child(
     request: Dict[str, Any], timeout: float
 ) -> Tuple[bytes, Optional[int]]:
@@ -785,6 +812,7 @@ def _run_child(
                     except BaseException:
                         ready.kill()
                         raise
+                    _same_engine()
                     return stdout, ready.returncode
         child = subprocess.run(
             [sys.executable, os.path.abspath(__file__)],
@@ -798,6 +826,7 @@ def _run_child(
         ) from None
     except subprocess.TimeoutExpired as exc:
         return exc.stdout or b"", None
+    _same_engine()
     return child.stdout, child.returncode
 
 

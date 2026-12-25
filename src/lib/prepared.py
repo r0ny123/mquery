@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import asyncpg
 from sqlalchemy.engine import Result
+from sqlalchemy.exc import NotSupportedError
 from sqlalchemy.sql.selectable import LABEL_STYLE_TABLENAME_PLUS_COL
 from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
@@ -48,4 +49,8 @@ class Prepared:
             except BaseException:  # A timeout, maybe: is it prepared?
                 connection.detach()  # Closed after this session.
                 raise
-        return session.execute(self.run, values)
+        try:
+            return session.execute(self.run, values)
+        except NotSupportedError:  # A migration changed what it returns.
+            connection.detach()
+            raise
