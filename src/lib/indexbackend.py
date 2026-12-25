@@ -1278,8 +1278,11 @@ def select_small(
 # hold a row and wait for the next could deadlock with a certifier of both.
 _CLOSING = Prepared(
     "closing",
-    "SELECT 1 FROM job WHERE reuse_key = :plan AND status = 'done'"
-    " AND certificate IS NULL ORDER BY finished DESC LIMIT 1 FOR KEY SHARE",
+    # Chosen first: with a LIMIT here, one that has its certificate after the
+    # wait would stay locked while Postgres goes on to the next.
+    "SELECT 1 FROM job WHERE internal_id = (SELECT internal_id FROM job"
+    " WHERE reuse_key = :plan AND status = 'done' AND certificate IS NULL"
+    " ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
     first="SET LOCAL lock_timeout = '10s';",
 )
 

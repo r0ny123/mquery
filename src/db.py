@@ -471,9 +471,10 @@ OPEN_RANGE = Prepared("open_range", _opening())
 # catalog id or a file has no plain verdict, or when a closed one answers for
 # all its files already, as for a search sent again: a copy of its matches
 # would only cost every later search time. A pass of a search kept live needs
-# its own (see _opening). The others stay open (see CLOSE_RANGES): nothing
-# reads the rows of an open range. The candidate IDs of the batches go, as
-# the certificate keeps their digest.
+# its own (see _opening), but gets none if the first run was such a repeat.
+# The others stay open (see CLOSE_RANGES): nothing reads the rows of an open
+# range. The candidate IDs of the batches go, as the certificate keeps their
+# digest.
 CERTIFY = Prepared(
     "certify",
     f"""
@@ -799,13 +800,13 @@ HUNTED = text("SELECT EXISTS (SELECT 1 FROM livehuntversion)")
 BATCH = Prepared(
     "batch",
     """
-    SELECT string_agg(path || '\\x00' || coalesce(source, '') || '\\x00', ''),
+    SELECT string_agg(path || nul || coalesce(source, '') || nul, ''),
         string_agg(coalesce(raw_stamp, ''), ' '), array_agg(size)
     FROM (
         SELECT * FROM catalogfile WHERE id = ANY(CAST((
             SELECT candidate_ids FROM jobdelivery WHERE id = :step
         ) AS bigint[])) ORDER BY id
-    ) AS c
+    ) AS c, decode('00', 'hex') AS nul
     """,
 )
 # What save_digests kept of the files of a batch.
@@ -1723,7 +1724,9 @@ class Database:
                 names = decode_path(bytes(packed or b"")).split("\0")
                 files, sources = names[:-1:2], names[1::2]
                 stamps, ids = (stamps or "").split(" "), step.candidate_ids
-                rows = zip(ids, files, sources, stamps, sizes, strict=True)
+                # The scan refuses a batch that has lost a file.
+                columns = ids or [], files, sources, stamps, sizes or []
+                rows = zip(*columns, strict=False)
                 known = sources_and_stamps(rows, tail)
             claim = Claim(
                 job=job,
@@ -3797,7 +3800,9 @@ class Database:
                 files_processed=0,
                 files_matched=0,
                 files_errored=0,
-                files_retired=0 if waits else sum(r.retired for r in rows),
+                files_retired=0
+                if waits
+                else sum(a.retired for a in agents.values()),
                 total_files=sum(len(s.ids) for s in found.values()),
                 candidates_reused=sum(s.reused for s in found.values()),
                 index_bytes=sum(s.index_bytes for s in found.values()),

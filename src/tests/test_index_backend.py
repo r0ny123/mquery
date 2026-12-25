@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
 import pytest
-from sqlalchemy import and_, create_engine, event, text, update
+from sqlalchemy import and_, create_engine, delete, event, insert, text, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel, col, select
 
@@ -1961,6 +1961,68 @@ def test_a_repeat_that_waits_for_a_close_holds_no_lock(
         session.commit()
         waiting.join(30)
     assert not waiting.is_alive()
+
+
+def test_a_repeat_waits_for_one_close_only(ursadb_hunt, fake_ursadb):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    first, last = hunt.submit(SCAN_ALL), hunt.submit(SCAN_ALL)
+    hunt.drain()
+    again = hunt.submit(SCAN_ALL)
+    lock = text("SELECT 1 FROM job WHERE id = :id FOR UPDATE NOWAIT")
+    with db.session() as a, db.session() as b, db.session() as repeat:
+        a.execute(
+            text("UPDATE job SET certificate = NULL, finished = internal_id")
+        )
+        a.commit()
+        a.execute(lock, {"id": last})
+        b.execute(lock, {"id": first})
+        job = repeat.exec(select(Job).where(Job.id == again)).one()
+        waiting = threading.Thread(
+            target=indexbackend.await_close, args=(repeat, job)
+        )
+        waiting.start()
+        _wait_for_blocked(a, waiting)
+        a.execute(
+            text("UPDATE job SET certificate = '{}' WHERE id = :id"),
+            {"id": last},
+        )
+        a.commit()
+        waiting.join(5)
+        waited = waiting.is_alive()
+        b.rollback()
+        waiting.join(30)
+    assert not waited
+
+
+@pytest.mark.parametrize("lost", ["one", "all"])
+def test_a_batch_that_lost_a_file_stops_only_its_search(
+    ursadb_hunt, fake_ursadb, lost
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"HIT"), ("c", b"HIT")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    broken = hunt.submit(SCAN_ALL)
+    assert tasks.work_once(db, "default")  # its select
+    gone = ids if lost == "all" else ids[1:2]
+    with db.session() as session:
+        rows = session.execute(
+            delete(CatalogFile)
+            .where(col(CatalogFile.id).in_(gone))
+            .returning(CatalogFile.__table__)
+        ).all()
+        session.commit()
+    hunt.drain()
+    assert db.get_job(broken).status == JobStatus.incomplete
+    with db.session() as session:
+        session.execute(
+            insert(CatalogFile.__table__), [dict(r._mapping) for r in rows]
+        )
+        session.commit()
+    fine = hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert hunt.matched(fine) == set(paths)
 
 
 def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):
