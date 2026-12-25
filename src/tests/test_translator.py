@@ -325,21 +325,26 @@ def test_translator_that_kills_the_child_leaves_the_compile_standing(
 
 
 def test_warm_compiler_replaces_a_timed_out_child(tmp_path, monkeypatch):
+    """Later, for the search to have the CPU, unless no child is left."""
     fake_translator(tmp_path, monkeypatch, "import time; time.sleep(60)")
+    monkeypatch.setattr(yarax, "REFILL_AFTER", 60)
     with yarax.warm_compiler():
-        first = yarax._spare
+        first, second = yarax._spares
         done = yarax.compile_isolated(
             RULE, timeout=3, translate=yarax.TranslateRequest()
         )
         assert done.sha256 == yarax.compile_rules(RULE).sha256
         assert "did not translate" in done.translation.error
         assert first.returncode < 0
-        second = yarax._spare
+        assert yarax._spares == [second]
         assert yarax.compile_isolated(TWO_RULES).blob
         assert second.returncode == 0
-        idle = yarax._spare
+        deadline = time.monotonic() + 10
+        while not yarax._spares and time.monotonic() < deadline:
+            time.sleep(0.01)
+        (idle,) = yarax._spares
     assert idle.returncode is not None
-    assert yarax._spare is None
+    assert yarax._spares == []
 
 
 def test_translator_that_never_returns_leaves_the_compile_standing(
