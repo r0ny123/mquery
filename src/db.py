@@ -2158,9 +2158,8 @@ class Database:
                 )
                 .execution_options(synchronize_session=False)
             )
-            self._select_done(
-                session, held, expected, lookup_ns, index_bytes, reused
-            )
+            job.candidates_reused += reused
+            self._select_done(session, held, expected, lookup_ns, index_bytes)
             session.commit()
         return True
 
@@ -2239,16 +2238,15 @@ class Database:
                 return False
             job, step, dataset, now = held
             self._drop_stale_batches(session, dataset, token)
-            dataset.expected = expected
             binding = session.get_one(JobAgent, dataset.job_agent_id)
+            job.candidates_reused += reused
+            dataset.expected = expected
             dataset.stream_next = binding.reuse_floor or 0
             dataset.stream_floor = 0
             if self._stream(
                 session, job, dataset, BATCH_WINDOW, step.timeout, now
             ):
-                self._select_done(
-                    session, held, expected, lookup_ns, reused=reused
-                )
+                self._select_done(session, held, expected, lookup_ns)
             session.commit()
         return True
 
@@ -2259,14 +2257,12 @@ class Database:
         expected: int,
         lookup_ns: int,
         index_bytes: int = 0,
-        reused: int = 0,
     ) -> None:
         """A select is done and its first batches queued: count its
         candidates and the index it read, and queue the group's next
         select."""
         job, step, dataset, now = held
         job.total_files += expected
-        job.candidates_reused += reused
         job.last_progress = now
         dataset.expected = expected
         job.lookup_ns += lookup_ns
@@ -2276,7 +2272,8 @@ class Database:
         if expected:
             self._notify(session)
         self._reserve_next_select(session, job, dataset.job_agent_id, now)
-        self._finalize(session, job, None if expected else dataset)
+        if not expected:
+            self._finalize(session, job, dataset)
 
     def _stream(
         self,
@@ -2329,6 +2326,8 @@ class Database:
         if ahead and ahead > (dataset.stream_next or 0):
             # Few files of these are scanned, unless they changed.
             pace = SWEEP_BATCH_FILES, SWEEP_BATCH_BYTES
+        if not job.candidates_reused:
+            ledger = None  # It answers none of these files.
         if job.shared_sweep:
             workers = self._live_workers(session, binding.agent_id)
             sizes = sweep_batch_files(

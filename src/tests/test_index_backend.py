@@ -1978,6 +1978,30 @@ def test_a_range_closed_after_the_select_is_not_reused(
     assert job.certificate["coverage_ok"]
 
 
+def test_only_the_first_select_reads_the_closing_order(
+    ursadb_hunt, fake_ursadb
+):
+    """What another group's select has counted would change with it."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    hunt.add_files([("a", b"HIT a")], stored=True)
+    early = hunt.submit()
+    claim = db.lease("default")
+
+    def begin():
+        with db.session() as session:
+            binding = text("SELECT min(id) FROM jobagent")
+            assert indexbackend.begin_select(
+                session, db, claim, session.scalar(binding), False
+            )
+        return db.get_job(early).reuse_seq
+
+    place = begin()
+    late = hunt.submit()
+    hunt.drain()
+    assert len(ledger(db, late)) == 1
+    assert begin() == place
+
+
 def test_ledger_reuse_needs_the_same_plan(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
@@ -2878,7 +2902,6 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         engine_build_hash="build",
         translator_key=None,
     )
-    session.get.return_value = admitted
 
     def lookup(query):
         result = MagicMock()
@@ -2891,9 +2914,9 @@ def test_narrow_select_stages_before_the_next_id_chunk(
     def read(query, params={}):
         result = MagicMock()
         result.first.return_value = generation
-        # The closing order the search began at, and a worker that keeps
-        # bytes.
-        result.one.return_value = (0, None)
+        # What the search reuses ranges of, the closing order it began at,
+        # and a worker that keeps bytes.
+        result.one.return_value = ("plan", "build", None, 0, None)
         if "tail" in params or "ids" in params:
             ids = params.get("ids", [7])
             result.all.return_value = [(i, *catalog[i]) for i in ids]
@@ -3408,15 +3431,19 @@ def test_every_file_is_streamed_and_covered_once(
     assert (dataset.covered, dataset.stream_next) == (len(active), None)
 
 
+@pytest.mark.parametrize("counted", (True, False))
 def test_every_file_search_ends_when_the_catalog_changes_under_it(
-    ursadb_hunt, fake_ursadb, monkeypatch
+    ursadb_hunt, fake_ursadb, monkeypatch, counted
 ):
+    """After it counted the files, or after a registration did for it."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    monkeypatch.setattr(indexbackend, "COUNT_STEP", 1)
     ids, _ = ursadb_hunt.add_files([("a", b"x"), ("b", b"x")])
     job_id = ursadb_hunt.submit(raw_yara=EVERY_FILE_RULE)
     db = ursadb_hunt.db
-    tasks.run_claim(db, "default", db.lease("default"))
+    if counted:
+        tasks.run_claim(db, "default", db.lease("default"))
     with db.session() as session:
         session.execute(
             text("DELETE FROM catalogfile WHERE id = :id"), {"id": ids[1]}

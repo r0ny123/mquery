@@ -556,6 +556,21 @@ ROWS_UP_TO = """
           AND id <= {last}
     ) AS t
 """
+_ROWS = Prepared("rows", ROWS_UP_TO.format(group=":group", last=":last"))
+# Of the files up to `last` but after `floor`: the ones not retired by the
+# `pin`, and whether any is a stored sample.
+_ACTIVE = Prepared(
+    "active",
+    f"""
+    SELECT t.files - f.files - (
+        SELECT count(*) FROM catalogfile
+        WHERE agent_group = :group AND id > :floor AND id <= :last
+            AND retired_ns IS NOT NULL AND coalesce(retired_ns <= :pin, true)
+    ) AS files, t.stored > f.stored AS stored
+    FROM ({ROWS_UP_TO.format(group=":group", last=":last")}) AS t,
+        ({ROWS_UP_TO.format(group=":group", last=":floor")}) AS f
+    """,
+)
 _KEEP_COUNT = text(
     "INSERT INTO catalogcount (agent_group, last_id, files, stored)"
     " SELECT :group, :last, files, stored FROM ("
@@ -817,12 +832,8 @@ def _selected(
         return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
         # The segments and omitted IDs cover the catalog up to the watermark.
-        held = session.execute(
-            sa_select(func.count()).where(
-                col(CatalogFile.agent_group) == group,
-                col(CatalogFile.id) <= gen.watermark,
-            )
-        ).scalar_one()
+        # Whether all it had is still there shows as its batches are read.
+        held = _ROWS(session, group=group, last=gen.watermark).scalar_one()
         expected = gen.file_count + len(gen.not_indexed)
         if held != expected:
             raise BackendError(
@@ -1081,16 +1092,20 @@ def candidate_count(
     if ms is not None:
         set_statement_timeout(session, ms)
     _selected(session, group, generation_id, ALL, remaining_ms)
-    active, scan = session.execute(
-        sa_select(
-            func.count().filter(to_scan(pinned_ns)),
-            func.count().filter(to_scan(pinned_ns, ledger)),
-        ).where(
+    active, stored = _ACTIVE(
+        session, group=group, floor=floor, last=tail_watermark, pin=pinned_ns
+    ).one()
+    if not stored or ledger is None:
+        return active, 0
+    known = session.execute(
+        sa_select(func.count()).where(
             col(CatalogFile.agent_group) == group,
             col(CatalogFile.id).between(floor + 1, tail_watermark),
+            ~retired_at(pinned_ns),
+            answered(ledger),
         )
-    ).one()
-    return scan, active - scan
+    ).scalar_one()
+    return active - known, known
 
 
 def candidate_bytes(
@@ -1137,31 +1152,35 @@ def candidate_bytes(
     return total
 
 
+_SEARCH_LEDGER = Prepared(
+    "search_ledger",
+    sa_select(
+        col(Job.reuse_key),
+        col(YaraxJob.engine_build_hash),
+        col(YaraxJob.translator_key),
+        col(Job.reuse_seq),
+        col(JobAgent.blind),
+    )
+    .join(JobAgent, col(JobAgent.job_id) == col(Job.internal_id))
+    .outerjoin(YaraxJob, col(YaraxJob.job_id) == col(Job.internal_id))
+    .where(col(JobAgent.id) == bindparam("binding")),
+)
+
+
 def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
     """The plan, build and translator a search reuses ranges of in the
     group of `job_agent_id`, if any, and the closing order its selects
     began at (None before they did). A group whose select ran on a worker
     whose filters change bytes (see begin_select) reuses nothing: its
     count, its batches and the matches it takes over all go without."""
-    plan = job.reuse_key
-    admitted = session.get(YaraxJob, job.internal_id) if plan else None
-    if plan and admitted and admitted.engine_build_hash:
-        seq, blind = session.execute(
-            sa_select(col(Job.reuse_seq), col(JobAgent.blind))
-            .join(JobAgent, col(JobAgent.job_id) == col(Job.internal_id))
-            .where(col(JobAgent.id) == job_agent_id)
-            .where(col(Job.internal_id) == job.internal_id)
-        ).one()
-        if blind:
-            return None
-        return (
-            plan,
-            admitted.engine_build_hash,
-            admitted.translator_key,
-            # A search not yet selecting may use no range closed later.
-            seq if seq is not None else 0,
-        )
-    return None
+    if not job.reuse_key:
+        return None
+    found = _SEARCH_LEDGER(session, binding=job_agent_id).one()
+    plan, build, translator, seq, blind = found
+    if blind or not build:
+        return None
+    # A search not yet selecting may use no range closed later.
+    return plan, build, translator, seq or 0
 
 
 _TRY = text("SAVEPOINT tried; SET LOCAL statement_timeout = :ms")
@@ -1244,6 +1263,42 @@ def select_small(
     )
 
 
+# Its worker may be of a release with another index than the one that took the
+# search in. Only the first select reads the closing order. Closes and
+# revocations are serialized and each commits its place before the next takes
+# one, so every place up to the committed maximum is committed; the shared
+# lock waits out a close in flight anyway.
+_BEGIN = Prepared(
+    "begin_select",
+    update(Job)
+    .where(col(Job.internal_id) == bindparam("job"))
+    .values(reuse_seq=func.coalesce(col(Job.reuse_seq), last_place()))
+    .add_cte(
+        update(JobAgent)
+        .where(col(JobAgent.id) == bindparam("binding"))
+        .values(blind=func.nullif(bindparam("unread"), False))
+        .cte("marked"),
+        delete(HuntRange)
+        .where(col(HuntRange.job_id) == bindparam("job"))
+        .where(
+            col(HuntRange.agent_group)
+            == sa_select(col(AgentGroup.name))
+            .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
+            .where(col(JobAgent.id) == bindparam("binding"))
+            .scalar_subquery()
+        )
+        .where(~col(HuntRange.closed))
+        .where(
+            bindparam("unread")
+            | (col(HuntRange.index_salt) != bindparam("salt"))
+        )
+        .cte("dropped"),
+    ),
+    first=f"SELECT pg_advisory_xact_lock_shared({CLOSE_LOCK}) FROM job"
+    " WHERE internal_id = :job AND reuse_seq IS NULL;",
+)
+
+
 def begin_select(
     session: Session, db: Any, claim: Any, job_agent_id: int, blind: bool
 ) -> bool:
@@ -1263,46 +1318,13 @@ def begin_select(
     job = claim.job
     if not db.holds_select(session, job.id, claim.token):
         return False
-    session.execute(
-        update(JobAgent)
-        .where(col(JobAgent.id) == job_agent_id)
-        .values(blind=blind or None)
+    _BEGIN(
+        session,
+        job=job.internal_id,
+        binding=job_agent_id,
+        unread=blind,
+        salt=INDEX_SALT,
     )
-    # Its worker may be of a release with another index than the one that
-    # took the search in.
-    session.execute(
-        delete(HuntRange)
-        .where(col(HuntRange.job_id) == job.internal_id)
-        .where(
-            col(HuntRange.agent_group)
-            == sa_select(col(AgentGroup.name))
-            .join(JobAgent, col(JobAgent.agent_id) == col(AgentGroup.id))
-            .where(col(JobAgent.id) == job_agent_id)
-            .scalar_subquery()
-        )
-        .where(~col(HuntRange.closed))
-        .where(literal(blind) | (col(HuntRange.index_salt) != INDEX_SALT))
-    )
-    started = session.execute(
-        sa_select(col(Job.reuse_seq)).where(
-            col(Job.internal_id) == job.internal_id
-        )
-    ).scalar_one()
-    if started is None:
-        # Only the first select reads the closing order. Closes and
-        # revocations are serialized and each commits its place before the
-        # next takes one, so every place up to the committed maximum is
-        # committed; the shared lock waits out a close in flight anyway.
-        session.execute(
-            text("SELECT pg_advisory_xact_lock_shared(:key)"),
-            {"key": CLOSE_LOCK},
-        )
-        session.execute(
-            update(Job)
-            .where(col(Job.internal_id) == job.internal_id)
-            .where(col(Job.reuse_seq).is_(None))
-            .values(reuse_seq=last_place())
-        )
     session.commit()
     return True
 
@@ -1322,7 +1344,7 @@ def select_dataset(
         raise RuntimeError("Not a dataset select")
     if claim.tail_watermark is None:
         raise BackendError("The search was not pinned on an ursadb index")
-    deadline = 0.0
+    deadline = monotonic() + claim.timeout  # As the lease has it.
 
     def progress() -> None:
         # Restart the step's timeout, here and in the database, and know
@@ -1345,7 +1367,6 @@ def select_dataset(
     index_bytes: List[int] = []
     reused: List[int] = []
     matched: List[int] = []
-    progress()
     group = agent.group_id
     blind = agent.plugins.changes_bytes
     staging_ns = 0
