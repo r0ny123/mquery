@@ -488,9 +488,12 @@ OPEN_RANGE = Prepared("open_range", _opening())
 # Store the certificates of done searches, and give the ranges that they may
 # close a row for each match: those opened by `works`, the searches or the
 # shared sweep that ran them. A range is dropped instead when a match has no
-# catalog id or a file has no plain verdict. The others stay open (see
-# CLOSE_RANGES): nothing reads the rows of an open range. The candidate IDs
-# of the batches go, as the certificate keeps their digest.
+# catalog id or a file has no plain verdict, or when a closed one answers for
+# all its files already, as for a search sent again: a copy of its matches
+# would only cost every later search time. A pass of a search kept live needs
+# its own (see _opening). The others stay open (see CLOSE_RANGES): nothing
+# reads the rows of an open range. The candidate IDs of the batches go, as
+# the certificate keeps their digest.
 CERTIFY = Prepared(
     "certify",
     f"""
@@ -509,7 +512,15 @@ CERTIFY = Prepared(
             d.plain AND NOT EXISTS (
                 SELECT 1 FROM match
                 WHERE job_id = r.job_id AND catalog_file_id IS NULL
-            ) AS whole,
+            ) AND (coalesce(b.reuse_floor, 0) > 0 OR NOT EXISTS (
+                SELECT 1 FROM huntrange o
+                WHERE o.plan_hash = r.plan_hash
+                    AND o.engine_build_hash = r.engine_build_hash
+                    AND o.translator_key IS NOT DISTINCT FROM r.translator_key
+                    AND o.index_salt = r.index_salt
+                    AND o.agent_group = r.agent_group AND o.closed AND o.raw
+                    AND o.last_id >= r.last_id AND o.pinned_ns <= r.pinned_ns
+            )) AS whole,
             -- The rows below the floor of a pass of a search kept live are
             -- in an earlier range (see _open_range), seen as that says.
             d.exact AND (coalesce(b.reuse_floor, 0) = 0 OR coalesce((

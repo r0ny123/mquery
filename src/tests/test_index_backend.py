@@ -896,12 +896,14 @@ def test_a_canary_miss_hides_a_range_that_took_the_verdicts_over(
     """A search that took the bad verdicts over before the canary ran
     holds them in a range of its own: that range is hidden too."""
     hunt = ursadb_hunt
-    rule, broken, _ = _missing_index(hunt, fake_ursadb, monkeypatch)
+    rule, broken, add = _missing_index(hunt, fake_ursadb, monkeypatch)
     bad = hunt.submit(rule)
     hunt.drain()
+    add([("t0", b"zzz tail")])  # Else the first range has all it could.
     taker = hunt.submit(rule)
     hunt.drain()
     assert hunt.db.get_job(taker).candidates_reused > 0
+    assert len(ledger(hunt.db, taker)) == 1
     canary_miss(hunt.db, bad)
     rerun_finds_all(hunt, rule, broken)
 
@@ -1847,6 +1849,47 @@ def test_a_repeated_full_scan_is_read_to_its_end(
                 .where(JobDelivery.part >= 0)
             ).all()
         assert len(parts) == batches
+
+
+def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
+    """A closed range has every answer of a search sent again, so another
+    copy of its matches is not kept. A search leaves a range of its own when
+    it answers for more files, or for raw ones where the others can't."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    old, _ = hunt.add_files([("s", b"HIT s"), ("t", b"no")], stored=True)
+    raw, _ = hunt.add_files([("a", b"HIT a"), ("b", b"no")])
+    db.publish_generation("default", raw[-1], [hunt.segment("g", old + raw)])
+    time.sleep(0.05)
+
+    def search():
+        job_id = hunt.submit(SCAN_ALL)
+        hunt.drain()
+        assert db.get_job(job_id).certificate["coverage_ok"]
+        return hunt.matched(job_id), ledger(db, job_id)
+
+    found, kept = search()
+    assert len(found) == 2 and kept == [(raw[-1], True, [old[0], raw[0]])]
+    for _ in range(2):
+        assert search() == (found, [])
+    more, (path,) = hunt.add_files([("c", b"HIT c")])
+    found.add(path)
+    kept = [(more[0], True, [old[0], raw[0], more[0]])]
+    assert search() == (found, kept)
+    for other in (
+        "raw = NULL",  # As a release without them left it.
+        "closed = false",
+        "last_id = last_id - 1",
+        "pinned_ns = 2 * pinned_ns",
+        "plan_hash = 'other'",
+        "engine_build_hash = 'other'",
+        "translator_key = 'other'",
+        "index_salt = index_salt + 1",
+        "agent_group = 'other'",
+    ):
+        with db.engine.begin() as conn:
+            conn.execute(text(f"UPDATE huntrange SET {other}"))
+        assert search() == (found, kept), other
+        assert search() == (found, [])
 
 
 def test_a_metadata_only_edit_reuses_the_ledger(ursadb_hunt, fake_ursadb):
@@ -3706,6 +3749,26 @@ def test_a_pass_closes_a_range_only_on_an_unbroken_chain(
     job = db.get_job_detail(again)
     assert (job.candidates_reused, job.accounting.files_scanned) == (3, 2)
     assert hunt.matched(again) == hunt.matched(job_id)
+
+
+def test_a_pass_keeps_its_range_beside_a_search_that_has_all(
+    ursadb_hunt, fake_ursadb
+):
+    """The range of the next pass closes only on top of it."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    job_id, _, publish = _kept_live_hunt(hunt)
+    add = hunt.add_files
+
+    def add_and_search(*args, **kwargs):
+        added = add(*args, **kwargs)
+        fresh = hunt.submit()
+        hunt.drain()
+        assert len(ledger(db, fresh)) == 1
+        return added
+
+    hunt.add_files = add_and_search
+    publish([("c", b"HIT c")])
+    assert len(ledger(db, job_id)) == 2
 
 
 def test_a_pass_again_from_its_floor_forgets_what_it_found(
