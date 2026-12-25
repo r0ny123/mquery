@@ -273,12 +273,17 @@ class RoleChecker:
     def __init__(self, need_permissions: List[UserRole]) -> None:
         self.need_permissions = need_permissions
 
-    def __call__(self, user: User = Depends(current_user)):
+    # By keyword only: a plain call, not awaited, would check nothing.
+    async def __call__(self, *, user: User = Depends(current_user)) -> None:
+        if user.auth_enabled is not False:  # Else there is nothing to ask.
+            await run_in_threadpool(self.check, user)
+
+    def check(self, user: User) -> None:
         auth_enabled = user.auth_enabled
         if auth_enabled is None:
             auth_enabled = db.config.auth_enabled
         if not auth_enabled:
-            return User(None, False)
+            return
 
         all_roles = get_user_roles(user)
         if not any(role in self.need_permissions for role in all_roles):
@@ -381,7 +386,7 @@ def config_edit(data: RequestConfigEdit = Body(...)) -> StatusSchema:
 
 def metrics_access(authorization: Optional[str] = Header(None)) -> None:
     if not app_config.mquery.metrics_public:
-        is_admin(current_user(authorization))
+        is_admin.check(current_user(authorization))
 
 
 HEALTH_CACHE_SECONDS = 30.0
@@ -851,7 +856,7 @@ def yara_quality(
     # server allows slow searches at all.
     _refuse_slow(plan, True)
     try:
-        can_download_files(user)
+        can_download_files.check(user)
         explained = True
     except HTTPException:
         explained = False

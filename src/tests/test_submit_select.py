@@ -3,17 +3,19 @@ up as a worker's select would leave it, or is left to one."""
 
 import os
 import time
-from threading import Thread
+from contextlib import contextmanager
+from threading import Event, Thread
 
 import pytest
 from sqlalchemy import text
 
-from .. import app
+from .. import app, huntcertificate, library
 from .. import db as dbmodule
 from ..config import app_config
 from ..lib import indexbackend
 from ..models.job import JobStatus
 from .test_index_backend import (  # noqa: F401 (fixtures)
+    _wait_for_blocked,
     fake_ursadb,
     ursadb_hunt,
 )
@@ -94,6 +96,7 @@ def test_workers_get_batches_at_once(small):
     assert small.db.get_job(job_id).total_files == 4
     claim = small.db.lease("default")
     assert claim.part == 0 and len(claim.files) == 4
+    assert small.db.get_job_detail(job_id).files_in_progress == 4
 
 
 def test_a_search_without_candidates_is_done_when_it_is_answered(small):
@@ -103,6 +106,50 @@ def test_a_search_without_candidates_is_done_when_it_is_answered(small):
     assert small.db.lease("default") is None
     job = certified(small, job_id)
     assert job.finished and job.wall_ns and job.certificate["coverage_ok"]
+
+
+def test_a_library_rule_set_waits_for_no_worker_to_select(small):
+    """The daemon submits a whole collection faster than workers could."""
+    small.db.retire_catalog_files(list(small.hits))
+    library.save(small.db, {"r": MISS}, "admin")
+    assert library.search_pending(small.db)
+    assert small.db.lease("default") is None
+    found = library.listing(small.db, None, True)["rules"][0]["search"]
+    job = small.db.get_job(found["job"])
+    assert job.status == JobStatus.done and job.certificate["coverage_ok"]
+
+
+@pytest.mark.parametrize("broken", [None, 1])
+def test_searches_that_end_together_are_certified_together(
+    small, monkeypatch, broken
+):
+    """One that can't be certified goes without, and the others do not."""
+    calls, certify, build = [], small.db._certify, huntcertificate.build
+    ids = []
+
+    def fails(session, job, work, scope):
+        if broken is not None and job.id == ids[broken]:
+            raise ValueError("no certificate")
+        return build(session, job, work, scope)
+
+    def counted(job_ids):
+        calls.append(len(job_ids))
+        return certify(job_ids)
+
+    monkeypatch.setattr(huntcertificate, "build", fails)
+    monkeypatch.setattr(small.db, "_certify", counted)
+    small.db.retire_catalog_files(list(small.hits))
+    busy = Event()
+    app.certifier.submit(busy.wait)
+    ids += [small.submit(MISS.replace("miss", f"m{n}")) for n in range(3)]
+    busy.set()
+    jobs = [certified(small, job_id) for job_id in ids]
+    done = [n != broken for n in range(3)]
+    assert [bool(job.certificate) for job in jobs] == done
+    assert calls == [3] if broken is None else [3, 1, 1, 1]
+    with small.db.engine.connect() as connection:
+        ranges = text("SELECT closed FROM huntrange ORDER BY job_id")
+        assert connection.execute(ranges).scalars().all() == done
 
 
 def test_a_submission_takes_over_verdicts(small):
@@ -161,11 +208,9 @@ def test_a_repeat_is_not_spread(small, monkeypatch):
     assert batches(small) == ([7], found)
 
 
-def test_a_submission_waits_for_a_revocation_in_flight(small):
-    first = small.submit(HIT)
-    small.drain()
-    certified(small, first)
-    again = []
+@contextmanager
+def revocation(small):
+    """A canary's miss that revokes the ranges there are, not committed."""
     with small.db.session() as session:
         session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
@@ -175,19 +220,57 @@ def test_a_submission_waits_for_a_revocation_in_flight(small):
             text(
                 "INSERT INTO huntrevocation (seq, plan_hash, "
                 "engine_build_hash, translator_key, index_salt, agent_group) "
-                "SELECT closed_seq + 1, plan_hash, engine_build_hash, "
-                "translator_key, index_salt, agent_group FROM huntrange "
-                "WHERE closed"
+                "SELECT coalesce(closed_seq, 0) + 1, plan_hash, "
+                "engine_build_hash, translator_key, index_salt, agent_group "
+                "FROM huntrange"
             )
         )
+        yield session
+        session.commit()
+
+
+def test_a_submission_waits_for_a_revocation_in_flight(small):
+    first = small.submit(HIT)
+    small.drain()
+    certified(small, first)
+    again = []
+    with revocation(small) as session:
         submission = Thread(target=lambda: again.append(small.submit(HIT)))
         submission.start()
-        submission.join(0.5)
-        session.commit()
+        _wait_for_blocked(session, submission)
     submission.join()
     small.drain()
     job = small.db.get_job(again[0])
     assert (job.candidates_reused, job.total_files) == (0, 4)
+
+
+def test_a_close_waits_for_a_revocation_in_flight(small):
+    small.submit(HIT)
+    with revocation(small) as session:
+        worker = Thread(target=small.drain)
+        worker.start()
+        _wait_for_blocked(session, worker)
+    worker.join()
+    with small.db.engine.connect() as connection:
+        ranges = text("SELECT count(*) FROM huntrange")
+        assert connection.execute(ranges).scalar() == 0
+
+
+def test_a_submission_holds_up_no_close(small, monkeypatch):
+    """Nor a revocation: it reads the closing order and is done with it."""
+    free, select = [], indexbackend.select_small
+
+    def selecting(*args):
+        with small.db.session() as other:
+            lock = text("SELECT pg_try_advisory_xact_lock(:key)")
+            free.append(
+                other.execute(lock, {"key": indexbackend.CLOSE_LOCK}).scalar()
+            )
+        return select(*args)
+
+    monkeypatch.setattr(indexbackend, "select_small", selecting)
+    small.submit(HIT)
+    assert free == [True]
 
 
 def test_a_file_moved_after_the_submission_is_scanned_where_it_is(small):

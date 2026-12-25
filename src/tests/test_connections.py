@@ -1,14 +1,22 @@
 """The statements that connections to Postgres prepare."""
 
-import pytest
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.exc import NotSupportedError, OperationalError
+from contextlib import ExitStack
 
+import pytest
+from sqlalchemy import String, bindparam, create_engine, event, func, text
+from sqlalchemy.exc import NotSupportedError, OperationalError
+from sqlmodel import select
+
+from .. import db as dbmodule
 from ..config import app_config
 from ..db import Database
 from ..lib.prepared import Prepared
 
 PID = Prepared("pid", "SELECT pg_backend_pid(), CAST(:value AS text)")
+# The same from SQLAlchemy, as those that select models are.
+OWN = Prepared(
+    "own", select(func.pg_backend_pid(), bindparam("value", type_=String))
+)
 
 
 @pytest.fixture
@@ -29,29 +37,51 @@ def other(database_url):
     engine.dispose()
 
 
-def connections(db):
-    """The two connections of the pool, by process."""
-    with db.session() as first, db.session() as second:
+def connections(db, statement=PID, some=2):
+    """The connections that `some` sessions at once get, by process."""
+    with ExitStack() as stack:
+        sessions = [stack.enter_context(db.session()) for _ in range(some)]
         asked = [
-            PID(session, value="100%").one() for session in (first, second)
+            statement(session, value="100%").one() for session in sessions
         ]
-    assert [value for _, value in asked] == ["100%"] * 2
+    assert [value for _, value in asked] == ["100%"] * some
     return {pid for pid, _ in asked}
 
 
-def test_a_statement_is_prepared_once_by_each_connection(db):
+@pytest.mark.parametrize("statement", [PID, OWN])
+def test_a_statement_is_prepared_once_by_each_connection(db, statement):
     ran = []
 
     def note(conn, cursor, statement, *_):
         ran.append(statement.split()[0])
 
     event.listen(db.engine, "before_cursor_execute", note)
-    assert len(connections(db) | connections(db)) == 2
+    assert connections(db, statement) == connections(db, statement)
     assert sorted(ran) == ["EXECUTE"] * 4 + ["PREPARE"] * 2
 
 
-def test_a_new_connection_prepares_its_own(db, other):
-    """As all have to after a restart of Postgres."""
+def test_the_connections_of_a_burst_are_kept(db):
+    """A new one would have to plan every statement again."""
+    assert connections(db, some=12) == connections(db, some=12)
+
+
+def test_connections_left_idle_are_pinged(db, monkeypatch):
+    pinged, ping = [], db.engine.dialect.do_ping
+    monkeypatch.setattr(
+        db.engine.dialect, "do_ping", lambda c: pinged.append(c) or ping(c)
+    )
+    connections(db)
+    connections(db)
+    assert not pinged
+    monkeypatch.setattr(dbmodule, "PING_IDLE", 0)
+    connections(db)
+    assert len(pinged) == 2
+
+
+def test_a_new_connection_prepares_its_own(db, other, monkeypatch):
+    """As all have to after a restart of Postgres, which they learn of by a
+    ping."""
+    monkeypatch.setattr(dbmodule, "PING_IDLE", 0)
     ended = connections(db)
     end = text("SELECT pg_terminate_backend(:pid, 5000)")
     for pid in ended:

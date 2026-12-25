@@ -1,5 +1,5 @@
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from bisect import bisect_right
 from functools import cached_property, lru_cache
@@ -8,14 +8,16 @@ from typing import (
     Any,
     Callable,
     Iterable,
+    Deque,
     Dict,
     List,
     NamedTuple,
     Optional,
     Sequence,
+    Set,
     Tuple,
 )
-from time import monotonic, monotonic_ns, time, time_ns
+from time import monotonic, monotonic_ns, sleep, time, time_ns
 import hashlib
 import json
 import logging
@@ -46,6 +48,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import BYTEA, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
+from sqlalchemy.exc import InvalidatePoolError
 from sqlalchemy.orm import defer, object_session
 from sqlmodel import (
     Session,
@@ -475,16 +478,118 @@ def _opening() -> Any:
 OPEN_RANGE = Prepared("open_range", _opening())
 
 
-# Copy the matches of a done search to a range that it closes: those of the
-# range's files.
-FILL_RANGE = text(
-    """
-    INSERT INTO huntmatch (range_id, catalog_file_id, rules, context, meta)
-    SELECT :range, c.id, m.matches, m.context, m.meta
-    FROM match m JOIN catalogfile c ON c.id = m.catalog_file_id
-    WHERE m.job_id = :job AND c.agent_group = :group
-        AND c.id BETWEEN :first AND :last
-    """
+# Store the certificates of done searches, and give the ranges that they may
+# close a row for each match: those opened by `works`, the searches or the
+# shared sweep that ran them. A range is dropped instead when a match has no
+# catalog id or a file has no plain verdict. The others stay open (see
+# CLOSE_RANGES): nothing reads the rows of an open range. The candidate IDs
+# of the batches go, as the certificate keeps their digest.
+CERTIFY = Prepared(
+    "certify",
+    f"""
+    WITH certified AS (
+        UPDATE job SET certificate = CAST(c.certificate AS json)
+        FROM unnest(CAST(:jobs AS int[]), CAST(:certificates AS text[]))
+            AS c (id, certificate)
+        WHERE job.internal_id = c.id
+    ), forgotten AS (
+        UPDATE jobdelivery SET candidate_ids = NULL
+        WHERE job_id = ANY(CAST(:works AS int[]))
+            AND candidate_ids IS NOT NULL
+    ), judged AS (
+        SELECT r.id, r.job_id, r.agent_group, r.last_id,
+            coalesce(b.reuse_floor, 0) AS floor,
+            d.plain AND NOT EXISTS (
+                SELECT 1 FROM match
+                WHERE job_id = r.job_id AND catalog_file_id IS NULL
+            ) AS whole,
+            -- The rows below the floor of a pass of a search kept live are
+            -- in an earlier range (see _open_range), seen as that says.
+            d.exact AND (coalesce(b.reuse_floor, 0) = 0 OR coalesce((
+                SELECT raw FROM huntrange
+                WHERE job_id = r.job_id AND agent_group = r.agent_group
+                    AND last_id = b.reuse_floor AND closed LIMIT 1
+            ), false)) AS raw
+        FROM huntrange r
+        LEFT JOIN LATERAL (
+            SELECT reuse_floor FROM jobagent
+            JOIN agentgroup a ON a.id = agent_id
+            WHERE job_id = r.job_id AND a.name = r.agent_group LIMIT 1
+        ) AS b ON true
+        CROSS JOIN LATERAL (
+            SELECT coalesce(bool_and(
+                    candidate_ids IS NOT NULL
+                    AND coalesce(CAST(exceptions AS text), 'null')
+                        IN ('null', '[]')
+                ), true) AS plain,
+                coalesce(bool_and(coalesce(exact, false)), true) AS exact
+            FROM jobdelivery JOIN agentgroup a ON a.id = agent_id
+            WHERE job_id = r.job_id AND a.name = r.agent_group
+                AND part <> {SELECT_PART}
+        ) AS d
+        WHERE r.job_id = ANY(CAST(:works AS int[])) AND NOT r.closed
+    ), filled AS (
+        INSERT INTO huntmatch (range_id, catalog_file_id, rules, context, meta)
+        SELECT r.id, c.id, m.matches, m.context, m.meta
+        FROM judged r JOIN match m ON m.job_id = r.job_id
+        JOIN catalogfile c
+            ON c.id = m.catalog_file_id AND c.agent_group = r.agent_group
+            AND c.id > r.floor AND c.id <= r.last_id
+        WHERE r.whole
+    ), dropped AS (
+        DELETE FROM huntrange
+        WHERE id IN (SELECT id FROM judged WHERE NOT whole)
+    )
+    SELECT id, raw FROM judged WHERE whole ORDER BY id
+    """,
+)
+# Close the `ranges`, whose match rows are written, in the order ranges
+# close in. A range is dropped instead, with its rows, when the catalog rows
+# of the range are not the ones the search covered: the catalog lock orders
+# the count after every registration in flight, and keeps others out until
+# the commit. The closing order is held, exclusively, until the commit too:
+# every range numbered at most its committed maximum is committed, which is
+# what a search's first select reads (see indexbackend.begin_select). A
+# range whose ledger a canary miss revoked is dropped as well.
+CLOSE_RANGES = Prepared(
+    "close_ranges",
+    f"""
+    WITH asked AS (
+        SELECT r.*, o.exact, o.n
+        FROM unnest(CAST(:ranges AS bigint[]), CAST(:raws AS boolean[]))
+            WITH ORDINALITY AS o (id, exact, n)
+        JOIN huntrange r USING (id)
+    ), counted AS (
+        SELECT u.agent_group, u.last_id, t.files
+        FROM (SELECT DISTINCT agent_group, last_id FROM asked) AS u
+        CROSS JOIN LATERAL ({
+        indexbackend.ROWS_UP_TO.format(group="u.agent_group", last="u.last_id")
+    }) AS t
+    ), closing AS (
+        SELECT r.id, r.exact, row_number() OVER (ORDER BY r.n) AS place
+        FROM asked r JOIN counted c USING (agent_group, last_id)
+        WHERE r.catalog_rows = c.files AND NOT EXISTS (
+            SELECT 1 FROM huntrevocation v
+            WHERE v.plan_hash = r.plan_hash
+                AND v.engine_build_hash = r.engine_build_hash
+                AND v.translator_key IS NOT DISTINCT FROM r.translator_key
+                AND v.index_salt = r.index_salt
+                AND v.agent_group = r.agent_group
+        )
+    ), dropped AS (
+        DELETE FROM huntrange WHERE id IN (
+            SELECT id FROM asked EXCEPT SELECT id FROM closing
+        )
+    )
+    UPDATE huntrange r SET closed = true, raw = c.exact,
+        closed_seq = c.place + greatest(
+            (SELECT coalesce(max(closed_seq), 0) FROM huntrange),
+            (SELECT coalesce(max(seq), 0) FROM huntrevocation)
+        )
+    FROM closing c WHERE r.id = c.id
+    """,
+    first=f"SELECT pg_advisory_xact_lock_shared({indexbackend.CATALOG_LOCK});"
+    f" SELECT pg_advisory_xact_lock({indexbackend.CLOSE_LOCK});",
 )
 
 # Workers add matches to a search at the same time, so ids do not show in
@@ -633,6 +738,12 @@ BATCH = Prepared(
     )
     .order_by(col(CatalogFile.id)),
 )
+# What save_digests kept of the files of a batch.
+HASHED = Prepared(
+    "hashed",
+    "SELECT path, stamp, sha256 FROM yaraxfilepath"
+    " WHERE path = ANY(CAST(:paths AS varchar[]))",
+)
 
 
 class Claim(NamedTuple):
@@ -704,6 +815,47 @@ HOLD = Prepared(
     " AND state = 'claimed' FOR UPDATE;",
 )
 
+
+# Whether a search is kept live.
+_LIVE = literal_column(
+    "EXISTS (SELECT 1 FROM jobagent"
+    " WHERE job_id = job.internal_id AND start_id IS NOT NULL)"
+).label("live")
+DETAIL = Prepared(
+    "detail", select(Job, _LIVE).where(Job.id == bindparam("id"))
+)
+# How many files the batches hold that workers have right now, by search.
+IN_PROGRESS = Prepared(
+    "in_progress",
+    """
+    SELECT job_id, CAST(sum(count) AS bigint) FROM jobdelivery
+    WHERE job_id = ANY(CAST(:jobs AS int[])) AND state = 'claimed'
+    GROUP BY job_id
+    """,
+)
+# Done searches to certify, each with its rule and whether it is kept live.
+# Long columns load on demand. What runs in this transaction depends little
+# on its parameters: one plan does.
+ENDED = Prepared(
+    "ended",
+    select(
+        Job,
+        YaraxJob,
+        _LIVE,
+    )
+    .outerjoin(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
+    .where(
+        col(Job.internal_id)
+        == func.any(cast(bindparam("jobs", type_=String), ARRAY(Integer)))
+    )
+    .where(text("job.status = 'done'"), text("job.certificate IS NULL"))
+    .options(*_DEFERRED_JOB_COLUMNS, defer(YaraxJob.translation))
+    .with_for_update(of=Job),
+    first="SET LOCAL plan_cache_mode = force_generic_plan;",
+)
+
+# Seconds between two rounds of certificates for a burst of searches.
+CERTIFY_PAUSE = 0.2
 
 # A search that may be over, as its batches left it, with the rest that its
 # end depends on: its datasets, those not drained yet, and how many of them
@@ -855,16 +1007,40 @@ def _jit_off(connection, _) -> None:
     connection.commit()
 
 
+# Seconds a pooled connection is trusted to be alive without a ping.
+PING_IDLE = 0.25
+
+
+def _note_use(connection: Any, record: Any) -> None:
+    record.info["used"] = monotonic()
+
+
 class Database:
     def __init__(self) -> None:
-        # pre_ping: a Postgres restart leaves dead pooled connections,
-        # which would fail one request each without it.
         self.engine = create_engine(
             app_config.database.url,
             connect_args=database_connect_args(),
-            pool_pre_ping=True,
+            # All are kept: a new one plans every statement again. The last
+            # used goes out first, the others are for a burst.
+            pool_size=15,
+            max_overflow=0,
+            pool_use_lifo=True,
         )
         event.listen(self.engine, "connect", _jit_off)
+        event.listen(self.engine, "checkin", _note_use)
+        event.listen(self.engine, "checkout", self._ping_idle)
+        self._ended: Deque[int] = deque()
+        self._certified = 0.0
+
+    def _ping_idle(self, connection: Any, record: Any, _: Any) -> None:
+        """A Postgres restart leaves dead pooled connections, which would
+        fail one request each. Those that were just used need no ping."""
+        now = monotonic()
+        if now - record.info.get("used", now) >= PING_IDLE:
+            try:
+                self.engine.dialect.do_ping(connection)
+            except Exception as exc:
+                raise InvalidatePoolError() from exc  # Connects anew.
 
     @cached_property
     def exports(self) -> Engine:
@@ -895,108 +1071,62 @@ class Database:
         if failed := session.info.get("catch_up"):
             self._catch_up(failed)
 
-    def _certify(self, job_ids: Iterable[int]) -> None:
+    def _certify(self, job_ids: Iterable[int]) -> bool:
         """Store the certificates of finished searches, a sweep's members
-        together, in one short transaction of their own. It is not part of
-        finishing: on a failure the certificate stays NULL. Then the
-        search's ranges close, and the batches' candidate IDs go, as the
-        certificate keeps their digest."""
+        together, in one short transaction of their own, and close the
+        searches' ranges. It is not part of finishing: on a failure, which
+        this returns, the certificate stays NULL."""
+        idle: Set[int] = set()
         try:
-            with Session(self.engine) as session:
-                jobs = session.exec(
-                    select(Job)
-                    .where(col(Job.internal_id).in_(set(job_ids)))
-                    .where(Job.status == JobStatus.done)
-                    .where(col(Job.certificate).is_(None))
-                    .with_for_update()
-                ).all()
-                closing: List[HuntRange] = []
-                for work_id in {j.sweep_id or j.internal_id for j in jobs}:
-                    work = session.get(Job, work_id)
-                    assert work is not None
-                    scope = huntcertificate.scope_evidence(session, work)
-                    for job in jobs:
-                        if (job.sweep_id or job.internal_id) == work_id:
-                            job.certificate = huntcertificate.build(
-                                session, job, work, scope
-                            )
-                    closing += self._fill_ranges(session, work)
-                    session.execute(
-                        update(JobDelivery)
-                        .where(col(JobDelivery.job_id) == work_id)
-                        .values(candidate_ids=None)
+            with Session(self.engine, expire_on_commit=False) as session:
+                ended = ENDED(session, jobs=list(job_ids)).all()
+                works: Dict[
+                    int, Tuple[Job, huntcertificate.ScopeEvidence]
+                ] = {}
+                certificates = []
+                for job, _, _ in ended:
+                    work_id = job.sweep_id or job.internal_id
+                    if work_id not in works:
+                        work = session.get_one(Job, work_id)
+                        scope = huntcertificate.scope_evidence(session, work)
+                        works[work_id] = work, scope
+                    certificate = huntcertificate.build(
+                        session, job, *works[work_id]
                     )
-                # Last, and short: the closing order is held only while
-                # the ranges take their places and commit.
-                self._close_ranges(session, closing)
+                    certificates.append(json.dumps(certificate))
+                ranges = CERTIFY(
+                    session,
+                    jobs=[job.internal_id for job, _, _ in ended],
+                    certificates=certificates,
+                    works=list(works),
+                ).all()
+                if ranges:
+                    # Last, and short: it holds the closing order.
+                    ids, raws = map(list, zip(*ranges, strict=True))
+                    CLOSE_RANGES(session, ranges=ids, raws=raws)
                 session.commit()
+                idle = {job.internal_id for job, _, live in ended if not live}
+                return True
         except Exception:
             logging.exception("could not store a hunt certificate")
-        # A generation published during a pass: the next one.
-        self._catch_up(job_ids)
+            return False
+        finally:
+            # A generation published during a pass: the next one.
+            if passing := set(job_ids) - idle:
+                self._catch_up(passing)
 
-    def _fill_ranges(self, session: Session, job: Job) -> List[HuntRange]:
-        """Write the match rows of the ranges a done search may close: a
-        row for each match. A range is dropped instead when a match has no
-        catalog id or a file has no plain verdict. The ranges stay open
-        (see _close_ranges): nothing reads the rows of an open range."""
-        ranges = session.exec(
-            select(HuntRange)
-            .where(HuntRange.job_id == job.internal_id)
-            .where(~col(HuntRange.closed))
-        ).all()
-        filled = []
-        for r in ranges:
-            batches = session.exec(
-                select(
-                    JobDelivery.candidate_ids,
-                    JobDelivery.exceptions,
-                    JobDelivery.exact,
-                )
-                .join(AgentGroup, col(AgentGroup.id) == JobDelivery.agent_id)
-                .where(JobDelivery.job_id == job.internal_id)
-                .where(JobDelivery.part != SELECT_PART)
-                .where(AgentGroup.name == r.agent_group)
-            ).all()
-            # A pass of a search kept live writes the rows above its floor:
-            # the earlier ranges of its chain (see _open_range) hold those
-            # below.
-            floor = session.exec(
-                select(JobAgent.reuse_floor)
-                .join(AgentGroup)
-                .where(JobAgent.job_id == job.internal_id)
-                .where(AgentGroup.name == r.agent_group)
-            ).first()
-            if self._unnamed_match(session, job) or any(
-                ids is None or exceptions for ids, exceptions, _ in batches
-            ):
-                session.delete(r)
-                continue
-            session.execute(
-                FILL_RANGE,
-                dict(
-                    range=r.id,
-                    job=job.internal_id,
-                    group=r.agent_group,
-                    first=(floor or 0) + 1,
-                    last=r.last_id,
-                ),
-            )
-            # The rows below a floor are an earlier range's, seen as it says.
-            r.raw = all(exact for _, _, exact in batches) and (
-                not floor
-                or bool(
-                    session.exec(
-                        select(HuntRange.raw)
-                        .where(HuntRange.job_id == job.internal_id)
-                        .where(HuntRange.agent_group == r.agent_group)
-                        .where(HuntRange.last_id == floor)
-                        .where(col(HuntRange.closed))
-                    ).first()
-                )
-            )
-            filled.append(r)
-        return filled
+    def _certify_ended(self, pause: float = CERTIFY_PAUSE) -> None:
+        """Certify the searches that submissions finished, all that wait.
+        A burst waits for the `pause` between two rounds: a round for many
+        takes little longer than for one."""
+        if not self._ended:
+            return
+        sleep(max(0.0, self._certified + pause - monotonic()))
+        waiting = [self._ended.popleft() for _ in range(len(self._ended))]
+        if not self._certify(waiting) and len(waiting) > 1:
+            for job_id in waiting:  # Only one that fails goes without.
+                self._certify([job_id])
+        self._certified = monotonic()
 
     @staticmethod
     def _unnamed_match(session: Session, job: Job) -> bool:
@@ -1009,57 +1139,6 @@ class Database:
                 .limit(1)
             ).first()
         )
-
-    def _close_ranges(self, session: Session, ranges: List[HuntRange]) -> None:
-        """Close the `ranges`, whose match rows are written, in the order
-        ranges close in. A range is dropped instead, with its rows, when
-        the catalog rows of the range are not the ones the search covered:
-        the catalog lock orders the count after every registration in
-        flight, and keeps others out until the commit. Then the closing
-        order is held, exclusively, until the caller commits: every range
-        numbered at most its committed maximum is committed, which is what
-        a search's first select reads (see indexbackend.begin_select). A
-        range whose ledger a canary miss revoked is dropped then too."""
-        if not ranges:
-            return
-        session.execute(
-            text("SELECT pg_advisory_xact_lock_shared(:key)"),
-            {"key": indexbackend.CATALOG_LOCK},
-        )
-        closing = []
-        for r in ranges:
-            if (
-                indexbackend.rows_up_to(session, r.agent_group, r.last_id)
-                == r.catalog_rows
-            ):
-                closing.append(r)
-            else:
-                session.delete(r)  # Its match rows go with it.
-        if not closing:
-            return
-        session.flush()
-        session.execute(
-            text("SELECT pg_advisory_xact_lock(:key)"),
-            {"key": indexbackend.CLOSE_LOCK},
-        )
-        place = session.execute(
-            sa_select(indexbackend.last_place())
-        ).scalar_one()
-        for r in closing:
-            key = (
-                r.plan_hash,
-                r.engine_build_hash,
-                r.translator_key,
-                r.index_salt,
-            )
-            if session.execute(
-                sa_select(indexbackend.revoked(key, r.agent_group))
-            ).scalar_one():
-                session.delete(r)  # A canary miss revoked its ledger.
-                continue
-            place += 1
-            r.closed, r.closed_seq = True, place
-        session.flush()
 
     @staticmethod
     def _drop_ranges(session: Session, job: Job) -> None:
@@ -1108,17 +1187,7 @@ class Database:
         ]
         held: Dict[int, int] = {}
         if running:
-            held = {
-                job_id: int(files)  # A sum of integers is a Decimal.
-                for job_id, files in session.execute(
-                    select(  # type: ignore
-                        JobDelivery.job_id, func.sum(JobDelivery.count)
-                    )
-                    .where(col(JobDelivery.job_id).in_(running))
-                    .where(JobDelivery.state == CLAIMED)
-                    .group_by(col(JobDelivery.job_id))
-                )
-            }
+            held = dict(IN_PROGRESS(session, jobs=running).tuples().all())
         # A search in a shared sweep shows the sweep's progress.
         sweeps = {
             job.sweep_id
@@ -1160,13 +1229,13 @@ class Database:
         totals the acknowledgements keep. A search in a shared sweep gets
         the sweep's work, and the timeouts of its own scans."""
         with self.session() as session:
-            job = self.__get_job(session, job_id)
+            job, live = DETAIL(session, id=job_id).one()
             self._with_progress(session, [job])
             work = session.get(Job, job.sweep_id) if job.sweep_id else job
             assert work is not None
             return JobDetail(
                 **job.model_dump(),
-                live=self._kept_live(session, job),
+                live=live and not job.livehunt,
                 new_matches=self._new_matches(session, job),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
@@ -3642,7 +3711,8 @@ class Database:
             }
             # Nothing to scan: the search is over before it is queued.
             over = total and not left
-            obj = Job(
+            # An object that no session knows, made in a tenth of the time.
+            obj = Job.model_construct(
                 id=job,
                 status=JobStatus.done if over else JobStatus.processing,
                 finished=now if over else None,
@@ -3685,7 +3755,8 @@ class Database:
                 reuse_seq=reuse_seq if found else None,
                 learns=learns,
             )
-            obj.internal_id = internal_id = self.add_row(session, obj)
+            internal_id = self.add_row(session, obj)
+            obj = obj.model_copy(update={"internal_id": internal_id})
             if sweep_members:
                 obj = session.get_one(Job, internal_id)
                 for member in session.exec(
@@ -3704,7 +3775,7 @@ class Database:
                 # Tie the job to the exact YARA-X compile it was admitted
                 # with and to the query the translator made for it, in the
                 # same commit that creates it.
-                admitted = YaraxJob(
+                admitted = YaraxJob.model_construct(
                     job_id=internal_id,
                     ruleset_id=yarax_ruleset,
                     plan_hash=plan_hash,
@@ -3726,14 +3797,18 @@ class Database:
                 self._open_range(session, internal_id, group, scope)
                 if dataset is not None:
                     timeout = app_config.queue.job_timeout
-                    step = JobDelivery(agent_id=agent.id, timeout=timeout)  # type: ignore
-                    held = Held(obj, step, JobDataset(id=dataset), now)  # type: ignore
+                    step = JobDelivery.model_construct(
+                        agent_id=agent.id, timeout=timeout
+                    )
+                    found_in = JobDataset.model_construct(id=dataset)
+                    held = Held(obj, step, found_in, now)
                     self._queue_first(
                         session, held, selected, ledger, reach.get(group, 0)
                     )
             session.commit()
         if over and later:
-            later(self._certify, [internal_id])
+            self._ended.append(internal_id)
+            later(self._certify_ended)
         return job
 
     @staticmethod
@@ -3743,8 +3818,8 @@ class Database:
         """The range the search closes in the group when it is done. A
         pass above a `floor` gets one only if the search's range up to the
         floor is closed under the same plan, build and salt: it holds the
-        match rows below (see _fill_ranges). None once a canary miss
-        revoked the ledger: it would not close (see _close_ranges)."""
+        match rows below (see CERTIFY). None once a canary miss revoked
+        the ledger: it would not close (see CLOSE_RANGES)."""
         if scope.tail_watermark:
             params = dict(
                 job=job,
@@ -4496,16 +4571,7 @@ class Database:
     def digests(self, paths: List[str]) -> Dict[str, Tuple[str, str]]:
         """The stamps and hashes save_digests kept of `paths`."""
         with self.session() as session:
-            rows = session.exec(
-                select(
-                    YaraxFilePath.path,
-                    YaraxFilePath.stamp,
-                    YaraxFilePath.sha256,
-                ).where(
-                    col(YaraxFilePath.path)
-                    == func.any([p for p in paths if encodable(p)])
-                )
-            )
+            rows = HASHED(session, paths=[p for p in paths if encodable(p)])
             return {path: (stamp, sha256) for path, stamp, sha256 in rows}
 
     def save_digests(self, digests: Dict[str, Tuple[str, str]]) -> None:

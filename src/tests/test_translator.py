@@ -15,7 +15,13 @@ from ..config import app_config
 from ..lib import yarax
 from ..models.yarax import YaraxJob, YaraxRuleset
 from . import test_admission
-from .test_admission import RULE, SLOW_PATTERN, configure, submit
+from .test_admission import (
+    RULE,
+    SLOW_PATTERN,
+    SLOW_TO_COMPILE,
+    configure,
+    submit,
+)
 
 env = test_admission.env
 
@@ -45,18 +51,19 @@ def fake_translator(tmp_path, monkeypatch, body, version=None):
         f"filesize=True, near=None):\n    {body}\n"
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "fake"))
+    monkeypatch.setattr(yarax, "_forker", None)
 
 
 def count_children(monkeypatch):
-    """Collect the request of every child process that gets started."""
+    """Collect the request of every child process."""
     calls = []
-    real_run = yarax.subprocess.run
+    real_run = yarax._run_child
 
-    def spy(command, **kwargs):
-        calls.append(json.loads(kwargs["input"]))
-        return real_run(command, **kwargs)
+    def spy(request, timeout):
+        calls.append(request)
+        return real_run(request, timeout)
 
-    monkeypatch.setattr(yarax.subprocess, "run", spy)
+    monkeypatch.setattr(yarax, "_run_child", spy)
     return calls
 
 
@@ -324,29 +331,6 @@ def test_translator_that_kills_the_child_leaves_the_compile_standing(
     assert alone.result is None and "crashed" in alone.error
 
 
-def test_warm_compiler_replaces_a_timed_out_child(tmp_path, monkeypatch):
-    """Later, for the search to have the CPU, unless no child is left."""
-    fake_translator(tmp_path, monkeypatch, "import time; time.sleep(60)")
-    monkeypatch.setattr(yarax, "REFILL_AFTER", 60)
-    with yarax.warm_compiler():
-        first, second = yarax._spares
-        done = yarax.compile_isolated(
-            RULE, timeout=3, translate=yarax.TranslateRequest()
-        )
-        assert done.sha256 == yarax.compile_rules(RULE).sha256
-        assert "did not translate" in done.translation.error
-        assert first.returncode < 0
-        assert yarax._spares == [second]
-        assert yarax.compile_isolated(TWO_RULES).blob
-        assert second.returncode == 0
-        deadline = time.monotonic() + 10
-        while not yarax._spares and time.monotonic() < deadline:
-            time.sleep(0.01)
-        (idle,) = yarax._spares
-    assert idle.returncode is not None
-    assert yarax._spares == []
-
-
 def test_translator_that_never_returns_leaves_the_compile_standing(
     tmp_path, monkeypatch
 ):
@@ -363,30 +347,21 @@ def test_translator_that_never_returns_leaves_the_compile_standing(
     assert alone.result is None and "within 1 seconds" in alone.error
 
 
-def test_compile_that_never_returns_is_still_unavailable(monkeypatch):
-    real_run = yarax.subprocess.run
-
-    def stuck(command, **kwargs):
-        return real_run(
-            [command[0], "-c", "import time; time.sleep(60)"], **kwargs
-        )
-
-    monkeypatch.setattr(yarax.subprocess, "run", stuck)
-    with pytest.raises(yarax.CompileUnavailable):
+def test_compile_that_never_returns_is_still_unavailable():
+    with pytest.raises(yarax.CompileTimeout):
         yarax.compile_isolated(
-            RULE, timeout=1, translate=yarax.TranslateRequest()
+            SLOW_TO_COMPILE, timeout=1, translate=yarax.TranslateRequest()
         )
 
 
 def test_damaged_translation_is_no_translation(monkeypatch):
-    real_run = yarax.subprocess.run
+    real_run = yarax._run_child
 
-    def truncated(command, **kwargs):
-        done = real_run(command, **kwargs)
-        done.stdout = done.stdout[:-5]
-        return done
+    def truncated(request, timeout):
+        output, code = real_run(request, timeout)
+        return output[:-5], code
 
-    monkeypatch.setattr(yarax.subprocess, "run", truncated)
+    monkeypatch.setattr(yarax, "_run_child", truncated)
     done = yarax.compile_isolated(RULE, translate=yarax.TranslateRequest())
     assert done.translation.result is None
     assert "damaged" in done.translation.error

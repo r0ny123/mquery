@@ -101,6 +101,7 @@ include = [
     "src/tests/test_submit_select.py",
     "src/tests/test_catalogcount.py",
     "src/tests/test_learned.py",
+    "src/tests/test_compile_child.py",
 ]
 [tool.ty.overrides.rules]
 import-not-found = "ignore"

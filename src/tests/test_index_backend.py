@@ -126,6 +126,15 @@ def price(session, pin, ir, ledger=None):
     )
 
 
+def answers(session, read):
+    """Have a fake session answer its statements by `read`, those that a
+    connection prepares too."""
+    connection = session.connection.return_value
+    connection.info.__contains__.return_value = True
+    connection.exec_driver_sql.side_effect = read
+    session.execute.side_effect = read
+
+
 def write_golden_segment(path: Path) -> Path:
     """A real segment that holds GOLDEN_FILES."""
     manifest = path.with_suffix(".manifest")
@@ -337,6 +346,7 @@ def test_admission_and_worker_share_one_open(fake_ursadb, tmp_path):
     entry = spec._asdict()
     opened = _count_opens(fake_ursadb)
     session = MagicMock()
+    answers(session, lambda *_: session.execute.return_value)
     session.execute.return_value.first.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
@@ -1103,8 +1113,8 @@ def test_a_miss_revokes_the_salt_its_pass_selected_with(
 def _wait_for_blocked(holder, thread):
     """Until `thread` waits for a lock of the connection `holder`."""
     waiting = text(
-        "SELECT count(*) FROM pg_stat_activity"
-        " WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+        "SELECT count(*) FROM pg_locks WHERE NOT granted"
+        " AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
     )
     deadline = time.monotonic() + 10
     while not holder.execute(waiting).scalar_one():
@@ -2018,7 +2028,12 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
         "default", more[-1], [ursadb_hunt.segment("g2", ids + more)]
     )
     racing = ursadb_hunt.submit()
-    with ursadb_hunt.db.session() as session:  # Committed under the pin.
+    with ursadb_hunt.db.session() as session:
+        # Under the pin, and not committed yet when the range would close.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": indexbackend.CATALOG_LOCK},
+        )
         session.execute(
             text(
                 "INSERT INTO catalogfile (id, agent_group, path, source)"
@@ -2026,8 +2041,11 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
             ),
             {"path": os.fsencode(late)},
         )
+        worker = threading.Thread(target=ursadb_hunt.drain)
+        worker.start()
+        _wait_for_blocked(session, worker)
         session.commit()
-    ursadb_hunt.drain()
+    worker.join()
     assert ursadb_hunt.db.get_job(racing).status == JobStatus.done
     assert ledger(ursadb_hunt.db, racing) == []
     ursadb_hunt.db.publish_generation(
@@ -2042,6 +2060,60 @@ def test_an_incomplete_run_closes_no_range(ursadb_hunt, fake_ursadb):
         0,
     )
     assert ursadb_hunt.matched(rerun) == {paths[1], str(late)}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "match SET catalog_file_id = NULL",
+        "jobdelivery SET candidate_ids = NULL",
+        """jobdelivery SET exceptions = '[[1, "timeout"]]'""",
+    ],
+)
+def test_a_range_without_a_verdict_for_each_file_is_dropped(
+    ursadb_hunt, fake_ursadb, monkeypatch, change
+):
+    """What a worker of an older release leaves, or a file that failed."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    assert ledger(db, job_id) == [(ids[-1], False, [])]
+    with db.session() as session:
+        session.execute(text(f"UPDATE {change}"))
+        session.commit()
+    dbmodule.Database._certify(db, ended)
+    assert ledger(db, job_id) == []
+
+
+def test_a_group_registered_twice_closes_its_range_once(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Two workers that start a new group together both add its row."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    with db.session() as session:
+        session.execute(
+            text(
+                "INSERT INTO agentgroup"
+                " (name, ursadb_url, plugins_spec, active_plugins)"
+                " SELECT name, ursadb_url, plugins_spec, active_plugins"
+                " FROM agentgroup WHERE name = 'default'"
+            )
+        )
+        session.execute(text("UPDATE jobdelivery SET exceptions = 'null'"))
+        session.commit()
+    assert dbmodule.Database._certify(db, ended)
+    ((last, closed, matched),) = ledger(db, job_id)
+    assert (last, closed, len(matched)) == (ids[-1], True, 1)
 
 
 def test_a_rule_admitted_before_the_ledger_is_run_local(
@@ -2388,6 +2460,29 @@ def test_a_match_dropped_before_the_ranges_close_is_no_verdict(
     assert hunt.matched(second) == set(paths[:1])
 
 
+def test_a_search_that_runs_again_gets_no_certificate_yet(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Kept live between its end and its certificate, with a file to add."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    more, _ = hunt.add_files([("b", b"HIT b")], stored=True)
+    both = [hunt.segment("g2", ids + more)]
+    db.publish_generation("default", more[-1], both)
+    db.keep_live(job_id, True)
+    for certified in False, True:
+        dbmodule.Database._certify(db, ended)
+        job = db.get_job(job_id)
+        assert (job.status == JobStatus.done) == certified
+        assert bool(job.certificate) == certified
+        hunt.drain()
+
+
 def test_a_pass_that_waits_for_its_search_holds_no_retire_lock(
     ursadb_hunt, fake_ursadb
 ):
@@ -2675,7 +2770,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
         result.all.return_value = [(2, 5, True, None)] if unindexed else []
         return result
 
-    session.execute.side_effect = read
+    answers(session, read)
     assert list(
         indexbackend.candidate_rows(
             session,
@@ -2771,7 +2866,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         return 1
 
     session.exec.side_effect = lookup
-    session.execute.side_effect = read
+    answers(session, read)
     agent.db.stage_batches.side_effect = stage
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [

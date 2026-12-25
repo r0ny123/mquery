@@ -341,6 +341,10 @@ def _search(db: Any, rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
             yarax_ruleset=admitted.ruleset_id,
             yarax_translator=plan.columns,
             lane=None,
+            # Selects here: a collection's rules come faster than workers
+            # select, and the searches of others would wait behind them.
+            # Certified at once: a daemon that stops has nothing waiting.
+            later=lambda certify: certify(0.0),
         )
     except Exception:
         logging.exception("Library search of %s", rule["name"])

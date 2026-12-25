@@ -116,7 +116,7 @@ def compile_bounded(
         slots.release()
 
 
-def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, str]:
+def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, Any]:
     return dict(
         source_sha256=yarax.source_sha256(raw_yara),
         engine_version=yarax.engine_version(),
@@ -413,7 +413,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
         translation = compiled.translation
         if translation is not None:
             _remember_translation(key, wanted, translation)
-        row = YaraxRuleset(
+        row = YaraxRuleset.model_construct(
             status="compiled",
             warnings=compiled.warnings,
             compiled_sha256=compiled.sha256,
@@ -424,7 +424,7 @@ def admit(db: Database, raw_yara: str) -> Admission:
         )
     except yarax.RuleRejected as exc:
         translation = None
-        row = YaraxRuleset(
+        row = YaraxRuleset.model_construct(
             status="rejected",
             error=str(exc),
             diagnostics=_stored(exc.diagnostics()),

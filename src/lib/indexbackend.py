@@ -556,11 +556,6 @@ ROWS_UP_TO = """
           AND id <= {last}
     ) AS t
 """
-_ROWS_UP_TO = text(
-    "SELECT files FROM ("
-    + ROWS_UP_TO.format(group=":group", last=":last")
-    + ") AS counted"
-)
 _KEEP_COUNT = text(
     "INSERT INTO catalogcount (agent_group, last_id, files, stored)"
     " SELECT :group, :last, files, stored FROM ("
@@ -568,12 +563,6 @@ _KEEP_COUNT = text(
     + ") AS counted WHERE :last - (SELECT coalesce(max(last_id), 0)"
     " FROM catalogcount WHERE agent_group = :group) >= :step"
 )
-
-
-def rows_up_to(session: Session, group: str, last: int) -> int:
-    """How many catalog rows the group has up to the id `last`."""
-    params = dict(group=group, last=last)
-    return session.connection().execute(_ROWS_UP_TO, params).scalar_one()
 
 
 def keep_count(session: Session, group: str, last: int) -> None:

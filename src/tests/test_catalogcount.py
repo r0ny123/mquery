@@ -167,15 +167,20 @@ def test_counts_what_a_walk_over_the_catalog_finds(
                 seen.update(row[1:6] for row in walked)
             for group in groups:
                 for upto in (0, last // 2, last, last + 9):
+                    where = dict(group=group, upto=upto)
+                    counted = indexbackend.ROWS_UP_TO.format(
+                        group=":group", last=":upto"
+                    )
                     assert (
-                        indexbackend.rows_up_to(session, group, upto)
+                        run(text(counted), where).all()
                         == run(
                             text(
-                                "SELECT count(*) FROM catalogfile"
+                                "SELECT count(*), count(source)"
+                                " FROM catalogfile"
                                 " WHERE agent_group = :group AND id <= :upto"
                             ),
-                            dict(group=group, upto=upto),
-                        ).scalar_one()
+                            where,
+                        ).all()
                     )
             session.rollback()
     assert len(seen) == 9  # Every kind of row there can be.
