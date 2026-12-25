@@ -836,11 +836,7 @@ def _serve(control: socket.socket) -> NoReturn:
     poll.register(control, select.POLLIN)
     running: Dict[int, Tuple[int, socket.socket, socket.socket]] = {}
     while True:
-        line, theirs = socket.socketpair()
-        pid = os.fork()
-        if not pid:
-            _child(theirs)
-        theirs.close()
+        pid, line = _fork()
         waiting = True
         while waiting:
             for fd, _ in poll.poll():
@@ -848,7 +844,13 @@ def _serve(control: socket.socket) -> NoReturn:
                     fds = socket.recv_fds(control, 1, 1)[1]
                     if not fds:
                         os.killpg(os.getpid(), signal.SIGKILL)
-                    socket.send_fds(line, [b"x"], fds)
+                    try:
+                        socket.send_fds(line, [b"x"], fds)
+                    except OSError:  # It was killed while it waited.
+                        os.waitpid(pid, 0)
+                        line.close()
+                        pid, line = _fork()
+                        socket.send_fds(line, [b"x"], fds)
                     request = socket.socket(fileno=fds[0])
                     for side in line, request:
                         running[side.fileno()] = pid, line, request
@@ -868,6 +870,15 @@ def _serve(control: socket.socket) -> NoReturn:
                         asked.send(b"\n%d" % code, socket.MSG_DONTWAIT)
                     asked.close()
                     end.close()
+
+
+def _fork() -> Tuple[int, socket.socket]:
+    line, theirs = socket.socketpair()
+    pid = os.fork()
+    if not pid:
+        _child(theirs)
+    theirs.close()
+    return pid, line
 
 
 def _child(line: socket.socket) -> NoReturn:
@@ -1706,4 +1717,7 @@ if __name__ == "__main__":
     translator_build()
     engine_version()  # The first look at the package takes 3 ms.
     if json.loads(sys.argv[1]) == list(_LOADED):
-        _serve(socket.socket(fileno=0))
+        try:
+            _serve(socket.socket(fileno=0))
+        finally:  # Its children don't outlive it.
+            os.killpg(os.getpid(), signal.SIGKILL)

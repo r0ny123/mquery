@@ -29,7 +29,6 @@ import resource
 import signal
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 from threading import Event, Timer
 from typing import (
@@ -66,8 +65,6 @@ ENV = (
     " SSL_CERT_DIR CURL_CA_BUNDLE GIT_SSL_CAINFO"
 ).split()
 POLL = 10.0
-# Certifies the searches that are done when _search returns, meanwhile.
-certifier = ThreadPoolExecutor(1)
 _T = TypeVar("_T")
 
 
@@ -346,7 +343,8 @@ def _search(db: Any, rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
             lane=None,
             # Selects here: a collection's rules come faster than workers
             # select, and the searches of others would wait behind them.
-            later=certifier.submit,
+            # Certified at once: a daemon that stops has nothing waiting.
+            later=lambda certify: certify(0.0),
         )
     except Exception:
         logging.exception("Library search of %s", rule["name"])

@@ -511,16 +511,20 @@ CERTIFY = Prepared(
                     AND last_id = b.reuse_floor AND closed LIMIT 1
             ), false)) AS raw
         FROM huntrange r
-        LEFT JOIN agentgroup a ON a.name = r.agent_group
-        LEFT JOIN jobagent b ON b.job_id = r.job_id AND b.agent_id = a.id
+        LEFT JOIN LATERAL (
+            SELECT reuse_floor FROM jobagent
+            JOIN agentgroup a ON a.id = agent_id
+            WHERE job_id = r.job_id AND a.name = r.agent_group LIMIT 1
+        ) AS b ON true
         CROSS JOIN LATERAL (
             SELECT coalesce(bool_and(
                     candidate_ids IS NOT NULL
-                    AND coalesce(json_array_length(exceptions), 0) = 0
+                    AND coalesce(CAST(exceptions AS text), 'null')
+                        IN ('null', '[]')
                 ), true) AS plain,
                 coalesce(bool_and(coalesce(exact, false)), true) AS exact
-            FROM jobdelivery
-            WHERE job_id = r.job_id AND agent_id = a.id
+            FROM jobdelivery JOIN agentgroup a ON a.id = agent_id
+            WHERE job_id = r.job_id AND a.name = r.agent_group
                 AND part <> {SELECT_PART}
         ) AS d
         WHERE r.job_id = ANY(CAST(:works AS int[])) AND NOT r.closed
@@ -1111,13 +1115,13 @@ class Database:
             if passing := set(job_ids) - idle:
                 self._catch_up(passing)
 
-    def _certify_ended(self) -> None:
+    def _certify_ended(self, pause: float = CERTIFY_PAUSE) -> None:
         """Certify the searches that submissions finished, all that wait.
-        A burst waits for CERTIFY_PAUSE between two rounds: a round for
-        many takes little longer than for one."""
+        A burst waits for the `pause` between two rounds: a round for many
+        takes little longer than for one."""
         if not self._ended:
             return
-        sleep(max(0.0, self._certified + CERTIFY_PAUSE - monotonic()))
+        sleep(max(0.0, self._certified + pause - monotonic()))
         waiting = [self._ended.popleft() for _ in range(len(self._ended))]
         if not self._certify(waiting) and len(waiting) > 1:
             for job_id in waiting:  # Only one that fails goes without.

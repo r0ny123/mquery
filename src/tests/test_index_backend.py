@@ -2089,6 +2089,33 @@ def test_a_range_without_a_verdict_for_each_file_is_dropped(
     assert ledger(db, job_id) == []
 
 
+def test_a_group_registered_twice_closes_its_range_once(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    """Two workers that start a new group together both add its row."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT a")], stored=True)
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    ended = []
+    monkeypatch.setattr(db, "_certify", ended.extend)
+    job_id = hunt.submit()
+    hunt.drain()
+    with db.session() as session:
+        session.execute(
+            text(
+                "INSERT INTO agentgroup"
+                " (name, ursadb_url, plugins_spec, active_plugins)"
+                " SELECT name, ursadb_url, plugins_spec, active_plugins"
+                " FROM agentgroup WHERE name = 'default'"
+            )
+        )
+        session.execute(text("UPDATE jobdelivery SET exceptions = 'null'"))
+        session.commit()
+    assert dbmodule.Database._certify(db, ended)
+    ((last, closed, matched),) = ledger(db, job_id)
+    assert (last, closed, len(matched)) == (ids[-1], True, 1)
+
+
 def test_a_rule_admitted_before_the_ledger_is_run_local(
     ursadb_hunt, fake_ursadb
 ):

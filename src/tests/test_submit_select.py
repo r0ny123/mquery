@@ -114,7 +114,6 @@ def test_a_library_rule_set_waits_for_no_worker_to_select(small):
     library.save(small.db, {"r": MISS}, "admin")
     assert library.search_pending(small.db)
     assert small.db.lease("default") is None
-    library.certifier.submit(int).result()
     found = library.listing(small.db, None, True)["rules"][0]["search"]
     job = small.db.get_job(found["job"])
     assert job.status == JobStatus.done and job.certificate["coverage_ok"]

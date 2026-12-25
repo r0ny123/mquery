@@ -112,6 +112,16 @@ def test_children_end_with_the_server(tmp_path, monkeypatch):
         wait_for(0, forker)
 
 
+def test_a_dead_waiting_child_is_replaced(forker):
+    (waiting,) = set(wait_for(2, forker)) - {forker}
+    os.kill(waiting, signal.SIGKILL)
+    while group(forker)[waiting] != "Z":
+        time.sleep(0.01)
+    assert yarax.compile_isolated(RULE).blob
+    assert yarax._forker[0].pid == forker
+    assert "Z" not in wait_for(2, forker).values()
+
+
 def test_a_dead_forker_is_replaced(forker):
     os.kill(forker, signal.SIGKILL)
     yarax._forker[0].wait()
