@@ -70,6 +70,11 @@ RECHECK_LIMIT = 1000
 # right after it ends (a shared sweep has none), and for its canary audits.
 CERTIFY_SECONDS = 600
 AUDIT_SECONDS = 86400
+# How long one of the newest generations is kept once it is replaced: after
+# a merge it holds a second copy of the index.
+ROLLBACK_SECONDS = 86400
+COLLECT_SECONDS = 3600.0
+MERGE_HOLD_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -276,6 +281,10 @@ def _clean_staging(staging: Path, *keys: str) -> None:
 # leave hundreds of tiny segments, each with its own fixed overhead.
 SMALL_MERGE_COUNT = 4
 SMALL_MERGE_BYTES = 1 << 30
+# The same when no new files wait: a merged index is a fifth smaller and a
+# rule's first search of it takes half the time. Larger segments wait for
+# min_merge, so that files are not written over and over.
+IDLE_MERGE_BYTES = 64 << 30
 # New files are indexed during a merge until min_merge times this many
 # segments are of its size class or smaller: each costs a rule's first
 # search about 1.4 ms.
@@ -286,12 +295,14 @@ MERGE_RETRY = 60.0
 
 
 def compaction_inputs(
-    specs: List[SegmentSpec], min_merge: int
+    specs: List[SegmentSpec],
+    min_merge: int,
+    early_bytes: int = SMALL_MERGE_BYTES,
 ) -> List[SegmentSpec]:
     """Pick the first full size class in manifest order. Each class
     covers a factor of two in on-disk bytes. With none full, pick the
     smallest class that holds SMALL_MERGE_COUNT segments of under
-    SMALL_MERGE_BYTES in all."""
+    `early_bytes` in all."""
     classes: dict[int, list[SegmentSpec]] = {}
     sizes: dict[str, int] = {}
     for spec in specs:
@@ -307,7 +318,7 @@ def compaction_inputs(
     for _, group in sorted(classes.items()):
         if (
             len(group) >= early
-            and sum(sizes[spec.path] for spec in group) < SMALL_MERGE_BYTES
+            and sum(sizes[spec.path] for spec in group) < early_bytes
         ):
             return group
     return []
@@ -766,24 +777,33 @@ def _merge(
     indexbackend.write_scrub_receipt(placed, None)
 
 
-def step(db: Database, agent_group: str, opts: Options) -> int:
+def step(
+    db: Database, agent_group: str, opts: Options, idle: bool = False
+) -> int:
     """Publish one compaction, and beside it the batches of new catalog
     files that wait, or else one such batch, each as the group's next
-    generation, then collect garbage. Gives the number of new files, 1 for a
+    generation, then collect garbage. When `idle` and without new files, do
+    a compaction that could wait. Gives the number of new files, 1 for a
     compaction, or 0 if there was nothing to do."""
     with group_lock(opts.data_dir, agent_group) as dirs:
         _, specs = _published(db, agent_group)
         opened = indexbackend.open_segments(specs)
-        merge: List[SegmentSpec] = []
-        for _, run in groupby(
-            zip(specs, opened, strict=True),
-            key=lambda entry: entry[1].chunking,
-        ):
-            merge = compaction_inputs(
-                [spec for spec, _ in run], opts.min_merge
+        runs = [
+            [spec for spec, _ in run]
+            for _, run in groupby(
+                zip(specs, opened, strict=True),
+                key=lambda entry: entry[1].chunking,
             )
-            if merge:
-                break
+        ]
+
+        def due(early_bytes: int) -> List[SegmentSpec]:
+            picked = (
+                compaction_inputs(run, opts.min_merge, early_bytes)
+                for run in runs
+            )
+            return next(filter(None, picked), [])
+
+        merge = due(SMALL_MERGE_BYTES)
         if merge:
             try:
                 _merge(db, agent_group, opts, dirs, merge)
@@ -793,9 +813,15 @@ def step(db: Database, agent_group: str, opts: Options) -> int:
                 raise
             return 1
         done, _ = _index_batch(db, agent_group, opts, dirs)
-        if not done:
-            _clean_staging(dirs[1])
-        return done
+        if done:
+            return done
+        _clean_staging(dirs[1])
+        # Leaves room for Postgres and for the merges of other groups.
+        room = shutil.disk_usage(dirs[0]).free // 4
+        if idle and (merge := due(min(IDLE_MERGE_BYTES, room))):
+            _merge(db, agent_group, opts, dirs, merge)
+            return 1
+        return 0
 
 
 def drain(db: Database, agent_group: str, opts: Options) -> int:
@@ -1064,12 +1090,17 @@ def _inode(path: str | Path) -> Tuple[int, int]:
 
 
 def gc_generations(
-    db: Database, agent_group: str, segments_dir: Path, keep: int
+    db: Database,
+    agent_group: str,
+    segments_dir: Path,
+    keep: int,
+    expire: bool = False,
 ) -> List[int]:
     """Delete the generations that are not current, among the newest
-    `keep`, or pinned by a search that needs it, then the files in
-    `segments_dir` that no remaining generation lists. Callers hold the
-    group lock. Gives the deleted generation numbers.
+    `keep` (with `expire`, only those not replaced for ROLLBACK_SECONDS),
+    or pinned by a search that needs it, then the files in `segments_dir`
+    that no remaining generation lists. Callers hold the group lock. Gives
+    the deleted generation numbers.
 
     An unfinished search needs its generation, and so does a done one, for
     a while, until its certificate is stored and its canary audits ran.
@@ -1096,7 +1127,22 @@ def gc_generations(
             .with_for_update()
         ).all()
         newest = sorted(gens, key=lambda g: g.generation, reverse=True)
-        keep_ids = {g.id for g in newest[:keep]}
+        kept = newest[:keep]
+        if expire:
+            # By the last generation published over it (there are several
+            # after a rollback), or the next one if that is deleted.
+            replaced = {
+                old.generation: new.published_ns
+                for new, old in zip(newest, newest[1:], strict=False)
+            }
+            replaced |= {g.previous: g.published_ns for g in reversed(newest)}
+            limit = time_ns() - ROLLBACK_SECONDS * 10**9
+            kept = [
+                g
+                for g in kept
+                if (replaced.get(g.generation) or limit) >= limit
+            ]
+        keep_ids = {g.id for g in kept}
         keep_ids |= {g.id for g in gens if g.current}
         ended_ago = db._clock(session) - col(Job.finished)
         needed = or_(
@@ -1329,12 +1375,14 @@ def indexer_main(
 ) -> None:
     db = Database()
 
-    def collect() -> None:
+    def collect(expire: bool = False) -> None:
         # What a killed or failed step left could fill the disk before one
         # publishes.
         try:
             with group_lock(opts.data_dir, group_id) as (segments, _, _):
-                gc_generations(db, group_id, segments, opts.keep_generations)
+                gc_generations(
+                    db, group_id, segments, opts.keep_generations, expire
+                )
         except Exception:
             logging.exception("Collecting garbage of %s failed", group_id)
 
@@ -1346,6 +1394,7 @@ def indexer_main(
     waiter = jobqueue.Waiter(db.engine, jobqueue.FILES_ADDED)
     delay = poll_interval
     worked = -poll_interval
+    idle, merge_after, collected = False, 0.0, monotonic()
     while True:
         try:
             scrubber.tick()
@@ -1353,7 +1402,8 @@ def indexer_main(
             logging.exception("Scrubbing %s failed", group_id)
         try:
             started = monotonic()
-            did_work = step(db, group_id, opts)
+            did_work = step(db, group_id, opts, idle)
+            idle = not did_work and monotonic() >= merge_after
             delay = poll_interval
             if did_work:
                 # Of many files added at once no batch has to wait.
@@ -1362,10 +1412,16 @@ def indexer_main(
                 continue
         except Exception:
             logging.exception("Indexing %s failed", group_id)
+            if idle:  # It may be the merge, and that could wait.
+                idle, merge_after = False, monotonic() + MERGE_HOLD_SECONDS
             delay = min(delay * 2, 300.0)
             sleep(delay)
             collect()
             continue
+        if monotonic() - collected >= COLLECT_SECONDS:
+            collected = monotonic()
+            # Not after a failed step: that may need a rollback.
+            collect(expire=True)
         waiter.wait(delay)
         # Files added one by one still share a segment per interval.
         sleep(max(0.0, worked + poll_interval - monotonic()))

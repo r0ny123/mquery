@@ -548,9 +548,7 @@ def test_compacts_compatible_segment_runs(
     assert ursadb.select(paths, ir) == (before, True)
 
 
-def test_small_size_classes_merge_early_and_a_trickle_stays_small(
-    monkeypatch,
-):
+def test_small_size_classes_merge_early_and_a_trickle_stays_small():
     def spec(size, n=0):
         return indexbackend.SegmentSpec(f"/s{n}", "a" * 64, size)
 
@@ -567,11 +565,11 @@ def test_small_size_classes_merge_early_and_a_trickle_stays_small(
 
     # A year of a trickle: 100 files (100 MiB) in one segment a day, or
     # 20 MiB a day in hourly segments.
-    def peak_live(per_day, day_mib):
+    def peak_live(per_day, day_mib, early=indexer.SMALL_MERGE_BYTES):
         live, peak, written = [], 0, 0
         for n in range(365 * per_day):
             live.append(spec(day_mib * mib // per_day, n))
-            while merge := indexer.compaction_inputs(live, 32):
+            while merge := indexer.compaction_inputs(live, 32, early):
                 for segment in merge:
                     live.remove(segment)
                 merged = sum(s.size for s in merge)
@@ -584,8 +582,11 @@ def test_small_size_classes_merge_early_and_a_trickle_stays_small(
     assert peak_live(1, 100) <= 36
     assert peak_live(24, 20) <= 36
     assert peak_live(100, 10) <= 36  # a segment per file
-    monkeypatch.setattr(indexer, "SMALL_MERGE_BYTES", 0)
-    assert peak_live(100, 10) > 80  # what it was before
+    # An indexer that is idle in between.
+    assert peak_live(1, 100, indexer.IDLE_MERGE_BYTES) <= 24
+    assert peak_live(100, 10, 0) > 80  # what it was before
+    large = [spec(20 << 30, n) for n in range(4)]
+    assert not indexer.compaction_inputs(large, 32, indexer.IDLE_MERGE_BYTES)
 
 
 @pytest.fixture
@@ -879,7 +880,7 @@ def test_scrubber_runs_on_its_own_cadence_under_constant_ingest(
     clock = [time.time()]
     steps = []
 
-    def busy_step(db, group, o):
+    def busy_step(db, group, o, idle):
         steps.append(1)
         clock[0] += 100
         if len(steps) == 30:
@@ -1074,7 +1075,7 @@ def test_publish_generation_prelock_and_chmod_guards(monkeypatch, tmp_path):
 def test_indexer_main_backs_off_on_errors(monkeypatch, tmp_path):
     calls, sleeps = [], []
 
-    def step(db, group, opts):
+    def step(db, group, opts, idle):
         calls.append(group)
         if len(calls) in (1, 2, 4):
             raise BackendError("boom")
@@ -1110,7 +1111,7 @@ def test_an_add_wakes_the_idle_indexer(
                 indexer.main(["add", "default", str(sample), "--force"])
             super().wait(timeout)
 
-    def step(db, group, opts):
+    def step(db, group, opts, idle):
         looks.append(clock[0])
         if len(looks) == len(worked):
             raise KeyboardInterrupt
@@ -2452,6 +2453,125 @@ def test_pin_does_not_wait_for_a_publish(ursadb_env):
     with ursadb_env.db.session() as session:
         scope = indexbackend.pin(session, "default")
     assert scope.generation_id not in (None, gen1.id)
+
+
+def test_when_an_indexer_merges_early_and_expires_generations(
+    monkeypatch, tmp_path
+):
+    """After an interval without work, an hour after a merge that failed,
+    and it never expires what a broken index may be rolled back to."""
+    clock, idles, expired = [0.0], [], []
+    results = iter([0, 1, 0, 0, "fail", 0, 0, 0, 0, None])
+
+    def step(db, group, opts, idle):
+        idles.append(idle)
+        result = next(results)
+        if result is None:
+            raise KeyboardInterrupt
+        if result == "fail":
+            raise BackendError("boom")
+        return result
+
+    def wait(self, seconds):
+        clock[0] += 1500
+
+    def gc(db, group, segments, keep, expire):
+        expired.append((len(idles), expire))
+
+    monkeypatch.setattr(indexer, "Database", MagicMock())
+    monkeypatch.setattr(indexer, "step", step)
+    monkeypatch.setattr(indexer, "gc_generations", gc)
+    monkeypatch.setattr(indexer, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(indexer, "sleep", lambda seconds: None)
+    monkeypatch.setattr(jobqueue.Waiter, "wait", wait)
+    monkeypatch.setattr(indexer.Scrubber, "tick", lambda self: None)
+    opts = indexer.Options(data_dir=str(tmp_path))
+    with pytest.raises(KeyboardInterrupt):
+        indexer.indexer_main("g", opts, 5.0, once=False)
+    assert idles == [False, True, False, True, True] + [False] * 4 + [True]
+    assert expired == [(0, False), (5, False), (6, True), (9, True)]
+
+
+def test_an_idle_indexer_merges_early(ursadb_env, monkeypatch):
+    """Segments too large to merge early wait while files are added. Once
+    none are, they are merged if the disk has room, and new files still go
+    first."""
+    monkeypatch.setattr(indexer, "SMALL_MERGE_BYTES", 0)
+    db = ursadb_env.db
+    ursadb_env.add_files([(f"g{i}", f"VAL_{i}".encode()) for i in range(4)])
+    opts = ursadb_env.opts(batch_size=1)
+    assert indexer.drain(db, "default", opts) == 4
+
+    def segments():
+        manifest = _current(db).manifest
+        return len(indexbackend.parse_manifest(manifest))
+
+    total = sum(
+        spec.size
+        for spec in indexbackend.parse_manifest(_current(db).manifest)
+    )
+    usage = shutil.disk_usage(ursadb_env.data_dir)
+    with monkeypatch.context() as full:
+        full.setattr(
+            shutil, "disk_usage", lambda _: usage._replace(free=2 * total)
+        )
+        assert not indexer.step(db, "default", opts, idle=True)
+    ursadb_env.add_files([("g4", b"VAL_4")])
+    assert indexer.step(db, "default", opts, idle=True)
+    assert segments() == 5
+    assert not indexer.step(db, "default", opts)
+    assert indexer.step(db, "default", opts, idle=True)
+    assert segments() == 1
+    assert not indexer.step(db, "default", opts, idle=True)
+    job = ursadb_env.submit('rule r { strings: $a = "VAL_" condition: $a }')
+    ursadb_env.drain_jobs()
+    assert len(ursadb_env.matched(job)) == 5
+
+
+def test_a_replaced_generation_expires_after_a_day(ursadb_env, monkeypatch):
+    monkeypatch.setattr(indexer, "SMALL_MERGE_BYTES", 0)
+    db = ursadb_env.db
+    ursadb_env.add_files([(f"g{i}", f"VAL_{i}".encode()) for i in range(2)])
+    opts = ursadb_env.opts(batch_size=1)
+    indexer.drain(db, "default", opts)
+    segments, _ = indexer.group_dirs(opts.data_dir, "default")
+
+    def kept(hours, expire=True):
+        """When all generations were published `hours` ago."""
+        with db.session() as session:
+            session.execute(
+                update(IndexGeneration).values(
+                    published_ns=time.time_ns() - hours * 3600 * 10**9
+                )
+            )
+            session.commit()
+        indexer.gc_generations(db, "default", segments, 3, expire)
+        with db.session() as session:
+            return sorted(session.exec(select(IndexGeneration.generation)))
+
+    assert kept(25, expire=False) == [1, 2]
+    assert kept(23) == [1, 2]
+    assert kept(25) == [2]
+    ursadb_env.add_files([("g2", b"VAL_2"), ("g3", b"VAL_3")])
+    # The generation that replaced the pinned one is deleted first.
+    ursadb_env.submit('rule r { strings: $a = "VAL_" condition: $a }')
+    assert indexer.step(db, "default", opts) == 1
+    assert indexer.step(db, "default", opts) == 1
+    assert kept(25) == [2, 4]
+    ursadb_env.drain_jobs()
+    with db.session() as session:
+        session.execute(delete(JobAgent))
+        session.commit()
+    assert kept(25) == [4]
+    # The one current until now stays, whatever was published over it once.
+    ursadb_env.add_files([("g4", b"VAL_4")])
+    indexer.drain(db, "default", opts)
+    indexer.rollback_generation(db, "default", 4)
+    assert kept(25) == [4, 5]
+    ursadb_env.add_files([("g5", b"VAL_5")])
+    assert indexer.step(db, "default", opts) == 1
+    indexer.gc_generations(db, "default", segments, 3, expire=True)
+    assert indexer.rollback_generation(db, "default").generation == 4
 
 
 def test_pin_aware_gc_keeps_pinned_and_deletes_when_finished(ursadb_env):
