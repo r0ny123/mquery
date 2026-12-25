@@ -117,35 +117,48 @@ def test_a_submission_takes_over_verdicts(small):
     assert job.certificate["coverage_ok"]
 
 
+def batches(hunt):
+    """Search for HIT: the files in each batch, and the matches."""
+    job_id = hunt.submit(HIT)
+    hunt.drain()
+    found = [m["meta"] for m in hunt.db.get_job_matches(job_id).matches]
+    assert len(found) == hunt.db.get_job(job_id).files_matched
+    with hunt.db.engine.connect() as connection:
+        counts = connection.execute(
+            text(
+                "SELECT array_agg(d.count ORDER BY part) FROM jobdelivery d "
+                "JOIN job ON job_id = internal_id "
+                "WHERE part >= 0 AND job.id = :job"
+            ),
+            {"job": job_id},
+        ).scalar_one()
+    certified(hunt, job_id)
+    return counts, sorted(m["sha256"]["display_text"] for m in found)
+
+
 def test_a_repeat_has_few_batches(small, monkeypatch):
     """Its files have verdicts from before, so next to none are scanned. A
     file it is the first to scan says nothing about the others."""
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
-
-    def batches(rule=HIT):
-        job_id = small.submit(rule)
-        small.drain()
-        found = [m["meta"] for m in small.db.get_job_matches(job_id).matches]
-        assert len(found) == small.db.get_job(job_id).files_matched
-        with small.db.engine.connect() as connection:
-            counts = connection.execute(
-                text(
-                    "SELECT array_agg(d.count ORDER BY part) FROM jobdelivery d "
-                    "JOIN job ON job_id = internal_id "
-                    "WHERE part >= 0 AND job.id = :job"
-                ),
-                {"job": job_id},
-            ).scalar_one()
-        certified(small, job_id)
-        return counts, sorted(m["sha256"]["display_text"] for m in found)
-
     small.add_files([(f"raw{i}", b"HIT! %d" % i) for i in range(6)])
     time.sleep(0.05)
-    first, found = batches()
+    first, found = batches(small)
     assert (first, len(found)) == ([2, 2, 2, 2, 2], 9)
-    assert batches() == ([7], found)
+    assert batches(small) == ([7], found)
     small.add_files([("late", b"HIT! late")])
-    assert batches()[0] == [2, 2, 2, 2]
+    assert batches(small)[0] == [2, 2, 2, 2]
+
+
+def test_a_repeat_is_not_spread(small, monkeypatch):
+    """Workers with nothing to scan would only wait for each other."""
+    monkeypatch.setattr(dbmodule, "SPREAD_MIN_BYTES", 1)
+    three = staticmethod(lambda *_, **__: 3)
+    monkeypatch.setattr(dbmodule.Database, "_live_workers", three)
+    small.add_files([(f"raw{i}", b"HIT! %d" % i) for i in range(6)])
+    time.sleep(0.05)
+    first, found = batches(small)
+    assert (len(first), sum(first), len(found)) == (3, 10, 9)
+    assert batches(small) == ([7], found)
 
 
 def test_a_submission_waits_for_a_revocation_in_flight(small):

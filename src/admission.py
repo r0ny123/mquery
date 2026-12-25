@@ -11,6 +11,7 @@ import threading
 from time import monotonic
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from sqlalchemy import bindparam
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select, update
 
@@ -18,6 +19,7 @@ from . import translator
 from .config import app_config
 from .db import Database
 from .lib import rulespeed, yarax
+from .lib.prepared import Prepared
 from .models.yarax import YaraxJob, YaraxRuleset
 
 
@@ -123,20 +125,37 @@ def _ruleset_key(raw_yara: str, opts: yarax.Options) -> Dict[str, str]:
     )
 
 
-def _known(db: Database, key: Dict[str, str]) -> Optional[YaraxRuleset]:
-    # An old verdict can still admit a search without a ledger identity.
-    build = col(YaraxRuleset.engine_build_hash)
+# The verdict on a rule, and its translation by the latest search that has
+# one. An old verdict can still admit a search without a ledger identity.
+_build = col(YaraxRuleset.engine_build_hash)
+_KNOWN = Prepared(
+    "known",
+    select(
+        YaraxRuleset,
+        select(YaraxJob.translation)
+        .where(YaraxJob.ruleset_id == YaraxRuleset.id)
+        .where(YaraxJob.translator_key == bindparam("translator"))
+        .where(col(YaraxJob.translation).is_not(None))
+        .order_by(col(YaraxJob.job_id).desc())
+        .limit(1)
+        .label("translation"),
+    )
+    .where(YaraxRuleset.source_sha256 == bindparam("source_sha256"))
+    .where(YaraxRuleset.engine_version == bindparam("engine_version"))
+    .where(YaraxRuleset.options == bindparam("options"))
+    .where((_build == bindparam("engine_build_hash")) | _build.is_(None))
+    .order_by(_build.is_(None))
+    .limit(1),
+)
+
+
+def _known(
+    db: Database, key: Dict[str, str], wanted: yarax.TranslateRequest
+) -> Tuple[Optional[YaraxRuleset], Any]:
+    params = dict(key, translator=translator.request_key(wanted))
     with db.session() as session:
-        return session.exec(
-            select(YaraxRuleset)
-            .filter_by(
-                source_sha256=key["source_sha256"],
-                engine_version=key["engine_version"],
-                options=key["options"],
-            )
-            .where((build == key["engine_build_hash"]) | build.is_(None))
-            .order_by(build.is_(None))
-        ).first()
+        found: Any = _KNOWN(session, **params).first()
+        return found or (None, None)
 
 
 # What may come before the first rule: blanks, comments, imports and
@@ -184,12 +203,14 @@ def check(db: Database, raw_yara: str) -> Checked:
     the translation of a rule that compiles, if there is one in time."""
     opts = options()
     wanted = translator.request(opts)
-    known = _known(db, _ruleset_key(raw_yara, opts))
+    known, earlier = _known(db, _ruleset_key(raw_yara, opts), wanted)
 
     def translated() -> Optional[yarax.Translation]:
         if known is None or known.status != "compiled":
             return None
-        return translate_known(db, raw_yara, opts, wanted, known, _check_slot)
+        return translate_known(
+            raw_yara, opts, wanted, known, earlier, _check_slot
+        )
 
     if known is not None and _explained(known):
         return _shown(known.diagnostics or {}), translated()
@@ -363,14 +384,16 @@ def admit(db: Database, raw_yara: str) -> Admission:
         _unavailable_until.pop(stale, None)
     wanted = translator.request(opts)
     tkey = translator.request_key(wanted)
-    known = _known(db, key)
+    known, earlier = _known(db, key, wanted)
     if known is not None:
         translation = None
         stale = known.status == "compiled" and known.imports is None
         if stale or not _explained(known):
             _backfill(db, raw_yara, known)
         if known.status == "compiled":
-            translation = translate_known(db, raw_yara, opts, wanted, known)
+            translation = translate_known(
+                raw_yara, opts, wanted, known, earlier
+            )
             if translation is None:
                 return Admission(unavailable=BUSY)
         return Admission(
@@ -415,13 +438,12 @@ def admit(db: Database, raw_yara: str) -> Admission:
         return Admission(unavailable=str(exc))
     finally:
         slots.release()
-    error = row.error
     with db.session() as session:
-        session.add(row)
         try:
+            id = db.add_row(session, row)
             session.commit()
             return Admission(
-                row.id, error, None, translation, tkey, slow=_slow(row)
+                id, row.error, None, translation, tkey, slow=_slow(row)
             )
         except IntegrityError:
             # Someone submitted the same rule at the same moment.
@@ -457,40 +479,29 @@ def _remember_translation(
 
 
 def translate_known(
-    db: Database,
     raw_yara: str,
     opts: yarax.Options,
     wanted: yarax.TranslateRequest,
     ruleset: YaraxRuleset,
+    earlier: Any,
     slots: Optional[threading.BoundedSemaphore] = None,
 ) -> Optional[yarax.Translation]:
     """Translation of a rule that YARA-X compiled on an earlier submit,
     or None when too many compiles are running to ask for one.
 
-    An earlier job of the same ruleset, translated the same way, already
-    has it. Otherwise the translator runs in the compile child, under
-    the same limits and the same cap on children running at once.
+    An `earlier` job of the same ruleset, translated the same way, may
+    already have it. Otherwise the translator runs in the compile child,
+    under the same limits and the same cap on children running at once.
     """
-    with db.session() as session:
-        earlier = session.exec(
-            select(YaraxJob)
-            .where(YaraxJob.ruleset_id == ruleset.id)
-            .where(YaraxJob.translator_key == translator.request_key(wanted))
-            .where(col(YaraxJob.translation).is_not(None))
-            .order_by(col(YaraxJob.job_id).desc())
-        ).first()
     if (
         earlier is not None
-        and (
-            earlier.translation.get("combined") is None
-            or "combined_ir" in earlier.translation
-        )
+        and (earlier.get("combined") is None or "combined_ir" in earlier)
         and all(
             not rule.get("omitted") or "has_literal" in rule
-            for rule in earlier.translation.get("rules", [])
+            for rule in earlier.get("rules", [])
         )
     ):
-        return yarax.Translation(result=earlier.translation)
+        return yarax.Translation(result=earlier)
     key = dict(
         source_sha256=ruleset.source_sha256,
         engine_build_hash=ruleset.engine_build_hash or "",

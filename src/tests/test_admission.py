@@ -216,6 +216,13 @@ def test_compiler_that_cannot_be_started_is_unavailable(env, monkeypatch):
     assert "could not start" in admission.admit(env.db, RULE).unavailable
 
 
+def test_no_verdict_is_kept_of_an_engine_installed_meanwhile(env, monkeypatch):
+    """The compile child runs the new one, and the key names the old."""
+    monkeypatch.setattr(yarax, "_LOADED", (0,))
+    assert "restart" in admission.admit(env.db, RULE).unavailable
+    assert env.rows(YaraxRuleset) == []
+
+
 def test_a_submission_waits_for_a_compile_to_end(env, monkeypatch):
     configure(monkeypatch, compile_concurrency=1)
     slots = admission.compile_slots()
@@ -258,6 +265,24 @@ def test_compiles_in_flight_are_bounded(env, monkeypatch):
         assert admission.admit(env.db, RULE).unavailable == admission.BUSY
     finally:
         admission.compile_slots().release()
+
+
+def test_legacy_admission_uses_cached_translation_when_compiles_are_busy(
+    env, monkeypatch
+):
+    submit(env, monkeypatch, RULE)
+    with env.db.session() as session:
+        for ruleset in session.exec(select(YaraxRuleset)).all():
+            ruleset.engine_build_hash = None
+        session.commit()
+    busy = SimpleNamespace(acquire=lambda **_: False)
+    monkeypatch.setattr(admission, "compile_slots", lambda: busy)
+    result = admission.admit(env.db, RULE)
+    assert result.unavailable is None
+    ((ruleset,), (link,)) = env.rows(YaraxRuleset), env.rows(YaraxJob)
+    assert result.ruleset_id == ruleset.id == link.ruleset_id
+    assert ruleset.engine_build_hash is None
+    assert result.translation.result == link.translation
 
 
 def test_compile_child_has_a_cpu_limit(monkeypatch):

@@ -337,7 +337,7 @@ def test_admission_and_worker_share_one_open(fake_ursadb, tmp_path):
     entry = spec._asdict()
     opened = _count_opens(fake_ursadb)
     session = MagicMock()
-    session.get.return_value = SimpleNamespace(
+    session.execute.return_value.first.return_value = SimpleNamespace(
         agent_group="default",
         watermark=1,
         file_count=1,
@@ -1564,11 +1564,11 @@ def test_a_rerun_scans_only_raw_files_that_changed(
     assert set(seen) == set(paths)
 
 
-def test_one_batch_finds_that_no_search_came_before(
+def test_batches_ask_only_for_earlier_verdicts_there_are(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
-    """The others of that search don't ask again. Those of the next one,
-    which has its verdicts, all do."""
+    """None of the first search does. Those of the next one, which has its
+    verdicts, all do."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
     for size in "BATCH_SIZE", "STREAM_BATCH_FILES", "SWEEP_BATCH_FILES":
         monkeypatch.setattr(dbmodule, size, 1)
@@ -1588,10 +1588,42 @@ def test_one_batch_finds_that_no_search_came_before(
     monkeypatch.setattr(reuse, "earlier", spy)
     hunt.submit(SCAN_ALL)
     hunt.drain()
-    assert (asked, seen) == ([0], paths)
+    assert (asked, seen) == ([], paths)
     hunt.submit(SCAN_ALL)
     hunt.drain()
-    assert (asked[1:], seen) == ([0, 1, 2], paths)
+    assert (asked, seen) == ([0, 1, 2], paths)
+
+
+def revoke(session, range):
+    """As a canary does that found a miss in it."""
+    ledger = "plan_hash", "engine_build_hash", "translator_key", "index_salt"
+    same = {key: getattr(range, key) for key in (*ledger, "agent_group")}
+    session.add(HuntRevocation(seq=range.closed_seq + 1, **same))
+
+
+def test_a_miss_of_one_rule_leaves_the_verdicts_of_others(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([("a", b"HIT a"), ("b", b"no")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    missed = SCAN_ALL.replace("all_of", "missed")
+    seen = scans(monkeypatch)
+    for rule in SCAN_ALL, missed:
+        hunt.submit(rule)
+        hunt.drain()
+    with db.session() as session:
+        last = select(HuntRange).order_by(col(HuntRange.closed_seq).desc())
+        revoke(session, session.exec(last).first())
+        session.commit()
+    seen.clear()
+    hunt.submit(missed)
+    hunt.drain()
+    assert seen == paths
+    hunt.submit(SCAN_ALL)
+    hunt.drain()
+    assert seen == paths
 
 
 @pytest.mark.parametrize(
@@ -1622,21 +1654,7 @@ def test_a_raw_verdict_needs_proof_of_its_file(
         if case == "old":
             range.raw = None
         if case == "revoked":
-            session.add(
-                HuntRevocation(
-                    seq=range.closed_seq + 1,
-                    **{
-                        key: getattr(range, key)
-                        for key in (
-                            "plan_hash",
-                            "engine_build_hash",
-                            "translator_key",
-                            "index_salt",
-                            "agent_group",
-                        )
-                    },
-                )
-            )
+            revoke(session, range)
         session.commit()
     if case == "unlike":
         monkeypatch.setattr(reuse, "vouches", lambda *_: False)
@@ -1955,9 +1973,11 @@ def test_a_range_counts_the_rows_its_pin_covers(ursadb_hunt, fake_ursadb):
     )
     with db.session() as session:
         pin = indexbackend.pin(session, "default")
-        assert indexbackend.covered_rows(
-            session, "default", pin.generation_id, ids[3]
-        ) == len(ids)
+        scope = dict(
+            group="default", generation=pin.generation_id, tail=ids[3]
+        )
+        covered = text(indexbackend.COVERED_ROWS)
+        assert session.execute(covered, scope).scalar() == len(ids)
         session.execute(
             text(
                 "INSERT INTO catalogfile (id, agent_group, path, source)"
@@ -1965,9 +1985,7 @@ def test_a_range_counts_the_rows_its_pin_covers(ursadb_hunt, fake_ursadb):
             ),
             {"id": 0, "path": b"below"},
         )
-        assert indexbackend.covered_rows(
-            session, "default", pin.generation_id, ids[3]
-        ) == len(ids)
+        assert session.execute(covered, scope).scalar() == len(ids)
         session.commit()
     job = ursadb_hunt.submit()
     ursadb_hunt.drain()
@@ -2639,7 +2657,7 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
 ):
     monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
     session = MagicMock()
-    session.get.return_value = IndexGeneration(
+    generation = IndexGeneration(
         agent_group="default",
         generation=1,
         watermark=2,
@@ -2649,16 +2667,15 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
     )
     fake_ursadb.select = lambda *args: ([], True)
 
-    def lookup(query):
+    def read(query, params={}):
         result = MagicMock()
-        ids = query.compile().params.values()
-        result.all.return_value = (
-            [(2, "unindexed", True, True, False)] if [2] in ids else []
-        )
+        result.first.return_value = generation
+        result.one.return_value = (1, 17)
+        unindexed = params.get("ids") == [2]
+        result.all.return_value = [(2, 5, True, None)] if unindexed else []
         return result
 
-    session.exec.side_effect = lookup
-    session.execute.return_value.one.return_value = (1, 17)
+    session.execute.side_effect = read
     assert list(
         indexbackend.candidate_rows(
             session,
@@ -2667,9 +2684,8 @@ def test_narrow_select_and_pricing_include_unindexed_ids(
             2,
             '{"lit":"484954"}',
             None,
-            CatalogFile.path,
         )
-    ) == ["unindexed"]
+    ) == [(2, 5)]
     packed = MagicMock(wraps=fake_ursadb.select_ids)
     count = MagicMock(wraps=fake_ursadb.select_count)
     monkeypatch.setattr(fake_ursadb, "select_ids", packed)
@@ -2691,13 +2707,13 @@ def test_narrow_select_stages_before_the_next_id_chunk(
     monkeypatch.setattr(indexbackend, "open_segments", lambda *args, **kw: [])
     fake_ursadb.select = lambda *args: ([1, 3, 4, 5, 6], True)
     catalog = {
-        1: ("raw", True, True, False),
-        2: ("unindexed", True, True, False),
-        3: ("matched before", True, False, True),
-        4: ("active", True, True, False),
-        5: ("retired", False, False, False),
-        6: ("active again", True, True, False),
-        7: ("tail", True, True, False),
+        1: ("raw", True, None),
+        2: ("unindexed", True, None),
+        3: ("matched before", True, True),
+        4: ("active", True, None),
+        5: ("retired", False, None),
+        6: ("active again", True, None),
+        7: ("tail", True, None),
     }
     events = []
     agent = MagicMock(group_id="default")
@@ -2728,23 +2744,26 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         engine_build_hash="build",
         translator_key=None,
     )
-    session.get.side_effect = lambda model, id: (
-        admitted if model is YaraxJob else generation
-    )
+    session.get.return_value = admitted
 
     def lookup(query):
         result = MagicMock()
-        params = list(query.compile().params.values())
         if "yaraxjob" in str(query):
             result.first.return_value = admitted
-            return result
-        if "jobdataset" in str(query):  # The select's group binding.
+        else:  # The select's group binding.
             result.one.return_value = (1, None)
-            return result
-        ids = next((p for p in params if isinstance(p, list)), [7])
-        rows = [(i, *catalog[i]) for i in ids]
-        result.all.return_value = rows
-        events.append(("look up", ids))
+        return result
+
+    def read(query, params={}):
+        result = MagicMock()
+        result.first.return_value = generation
+        # The closing order the search began at, and a worker that keeps
+        # bytes.
+        result.one.return_value = (0, None)
+        if "tail" in params or "ids" in params:
+            ids = params.get("ids", [7])
+            result.all.return_value = [(i, *catalog[i]) for i in ids]
+            events.append(("look up", ids))
         return result
 
     def stage(job, token, part, start, files):
@@ -2752,8 +2771,7 @@ def test_narrow_select_stages_before_the_next_id_chunk(
         return 1
 
     session.exec.side_effect = lookup
-    # The closing order the search began at, and a worker that keeps bytes.
-    session.execute.return_value.one.return_value = (0, None)
+    session.execute.side_effect = read
     agent.db.stage_batches.side_effect = stage
     indexbackend.select_dataset(agent, claim, lambda: None, 2)
     assert events == [

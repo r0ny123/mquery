@@ -36,7 +36,7 @@ from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
 from ..models.match import NewMatch, match_row
 from ..schema import QueryRequestSchema
-from .conftest import reset_database
+from .conftest import move_clock, reset_database
 from .test_auth import parse_metrics, request
 
 # Every sample holds "candidate". A rule that needs it narrows: its select
@@ -112,12 +112,7 @@ def hunt(database_url, monkeypatch, tmp_path):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 50)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 50)
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 0)
-    real_clock = Database._clock
-    monkeypatch.setattr(
-        Database,
-        "_clock",
-        lambda self, session: real_clock(self, session) + state.clock_ahead,
-    )
+    move_clock(db.engine, lambda now: f"{now} + {state.clock_ahead}")
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
     monkeypatch.setattr(scanworker, "scan", scan)
     monkeypatch.setattr(scanworker, "read_registered", lambda *_: None)
@@ -786,7 +781,7 @@ def test_search_nobody_takes_is_given_up(hunt, monkeypatch):
 # too slow, or it was taken for dead) cannot record anything.
 
 
-def test_stale_lease_cannot_record_a_batch(hunt):
+def test_stale_lease_cannot_record_a_batch(hunt, monkeypatch):
     hunt.files("a", 51)
     job_id = hunt.submit()
     hunt.run_one()  # select a
@@ -797,8 +792,11 @@ def test_stale_lease_cannot_record_a_batch(hunt):
     assert (fresh.part, fresh.files) == (stale.part, stale.files)
     assert fresh.token != stale.token
     # The stale holder runs and tries to record, before and after the
-    # new holder does: neither counts.
-    hunt.run(stale)
+    # new holder does: neither counts. Its matches are not even added, to
+    # be in the way of others that add the same ones.
+    with monkeypatch.context() as patch:
+        patch.setattr(Database, "_add_matches", None)
+        hunt.run(stale)
     assert hunt.db.get_job(job_id).files_processed == 0
     hunt.run(fresh)
     hunt.run(stale)
@@ -1330,6 +1328,7 @@ def test_the_matches_of_a_batch_stay_together(hunt):
     """In the list, whatever workers add at the same time."""
     hunt.files("a", 1)
     job_id = hunt.submit()
+    token = hunt.lease().token
     start = threading.Barrier(4)
     batches = [[f"{name}/{i}" for i in range(1500)] for name in "abcd"]
 
@@ -1337,7 +1336,7 @@ def test_the_matches_of_a_batch_stay_together(hunt):
         rows = [NewMatch(match_row(file, {}, ["r"], {})) for file in files]
         with hunt.db.session() as session:
             start.wait(10)
-            hunt.db._add_first(session, job_id, rows)
+            hunt.db._add_first(session, job_id, token, rows)
             session.commit()
 
     threads = [threading.Thread(target=add, args=(b,)) for b in batches]
@@ -2388,7 +2387,7 @@ def test_hunt_records_timeouts_once_under_the_current_lease(hunt, monkeypatch):
     assert step.attempts == 2
 
 
-def test_hunt_batch_reads_skip_unused_large_columns(hunt):
+def test_hunt_batch_reads_skip_unused_large_columns(hunt, monkeypatch):
     """Lock and vouch reads skip large columns they do not use."""
     hunt.files("a", 2)
     job_id = hunt.submit()
@@ -2426,7 +2425,12 @@ def test_hunt_batch_reads_skip_unused_large_columns(hunt):
         assert vouched is True
         assert not any("translation" in s for s in statements)
         assert not any("diagnostics" in s for s in statements)
-        assert len(statements) == 2
+        assert sum("EXECUTE" in s for s in statements) == 1
+
+        # The scan process may run a build that was installed meanwhile.
+        with monkeypatch.context() as patch, hunt.db.session() as session:
+            patch.setattr(yarax, "_LOADED", (0,))
+            assert reuse.vouches(session, scan_claim.job) is False
 
         # Mismatched engine build still returns False.
         with hunt.db.session() as session:

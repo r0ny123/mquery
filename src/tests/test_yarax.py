@@ -11,14 +11,13 @@ from types import SimpleNamespace
 import pytest
 import yara_x
 import zstandard
-from sqlmodel import Session, create_engine
+from sqlmodel import Session
 
 from .. import admission, reuse, scanworker, sweep
 from ..config import app_config
 from ..lib import filerecord, samples, yarax
 from ..lib.yarax import ERROR, INCOMPLETE, MATCH, NO_MATCH, TIMEOUT
 from ..models.job import Job
-from ..models.yarax import YaraxJob, YaraxRuleset
 from ..plugins import PluginManager
 
 RULES = """
@@ -790,7 +789,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -798,9 +797,9 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 
 
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]
@@ -811,7 +810,7 @@ def test_engine_build_distinguishes_rebuilds_of_the_same_version(
     tmp_path, monkeypatch
 ):
     native = tmp_path / "binding"
-    monkeypatch.setattr(yarax.metadata, "version", lambda _: "test-build")
+    monkeypatch.setattr(yarax, "_version", lambda: "test-build")
     monkeypatch.setattr(
         yarax.importlib,
         "import_module",
@@ -825,47 +824,6 @@ def test_engine_build_distinguishes_rebuilds_of_the_same_version(
         assert yarax.engine_build_hash() != first
     finally:
         yarax._engine_build_hash.cache_clear()
-
-
-def test_legacy_admission_uses_cached_translation_when_compiles_are_busy(
-    monkeypatch,
-):
-    engine = create_engine("sqlite://")
-    YaraxRuleset.metadata.tables["yaraxruleset"].create(engine)
-    YaraxJob.metadata.tables["yaraxjob"].create(engine)
-    db = SimpleNamespace(session=lambda: Session(engine))
-    opts = admission.options()
-    key = admission._ruleset_key(RULES, opts)
-    key.pop("engine_build_hash")
-    wanted = admission.translator.request(opts)
-    tkey = admission.translator.request_key(wanted)
-    cached = {"combined": "{}", "combined_ir": "all", "rules": []}
-    with db.session() as session:
-        ruleset = YaraxRuleset(status="compiled", imports=[], **key)
-        session.add(ruleset)
-        session.flush()
-        ruleset_id = ruleset.id
-        session.add(
-            YaraxJob(
-                job_id=1,
-                ruleset_id=ruleset_id,
-                translation=cached,
-                translator_key=tkey,
-            )
-        )
-        session.commit()
-
-    monkeypatch.setattr(
-        admission,
-        "compile_slots",
-        lambda: SimpleNamespace(acquire=lambda **_: False),
-    )
-    result = admission.admit(db, RULES)
-    assert result.unavailable is None
-    assert result.ruleset_id == ruleset_id
-    assert result.translation.result == cached
-    with db.session() as session:
-        assert session.get(YaraxRuleset, ruleset_id).engine_build_hash is None
 
 
 def test_search_reuse_refuses_unclassified_compiled_imports(monkeypatch):
@@ -952,11 +910,8 @@ def test_unclassified_rulesets_have_no_ledger_plan(imports):
 
 
 def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
-    plugins = [("filter", "pattern", "old")]
+    plugins = [["filter", "pattern", "old"]]
     with Session() as session:
-        monkeypatch.setattr(
-            session, "exec", lambda _: SimpleNamespace(all=lambda: plugins)
-        )
 
         def plan(
             artifact="compiled",
@@ -971,6 +926,7 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
                 options,
                 owner,
                 required_plugins=required,
+                plugin_config=plugins,
             )
 
         original = plan()
@@ -979,9 +935,9 @@ def test_ledger_plan_depends_on_verdict_inputs_and_owner(monkeypatch):
         assert plan(artifact="changed") != original
         assert plan(options='{"externals": ["filename"]}') != original
         assert plan(owner="other") != original
-        plugins[0] = ("filter", "pattern", "new")
+        plugins[0] = ["filter", "pattern", "new"]
         assert plan() != original
-        plugins[0] = ("filter", "pattern", "old")
+        plugins[0] = ["filter", "pattern", "old"]
         try:
             with monkeypatch.context() as worker:
                 worker.setenv(

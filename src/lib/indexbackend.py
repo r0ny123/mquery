@@ -49,6 +49,7 @@ from sqlalchemy import (
     BigInteger,
     and_,
     any_,
+    bindparam,
     delete,
     func,
     literal,
@@ -70,6 +71,7 @@ from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from . import filerecord, learned
 from .paths import fs_path
+from .prepared import Prepared
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
 # when the engine was called s2; it stays so that existing rows still match.
@@ -99,6 +101,8 @@ PIN_ATTEMPTS = 3
 CATALOG_LOCK = 0x5332CA7A
 # Serialize retirements with the search pins that decide when they apply.
 RETIRE_LOCK = 0x53325245
+# After any catalog id, and any time in nanoseconds.
+LAST_ID = 2**63 - 1
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPEN_LOCK = threading.Lock()
 # Segment path -> (stat identity, sha256, open segment).
@@ -480,44 +484,36 @@ def resolve_ursadb_ir(job: Job, yarax_job: Optional[YaraxJob]) -> str:
     )
 
 
+# The savepoint lets go of a lock on a row that is no longer current.
+_PIN = text(
+    """
+    SAVEPOINT pin;
+    SELECT pinned.id, pinned.top, (
+        SELECT current FROM indexgeneration
+        WHERE id = pinned.id AND :retain FOR KEY SHARE
+    ) FROM (
+        SELECT
+            (SELECT id FROM indexgeneration
+             WHERE agent_group = :group AND current) AS id,
+            coalesce((SELECT max(id) FROM catalogfile
+                      WHERE agent_group = :group), 0) AS top
+    ) AS pinned
+    """
+)
+
+
 def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     """Pin the group's current generation and the catalog files above its
     watermark, both from one snapshot. Retain the row during admission
-    until the job can reference it. The row is locked by id after the
-    read: a lock in the read itself would wait out a rollback and then
-    find no current row at all."""
+    until the job can reference it. The row is locked by its id: a lock on
+    the current one would wait out a rollback and then find none at all."""
     for _ in range(PIN_ATTEMPTS):
-        generation, top = session.execute(
-            text(
-                """
-                SELECT
-                    (SELECT id FROM indexgeneration
-                     WHERE agent_group = :group AND current = true),
-                    COALESCE(
-                        (SELECT max(id) FROM catalogfile
-                         WHERE agent_group = :group),
-                        0
-                    )
-                """
-            ),
-            {"group": group},
+        generation, top, still_current = session.execute(
+            _PIN, {"group": group, "retain": retain}
         ).one()
-        if not retain or generation is None:
+        if not retain or generation is None or still_current:
             break
-        # A savepoint, so a lock on a row that is no longer current is
-        # let go before the next attempt.
-        attempt = session.begin_nested()
-        still_current = session.execute(
-            text(
-                "SELECT current FROM indexgeneration WHERE id = :id "
-                "FOR KEY SHARE"
-            ),
-            {"id": generation},
-        ).scalar()
-        if still_current:
-            attempt.commit()
-            break
-        attempt.rollback()
+        session.execute(text("ROLLBACK TO SAVEPOINT pin"))
     else:
         raise BackendError(f"The current generation of {group} kept changing")
     if generation is None and top == 0:
@@ -528,29 +524,17 @@ def pin(session: Session, group: str, *, retain: bool = False) -> PinnedScope:
     return PinnedScope([label], generation, int(top))
 
 
-COVERED_ROWS = text(
-    """
+# SQL: the catalog rows of the `group` a search pinned at `generation` and
+# `tail` covers: those of the generation, checked against the catalog when it
+# was published, and the tail above its watermark.
+COVERED_ROWS = """
     SELECT coalesce(g.file_count + cardinality(g.not_indexed), 0)
         + (SELECT count(*) FROM catalogfile
            WHERE agent_group = :group
              AND id > coalesce(g.watermark, 0) AND id <= :tail)
     FROM (SELECT 1) AS one
     LEFT JOIN indexgeneration g ON g.id = :generation
-    """
-)
-
-
-def covered_rows(
-    session: Session,
-    group: str,
-    generation: Optional[int],
-    tail_watermark: int,
-) -> int:
-    """The catalog rows of the group a search pinned at `generation` and
-    `tail_watermark` covers: those of the generation, checked against the
-    catalog when it was published, and the tail above its watermark."""
-    params = dict(group=group, generation=generation, tail=tail_watermark)
-    return session.connection().execute(COVERED_ROWS, params).scalar_one()
+"""
 
 
 # Catalog ids between two kept counts, at least.
@@ -608,17 +592,22 @@ def retired_at(pinned_ns: Optional[int], table: Any = CatalogFile) -> Any:
     return and_(retired.is_not(None), retired <= pinned_ns)
 
 
+_RETIRED = Prepared(
+    "retired",
+    sa_select(func.count()).where(
+        col(CatalogFile.agent_group) == bindparam("group"),
+        col(CatalogFile.id) <= bindparam("tail"),
+        retired_at(bindparam("pin")),  # type: ignore
+        col(CatalogFile.superseded_by).is_(None),
+    ),
+)
+
+
 def retired_count(
     session: Session, group: str, tail_watermark: int, pinned_ns: int
 ) -> int:
-    return session.execute(
-        sa_select(func.count()).where(
-            col(CatalogFile.agent_group) == group,
-            col(CatalogFile.id) <= tail_watermark,
-            retired_at(pinned_ns),
-            col(CatalogFile.superseded_by).is_(None),
-        )
-    ).scalar_one()
+    found = _RETIRED(session, group=group, tail=tail_watermark, pin=pinned_ns)
+    return found.scalar_one()
 
 
 def last_place() -> Any:
@@ -647,16 +636,15 @@ def revoked(key: Tuple[Any, ...], group: Any, seq: Any = None) -> Any:
     )
     if seq is not None:
         found = found.where(col(HuntRevocation.seq) <= seq)
-    return found.exists()
+    return found.correlate_except(HuntRevocation).exists()
 
 
 def closed_range(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
     """SQL condition: the range is a closed one of the `ledger`, and no
     miss the search could see revoked it. Of the index `salt`, by default
     the running one."""
-    from ..reuse import INDEX_SALT
-
-    salt = INDEX_SALT if salt is None else salt
+    if salt is None:
+        from ..reuse import INDEX_SALT as salt
     plan, build, translator = ledger[:3]
     seq = ledger[3] if len(ledger) > 3 else None
     seen = [col(HuntRange.closed_seq) <= seq] if seq is not None else []
@@ -683,23 +671,12 @@ def answering(ledger: Tuple[Any, ...], salt: Optional[int] = None) -> Any:
     )
 
 
-def answered(
-    ledger: Ledger, matches: bool = False, salt: Optional[int] = None
-) -> Any:
+def answered(ledger: Ledger, salt: Optional[int] = None) -> Any:
     """SQL condition: a closed range of the `ledger` has the file's
-    verdict: a match row, or no row at all for no match. With `matches`,
-    only a match."""
+    verdict: a match row, or no row at all for no match."""
     if ledger is None:
         return literal(False)
-    found = sa_select(col(HuntRange.id)).where(answering(ledger, salt))
-    if matches:
-        found = found.where(
-            sa_select(col(HuntMatch.range_id))
-            .where(col(HuntMatch.range_id) == HuntRange.id)
-            .where(col(HuntMatch.catalog_file_id) == CatalogFile.id)
-            .exists()
-        )
-    return found.exists()
+    return sa_select(col(HuntRange.id)).where(answering(ledger, salt)).exists()
 
 
 def to_scan(
@@ -707,7 +684,7 @@ def to_scan(
 ) -> Any:
     """SQL condition: the file is active at the pin and the `ledger`
     has no outcome for it that a search can take over."""
-    return and_(~retired_at(pinned_ns), ~answered(ledger, salt=salt))
+    return and_(~retired_at(pinned_ns), ~answered(ledger, salt))
 
 
 @contextmanager
@@ -758,6 +735,18 @@ def narrowed(
     return ir
 
 
+_GENERATION = Prepared(
+    "generation",
+    sa_select(
+        col(IndexGeneration.agent_group),
+        col(IndexGeneration.watermark),
+        col(IndexGeneration.file_count),
+        col(IndexGeneration.manifest),
+        col(IndexGeneration.not_indexed),
+    ).where(col(IndexGeneration.id) == bindparam("id")),
+)
+
+
 def _selected(
     session: Session,
     group: str,
@@ -779,7 +768,7 @@ def _selected(
     are `rewritten` are candidates."""
     if generation_id is None:
         return 0, b"", []
-    gen = session.get(IndexGeneration, generation_id)
+    gen = _GENERATION(session, id=generation_id).first()
     if gen is None or gen.agent_group != group:
         raise BackendError(f"Pinned generation {generation_id} is gone")
     below = (
@@ -890,6 +879,56 @@ _STAMPS = text(
 )
 
 
+# The ledger in a statement that is built once: `bound` has its values.
+_LEDGER = ("plan", "build", "translator", "seq")
+BOUND: Any = tuple(map(bindparam, _LEDGER))
+BOUND_SALT: Any = bindparam("salt")
+
+
+def bound(ledger: Ledger, **values: Any) -> Dict[str, Any]:
+    from ..reuse import INDEX_SALT
+
+    # Nothing has the plan "". Without a place, all closed by now.
+    held = *(ledger or ("", "", None)), LAST_ID
+    named = zip(_LEDGER, held, strict=False)
+    return dict(named, salt=INDEX_SALT, **values)
+
+
+# What candidate_rows reads of the files with some `ids`, and of the next ones
+# up to the `tail`: whether they are active at the pin, and whether they match,
+# or NULL, by what a range of the ledger has.
+_match = (
+    sa_select(col(HuntMatch.range_id))
+    .where(col(HuntMatch.range_id) == HuntRange.id)
+    .where(col(HuntMatch.catalog_file_id) == CatalogFile.id)
+    .correlate(HuntRange, CatalogFile)
+)
+_files = (
+    sa_select(
+        col(CatalogFile.id),
+        col(CatalogFile.size),
+        ~retired_at(bindparam("pin")),  # type: ignore
+        sa_select(func.bool_or(_match.exists()))
+        .where(answering(BOUND, BOUND_SALT))
+        .scalar_subquery(),
+    )
+    .where(col(CatalogFile.agent_group) == bindparam("group"))
+    .order_by(col(CatalogFile.id))
+)
+_LISTED = Prepared(
+    "listed",
+    _files.where(
+        col(CatalogFile.id) == any_(bindparam("ids", type_=ARRAY(BigInteger)))
+    ),
+)
+_TAIL = Prepared(
+    "tail",
+    _files.where(
+        col(CatalogFile.id).between(bindparam("after"), bindparam("tail"))
+    ).limit(bindparam("most")),
+)
+
+
 def candidate_rows(
     session: Session,
     group: str,
@@ -897,25 +936,22 @@ def candidate_rows(
     tail_watermark: int,
     ir: str,
     pinned_ns: Optional[int],
-    value: Any,
     progress: Callable[[], None] = lambda: None,
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     ledger: Ledger = None,
     index_read: Callable[[int], None] = lambda size: None,
     reused: Callable[[int, List[int]], Any] = lambda count, ids: None,
     *,
-    with_ids: bool = False,
     floor: int = 0,
     most: Optional[int] = None,
     found: Optional[Set[int]] = None,
-) -> Iterator[Any]:
-    """Yield one catalog column for each candidate in the pinned scope
-    above `floor` that the `ledger` does not answer. The bytes of index
-    the select read go to `index_read`, and the number of candidates the
-    ledger answers, with the IDs of those that matched, to `reused`.
-    With `with_ids`, yield the catalog ID alongside the value. With
-    `most`, TooMany is raised when the select finds more candidates, or
-    when a raw file is left out for a value (see `_selected`, which has
+) -> Iterator[Tuple[int, Optional[int]]]:
+    """Yield the catalog ID and the size of each candidate in the pinned
+    scope above `floor` that the `ledger` does not answer. The bytes of
+    index the select read go to `index_read`, and the number of candidates
+    the ledger answers, with the IDs of those that matched, to `reused`.
+    With `most`, TooMany is raised when the select finds more candidates,
+    or when a raw file is left out for a value (see `_selected`, which has
     `found` too): the web server may not see the files.
     """
 
@@ -949,26 +985,14 @@ def candidate_rows(
         raise BackendError("The values of files can't be looked up")
     if most is not None and len(ids) // 8 + len(omitted) > most:
         raise TooMany
-    files = (
-        select(  # type: ignore
-            CatalogFile.id,
-            value,
-            to_scan(pinned_ns),
-            to_scan(pinned_ns, ledger),
-            answered(ledger, matches=True),
-        )
-        .where(col(CatalogFile.agent_group) == group)
-        .order_by(col(CatalogFile.id))
-    )
+    pin = LAST_ID if pinned_ns is None else pinned_ns
+    scope = bound(ledger, group=group, pin=pin)
 
     def catalog_rows() -> Iterator[Any]:
         for every in _id_chunks(ids, omitted):
             if not (chunk := [id for id in every if id > floor]):
                 continue
-            wanted = literal(chunk, ARRAY(BigInteger))
-            rows = session.exec(
-                files.where(col(CatalogFile.id) == any_(wanted))
-            ).all()
+            rows = _LISTED(session, **scope, ids=chunk).all()
             if len(rows) != len(chunk):
                 first = next(
                     id
@@ -984,10 +1008,12 @@ def candidate_rows(
             del rows
         after = max(watermark, floor)
         while after < tail_watermark:
-            rows = session.exec(
-                files.where(
-                    col(CatalogFile.id).between(after + 1, tail_watermark)
-                ).limit(ID_CHUNK)
+            rows = _TAIL(
+                session,
+                **scope,
+                after=after + 1,
+                tail=tail_watermark,
+                most=ID_CHUNK,
             ).all()
             if not rows:
                 break
@@ -997,12 +1023,13 @@ def candidate_rows(
             del rows
 
     known, matched = 0, []
-    for id, value, active, scan, match in catalog_rows():
-        known += active and not scan
-        if active and match:
-            matched.append(id)
-        if scan:
-            yield (id, value) if with_ids else value
+    for id, size, active, match in catalog_rows():
+        if active and match is None:
+            yield id, size
+        elif active:
+            known += 1
+            if match:
+                matched.append(id)
     reused(known, matched)
 
 
@@ -1148,10 +1175,15 @@ def search_ledger(session: Session, job: Job, job_agent_id: int) -> Ledger:
     return None
 
 
+_TRY = text("SAVEPOINT tried; SET LOCAL statement_timeout = :ms")
+_TRIED = text("ROLLBACK TO SAVEPOINT tried; RELEASE SAVEPOINT tried")
+
+
 class Selected(NamedTuple):
     """The candidates of a group, found while the search is submitted."""
 
     ids: List[int]
+    sizes: List[int]
     lookup_ns: int
     index_bytes: int
     reused: int
@@ -1184,42 +1216,38 @@ def select_small(
             raise TooMany
         return ms
 
+    session.execute(_TRY, {"ms": ADMIT_MS})
     try:
-        with session.begin_nested() as attempt:
-            set_statement_timeout(session, ADMIT_MS)
-            ids = list(
-                islice(
-                    candidate_rows(
-                        session,
-                        group,
-                        scope.generation_id,
-                        scope.tail_watermark,
-                        ir,
-                        pinned_ns,
-                        CatalogFile.id,
-                        remaining_ms=remaining_ms,
-                        ledger=ledger,
-                        index_read=index_bytes.append,
-                        reused=lambda count, ids: (
-                            reused.append(count),
-                            matched.extend(ids),
-                        ),
-                        most=most,
-                    ),
-                    most + 1,
-                )
-            )
-            attempt.rollback()  # Restores the statement timeout.
+        found = candidate_rows(
+            session,
+            group,
+            scope.generation_id,
+            scope.tail_watermark,
+            ir,
+            pinned_ns,
+            remaining_ms=remaining_ms,
+            ledger=ledger,
+            index_read=index_bytes.append,
+            reused=lambda count, ids: (
+                reused.append(count),
+                matched.extend(ids),
+            ),
+            most=most,
+        )
+        files = list(islice(found, most + 1))
     except TooMany:
         return None
     except Exception as exc:
         # Out of time, most often: the worker says so if it is an error.
         logging.info("Leaving a select to a worker: %s", type(exc).__name__)
         return None
-    if len(ids) > most:
+    finally:
+        session.execute(_TRIED)  # Restores the statement timeout.
+    if len(files) > most:
         return None
     return Selected(
-        ids,
+        [id for id, _ in files],
+        [size or 0 for _, size in files],
         monotonic_ns() - started,
         sum(index_bytes),
         sum(reused),
@@ -1381,13 +1409,11 @@ def select_dataset(
                 claim.tail_watermark,
                 ir,
                 job.pinned_ns,
-                CatalogFile.size,
                 progress,
                 remaining_ms,
                 ledger,
                 index_bytes.append,
                 lambda count, ids: (reused.append(count), matched.extend(ids)),
-                with_ids=True,
                 floor=floor,
                 found=found,
             )

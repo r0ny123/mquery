@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 
 URL_VARIABLE = "MQUERY_TEST_DATABASE_URL"
 # The test image builds the ursadb engine in, so there a missing engine is a
@@ -126,6 +126,25 @@ def workers_select(monkeypatch):
     submission does itself set ADMIT_FILES."""
     db = importlib.import_module("..db", __package__)
     monkeypatch.setattr(db, "ADMIT_FILES", -1)
+
+
+def move_clock(engine, moved):
+    """From here on, every statement that reads the time claims are measured
+    by reads what `moved` makes of it: a function of SQL to SQL."""
+    clock = importlib.import_module("..db", __package__).CLOCK
+    prepared = {}
+
+    def asked(conn, cursor, statement, params, context, many):
+        if statement.startswith("PREPARE ") and clock in statement:
+            prepared[statement.split()[1]] = statement.replace("%", "%%")
+        for name, prepare in prepared.items():
+            if f"EXECUTE {name}(" in statement:
+                statement = f"DEALLOCATE {name}; {prepare}; {statement}"
+        if clock in statement:
+            statement = statement.replace(clock, f"({moved(clock)})")
+        return statement, params
+
+    event.listen(engine, "before_cursor_execute", asked, retval=True)
 
 
 def reset_database(engine):

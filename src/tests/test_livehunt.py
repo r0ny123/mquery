@@ -278,12 +278,7 @@ def lh_env(database_url, monkeypatch, tmp_path):
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     state = SimpleNamespace(db=db, corpus=corpus, clock_ahead=0)
-    real_clock = dbmodule.Database._clock
-    monkeypatch.setattr(
-        dbmodule.Database,
-        "_clock",
-        lambda self, session: real_clock(self, session) + state.clock_ahead,
-    )
+    conftest.move_clock(db.engine, lambda now: f"{now} + {state.clock_ahead}")
 
     def add_files(specs, group="default"):
         entries = []

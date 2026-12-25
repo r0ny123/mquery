@@ -26,14 +26,17 @@ from enum import Enum, auto
 from sqlalchemy import (
     ARRAY,
     BigInteger,
+    Integer,
     String,
     bindparam,
     case,
     cast,
+    column,
     event,
     func,
     insert,
     literal,
+    literal_column,
     not_,
     or_,
     text,
@@ -71,7 +74,7 @@ from .models.jobdataset import (
     JobDataset,
 )
 from .models.huntrange import HuntMatch, HuntRange
-from .models.match import Match, NewMatch, kept_row, match_rows
+from .models.match import Match, NewMatch, match_rows
 from .models.yarax import (
     YaraxFilePath,
     YaraxFileRecord,
@@ -96,10 +99,14 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
+from .lib.prepared import Prepared
 from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
+CONFIG_VALUE = text(
+    "SELECT value FROM configentry WHERE plugin = :plugin AND key = :key"
+)
 # The reference of the searches of rule quality checks (see quality.py),
 # left out of job lists.
 QUALITY_CHECK = "mquery:quality-check"
@@ -209,7 +216,7 @@ SPREAD_MIN_BYTES = 8 << 20
 # attempt instead of going round for ever.
 MAX_STEP_LEASES = 3
 # The end of a following job's catalog stream.
-LAST_ID = 2**63 - 1
+LAST_ID = indexbackend.LAST_ID
 # A leased step must be done within its timeout plus this many seconds,
 # whatever its heartbeat says.
 CLAIM_MARGIN = 60
@@ -374,7 +381,8 @@ END_TURN = text("ROLLBACK TO SAVEPOINT turn; RELEASE SAVEPOINT turn")
 
 # Add matches, each file once per search. One with a range is copied from
 # there.
-ADD_MATCHES = text(
+ADD_MATCHES = Prepared(
+    "add_matches",
     """
     INSERT INTO match
         (id, job_id, file, meta, matches, context, catalog_file_id)
@@ -396,8 +404,75 @@ ADD_MATCHES = text(
             AND k.range_id = m.range_id AND k.catalog_file_id = m.file_id
     ) AS h ON true
     ON CONFLICT DO NOTHING
-    """
+    """,
 )
+
+
+# The scope of a new search in a worker group, and its datasets.
+BIND = Prepared(
+    "bind",
+    """
+    WITH bound AS (
+        INSERT INTO jobagent
+            (job_id, agent_id, generation_id, tail_watermark, raw_rechecked_ns)
+        VALUES (:job, :agent, :generation, :tail, (
+            SELECT raw_rechecked_ns FROM indexgeneration
+            WHERE id = :generation
+        ))
+        RETURNING id
+    )
+    INSERT INTO jobdataset (job_agent_id, dataset_id, expected, covered)
+    SELECT bound.id, unnest(CAST(:datasets AS text[])), :expected, 0
+    FROM bound
+    RETURNING id
+    """,
+)
+
+
+def _opening() -> Any:
+    """SQL: open the range of a search (see Database._open_range)."""
+    group: Any = bindparam("group", type_=String)
+    tail: Any = bindparam("tail", type_=BigInteger)
+    floor: Any = bindparam("floor", type_=BigInteger)
+    salt: Any = bindparam("salt", type_=Integer)
+    plan = col(Job.reuse_key), col(YaraxJob.engine_build_hash)
+    translator = col(YaraxJob.translator_key)
+    below = sa_select(col(HuntRange.id)).where(
+        col(HuntRange.job_id) == Job.internal_id,
+        col(HuntRange.agent_group) == group,
+        col(HuntRange.last_id) == floor,
+        col(HuntRange.closed),
+        col(HuntRange.plan_hash) == plan[0],
+        col(HuntRange.engine_build_hash) == plan[1],
+        col(HuntRange.translator_key).is_not_distinct_from(translator),
+        col(HuntRange.index_salt) == salt,
+    )
+    row = dict(
+        plan_hash=plan[0],
+        engine_build_hash=plan[1],
+        agent_group=group,
+        last_id=tail,
+        catalog_rows=text(f"({indexbackend.COVERED_ROWS})").bindparams(
+            group, tail
+        ),
+        pinned_ns=Job.pinned_ns,
+        job_id=Job.internal_id,
+        translator_key=translator,
+        index_salt=salt,
+        closed=literal(False),
+    )
+    return insert(HuntRange.__table__).from_select(  # type: ignore
+        list(row),
+        sa_select(*row.values())  # type: ignore
+        .join(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
+        .where(col(Job.internal_id) == bindparam("job"))
+        .where(plan[0].is_not(None), plan[1].is_not(None))
+        .where(~indexbackend.revoked((*plan, translator, salt), group))
+        .where((floor == 0) | below.exists()),
+    )
+
+
+OPEN_RANGE = Prepared("open_range", _opening())
 
 
 # Copy the matches of a done search to a range that it closes: those of the
@@ -415,13 +490,18 @@ FILL_RANGE = text(
 # Workers add matches to a search at the same time, so ids do not show in
 # order. A worker says here, for as long as its matches do not show, after
 # which id its own come (see Database._settled). The search stays meanwhile.
-ADDING = text(
+# Nothing is found for one that lost its lease: what it adds would not stay,
+# and could be in the way of the next attempt.
+ADDING = Prepared(
+    "adding",
     """
     SELECT internal_id, pg_advisory_xact_lock_shared(
         internal_id, (SELECT CAST(last_value AS int) FROM match_id_seq)
     )
-    FROM job WHERE id = :job FOR KEY SHARE
-    """
+    FROM job WHERE id = :job AND EXISTS (
+        SELECT 1 FROM jobdelivery WHERE token = :token AND state = 'claimed'
+    ) FOR KEY SHARE
+    """,
 )
 SETTLED = text(
     """
@@ -444,34 +524,115 @@ def manifest_digest(files: Iterable[str]) -> str:
     return hashlib.sha256(encode_path("\n".join(files))).hexdigest()
 
 
-def take_next(
-    session: Session,
-    table: str,
-    where: str,
-    order: str,
-    assign: str,
-    params: Dict[str, Any],
-    returning: str = "t.id",
-) -> Optional[Row]:
-    """Lease the first row of `table` (as `t`) that matches `where` and
-    nobody else is taking right now, in one statement: rows locked by
-    another worker are skipped, so workers that ask at the same time get
-    different rows. Returns the `returning` columns of the row taken."""
-    return session.execute(
-        text(
-            f"""
-            WITH pick AS (
-                SELECT t.id FROM {table} t WHERE {where}
-                ORDER BY {order} LIMIT 1
-                FOR UPDATE OF t SKIP LOCKED
-            )
-            UPDATE {table} t SET {assign}
-            FROM pick WHERE t.id = pick.id
-            RETURNING {returning}
-            """
-        ),
-        params,
-    ).first()
+# SQL: the time claims are measured by, in seconds (see Database._clock), and
+# the one that scopes a search, in nanoseconds (see Database._scope_clock).
+CLOCK = "CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)"
+SCOPE_CLOCK = (
+    "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000000 AS BIGINT)"
+)
+# Lease the first queued step that nobody else is taking right now: rows
+# locked by another worker are skipped, so workers that ask at the same time
+# get different ones. In index order: watch_searches lifts a sweep step that
+# waited to the batch lane, so the sweep is not starved. The token names the
+# step and its lease, so no two leases ever share one. Nothing is leased if
+# livehunt ever had a rule and is not `followed` yet (see Database.lease).
+_STEP = (
+    "id",
+    "dataset_id",
+    "agent_id",
+    "part",
+    "lane",
+    "count",
+    "token",
+    "timeout",
+    "files",
+    "candidate_ids",
+    "manifest_sha256",
+    "start_offset",
+)
+_leased = (
+    text(
+        f"""
+        WITH pick AS (
+            SELECT t.id, {CLOCK} AS now FROM jobdelivery t
+            WHERE t.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
+                AND t.state = 'queued' AND t.lane <= :last_lane
+                AND EXISTS (
+                    SELECT 1 FROM job j
+                    WHERE j.internal_id = t.job_id AND j.status = 'processing'
+                )
+                AND (:followed OR NOT EXISTS (SELECT 1 FROM livehuntversion))
+            ORDER BY t.lane, t.queued_at, t.id LIMIT 1
+            FOR UPDATE OF t SKIP LOCKED
+        )
+        UPDATE jobdelivery t SET
+            state = 'claimed',
+            attempts = t.attempts + 1,
+            token = 'mquery-' || t.id || '-' || (t.attempts + 1)
+                || '-' || :nonce,
+            deadline = now + :margin + CASE WHEN t.part < 0
+                THEN t.timeout ELSE 2 * (:file + t.timeout) END,
+            lease_until = LEAST(now + t.timeout + :margin, now + :lease)
+        FROM pick WHERE t.id = pick.id
+        RETURNING t.{", t.".join(_STEP)}
+        """
+    )
+    .columns(*map(column, _STEP))
+    .cte("step")
+)
+# With its search, its scope in the step's group, and the last catalog id
+# that an earlier search has verdicts of raw files up to.
+_lease = (
+    select(  # type: ignore
+        Job,
+        *(_leased.c[name] for name in _STEP),
+        col(JobDataset.dataset_id).label("dataset"),
+        JobDataset.stream_floor,
+        JobAgent.generation_id,
+        JobAgent.tail_watermark,
+        JobAgent.blind,
+        YaraxJob.engine_build_hash,
+        YaraxJob.translator_key,
+        reuse.reach(
+            (
+                Job.reuse_key,
+                YaraxJob.engine_build_hash,
+                YaraxJob.translator_key,
+                Job.reuse_seq,
+            ),
+            Job.pinned_ns,
+        ).label("reach"),
+    )
+    .select_from(_leased)
+    .join(JobDataset, col(JobDataset.id) == _leased.c.dataset_id)
+    .join(JobAgent, col(JobAgent.id) == JobDataset.job_agent_id)
+    .join(Job, col(Job.internal_id) == JobAgent.job_id)
+    .outerjoin(YaraxJob, col(YaraxJob.job_id) == Job.internal_id)
+)
+# A lease need not wait for the disk (see Database._synchronous).
+LEASE = Prepared(
+    "lease",
+    _lease.execution_options(populate_existing=True),
+    first="SET LOCAL synchronous_commit = off;",
+)
+HUNTED = text("SELECT EXISTS (SELECT 1 FROM livehuntversion)")
+# The files of a batch, in id order, as the batch lists them. Catalog rows
+# are never deleted, and a store migration waits for queued batches.
+BATCH = Prepared(
+    "batch",
+    select(  # type: ignore
+        CatalogFile.id,
+        CatalogFile.path,
+        CatalogFile.source,
+        CatalogFile.raw_stamp,
+        CatalogFile.size,
+    )
+    .where(
+        col(CatalogFile.id)
+        == func.any(cast(bindparam("ids", type_=String), ARRAY(BigInteger)))
+    )
+    .order_by(col(CatalogFile.id)),
+)
 
 
 class Claim(NamedTuple):
@@ -492,6 +653,19 @@ class Claim(NamedTuple):
     ids: Optional[List[int]] = None
     known: Optional[Known] = None  # When the lease read it.
     lane: int = 0
+    # What the search reuses, and the last catalog id that is of use for.
+    ledger: indexbackend.Ledger = None
+    reach: Optional[int] = None
+
+
+class Held(NamedTuple):
+    """A step under its lease, both it and its search locked, and the time
+    (see Database._clock)."""
+
+    job: Job
+    step: JobDelivery
+    dataset: JobDataset
+    now: int
 
 
 _DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
@@ -501,6 +675,75 @@ _DEFERRED_JOB_FIELDS: Tuple[Any, ...] = (
     Job.estimate,
 )
 _DEFERRED_JOB_COLUMNS = tuple(defer(field) for field in _DEFERRED_JOB_FIELDS)
+_hold = (
+    select(  # type: ignore
+        Job, JobDelivery, JobDataset, literal_column(CLOCK).label("now")
+    )
+    .join(JobDelivery, col(JobDelivery.job_id) == Job.internal_id)
+    .join(JobDataset, col(JobDataset.id) == JobDelivery.dataset_id)
+    .where(Job.id == bindparam("job"), text("job.status = 'processing'"))
+    .where(JobDelivery.token == bindparam("token"))
+    .where(JobDelivery.state == CLAIMED)
+    .options(
+        *_DEFERRED_JOB_COLUMNS,
+        # Long lists, which few callers look at.
+        defer(JobDelivery.files),  # type: ignore
+        defer(JobDelivery.candidate_ids),  # type: ignore
+    )
+)
+# The search is locked first, so the step is read as the lock's last holder
+# left it (a lease it took back). A heartbeat extends a lease without that
+# lock: the step's own is waited for too, rather than judge the lease by a
+# stale row or an earlier time.
+HOLD = Prepared(
+    "hold",
+    _hold,
+    first="SET LOCAL synchronous_commit = on;"
+    " SELECT 1 FROM job WHERE id = :job FOR NO KEY UPDATE;"
+    " SELECT 1 FROM jobdelivery WHERE token = :token"
+    " AND state = 'claimed' FOR UPDATE;",
+)
+
+
+# A search that may be over, as its batches left it, with the rest that its
+# end depends on: its datasets, those not drained yet, and how many of them
+# are of the group `binding`, whether a step is not done, and the time.
+_undrained = or_(
+    col(JobDataset.expected).is_(None),
+    col(JobDataset.covered) != col(JobDataset.expected),
+)
+_counted = (
+    sa_select(
+        func.count().label("datasets"),
+        func.count().filter(_undrained).label("undrained"),
+        func.count()
+        .filter(
+            _undrained, col(JobDataset.job_agent_id) == bindparam("binding")
+        )
+        .label("of_group"),
+    )
+    .select_from(JobDataset)
+    .join(JobAgent)
+    .where(col(JobAgent.job_id) == bindparam("job"))
+    .subquery("counted")
+)
+ENDING = Prepared(
+    "ending",
+    select(  # type: ignore
+        Job,
+        *_counted.c,
+        sa_select(col(JobDelivery.id))
+        .where(col(JobDelivery.job_id) == bindparam("job"))
+        .where(col(JobDelivery.state) != DONE)
+        .exists()
+        .label("unfinished"),
+        literal_column(SCOPE_CLOCK).label("now"),
+    )
+    .join(_counted, literal(True))
+    .where(col(Job.internal_id) == bindparam("job"))
+    .options(*_DEFERRED_JOB_COLUMNS)
+    .execution_options(populate_existing=True),
+)
 
 
 class UserModelConfig:
@@ -1084,23 +1327,14 @@ class Database:
     def _clock(self, session: Session) -> int:
         """The time claims are measured by: the database's own clock, so
         that workers and watchdogs on different hosts agree on it."""
-        return session.execute(
-            text(
-                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)"
-            )
-        ).scalar_one()
+        return session.execute(text(f"SELECT {CLOCK}")).scalar_one()
 
     @staticmethod
     def _scope_clock(session: Session) -> int:
         """The database's clock in nanoseconds, for the times that scope a
         search: its pin and the retirements it is compared with are
         written by different hosts."""
-        return session.execute(
-            text(
-                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())"
-                " * 1000000000 AS BIGINT)"
-            )
-        ).scalar_one()
+        return session.execute(text(f"SELECT {SCOPE_CLOCK}")).scalar_one()
 
     def now(self) -> int:
         with self.session() as session:
@@ -1137,6 +1371,16 @@ class Database:
             session.execute(text(f"NOTIFY {jobqueue.FILES_ADDED}"))
             session.commit()
 
+    @staticmethod
+    def add_row(session: Session, row: Any) -> int:
+        """Add a row that is not changed before the commit, and give its id.
+        The session does not get it: to look after it takes longer."""
+        table = row.__table__
+        values = {c.key: getattr(row, c.key) for c in table.columns}
+        values = {key: v for key, v in values.items() if v is not None}
+        added = session.connection().execute(insert(table), values)
+        return added.inserted_primary_key[0]  # type: ignore
+
     def _datasets(self, job: Job):
         return (
             select(JobDataset)
@@ -1144,23 +1388,30 @@ class Database:
             .where(JobAgent.job_id == job.internal_id)
         )
 
-    def _undrained(self, job: Job):
-        return self._datasets(job).where(
-            or_(
-                col(JobDataset.expected).is_(None),
-                col(JobDataset.covered) != col(JobDataset.expected),
-            )
-        )
-
     def _deliveries(self, job: Job):
         return select(JobDelivery).where(JobDelivery.job_id == job.internal_id)
 
-    def _finalize(self, session: Session, job: Job) -> None:
-        """Call under the job lock, or within the admission transaction.
+    def _finalize(
+        self,
+        session: Session,
+        job: Job,
+        drained: Optional[JobDataset] = None,
+    ) -> None:
+        """Count the dataset `drained` as covered, and its group once all of
+        the group's datasets are, and end the search if nothing is left.
+        Call under the job lock.
 
         A search in the sweep lane is never finished here, whatever it
         has scanned so far: only the end of its shared sweep finishes it
         (see _close_sweep). What it has until then is a preview."""
+        binding = None if drained is None else drained.job_agent_id
+        _, datasets, undrained, of_group, unfinished, clock_ns = ENDING(
+            session, job=job.internal_id, binding=binding
+        ).one()
+        if drained is not None:
+            job.datasets_left -= 1
+            if not of_group:
+                job.agents_left -= 1
         if job.lane == lanes.SWEEP and not job.shared_sweep:
             return
         if (
@@ -1170,18 +1421,7 @@ class Database:
             or job.files_processed + job.files_filtered != job.total_files
         ):
             return
-        undrained, unfinished_steps, datasets = session.execute(
-            sa_select(
-                self._undrained(job).exists(),
-                self._deliveries(job)
-                .where(JobDelivery.state != DONE)
-                .exists(),
-                sa_select(func.count())
-                .select_from(self._datasets(job).subquery())
-                .scalar_subquery(),
-            )
-        ).one()
-        if undrained or unfinished_steps or datasets != job.total_datasets:
+        if undrained or unfinished or datasets != job.total_datasets:
             return
         # A shared sweep's files without a verdict count for its members
         # (see _close_sweep).
@@ -1195,7 +1435,7 @@ class Database:
         else:
             job.status = JobStatus.done
             job.finished = int(time())
-            self._took(session, job)
+            self._took(job, clock_ns)
             self._post_pass(job)
             if job.shared_sweep:
                 self._close_sweep(session, job, job.finished)
@@ -1232,22 +1472,6 @@ class Database:
         self._update_open_steps(
             session, job, state=state, lease_until=None, deadline=None
         )
-
-    def _dataset_drained(
-        self, session: Session, job: Job, dataset: JobDataset
-    ) -> None:
-        """Count a dataset as covered, and its group once all of the
-        group's datasets are."""
-        job.datasets_left -= 1
-        if (
-            session.exec(
-                self._undrained(job)
-                .where(JobDataset.job_agent_id == dataset.job_agent_id)
-                .limit(1)
-            ).first()
-            is None
-        ):
-            job.agents_left -= 1
 
     def _agent_of(self, session: Session, job_agent_id: int) -> int:
         return session.exec(
@@ -1314,123 +1538,85 @@ class Database:
         `last_lane` is the lowest lane (highest number) to take: a worker
         kept for interactive steps passes 0."""
         with self.session() as session:
-            self._synchronous(session, on=False)
-            now = self._clock(session)
             from . import livehunt
 
-            # Queue the next catalog ids of the group's livehunt, under its
-            # job lock as for an acknowledgement.
-            if following := livehunt.ensure(session, group):
-                dataset, binding = following
-                job = session.exec(
-                    select(Job)
-                    .where(Job.internal_id == binding.job_id)
-                    .with_for_update()
-                ).one()
-                session.refresh(dataset)
-                if job.status == JobStatus.processing:
-                    timeout = app_config.queue.job_timeout
-                    self._stream(session, job, dataset, 1, timeout, now)
-            taken = take_next(
-                session,
-                "jobdelivery",
-                """
-                t.agent_id = (SELECT id FROM agentgroup WHERE name = :group)
-                AND t.state = 'queued' AND t.lane <= :last_lane
-                AND EXISTS (
-                    SELECT 1 FROM job j WHERE j.internal_id = t.job_id
-                    AND j.status = 'processing')
-                """,
-                # In index order. watch_searches lifts a sweep step that
-                # waited to the batch lane, so the sweep is not starved.
-                "t.lane, t.queued_at, t.id",
-                # The token names the step and its lease, so no two
-                # leases ever share one.
-                """
-                state = 'claimed',
-                attempts = t.attempts + 1,
-                token = 'mquery-' || t.id || '-' || (t.attempts + 1)
-                    || '-' || :nonce,
-                deadline = :now + :margin + CASE WHEN t.part < 0
-                    THEN t.timeout ELSE 2 * (:file + t.timeout) END,
-                lease_until = LEAST(:now + t.timeout + :margin, :now + :lease)
-                """,
-                dict(
-                    group=group,
-                    now=now,
-                    margin=CLAIM_MARGIN,
-                    # Two files' time, as deadline_keeper has it.
-                    file=app_config.yarax.hard_timeout,
-                    lease=lease_seconds(),
-                    nonce=secrets.token_hex(4),
-                    last_lane=last_lane,
-                ),
+            params = dict(
+                group=group,
+                margin=CLAIM_MARGIN,
+                # Two files' time, as deadline_keeper has it.
+                file=app_config.yarax.hard_timeout,
+                lease=lease_seconds(),
+                nonce=secrets.token_hex(4),
+                last_lane=last_lane,
+                salt=reuse.INDEX_SALT,
+                followed=False,
             )
-            if taken is None:
+            step = LEASE(session, **params).first()
+            if step is None and session.execute(HUNTED).scalar():
+                # Queue the next catalog ids of the group's livehunt, under
+                # its job lock as for an acknowledgement.
+                if following := livehunt.ensure(session, group):
+                    dataset, binding = following
+                    job = session.exec(
+                        select(Job)
+                        .where(Job.internal_id == binding.job_id)
+                        .with_for_update()
+                    ).one()
+                    session.refresh(dataset)
+                    if job.status == JobStatus.processing:
+                        timeout = app_config.queue.job_timeout
+                        now = self._clock(session)
+                        self._stream(session, job, dataset, 1, timeout, now)
+                params["followed"] = True
+                step = LEASE(session, **params).first()
+            if step is None:
                 session.commit()  # what the livehunt queued
                 return None
-            row = session.exec(
-                select(JobDelivery, Job, JobDataset, JobAgent)
-                .select_from(JobDelivery)
-                .join(JobDataset, col(JobDataset.id) == JobDelivery.dataset_id)
-                .join(JobAgent, col(JobAgent.id) == JobDataset.job_agent_id)
-                .join(Job, col(Job.internal_id) == JobAgent.job_id)
-                .where(JobDelivery.id == taken.id)
-                .execution_options(populate_existing=True)
-            ).one()
-            step, job, dataset, binding = row
-            files, known = step.files, None
+            job, tail = step.Job, step.tail_watermark
+            files, known, ledger = step.files, None, None
+            if job.reuse_key and step.engine_build_hash and not step.blind:
+                plan = step.engine_build_hash, step.translator_key
+                ledger = job.reuse_key, *plan, job.reuse_seq or 0
             if files is None and step.part != SELECT_PART:
-                # In id order, as the batch lists them. Catalog rows are never
-                # deleted, and a store migration waits for queued batches.
-                rows = session.execute(
-                    sa_select(
-                        col(CatalogFile.id),
-                        col(CatalogFile.path),
-                        col(CatalogFile.source),
-                        col(CatalogFile.raw_stamp),
-                        col(CatalogFile.size),
-                    )
-                    .where(
-                        col(CatalogFile.id) == any_id(step.candidate_ids or [])
-                    )
-                    .order_by(col(CatalogFile.id))
-                ).all()
+                ids = id_array(step.candidate_ids or [])
+                rows: Any = BATCH(session, ids=ids).all()
                 files = [path for _, path, *_ in rows]
-                known = sources_and_stamps(rows, binding.tail_watermark)
+                known = sources_and_stamps(rows, tail)
             claim = Claim(
                 job=job,
                 token=step.token,
-                dataset_pk=dataset.id,  # type: ignore
-                dataset_id=dataset.dataset_id,
+                dataset_pk=step.dataset_id,
+                dataset_id=step.dataset,
                 part=step.part,
-                count=step.count,
+                count=step._mapping["count"],
                 files=files,
                 manifest_sha256=step.manifest_sha256,
                 timeout=step.timeout,
-                generation_id=binding.generation_id,
-                tail_watermark=binding.tail_watermark,
+                generation_id=step.generation_id,
+                tail_watermark=tail,
                 ids=step.candidate_ids,
                 known=known,
                 lane=step.lane,
+                ledger=ledger,
+                reach=ledger and step.reach,
             )
             if job.livehunt:
-                step.livehunt_version = livehunt.version_of(session, job)
-                claim = claim._replace(livehunt_version=step.livehunt_version)
-            if (
-                dataset.stream_floor is None
-                and step.start_offset is not None
-                and not job.livehunt
-            ):
+                version = livehunt.version_of(session, job)
+                claim = claim._replace(livehunt_version=version)
+                session.execute(
+                    update(JobDelivery)
+                    .where(col(JobDelivery.id) == step.id)
+                    .values(livehunt_version=version)
+                    .execution_options(synchronize_session=False)
+                )
+            elif step.stream_floor is None and step.start_offset is not None:
                 self._join_next(session, job, step)
             # Keep what was loaded: the commit would expire it.
             session.expunge(job)
             session.commit()
             return claim
 
-    def _join_next(
-        self, session: Session, job: Job, step: JobDelivery
-    ) -> None:
+    def _join_next(self, session: Session, job: Job, step: Row) -> None:
         """Join the queued batches of a select that follow a leased one,
         so that the next worker gets as many files as STREAM_BATCH_NS are
         enough for at the search's pace so far: a full scan's batches are
@@ -1608,44 +1794,25 @@ class Database:
         job_id: JobId,
         token: str,
         on_time: bool = False,
-    ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
-        """The job, step and dataset of a lease that still stands. The
-        job is locked first, in a statement of its own, so the step is
-        read as the lock's last holder left it (a lease it took back).
+    ) -> Optional[Held]:
+        """The step of a lease that still stands, for as long as the
+        search and it stay locked. The commit waits for the disk (see
+        _synchronous).
 
         With `on_time`, a lease that ran out does not stand, and the step
         goes back to the queue right here. Whether a late result counts
         must not depend on when the reaper last looked."""
-        job = self._job_for_update(session, job_id)
-        if job is None or job.status != JobStatus.processing:
-            return None
-        row = session.exec(
-            select(JobDelivery, JobDataset)
-            .select_from(JobDelivery)
-            .join(JobDataset, col(JobDataset.id) == JobDelivery.dataset_id)
-            .where(JobDelivery.job_id == job.internal_id)
-            .where(JobDelivery.token == token)
-            .where(JobDelivery.state == CLAIMED)
-            # A heartbeat extends lease_until without the job lock, so
-            # wait for it here rather than judge the lease by a stale row.
-            .with_for_update(of=JobDelivery)
-            # Long lists, which few callers look at.
-            .options(
-                defer(JobDelivery.files),  # type: ignore
-                defer(JobDelivery.candidate_ids),  # type: ignore
-            )
-        ).one_or_none()
+        row = HOLD(session, job=job_id, token=token).one_or_none()
         if row is None:
             return None
-        step, dataset = row
-        if on_time:
-            now = self._clock(session)
-            if step.lease_until is None or step.lease_until <= now:
-                self._take_back(session, job)
-                self._expire(session, job, step, now)
-                session.commit()
-                return None
-        return job, step, dataset
+        held = Held(*row)
+        job, step, _, now = held
+        if on_time and (step.lease_until is None or step.lease_until <= now):
+            self._take_back(session, job)
+            self._expire(session, job, step, now)
+            session.commit()
+            return None
+        return held
 
     def holds_select(
         self, session: Session, job_id: JobId, token: str
@@ -1657,12 +1824,12 @@ class Database:
 
     def _claimed_select(
         self, session: Session, job_id: JobId, token: str, candidates: int
-    ) -> Optional[tuple[Job, JobDelivery, JobDataset]]:
+    ) -> Optional[Held]:
         """Check the lease and the limit against the candidates found so far."""
-        claimed = self._claimed(session, job_id, token, on_time=True)
-        if claimed is None:
+        held = self._claimed(session, job_id, token, on_time=True)
+        if held is None:
             return None
-        job, step, dataset = claimed
+        job, step, dataset, _ = held
         if step.part != SELECT_PART or dataset.expected is not None:
             raise RuntimeError("Not a pending dataset select")
         if job.files_limit and job.total_files + candidates > job.files_limit:
@@ -1670,7 +1837,7 @@ class Database:
                 f"Too many candidates after prefiltering (limit: {job.files_limit}). "
                 "Try a more precise query."
             )
-        return claimed
+        return held
 
     def _drop_stale_batches(
         self, session: Session, dataset: JobDataset, token: str
@@ -1713,19 +1880,18 @@ class Database:
             size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
         batches = _split(files, repeat(size), limit, BATCH_SIZE)
         with self.session() as session:
-            claimed = self._claimed_select(session, job_id, token, end)
-            if claimed is None:
+            held = self._claimed_select(session, job_id, token, end)
+            if held is None:
                 return 0
-            job, step, dataset = claimed
+            _, step, dataset, now = held
             if start == 0:
                 self._drop_stale_batches(session, dataset, token)
-            now = self._clock(session)
             step.deadline = now + step.timeout + CLAIM_MARGIN
             step.lease_until = min(step.deadline, now + lease_seconds())
             rows: List[Dict[str, Any]] = []
             for batch in batches:
                 ids = [id for id, _ in batch]
-                row = self._staged_row(claimed, token, part, start, ids, now)
+                row = self._staged_row(held, token, part, start, ids)
                 rows.append(row)
                 part, start = part + 1, row["end_offset"]
             session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
@@ -1734,16 +1900,11 @@ class Database:
 
     @staticmethod
     def _staged_row(
-        claimed: tuple[Job, JobDelivery, JobDataset],
-        token: str,
-        part: int,
-        start: int,
-        ids: List[int],
-        now: int,
+        held: Held, token: str, part: int, start: int, ids: List[int]
     ) -> Dict[str, Any]:
         """A batch row of a select, staged at position `start`. Its ids
         name the files (see lease)."""
-        job, step, dataset = claimed
+        job, step, dataset, now = held
         return dict(
             dataset_id=dataset.id,
             job_id=job.internal_id,
@@ -1768,16 +1929,15 @@ class Database:
     def _spread(
         self,
         session: Session,
-        claimed: tuple[Job, JobDelivery, JobDataset],
+        held: Held,
         token: str,
         mine: Any,
         expected: int,
-        now: int,
     ) -> None:
         """Cut the staged batches of a small select again, as _spans has
         it. They are no work yet, so their parts and offsets can still
         change."""
-        workers = self._may_spread(session, claimed, expected)
+        workers = self._may_spread(session, held, expected)
         if not workers:
             return
         staged = session.exec(
@@ -1786,7 +1946,13 @@ class Database:
             .order_by(col(JobDelivery.part))
         ).all()
         ids = [id for found in staged for id in found or []]
-        spans = self._spans(session, ids, workers)
+        rows = session.exec(
+            select(CatalogFile.id, CatalogFile.size).where(
+                col(CatalogFile.id).in_(ids)
+            )
+        ).all()
+        sizes = dict(rows)
+        spans = self._spans([sizes.get(id) or 0 for id in ids], workers)
         if spans is None:
             return
         session.exec(
@@ -1795,27 +1961,15 @@ class Database:
             .execution_options(synchronize_session=False)
         )
         rows = [
-            self._staged_row(
-                claimed,
-                token,
-                part,
-                start,
-                ids[start:end],
-                now,
-            )
+            self._staged_row(held, token, part, start, ids[start:end])
             for part, (start, end) in enumerate(spans)
         ]
         session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
 
-    def _may_spread(
-        self,
-        session: Session,
-        claimed: tuple[Job, JobDelivery, JobDataset],
-        expected: int,
-    ) -> int:
+    def _may_spread(self, session: Session, held: Held, expected: int) -> int:
         """The workers a select of `expected` files spreads over, or 0
         when it has a batch for each of them anyway."""
-        job, step, _ = claimed
+        job, step, *_ = held
         if expected <= 1 or job.shared_sweep or job.livehunt:
             return 0
         # Busy workers count too: a burst of small searches each spreads.
@@ -1826,28 +1980,18 @@ class Database:
             workers -= lanes.reserved_workers(workers)
         return workers if -(-expected // BATCH_SIZE) < workers else 0
 
+    @staticmethod
     def _spans(
-        self,
-        session: Session,
-        ids: List[int],
-        workers: int,
+        weights: List[int], workers: int
     ) -> Optional[List[Tuple[int, int]]]:
         """Cut a select of fewer batches than the `workers` that may take
-        them: into at most one for each worker, each of at least
-        SPREAD_MIN_BYTES of catalog bytes and at most BATCH_SIZE files, in
-        the same file order. None where that can't be done: the plain
-        batches stay."""
-        size = dict(
-            session.exec(
-                select(CatalogFile.id, CatalogFile.size).where(
-                    col(CatalogFile.id).in_(ids)
-                )
-            ).all()
-        )
-        weights = [size.get(id) or 0 for id in ids]
-        total = sum(weights)
-        cuts = min(workers, total // SPREAD_MIN_BYTES, len(ids))
-        if cuts <= -(-len(ids) // BATCH_SIZE):
+        them, by the bytes of its files (`weights`): into at most one for
+        each worker, each of at least SPREAD_MIN_BYTES of catalog bytes and
+        at most BATCH_SIZE files, in the same file order. None where that
+        can't be done: the plain batches stay."""
+        total, expected = sum(weights), len(weights)
+        cuts = min(workers, total // SPREAD_MIN_BYTES, expected)
+        if cuts <= -(-expected // BATCH_SIZE):
             return None
         # A batch ends once it holds its share of the bytes.
         starts, held = [0], 0
@@ -1858,10 +2002,10 @@ class Database:
             held += weight
         if len(starts) > 1 and held < SPREAD_MIN_BYTES:
             starts.pop()  # A short tail goes with the batch before it.
-        spans = list(zip(starts, starts[1:] + [len(ids)], strict=True))
+        spans = list(zip(starts, starts[1:] + [expected], strict=True))
         if (
             len(spans) > cuts
-            or starts == list(range(0, len(ids), BATCH_SIZE))
+            or starts == list(range(0, expected, BATCH_SIZE))
             or any(
                 end - start > BATCH_SIZE
                 or sum(weights[start:end]) < SPREAD_MIN_BYTES
@@ -1887,18 +2031,18 @@ class Database:
         over, queue its first BATCH_WINDOW batches (the rest wait behind
         them), and the group's next select."""
         with self.session() as session:
-            claimed = self._claimed_select(session, job_id, token, expected)
-            if claimed is None:
+            held = self._claimed_select(session, job_id, token, expected)
+            if held is None:
                 return False
-            job, step, dataset = claimed
-            now = self._clock(session)
+            job, _, dataset, now = held
             self._drop_stale_batches(session, dataset, token)
             self._reuse_matches(
                 session,
                 job,
-                dataset.job_agent_id,
+                indexbackend.search_ledger(session, job, dataset.job_agent_id),
                 col(CatalogFile.id).in_(matched),
             )
+            session.expire(job, ["files_matched"])
             mine = and_(
                 JobDelivery.dataset_id == dataset.id,
                 JobDelivery.state == STAGED,
@@ -1918,7 +2062,7 @@ class Database:
                 expected,
             ):
                 raise RuntimeError("Staged batches do not cover the select")
-            self._spread(session, claimed, token, mine, expected, now)
+            self._spread(session, held, token, mine, expected)
             session.execute(
                 update(JobDelivery)
                 .where(mine)
@@ -1932,62 +2076,47 @@ class Database:
                 .execution_options(synchronize_session=False)
             )
             self._select_done(
-                session,
-                claimed,
-                expected,
-                lookup_ns,
-                now,
-                index_bytes,
-                reused,
+                session, held, expected, lookup_ns, index_bytes, reused
             )
             session.commit()
         return True
 
-    def _queue_selected(
+    def _queue_first(
         self,
         session: Session,
-        job: Job,
-        binding: JobAgent,
-        dataset: JobDataset,
-        found: indexbackend.Selected,
-        now: int,
+        held: Held,
+        found: Optional[indexbackend.Selected],
+        ledger: indexbackend.Ledger,
+        reach: int,
     ) -> None:
-        """Queue the batches of a select done by the submission itself,
-        behind a step that says it is done, as record_select leaves them.
-        The counts are in the job and the dataset already."""
-        assert dataset.id is not None and job.internal_id is not None
-        assert binding.id is not None
-        step = JobDelivery(
-            dataset_id=dataset.id,
-            job_id=job.internal_id,
-            agent_id=binding.agent_id,
-            part=SELECT_PART,
-            lane=lanes.PRIORITY[job.lane],
-            count=0,
-            timeout=app_config.queue.job_timeout,
-            queued_at=now,
-            state=DONE,
+        """Queue the first select of a new search in a group. One that the
+        submission has done is queued as record_select leaves it: a step
+        that says it is done and the batches of the files `found`. Their
+        counts are in the job and the dataset already. Raw ranges of the
+        `ledger` have the verdicts of files up to `reach`."""
+        job, step, dataset, _ = held
+        select_step = self._staged_row(held, "", SELECT_PART, 0, [])
+        select_step |= dict(
+            state=QUEUED if found is None else DONE,
+            token=None,
+            start_offset=None,
+            end_offset=None,
+            manifest_sha256=None,
+            candidate_ids=None,
         )
-        session.add(step)
-        if found.matched:
-            self._reuse_matches(
-                session,
-                job,
-                binding.id,
-                col(CatalogFile.id).in_(found.matched),
-            )
-        if not found.ids:
-            return
-        claimed, expected = (job, step, dataset), len(found.ids)
-        workers = self._may_spread(session, claimed, expected)
-        spans = self._spans(session, found.ids, workers) if workers else None
-        if expected > BATCH_SIZE:
-            ledger = indexbackend.search_ledger(session, job, binding.id)
-            group = session.get_one(AgentGroup, binding.agent_id).name
-            reach = reuse.raw_reach(session, job, ledger, group)
-            if reach and reach >= found.ids[-1]:
+        rows = [select_step]
+        if found is not None and found.matched:
+            matched = col(CatalogFile.id).in_(found.matched)
+            self._reuse_matches(session, job, ledger, matched)
+        if found is not None and found.ids:
+            expected, spans = len(found.ids), None
+            if reach < found.ids[-1]:
+                if sum(found.sizes) >= 2 * SPREAD_MIN_BYTES:
+                    workers = self._may_spread(session, held, expected)
+                    spans = self._spans(found.sizes, workers)
+            elif expected > BATCH_SIZE:
                 # Few of these are scanned, unless they changed.
-                workers = self._live_workers(session, binding.agent_id)
+                workers = self._live_workers(session, step.agent_id)
                 batches = -(-expected // BATCH_SIZE)
                 ends = accumulate(
                     stream_batch_files(
@@ -1996,26 +2125,16 @@ class Database:
                 )
                 starts = [0, *(end for end in ends if end < expected)]
                 spans = list(zip(starts, [*starts[1:], expected], strict=True))
-        rows = [
-            self._staged_row(
-                claimed,
-                f"admitted-{dataset.id}",
-                part,
-                start,
-                found.ids[start:end],
-                now,
-            )
-            | {"state": QUEUED}
-            for part, (start, end) in enumerate(
-                spans
-                or [
-                    (start, min(start + BATCH_SIZE, expected))
-                    for start in range(0, expected, BATCH_SIZE)
-                ]
-            )
-        ]
+            plain = range(0, expected, BATCH_SIZE)
+            spans = spans or [(start, start + BATCH_SIZE) for start in plain]
+            token = f"admitted-{dataset.id}"
+            for part, (start, end) in enumerate(spans):
+                ids = found.ids[start:end]
+                row = self._staged_row(held, token, part, start, ids)
+                rows.append(row | {"state": QUEUED})
         session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
-        self._notify(session)
+        if found is None or found.ids:
+            self._notify(session)
 
     def open_stream(
         self,
@@ -2032,11 +2151,10 @@ class Database:
         file is ever built, and its first batch is queued as soon as the
         files are counted."""
         with self.session() as session:
-            claimed = self._claimed_select(session, job_id, token, expected)
-            if claimed is None:
+            held = self._claimed_select(session, job_id, token, expected)
+            if held is None:
                 return False
-            job, step, dataset = claimed
-            now = self._clock(session)
+            job, step, dataset, now = held
             self._drop_stale_batches(session, dataset, token)
             dataset.expected = expected
             binding = session.get_one(JobAgent, dataset.job_agent_id)
@@ -2046,12 +2164,7 @@ class Database:
                 session, job, dataset, BATCH_WINDOW, step.timeout, now
             ):
                 self._select_done(
-                    session,
-                    claimed,
-                    expected,
-                    lookup_ns,
-                    now,
-                    reused=reused,
+                    session, held, expected, lookup_ns, reused=reused
                 )
             session.commit()
         return True
@@ -2059,17 +2172,16 @@ class Database:
     def _select_done(
         self,
         session: Session,
-        claimed: tuple[Job, JobDelivery, JobDataset],
+        held: Held,
         expected: int,
         lookup_ns: int,
-        now: int,
         index_bytes: int = 0,
         reused: int = 0,
     ) -> None:
         """A select is done and its first batches queued: count its
         candidates and the index it read, and queue the group's next
         select."""
-        job, step, dataset = claimed
+        job, step, dataset, now = held
         job.total_files += expected
         job.candidates_reused += reused
         job.last_progress = now
@@ -2078,13 +2190,10 @@ class Database:
         job.index_bytes += index_bytes
         step.state = DONE
         step.lease_until = step.deadline = None
-        if expected == 0:
-            self._dataset_drained(session, job, dataset)
-        else:
+        if expected:
             self._notify(session)
         self._reserve_next_select(session, job, dataset.job_agent_id, now)
-        session.flush()
-        self._finalize(session, job)
+        self._finalize(session, job, None if expected else dataset)
 
     def _stream(
         self,
@@ -2230,13 +2339,14 @@ class Database:
         self._reuse_matches(
             session,
             job,
-            dataset.job_agent_id,
+            ledger,
             and_(
                 CatalogFile.agent_group == group,
                 col(CatalogFile.id).between(start + 1, cursor),
                 ~indexbackend.retired_at(job.pinned_ns),
             ),
         )
+        session.expire(job, ["files_matched"])
         # Read through: the select is no different now from one that
         # staged every batch.
         dataset.stream_next = cursor if cursor < end else None
@@ -2251,16 +2361,26 @@ class Database:
             return False
         return True
 
+    @staticmethod
     def _reuse_matches(
-        self, session: Session, job: Job, job_agent_id: int, which: Any
+        session: Session, job: Job, ledger: indexbackend.Ledger, which: Any
     ) -> None:
-        """Take over the matches the ledger has for the catalog files
-        `which` selects, which a select leaves out."""
-        ledger = indexbackend.search_ledger(session, job, job_agent_id)
+        """Take over the matches the `ledger` has for the catalog files
+        `which` selects, which a select leaves out, each file once. Call
+        under the job lock, or before the search can be seen."""
         if ledger is None:
             return
-        found = session.exec(
-            select(CatalogFile.id, HuntRange.id)
+        table: Any = Match.__table__  # type: ignore
+        kept = {
+            table.c.job_id: literal(job.internal_id),
+            table.c.file: CatalogFile.path,
+            table.c.meta: HuntMatch.meta,
+            table.c.matches: HuntMatch.rules,
+            table.c.context: HuntMatch.context,
+            table.c.catalog_file_id: CatalogFile.id,
+        }
+        found = (
+            sa_select(*kept.values())  # type: ignore
             .select_from(CatalogFile)
             .join(HuntRange, indexbackend.answering(ledger))
             .join(
@@ -2272,15 +2392,22 @@ class Database:
             )
             .where(which)
             .distinct(col(CatalogFile.id))
-        ).all()
-        if found:
-            matches = [NewMatch(kept_row(r or 0), id) for id, r in found]
-            added = self._add_matches(session, job.internal_id, matches)
-            # In SQL: the ACKNOWLEDGE before a refill counted past `job`.
-            job.files_matched = (  # type: ignore
-                col(Job.files_matched) + added
-            )
-            session.flush()  # Before a refresh drops it.
+            .order_by(col(CatalogFile.id))
+        )
+        added = (
+            pg_insert(table)
+            .from_select(list(kept), found)
+            .on_conflict_do_nothing()
+            .returning(table.c.id)
+            .cte("added")
+        )
+        count = sa_select(func.count()).select_from(added).scalar_subquery()
+        jobs: Any = Job.__table__  # type: ignore
+        session.connection().execute(
+            update(jobs)
+            .where(jobs.c.internal_id == job.internal_id, count > 0)
+            .values(files_matched=jobs.c.files_matched + count)
+        )
 
     @staticmethod
     def _add_matches(
@@ -2293,26 +2420,29 @@ class Database:
         ids = session.execute(TAKE_IDS, dict(job=job, count=len(matches)))
         ids = ids.scalar_one()
         session.execute(END_TURN)
-        added: Any = session.execute(
-            ADD_MATCHES,
-            dict(
-                job=job,
-                matches=match_rows(matches),
-                files=_array(match.catalog_file_id for match in matches),
-                ids=_array(ids),
-            ),
+        added: Any = ADD_MATCHES(
+            session,
+            job=job,
+            matches=match_rows(matches),
+            files=_array(match.catalog_file_id for match in matches),
+            ids=_array(ids),
         )
         return added.rowcount
 
     def _add_first(
-        self, session: Session, job_id: JobId, matches: Sequence[NewMatch]
-    ) -> int:
+        self,
+        session: Session,
+        job_id: JobId,
+        token: str,
+        matches: Sequence[NewMatch],
+    ) -> Optional[int]:
         """Add a batch's matches before its search is locked: that takes
-        longer than the rest, and workers do it side by side."""
+        longer than the rest, and workers do it side by side. None when
+        its lease is gone."""
         if not matches:
             return 0
-        job = session.execute(ADDING, dict(job=job_id)).scalar()
-        return self._add_matches(session, job, matches) if job else 0
+        job = ADDING(session, job=job_id, token=token).scalar()
+        return self._add_matches(session, job, matches) if job else None
 
     @staticmethod
     def _take_back(session: Session, job: Job) -> None:
@@ -2351,7 +2481,8 @@ class Database:
     # place (it stands for all parts up to the next, see _join_next), the
     # dataset's coverage and the job's counters. The names leave the row:
     # the batch is never run again.
-    ACKNOWLEDGE = text(
+    ACKNOWLEDGE = Prepared(
+        "acknowledge",
         """
         WITH done AS (
             UPDATE jobdelivery
@@ -2400,7 +2531,7 @@ class Database:
         SELECT dataset.drained, counters.complete, counters.over,
             counters.files, counters.bytes
         FROM dataset, counters
-        """
+        """,
     )
 
     def acknowledge_batch(
@@ -2442,18 +2573,17 @@ class Database:
         with self.session() as session:
             if callable(vouched):
                 vouched = vouched(session)  # Before the job is locked.
-            added = self._add_first(session, job_id, matches)
-            claimed = self._claimed(session, job_id, token, on_time=True)
-            if claimed is None:
+            added = self._add_first(session, job_id, token, matches)
+            held = self._claimed(session, job_id, token, on_time=True)
+            if added is None or held is None:
                 return False
-            job, step, dataset = claimed
-            now = self._clock(session)
+            job, step, dataset, now = held
             if step.part == SELECT_PART:
                 raise RuntimeError("Not a batch step")
             # A piece of a batch: that one brought up the next already.
             shared = step.start_offset is None
             if rest:
-                self._share(session, claimed, rest)
+                self._share(session, held, rest)
             if not 0 <= filtered <= step.count:
                 raise RuntimeError("Invalid count of filtered files")
             scanned = step.count - filtered
@@ -2494,32 +2624,30 @@ class Database:
                 settle(session, step, now)
                 session.commit()
                 return True
-            drained, complete, over, *pace = session.execute(
-                self.ACKNOWLEDGE,
-                dict(
-                    job=job.internal_id,
-                    step=step.id,
-                    dataset=dataset.id,
-                    part=step.part,
-                    shared=shared,
-                    count=step.count,
-                    now=now,
-                    filtered=filtered,
-                    scanned=scanned,
-                    matched=added,
-                    exceptions=json.dumps(exceptions) if exceptions else None,
-                    exact=exact,
-                    outcome_counts=json.dumps(outcome_counts)
-                    if outcome_counts is not None
-                    else None,
-                    bytes=scanned_bytes,
-                    read_bytes=read_bytes,
-                    errored=errored,
-                    timeouts=timeouts,
-                    scan_cpu_ns=scan_cpu_ns,
-                    scan_ns=scan_ns,
-                    batch_ns=STREAM_BATCH_NS,
-                ),
+            drained, complete, over, *pace = self.ACKNOWLEDGE(
+                session,
+                job=job.internal_id,
+                step=step.id,
+                dataset=dataset.id,
+                part=step.part,
+                shared=shared,
+                count=step.count,
+                now=now,
+                filtered=filtered,
+                scanned=scanned,
+                matched=added,
+                exceptions=json.dumps(exceptions) if exceptions else None,
+                exact=exact,
+                outcome_counts=json.dumps(outcome_counts)
+                if outcome_counts is not None
+                else None,
+                bytes=scanned_bytes,
+                read_bytes=read_bytes,
+                errored=errored,
+                timeouts=timeouts,
+                scan_cpu_ns=scan_cpu_ns,
+                scan_ns=scan_ns,
+                batch_ns=STREAM_BATCH_NS,
             ).one()
             # A streamed select gets one more batch for each done in a
             # sweep, whose batches are big. Other batches come STREAM_REFILL
@@ -2544,9 +2672,7 @@ class Database:
             if drained or complete or over:
                 # The rare end of a dataset or of the search, or a search
                 # that ran past its lane's budget.
-                session.refresh(job)
-                if drained:
-                    self._dataset_drained(session, job, dataset)
+                self._finalize(session, job, dataset if drained else None)
                 if over and not complete:
                     # A search that just scanned its last file is done,
                     # whatever that file cost.
@@ -2555,8 +2681,6 @@ class Database:
                         self._update_open_steps(
                             session, job, lane=lanes.LAST_LANE
                         )
-                session.flush()
-                self._finalize(session, job)
             session.commit()
         return True
 
@@ -2567,10 +2691,10 @@ class Database:
         The oldest such batch of the group stays, so that they all come
         to an end. `last_lane`: as for lease."""
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token)
-            if claimed is None:
+            held = self._claimed(session, job_id, token)
+            if held is None:
                 return False
-            job, step, _ = claimed
+            job, step, _, now = held
             self._put_last(session, job, step)
             waits = session.execute(
                 text(
@@ -2598,7 +2722,7 @@ class Database:
                     lane=min(last_lane, lanes.LAST_LANE - 1),
                     last=lanes.LAST_LANE,
                     # Not in this second: an idle worker takes it at once.
-                    now=self._clock(session),
+                    now=now,
                 ),
             ).scalar_one()
             session.commit()
@@ -2616,25 +2740,22 @@ class Database:
     def give_back(self, job_id: JobId, token: str) -> None:
         """Queue a batch again as it was (see crowded)."""
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token, on_time=True)
-            if claimed is None:
+            held = self._claimed(session, job_id, token, on_time=True)
+            if held is None:
                 return
-            step = claimed[1]
-            step.state, step.queued_at = QUEUED, self._clock(session)
+            step = held.step
+            step.state, step.queued_at = QUEUED, held.now
             step.lease_until = step.deadline = None
             step.attempts -= 1  # No worker was lost.
             self._notify(session)
             session.commit()
 
     def _share(
-        self,
-        session: Session,
-        claimed: tuple[Job, JobDelivery, JobDataset],
-        rest: Sequence[int],
+        self, session: Session, held: Held, rest: Sequence[int]
     ) -> None:
         """Take the files `rest` out of a batch and queue them as new
         ones, one for each worker. Call under the job lock."""
-        job, step, dataset = claimed
+        job, step, dataset, _ = held
         self._put_last(session, job, step)
         ids, left = step.candidate_ids or [], set(rest)
         done = [id for id in ids if id not in left]
@@ -2652,8 +2773,9 @@ class Database:
             part = last + 1 + len(rows)
             some = list(rest[start : start + size])
             # Before the search's later batches, so that few are open.
-            row = self._staged_row(claimed, "", part, 0, some, step.queued_at)
+            row = self._staged_row(held, "", part, 0, some)
             row |= dict(state=QUEUED, token=None, lane=step.lane)
+            row |= dict(queued_at=step.queued_at)
             # Not in the order of the iterator any more.
             rows.append(row | dict(start_offset=None, end_offset=None))
         session.execute(insert(JobDelivery.__table__), rows)  # type: ignore
@@ -2820,10 +2942,10 @@ class Database:
                 self._end_incomplete(member, reason, now)
 
     @staticmethod
-    def _took(session: Session, job: Job) -> None:
+    def _took(job: Job, now_ns: int) -> None:
         """Keep how long the search took, next to its prediction."""
         if job.pinned_ns is not None:
-            job.wall_ns = Database._scope_clock(session) - job.pinned_ns
+            job.wall_ns = now_ns - job.pinned_ns
 
     def _end_incomplete(self, job: Job, reason: str, now: int) -> None:
         """End the search for good, incomplete."""
@@ -2880,7 +3002,7 @@ class Database:
             else:
                 member.status = JobStatus.done
                 member.finished = now
-                self._took(session, member)
+                self._took(member, self._scope_clock(session))
                 session.info.setdefault("certify", set()).add(
                     member.internal_id
                 )
@@ -3032,13 +3154,13 @@ class Database:
         """A leased step failed, so its attempt cannot finish. Only the
         lease's holder can say so: a stray worker fails nothing."""
         with self.session() as session:
-            claimed = self._claimed(session, job_id, token)
-            if claimed is None:
+            held = self._claimed(session, job_id, token)
+            if held is None:
                 return
-            job, step, _ = claimed
+            job, step, _, now = held
             if job.livehunt:
                 # A standing search never fails: the step is tried again.
-                self._expire(session, job, step, self._clock(session))
+                self._expire(session, job, step, now)
                 session.commit()
                 return
             step.state = FAILED
@@ -3046,12 +3168,7 @@ class Database:
             step.lease_until = step.deadline = None
             session.flush()
             self._mark_incomplete(
-                session,
-                job,
-                reason,
-                self._clock(session),
-                retryable,
-                scan_error,
+                session, job, reason, now, retryable, scan_error
             )
             session.commit()
 
@@ -3161,7 +3278,6 @@ class Database:
                 self._reset_member(session, job, member, now)
         for binding_id in sorted(pins):
             self._reserve_next_select(session, job, binding_id, now)
-        session.flush()
         self._finalize(session, job)
 
     def _give_up(self, job_id: JobId, now: int, reason: str) -> None:
@@ -3294,10 +3410,10 @@ class Database:
 
         for job_id, token in expired:
             with self.session() as session:
-                claimed = self._claimed(session, job_id, token)
-                if claimed is None:
+                held = self._claimed(session, job_id, token)
+                if held is None:
                     continue  # It was recorded, or the attempt is over.
-                job, step, _ = claimed
+                job, step, *_ = held
                 if step.lease_until is None or step.lease_until > now:
                     continue  # Its heartbeat came in meanwhile.
                 logging.warning("Lease of search step %s ran out", token)
@@ -3394,22 +3510,18 @@ class Database:
         pinned: Dict[str, PinnedScope] = {}
         with self.session() as session:
             # Keep retirement commits ordered with the time that pins scope:
-            # the clock is read once the lock is held.
+            # the clock is read once the lock is held. The commit waits for
+            # the disk (see _synchronous).
             pinned_ns = session.execute(
                 text(
-                    "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())"
-                    " * 1000000000 AS BIGINT)"
+                    f"SET LOCAL synchronous_commit = on; SELECT {SCOPE_CLOCK}"
                     " FROM (SELECT pg_advisory_xact_lock_shared(:key)"
                     " OFFSET 0) AS held"
                 ),
                 {"key": indexbackend.RETIRE_LOCK},
             ).scalar_one()
             pinned_at = monotonic_ns()
-            compiled = (
-                session.get(YaraxRuleset, yarax_ruleset)
-                if yarax_ruleset is not None
-                else None
-            )
+            compiled = reuse.ruleset(session, yarax_ruleset)
             build = compiled.engine_build_hash if compiled else None
             plan_hash = None
             if compiled is not None and build is not None:
@@ -3421,6 +3533,7 @@ class Database:
                     rule_author,
                     files_limit=files_limit,
                     required_plugins=required_plugins,
+                    plugin_config=compiled.plugin_config,
                 )
             ledger = None
             if reuse_results and plan_hash and build:
@@ -3496,18 +3609,14 @@ class Database:
                 for group, scope in pinned.items()
                 if scope.tail_watermark is not None
             )
-            reuse_seq = None
+            reuse_seq, reach = None, {}
             found: Dict[str, indexbackend.Selected] = {}
             if later and lane != lanes.SWEEP and self._narrowed(agents):
                 if ledger is not None:
                     # As begin_select reads it.
-                    session.execute(
-                        text("SELECT pg_advisory_xact_lock_shared(:key)"),
-                        {"key": indexbackend.CLOSE_LOCK},
+                    reuse_seq, reach = reuse.closed_by_now(
+                        session, ledger, pinned_ns
                     )
-                    reuse_seq = session.execute(
-                        sa_select(indexbackend.last_place())
-                    ).scalar_one()
                     ledger = (*ledger, reuse_seq)
                 for group, scope in pinned.items():
                     selected = indexbackend.select_small(
@@ -3531,7 +3640,6 @@ class Database:
                 if scope.datasets
                 and not (group in found and not found[group].ids)
             }
-            self._synchronous(session)
             # Nothing to scan: the search is over before it is queued.
             over = total and not left
             obj = Job(
@@ -3577,10 +3685,9 @@ class Database:
                 reuse_seq=reuse_seq if found else None,
                 learns=learns,
             )
-            session.add(obj)
-            session.flush()
-            assert obj.internal_id is not None
+            obj.internal_id = internal_id = self.add_row(session, obj)
             if sweep_members:
+                obj = session.get_one(Job, internal_id)
                 for member in session.exec(
                     select(Job)
                     .where(col(Job.id).in_(sweep_members))
@@ -3598,52 +3705,32 @@ class Database:
                 # with and to the query the translator made for it, in the
                 # same commit that creates it.
                 admitted = YaraxJob(
-                    job_id=obj.internal_id,
+                    job_id=internal_id,
                     ruleset_id=yarax_ruleset,
                     plan_hash=plan_hash,
                     engine_build_hash=build,
                     **(yarax_translator or {}),
                 )
-                session.add(admitted)  # Held for _open_range.
+                self.add_row(session, admitted)
             for group, agent in agents.items():
-                assert agent.id is not None
-                binding = JobAgent(
-                    job_id=obj.internal_id,
-                    agent_id=agent.id,
-                    generation_id=pinned[group].generation_id,
-                    tail_watermark=pinned[group].tail_watermark,
-                    raw_rechecked_ns=sa_select(
-                        col(IndexGeneration.raw_rechecked_ns)
+                scope, selected = pinned[group], found.get(group)
+                dataset = BIND(
+                    session,
+                    job=internal_id,
+                    agent=agent.id,
+                    generation=scope.generation_id,
+                    tail=scope.tail_watermark,
+                    datasets=scope.datasets,
+                    expected=len(selected.ids) if selected else None,
+                ).scalar()
+                self._open_range(session, internal_id, group, scope)
+                if dataset is not None:
+                    timeout = app_config.queue.job_timeout
+                    step = JobDelivery(agent_id=agent.id, timeout=timeout)  # type: ignore
+                    held = Held(obj, step, JobDataset(id=dataset), now)  # type: ignore
+                    self._queue_first(
+                        session, held, selected, ledger, reach.get(group, 0)
                     )
-                    .where(
-                        col(IndexGeneration.id) == pinned[group].generation_id
-                    )
-                    .scalar_subquery(),  # type: ignore
-                )
-                session.add(binding)
-                session.flush()
-                assert binding.id is not None
-                selected = found.get(group)
-                datasets = [
-                    JobDataset(
-                        job_agent_id=binding.id,
-                        dataset_id=dataset_id,
-                        expected=None
-                        if selected is None
-                        else len(selected.ids),
-                    )
-                    for dataset_id in pinned[group].datasets
-                ]
-                session.add_all(datasets)
-                self._open_range(session, obj, group, pinned[group])
-                if selected is None:
-                    self._reserve_next_select(session, obj, binding.id, now)
-                else:
-                    session.flush()
-                    self._queue_selected(
-                        session, obj, binding, datasets[0], selected, now
-                    )
-            internal_id = obj.internal_id
             session.commit()
         if over and later:
             later(self._certify, [internal_id])
@@ -3651,56 +3738,23 @@ class Database:
 
     @staticmethod
     def _open_range(
-        session: Session, job: Job, group: str, scope: PinnedScope, floor=0
+        session: Session, job: int, group: str, scope: PinnedScope, floor=0
     ) -> None:
         """The range the search closes in the group when it is done. A
         pass above a `floor` gets one only if the search's range up to the
         floor is closed under the same plan, build and salt: it holds the
         match rows below (see _fill_ranges). None once a canary miss
         revoked the ledger: it would not close (see _close_ranges)."""
-        admitted = session.get(YaraxJob, job.internal_id)
-        last = scope.tail_watermark
-        if not (job.reuse_key and admitted and admitted.engine_build_hash):
-            return
-        key = (
-            job.reuse_key,
-            admitted.engine_build_hash,
-            admitted.translator_key,
-            reuse.INDEX_SALT,
-        )
-        if session.execute(
-            sa_select(indexbackend.revoked(key, group))
-        ).scalar_one():
-            return
-        below = select(HuntRange.id).where(
-            HuntRange.job_id == job.internal_id,
-            HuntRange.agent_group == group,
-            HuntRange.last_id == floor,
-            col(HuntRange.closed),
-            HuntRange.plan_hash == job.reuse_key,
-            HuntRange.engine_build_hash == admitted.engine_build_hash,
-            col(HuntRange.translator_key).is_not_distinct_from(
-                admitted.translator_key
-            ),
-            HuntRange.index_salt == reuse.INDEX_SALT,
-        )
-        assert job.internal_id is not None and job.pinned_ns is not None
-        if last and (not floor or session.exec(below).first()):
-            session.add(
-                HuntRange(
-                    plan_hash=job.reuse_key,
-                    engine_build_hash=admitted.engine_build_hash,
-                    agent_group=group,
-                    last_id=last,
-                    catalog_rows=indexbackend.covered_rows(
-                        session, group, scope.generation_id, last
-                    ),
-                    pinned_ns=job.pinned_ns,
-                    job_id=job.internal_id,
-                    translator_key=admitted.translator_key,
-                    index_salt=reuse.INDEX_SALT,
-                )
+        if scope.tail_watermark:
+            params = dict(
+                job=job,
+                group=group,
+                generation=scope.generation_id,
+                tail=scope.tail_watermark,
+                floor=floor,
+                salt=reuse.INDEX_SALT,
             )
+            OPEN_RANGE(session, **params)
 
     @staticmethod
     def _kept_live(session: Session, job: Job) -> bool:
@@ -3905,7 +3959,10 @@ class Database:
                 job.files_retired += indexbackend.retired_count(
                     session, name, scope.tail_watermark or 0, pinned_ns
                 )
-                self._open_range(session, job, name, scope, floors[binding.id])
+                session.flush()
+                self._open_range(
+                    session, internal_id, name, scope, floors[binding.id]
+                )
             pins = {b.id: scopes[b.id].datasets for b, _ in bindings}
             # Its budget may move it to the batch lane, never to the sweep.
             self._restart(session, job, pinned_ns // 10**9, pins, True)
@@ -4130,15 +4187,10 @@ class Database:
             return {e.key: e.value for e in entries}
 
     def get_mquery_config_key(self, key: str) -> Optional[str]:
-        with self.session() as session:
-            statement = select(ConfigEntry).where(
-                and_(
-                    ConfigEntry.plugin == MQUERY_PLUGIN_NAME,
-                    ConfigEntry.key == key,
-                )
-            )
-            entry = session.exec(statement).one_or_none()
-            return entry.value if entry else None
+        with self.engine.connect() as connection:
+            return connection.execute(
+                CONFIG_VALUE, dict(plugin=MQUERY_PLUGIN_NAME, key=key)
+            ).scalar_one_or_none()
 
     def set_config_key(self, plugin_name: str, key: str, value: str) -> None:
         if plugin_name == MQUERY_PLUGIN_NAME:

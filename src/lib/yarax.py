@@ -80,9 +80,37 @@ CONTEXT_BYTES = 32
 CAP_BOUND_CHECKED_FOR = "1.25.0"
 
 
+_NATIVE: Any = importlib.import_module("yara_x.yara_x").__file__
+
+
+def _installed() -> Tuple[int, ...]:
+    """Which build of YARA-X is installed, to compare."""
+    try:
+        info = os.stat(_NATIVE)
+    except OSError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+_LOADED = _installed()
+
+
+def engine_replaced() -> bool:
+    """Whether another YARA-X was installed since this process loaded its
+    own. The processes it starts load that one, so what they say must not
+    be kept under the build hash of this one."""
+    return _installed() != _LOADED
+
+
+@cache
+def _version() -> str:
+    """Of the binding this process runs: one installed later is another."""
+    return metadata.version("yara-x")
+
+
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
-    return metadata.version("yara-x").partition("+mquery.")[0]
+    return _version().partition("+mquery.")[0]
 
 
 @cache
@@ -99,7 +127,7 @@ def _engine_build_hash(version: str) -> str:
 
 def engine_build_hash() -> str:
     """Fingerprint the native binding and its full distribution version."""
-    return _engine_build_hash(metadata.version("yara-x"))
+    return _engine_build_hash(_version())
 
 
 class Options(NamedTuple):
@@ -707,7 +735,13 @@ def translate_rules(
 
 
 _compiler_lock = threading.Lock()
-_spare: Optional[subprocess.Popen[bytes]] = None
+# Interpreters that wait for a rule, at most SPARES. To start one takes as
+# much of the CPU as a small search, so the one that takes the place of a
+# used one starts REFILL_AFTER seconds later, after the search it was for,
+# unless none is left.
+SPARES = 2
+REFILL_AFTER = 0.5
+_spares: List[subprocess.Popen[bytes]] = []
 _warm = False
 
 
@@ -726,29 +760,34 @@ def _start_spare() -> Optional[subprocess.Popen[bytes]]:
         return None
 
 
-def _replace_spare() -> None:
-    global _spare
+def _add_spare() -> None:
     with _compiler_lock:
-        if _warm and _spare is None:
-            _spare = _start_spare()
+        if _warm and len(_spares) < SPARES and (child := _start_spare()):
+            _spares.append(child)
 
 
 @contextmanager
 def warm_compiler() -> Generator[None, None, None]:
-    """Keep one fresh interpreter waiting on stdin in the web server. It
-    has its imports and one compile of a fixed rule behind it, which pays
-    for the engine's own setup. No child sees two requests."""
-    global _spare, _warm
+    """Keep fresh interpreters waiting on stdin in the web server. They
+    have their imports and one compile of a fixed rule behind them, which
+    pays for the engine's own setup. No child sees two requests."""
+    global _warm
     _warm = True
-    _replace_spare()
+    for _ in range(SPARES):
+        _add_spare()
     try:
         yield
     finally:
         with _compiler_lock:
-            child, _spare, _warm = _spare, None, False
-        if child is not None:
+            children, _spares[:], _warm = [*_spares], [], False
+        for child in children:
             with child:
                 child.kill()
+
+
+def _same_engine() -> None:
+    if engine_replaced():
+        raise CompileUnavailable("YARA-X was replaced: restart mquery")
 
 
 def _run_child(
@@ -756,14 +795,16 @@ def _run_child(
 ) -> Tuple[bytes, Optional[int]]:
     """Run the child on one request: what it wrote, and its exit code
     (None when it had to be killed at the deadline)."""
-    global _spare
     data = json.dumps(request).encode("utf-8")
     try:
         with _compiler_lock:
-            ready, _spare = _spare, None
+            ready = _spares.pop(0) if _spares else None
+            refill = threading.Timer(
+                REFILL_AFTER if _spares else 0, _add_spare
+            )
         if ready is not None:
-            # Starting the next one takes as long as a compile.
-            threading.Thread(target=_replace_spare).start()
+            refill.daemon = True
+            refill.start()
             with ready:
                 if ready.poll() is None:
                     try:
@@ -771,6 +812,7 @@ def _run_child(
                     except BaseException:
                         ready.kill()
                         raise
+                    _same_engine()
                     return stdout, ready.returncode
         child = subprocess.run(
             [sys.executable, os.path.abspath(__file__)],
@@ -784,6 +826,7 @@ def _run_child(
         ) from None
     except subprocess.TimeoutExpired as exc:
         return exc.stdout or b"", None
+    _same_engine()
     return child.stdout, child.returncode
 
 
