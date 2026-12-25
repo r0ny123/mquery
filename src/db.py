@@ -4237,15 +4237,17 @@ class Database:
         paths: List[str],
         sources: Optional[Dict[str, str]] = None,
         *,
+        stats: Optional[Dict[str, os.stat_result]] = None,
         skip_unchanged: bool = False,
     ) -> List[int]:
         """Add paths to the group's ursadb catalog; `sources`
         maps the paths that are stored samples to the paths they were
-        added from. Gives their catalog ids, which commit in the order
+        added from, `stats` raw files to their stat if it is known.
+        Gives their catalog ids, which commit in the order
         they are handed out. With `skip_unchanged`, leave out raw files
         whose latest registration has the same file stamp. A raw path
         registered again supersedes its older rows in the same commit."""
-        sources = sources or {}
+        sources, stats = sources or {}, stats or {}
         rows: List[Dict[str, Any]] = []
         for path in paths:
             source = sources.get(path)
@@ -4254,7 +4256,7 @@ class Database:
                 size = samples.scan_size(path, stored=True)
             else:
                 try:
-                    info = os.stat(fs_path(path))
+                    info = stats.get(path) or os.stat(fs_path(path))
                 except OSError:
                     pass  # Still register the path so the scan reports a failure.
                 else:
@@ -4277,31 +4279,28 @@ class Database:
                 text("SELECT pg_advisory_xact_lock(:key)"),
                 {"key": indexbackend.CATALOG_LOCK},
             )
-            paths = [row["path"] for row in rows if row["raw_stamp"]]
-            if skip_unchanged and paths:
-                path_col = col(CatalogFile.path)
-                # Pairs, not the result itself: dict() would treat a result's keys() as a mapping.
-                latest = dict(
-                    (path, stamp)
-                    for path, stamp in session.exec(
-                        select(
-                            CatalogFile.path,
-                            case(
-                                (
-                                    col(CatalogFile.retired_ns).is_(None),
-                                    CatalogFile.raw_stamp,
-                                )
-                            ),
-                        )
-                        .where(
-                            CatalogFile.agent_group == agent_group,
-                            col(CatalogFile.source).is_(None),
-                            path_col == any_path(paths),
-                        )
-                        .distinct(path_col)
-                        .order_by(path_col, col(CatalogFile.id).desc())
+            raw_paths = [row["path"] for row in rows if row["source"] is None]
+            latest: Dict[str, Optional[str]] = {}
+            live: List[Tuple[int, str]] = []
+            if raw_paths:
+                for id, path, stamp, retired_ns in session.exec(
+                    select(
+                        CatalogFile.id,
+                        CatalogFile.path,
+                        CatalogFile.raw_stamp,
+                        CatalogFile.retired_ns,
                     )
-                )
+                    .where(
+                        CatalogFile.agent_group == agent_group,
+                        col(CatalogFile.source).is_(None),
+                        col(CatalogFile.path) == any_path(raw_paths),
+                    )
+                    .order_by(col(CatalogFile.id))
+                ):
+                    latest[path] = stamp if retired_ns is None else None
+                    if retired_ns is None and id is not None:
+                        live.append((id, path))
+            if skip_unchanged:
                 rows = [
                     row
                     for row in rows
@@ -4327,37 +4326,26 @@ class Database:
                 for id, row in zip(ids, rows, strict=True)
                 if row["source"] is None
             }
-            if raw:
-                self._supersede(session, agent_group, raw)
+            self._supersede(session, live, raw)
             self._notify(session)
             session.commit()
         return ids
 
     @staticmethod
     def _supersede(
-        session: Session, agent_group: str, new: Dict[int, str]
+        session: Session, live: List[Tuple[int, str]], new: Dict[int, str]
     ) -> None:
-        """Retire the live rows of the raw paths of the catalog rows `new`
-        (id to path, just added under the catalog lock) that are older,
+        """Retire the older ones of the `live` rows and of the raw catalog
+        rows `new` (ids and paths, found and added under the catalog lock),
         marked as superseded so they never count as retirements. Under
         the retire lock, with the time read inside it, as a retirement:
         a search pinned before this commit keeps the older row and can't
         see the new one, a search pinned after it has the new row only."""
         newest = {path: id for id, path in sorted(new.items())}
-        # Paired here: a new table has no statistics yet, and a join then
-        # compared every row with every file added.
-        live = session.exec(
-            select(CatalogFile.id, CatalogFile.path).where(
-                col(CatalogFile.agent_group) == agent_group,
-                col(CatalogFile.source).is_(None),
-                col(CatalogFile.retired_ns).is_(None),
-                col(CatalogFile.path) == any_path(newest),
-            )
-        )
         older = [
             {"old": id, "newer": newest[path]}
-            for id, path in live
-            if id is not None and id < newest[path]
+            for id, path in [*live, *new.items()]
+            if id < newest.get(path, 0)
         ]
         if not older:
             return  # Spare plain adds from waiting on searches being pinned.
