@@ -82,7 +82,7 @@ Who can call what is in [Auth and roles](auth-and-roles.md).
 - Bad or expired token: 401. A caller without a needed role gets 401 if anonymous and 403 otherwise.
 - Body that does not fit the model: 422.
 - Rule YARA-X rejects: 400. A compile past `yarax.compile_timeout`: 422.
-- Every compile slot busy: 503 with `Retry-After: 30`.
+- Every compile slot busy for 2 seconds: 503 with `Retry-After: 30`.
 - A third export while two run: 429.
 - Database unreachable, or a segment of a current generation failed its scrub: `/api/health` answers 503.
 

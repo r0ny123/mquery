@@ -78,7 +78,7 @@ Scan CPU is exported as [`mquery_retained_scan_cpu_seconds`](../reference/metric
 ## Design decisions and trade-offs
 
 - **One long-lived scan process per worker.** No fork and no compile per batch, and a crash in YARA-X takes down only that process. The price is a small protocol between worker and process: the slot and the journal.
-- **A patched YARA-X.** Releasing the GIL and scanning memory-mapped files gave 743 files/s with 4 threads against 174 for the stock build. The patch needs Python 3.11 or newer and is pinned as `yara-x 1.25.0+mquery.1`.
+- **A patched YARA-X.** Releasing the GIL and scanning memory-mapped files gave 743 files/s with 4 threads against 174 for the stock build. The patched build also makes only the module fields a rule reads, checks and scans many files in one call, and carries later fixes for missed and wrong matches from YARA-X's own repository, so a few rare rules match differently from plain 1.25.0. It needs Python 3.11 or newer and is pinned as `yara-x 1.25.0+mquery.8`. Workers refuse to start with a YARA-X that lacks the patches.
 - **Errors are never misses.** A timeout, a read error, a file over the size limit or a file that changed while it was read is recorded as an error, so the hunt can say it is incomplete instead of showing no match.
 
 ## Edge cases and failure modes

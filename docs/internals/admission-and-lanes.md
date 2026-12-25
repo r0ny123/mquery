@@ -3,7 +3,7 @@
 This page explains how a submitted rule is accepted and how its hunt is placed in a lane. Admission decides whether the rule may run; the lane decides which workers take it first and whether it joins a shared sweep. Read it before you change `src/admission.py` or `src/lanes.py`.
 
 !!! info "In short"
-    - Each rule is compiled once, in a child process with time and memory limits. A rejected rule gets 400; when all compile slots are busy the answer is 503.
+    - Each rule is compiled once, in a child process with time and memory limits. A rejected rule gets 400; when all compile slots stay busy for 2 seconds the answer is 503.
     - With lanes on, the hunt's candidate bytes as a share of the indexed bytes pick its lane: `interactive` below 0.001, `batch` below 0.025, `sweep` above.
     - Half of each daemon's workers take only interactive steps, so a selective hunt does not wait behind broad ones.
 
@@ -29,7 +29,7 @@ The measurements are in [Performance](../concepts/performance.md#selective-hunts
 ## How it works
 
 1. YARA-X compiles the rule in a child process, limited by `yarax.compile_timeout` and `yarax.compile_memory`. At most `yarax.compile_concurrency` compiles run at once per web process. The translator then parses the rule again with the same YARA-X parser and builds the index query (see [Rule translator](rule-translator.md)).
-2. A rule YARA-X rejects gets 400, a compile that runs out of time gets 422, and a full compile pool gets 503 with `Retry-After: 30`.
+2. A rule YARA-X rejects gets 400, a compile that runs out of time gets 422, and a compile pool that stays full for 2 seconds gets 503 with `Retry-After: 30`.
 3. A rule the index cannot narrow at all needs a full scan. It is refused with 400 unless the server setting `query_allow_slow` is on and the request forces it.
 4. With lanes off, every hunt goes to the batch lane and the steps below are skipped.
 5. With lanes on, the cost guard counts the candidates' bytes on the pinned index as a share of all indexed bytes, within 2 seconds. It stops counting once the share is past the batch boundary, since more cannot change the lane. If the count does not finish in time, the hunt goes to the batch lane.
@@ -91,10 +91,11 @@ Every key is in [Configuration](../reference/configuration.md). Queued steps per
 
 ## Edge cases and failure modes
 
-- Compile pool full: with `yarax.compile_concurrency` compiles running, a new submission gets 503 with `Retry-After: 30`.
+- Compile pool full: with `yarax.compile_concurrency` compiles running, a new submission waits up to 2 seconds for its turn, then gets 503 with `Retry-After: 30`.
 - Compile runs too long: past `yarax.compile_timeout` the rule gets 422.
 - Compile runs out of memory or crashes: past `yarax.compile_memory` the child process dies. That is not a verdict on the rule, so the answer is 503 and the rule can be sent again.
 - Estimate does not finish: if the byte count does not finish within 2 seconds, the hunt goes to the batch lane.
+- Slow rule: a batch still running after 5 seconds is cut. The files it has not reached go back to the queue in smaller pieces, in the last lane, so other hunts go first. The oldest slow batch keeps its worker, so a slow hunt still finishes.
 - Lane overrun: a hunt that scans more bytes than its lane's share moves down a lane while it runs. A hunt that cannot join a sweep, such as one kept live or one the sweep could not take, stays in the batch lane instead.
 - Sweep starved: a sweep step that has waited 60 seconds moves up to the batch lane.
 - Unnarrowable rule: refused with 400 unless `query_allow_slow` is on and the request forces it.

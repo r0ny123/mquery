@@ -16,7 +16,7 @@ manage but is not an admin may only change their own hunts.
 | Method and path | Role | Returns |
 | --- | --- | --- |
 | `POST /api/query` | manage | A `query_hash` and warnings. Starts a hunt; `method: "parse"` returns the parsed rules instead. |
-| `GET /api/job` | list | All hunts the caller may list, with status and counters. |
+| `GET /api/job` | list | All hunts the caller may list, newest first, with status and counters. `limit` (1 to 1000) and `offset` give one page; `rule_name`, `rule_author` and `status` then keep only the hunts with those values. |
 | `GET /api/job/{JOB}` | view | One hunt: status, counters, certificate, lane and live state. |
 | `DELETE /api/job/{JOB}` | manage | Cancels the hunt. |
 | `POST /api/job/{JOB}/live` | manage | Keeps a done hunt live or stops it. Only an admin may set `webhook`. |

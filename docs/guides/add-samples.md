@@ -8,7 +8,7 @@ flowchart TB
     C -->|indexer run picks up new ids| B[build a segment]
     B --> P[publish generation N]
     P --> S[searchable]
-    P -.->|32 of a size, or 4 small ones| M[merge into one]
+    P -.->|32 of a size, or 4 when idle or small| M[merge into one]
     M -.-> P
 ```
 
@@ -78,7 +78,7 @@ docker compose exec indexer mquery-indexer verify-store /mnt/store
 docker compose logs -f indexer
 ```
 
-The indexer builds a segment from each batch of new files (up to 100,000 files, and as many bytes as fit its memory, 1.5 GiB by default; see [`--batch-mib`](../reference/cli.md#run)), merges segments of a similar size 32 at a time (small ones 4 at a time), and publishes each result as a new index generation. `Published default generation N` means the files in it are searchable. A running search keeps the generation it started with.
+The indexer builds a segment from each batch of new files (up to 100,000 files, and as many bytes as fit its memory, 1.5 GiB by default; see [`--batch-mib`](../reference/cli.md#run)), merges segments of a similar size 32 at a time (small ones 4 at a time), and publishes each result as a new index generation. Merges run at low priority, and files that arrive meanwhile are indexed without waiting for them. `Published default generation N` means the files in it are searchable. A running search keeps the generation it started with.
 
 If the build cannot read a file, the indexer logs it, leaves it out of the segment and carries on with the rest of the batch. Such a file is still scanned on every search, so it cannot be missed, and if YARA-X cannot read it either, the search counts it as an errored file.
 
@@ -99,7 +99,7 @@ By default the index records which files hold each 4-byte gram. A chunked index 
 - start the indexer with `--chunk-bytes 4096` (at least 1020), so that new segments are chunked, and
 - set `translator_near = true` in the `yarax` section (or `YARAX_TRANSLATOR_NEAR=true`), so that searches ask for grams within 256 bytes of each other.
 
-In our tests on held-out malware samples this cut the candidate bytes of the signator rules 4 to 5 times, for an index 1.1 to 1.25 times larger; other public rule sets gained 1.05 to 1.7 times (measured in a cloud container, estimate; see [Performance](../concepts/performance.md#chunked-index); small or mixed corpora grow more, see [ursadb Limits](https://r0ny123.github.io/ursadb/reference/limits/#costs-to-plan-for)). On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
+In our tests on held-out malware samples this cut the candidate bytes of the signator rules 4 to 5 times; other public rule sets gained 1.05 to 1.7 times (measured in a cloud container with an earlier index format, estimate; see [Performance](../concepts/performance.md#chunked-index); the index grows: 1.9 times on `/usr/bin` with the current format, see [ursadb Limits](https://r0ny123.github.io/ursadb/reference/limits/#costs-to-plan-for)). On a corpus of unpacked malware families it was about 2 times. It never dropped a file YARA-X matches. The indexer merges chunked segments with each other, like whole-file ones, as long as they were built with the same `--chunk-bytes`.
 
 ## Roll back the index
 
@@ -109,7 +109,7 @@ If a segment turns out to be damaged, make the previous generation current again
 docker compose exec indexer mquery-indexer rollback default
 ```
 
-Use `--generation N` for an older one. The running indexer then indexes the files added since that generation again and publishes a new generation, so searches see every file again once it finishes. Old generations are deleted automatically once they are not current, not among the newest three (`--keep-generations`) and not used by a running search.
+Use `--generation N` for an older one. The running indexer then indexes the files added since that generation again and publishes a new generation, so searches see every file again once it finishes. Old generations are deleted automatically once they are not current, not among the newest three (`--keep-generations`) and not used by a running search. While the index is healthy, the newest three also go a day after they are replaced, so roll back within a day of a change that turns out bad.
 
 ## Related
 
