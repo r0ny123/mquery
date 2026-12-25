@@ -12,7 +12,6 @@ from time import monotonic
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy import bindparam
-from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select, update
 
 from . import translator
@@ -49,6 +48,8 @@ class Admission(NamedTuple):
     too_slow: Optional[str] = None
     # Why parts of the rule are slow, YARA-X's warnings with the reason.
     slow: Tuple[str, ...] = ()
+    # The ruleset, if it is not stored yet.
+    new: Optional[YaraxRuleset] = None
 
 
 def _slow(ruleset: YaraxRuleset) -> Tuple[str, ...]:
@@ -368,9 +369,10 @@ def _backfill(db: Database, raw_yara: str, known: YaraxRuleset) -> None:
     )
 
 
-def admit(db: Database, raw_yara: str) -> Admission:
+def admit(db: Database, raw_yara: str, store: bool = True) -> Admission:
     """Compile a submitted rule with YARA-X, once, remember the result,
-    and translate it.
+    and translate it. Without `store`, the caller does so if the rule is
+    fine, with stored() or with the search that it adds.
 
     Returns the ruleset row to tie the job to, and YARA-X's message if it
     rejects the rule. Only a verdict of the compiler itself is
@@ -438,20 +440,17 @@ def admit(db: Database, raw_yara: str) -> Admission:
         return Admission(unavailable=str(exc))
     finally:
         slots.release()
-    with db.session() as session:
-        try:
-            id = db.add_row(session, row)
-            session.commit()
-            return Admission(
-                id, row.error, None, translation, tkey, slow=_slow(row)
-            )
-        except IntegrityError:
-            # Someone submitted the same rule at the same moment.
-            session.rollback()
-        known = session.exec(select(YaraxRuleset).filter_by(**key)).one()
-        return Admission(
-            known.id, known.error, None, translation, tkey, slow=_slow(known)
-        )
+    admitted = Admission(
+        None, row.error, None, translation, tkey, slow=_slow(row), new=row
+    )
+    return stored(db, admitted) if store or row.error else admitted
+
+
+def stored(db: Database, admitted: Admission) -> Admission:
+    """The same with its ruleset in the database."""
+    if admitted.new is None:
+        return admitted
+    return admitted._replace(ruleset_id=db.add_ruleset(admitted.new), new=None)
 
 
 def _translation_memo(
@@ -528,11 +527,13 @@ def translate_known(
     return translation
 
 
-def admit_quietly(db: Database, raw_yara: str) -> Admission:
+def admit_quietly(
+    db: Database, raw_yara: str, store: bool = True
+) -> Admission:
     """admit(), for the submission path: anything that goes wrong in
     there, a panic in the binding included, is no answer."""
     try:
-        return admit(db, raw_yara)
+        return admit(db, raw_yara, store)
     except Exception:
         logging.exception("YARA-X admission failed")
     except BaseException as exc:

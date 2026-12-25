@@ -16,6 +16,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 from struct import unpack
 from time import monotonic, monotonic_ns, sleep, time, time_ns
@@ -673,25 +674,36 @@ def _columns(row: Any) -> Dict[str, Any]:
     return {c.key: getattr(row, c.key) for c in row.__table__.columns}
 
 
-def _adding(model: Any, *without: str) -> str:
+def _adding(model: Any, **given: str) -> str:
     """SQL: add the rows that the parameter with the name of the table has,
-    as a JSON list."""
+    as a JSON list, but for the columns `given` in SQL."""
     table = model.__table__
-    names = ", ".join(c for c in table.columns.keys() if c not in without)
+    names = table.columns.keys()
+    values = ", ".join(given.get(name, name) for name in names)
     rows = f"CAST(NULL AS {table}), CAST(:{table} AS json)"
     return (
-        f"INSERT INTO {table} ({names})"
-        f" SELECT {names} FROM json_populate_recordset({rows})"
+        f"INSERT INTO {table} ({', '.join(names)})"
+        f" SELECT {values} FROM json_populate_recordset({rows})"
     )
 
 
+# Gives the id of the ruleset, or of the one that another submission of the
+# same rule has added at the same moment.
+ADD_RULESET = f"""
+    {_adding(YaraxRuleset, id="nextval('yaraxruleset_id_seq')")}
+    ON CONFLICT ON CONSTRAINT uq_yaraxruleset_build
+        DO UPDATE SET options = excluded.options
+    RETURNING id
+    """
+_NEW = "coalesce(ruleset_id, (SELECT id FROM new))"
 # The rows of a new search, but for its ranges.
 ADD_SEARCH = Prepared(
     "add_search",
     f"""
-    WITH a AS ({_adding(Job)}), b AS ({_adding(YaraxJob)}),
+    WITH new AS ({ADD_RULESET}), a AS ({_adding(Job)}),
+        b AS ({_adding(YaraxJob, ruleset_id=_NEW)}),
         c AS ({_adding(JobAgent)}), d AS ({_adding(JobDataset)})
-    {_adding(JobDelivery, "id")}
+    {_adding(JobDelivery, id="nextval('jobdelivery_id_seq')")}
     """,
 )
 # Lease the first queued step that nobody else is taking right now: rows
@@ -1503,13 +1515,12 @@ class Database:
             session.execute(text(f"NOTIFY {jobqueue.FILES_ADDED}"))
             session.commit()
 
-    @staticmethod
-    def add_row(session: Session, row: Any) -> int:
-        """Add a row that is not changed before the commit, and give its id.
-        The session does not get it: to look after it takes longer."""
-        values = {k: v for k, v in _columns(row).items() if v is not None}
-        added = session.connection().execute(insert(row.__table__), values)
-        return added.inserted_primary_key[0]  # type: ignore
+    def add_ruleset(self, ruleset: YaraxRuleset) -> int:
+        rows = dict(yaraxruleset=json.dumps([_columns(ruleset)]))
+        with self.session() as session:
+            id = session.execute(text(ADD_RULESET), rows).scalar_one()
+            session.commit()
+            return id
 
     def _datasets(self, job: Job):
         return (
@@ -3608,7 +3619,7 @@ class Database:
         groups: Optional[Iterable[str]],
         ursadb_query: str,
         required_plugins: List[str],
-        yarax_ruleset: Optional[int] = None,
+        yarax_ruleset: Union[int, YaraxRuleset, None] = None,
         yarax_translator: Optional[Dict[str, Any]] = None,
         lane: Optional[str] = lanes.BATCH,
         lane_reason: Optional[str] = None,
@@ -3621,7 +3632,8 @@ class Database:
         later: Optional[Callable[..., Any]] = None,
     ) -> JobId:
         """Pin submission-time coverage of the worker `groups`, or of all,
-        and queue the first selects, in one transaction.
+        and queue the first selects, in one transaction, which stores a new
+        `yarax_ruleset` too.
 
         With `later`, which takes a call to make once the caller has
         answered, a select that finds at most ADMIT_FILES candidates is
@@ -3644,7 +3656,9 @@ class Database:
 
         with self.session() as session:
             names = None if groups is None else list(groups)
-            wanted = dict(ruleset=yarax_ruleset, groups=names)
+            new = isinstance(yarax_ruleset, YaraxRuleset)
+            known = None if new else yarax_ruleset
+            wanted = dict(ruleset=known, groups=names)
             try:
                 rows = indexbackend.pinned(
                     session, lambda: START(session, **wanted)
@@ -3658,13 +3672,14 @@ class Database:
             pinned_at = monotonic_ns()
             start, agents = rows[0], {row.name: row for row in rows}
             pinned_ns, internal_id = start.pinned_ns, start.job
-            build, plan_hash = start.engine_build_hash, None
+            ruleset: Any = yarax_ruleset if new else start
+            build, plan_hash = ruleset.engine_build_hash, None
             if build is not None:
                 plan_hash = reuse.plan_hash(
                     session,
-                    start.compiled_sha256,
-                    start.imports,
-                    start.options,
+                    ruleset.compiled_sha256,
+                    ruleset.imports,
+                    ruleset.options,
                     rule_author,
                     files_limit=files_limit,
                     required_plugins=required_plugins,
@@ -3707,7 +3722,7 @@ class Database:
                             estimate,
                             lane,
                             lanes.rule_count(raw_yara),
-                            start.sweep_cost,
+                            ruleset.sweep_cost,
                             costestimate.workers(self, session, agents, lane),
                         )
                     )
@@ -3806,7 +3821,7 @@ class Database:
             # that creates it.
             admitted = YaraxJob.model_construct(
                 job_id=internal_id,
-                ruleset_id=yarax_ruleset,
+                ruleset_id=known,
                 plan_hash=plan_hash,
                 engine_build_hash=build,
                 **(yarax_translator or {}),
@@ -3848,6 +3863,7 @@ class Database:
             tied = yarax_ruleset is not None or yarax_translator
             queued = any(step["state"] == QUEUED for step in steps)
             added = dict(
+                yaraxruleset=[_columns(yarax_ruleset)] if new else [],
                 job=[_columns(obj) | {"status": obj.status.name}],
                 yaraxjob=[_columns(admitted)] if tied else [],
                 jobagent=bindings,

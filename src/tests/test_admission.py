@@ -122,6 +122,8 @@ def test_rejected_rule_is_refused_with_the_reason(env, monkeypatch):
     assert error.status_code == 400
     assert "YARA-X rejected the rule" in error.detail
     assert "slow pattern" in error.detail
+    stored = [ruleset.status for ruleset in env.rows(YaraxRuleset)]
+    assert stored == ["rejected"] * 2
 
 
 def test_rule_that_takes_too_long_to_compile_is_not_remembered(
@@ -334,6 +336,23 @@ def test_submission_ties_the_job_to_its_ruleset(env, monkeypatch):
     assert len(env.rows(YaraxRuleset)) == 2
 
 
+def test_submissions_of_a_new_rule_at_one_moment_share_its_ruleset(
+    env, monkeypatch
+):
+    both = [admission.admit(env.db, RULE, store=False) for _ in range(2)]
+    assert all(admitted.new for admitted in both)
+    assert env.rows(YaraxRuleset) == []
+    for admitted in both:
+        monkeypatch.setattr(
+            admission, "admit_quietly", lambda *_, admitted=admitted: admitted
+        )
+        submit(env, monkeypatch, RULE)
+    (ruleset,) = env.rows(YaraxRuleset)
+    links = env.rows(YaraxJob)
+    assert [link.ruleset_id for link in links] == [ruleset.id] * 2
+    assert links[0].plan_hash == links[1].plan_hash is not None
+
+
 def test_submission_records_plan_and_separates_engine_builds(env, monkeypatch):
     first = env.db.get_job(submit(env, monkeypatch, RULE).query_hash)
     monkeypatch.setattr(yarax, "engine_build_hash", lambda: "other-build")
@@ -363,6 +382,8 @@ def test_rule_without_a_plan_needs_a_slow_query(env, monkeypatch):
     env.db.set_config_key("Mquery", "query_allow_slow", "true")
     error = refused(env, monkeypatch, every)
     assert "You can force a slow query" in error.detail
+    # It was compiled for the refused search.
+    monkeypatch.setattr(yarax, "compile_isolated", None)
     response = submit(env, monkeypatch, every, force_slow_queries=True)
     assert env.db.get_job(response.query_hash).ursadb_query == "{}"
 
@@ -427,6 +448,7 @@ def test_parse_shows_the_translators_plan_and_starts_nothing(env, monkeypatch):
     assert rows[0].parsed == "filesize > 0"
     assert rows[2].parsed == "{4d41524b45525f414243}"
     assert env.rows(Job) == []
+    assert len(env.rows(YaraxRuleset)) == 1
 
 
 def test_source_without_a_rule_is_refused(env, monkeypatch):
