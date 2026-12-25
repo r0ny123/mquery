@@ -20,12 +20,15 @@ import logging
 import math
 import os
 import re
+import select
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache
 from importlib import metadata
 from mmap import ACCESS_READ, mmap
@@ -37,6 +40,7 @@ from typing import (
     List,
     Mapping,
     NamedTuple,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -734,55 +738,41 @@ def translate_rules(
         raise TranslationUnavailable("yx2ursa panicked") from None
 
 
-_compiler_lock = threading.Lock()
-# Interpreters that wait for a rule, at most SPARES. To start one takes as
-# much of the CPU as a small search, so the one that takes the place of a
-# used one starts REFILL_AFTER seconds later, after the search it was for,
-# unless none is left.
-SPARES = 2
-REFILL_AFTER = 0.5
-_spares: List[subprocess.Popen[bytes]] = []
-_warm = False
+_forker_lock = threading.Lock()
+# The process that compile children are forked from, and the socket that
+# requests are handed to it over.
+_forker: Optional[Tuple["subprocess.Popen[bytes]", socket.socket]] = None
 
 
-def _start_spare() -> Optional[subprocess.Popen[bytes]]:
-    try:
-        return subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "warm"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+def _start_forker() -> Tuple["subprocess.Popen[bytes]", socket.socket]:
+    global _forker
+    ours, theirs = socket.socketpair()
+    with theirs:
+        process = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), json.dumps(_LOADED)],
+            stdin=theirs.fileno(),
+            stdout=subprocess.DEVNULL,
+            process_group=0,  # Ctrl-C in a terminal is for the server.
         )
-    except OSError:
-        logging.warning(
-            "Cannot prestart YARA-X, each rule will start it on demand"
-        )
-        return None
-
-
-def _add_spare() -> None:
-    with _compiler_lock:
-        if _warm and len(_spares) < SPARES and (child := _start_spare()):
-            _spares.append(child)
+    _forker = process, ours
+    return process, ours
 
 
 @contextmanager
 def warm_compiler() -> Generator[None, None, None]:
-    """Keep fresh interpreters waiting on stdin in the web server. They
-    have their imports and one compile of a fixed rule behind them, which
-    pays for the engine's own setup. No child sees two requests."""
-    global _warm
-    _warm = True
-    for _ in range(SPARES):
-        _add_spare()
+    """Have the forker up before the first rule comes. It and its children
+    end with this block, and with this process however that ends."""
+    global _forker
+    with _forker_lock, suppress(OSError):  # The first rule tries again.
+        _start_forker()
     try:
         yield
     finally:
-        with _compiler_lock:
-            children, _spares[:], _warm = [*_spares], [], False
-        for child in children:
-            with child:
-                child.kill()
+        with _forker_lock:
+            forker, _forker = _forker, None
+        if forker:
+            forker[1].close()
+            forker[0].wait()
 
 
 def _same_engine() -> None:
@@ -793,41 +783,116 @@ def _same_engine() -> None:
 def _run_child(
     request: Dict[str, Any], timeout: float
 ) -> Tuple[bytes, Optional[int]]:
-    """Run the child on one request: what it wrote, and its exit code
-    (None when it had to be killed at the deadline)."""
+    """Have a child of its own answer one request: what it wrote, and its
+    exit code (None when it had to be killed at the deadline)."""
     data = json.dumps(request).encode("utf-8")
-    try:
-        with _compiler_lock:
-            ready = _spares.pop(0) if _spares else None
-            refill = threading.Timer(
-                REFILL_AFTER if _spares else 0, _add_spare
-            )
-        if ready is not None:
-            refill.daemon = True
-            refill.start()
-            with ready:
-                if ready.poll() is None:
-                    try:
-                        stdout, _ = ready.communicate(data, timeout=timeout)
-                    except BaseException:
-                        ready.kill()
-                        raise
-                    _same_engine()
-                    return stdout, ready.returncode
-        child = subprocess.run(
-            [sys.executable, os.path.abspath(__file__)],
-            input=data,
-            capture_output=True,
-            timeout=timeout,
-        )
-    except OSError as exc:
-        raise CompileUnavailable(
-            f"could not start the YARA-X compiler: {exc}"
-        ) from None
-    except subprocess.TimeoutExpired as exc:
-        return exc.stdout or b"", None
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    ours, theirs = socket.socketpair()
+    with ours:
+        try:
+            with theirs, _forker_lock:
+                forker = _forker
+                if forker is None or forker[0].poll() is not None:
+                    forker = _start_forker()
+                socket.send_fds(forker[1], [b"x"], [theirs.fileno()])
+        except OSError as exc:
+            raise CompileUnavailable(
+                f"could not start the YARA-X compiler: {exc}"
+            ) from None
+        try:
+            ours.settimeout(timeout)
+            ours.sendall(data)
+            ours.shutdown(socket.SHUT_WR)
+            while True:
+                ours.settimeout(max(deadline - time.monotonic(), 0.001))
+                if not (more := ours.recv(1 << 20)):
+                    break
+                output += more
+        except TimeoutError:
+            return bytes(output), None  # Closing the socket has it killed.
+        except ConnectionError:
+            pass  # It ended before it had read the request.
     _same_engine()
-    return child.stdout, child.returncode
+    answer, _, code = bytes(output).rpartition(b"\n")
+    try:
+        return answer, int(code)
+    except ValueError:
+        raise CompileUnavailable(
+            "the YARA-X compiler ended without an answer"
+        ) from None
+
+
+def _serve(control: socket.socket) -> NoReturn:
+    """Fork the children, from a process that has done one compile and so
+    has the engine's setup behind it. It has one thread, and reads no rule:
+    a request comes as a socket and goes on to a child that was forked
+    ahead for it. That one says when its answer is complete. The exit code
+    of one that dies before is put after what it wrote.
+
+    A child is killed when the server hangs up on it, which it does at the
+    deadline, and all of them are when the server is gone."""
+    poll = select.poll()
+    poll.register(control, select.POLLIN)
+    running: Dict[int, Tuple[int, socket.socket, socket.socket]] = {}
+    while True:
+        line, theirs = socket.socketpair()
+        pid = os.fork()
+        if not pid:
+            _child(theirs)
+        theirs.close()
+        waiting = True
+        while waiting:
+            for fd, _ in poll.poll():
+                if fd == control.fileno():
+                    fds = socket.recv_fds(control, 1, 1)[1]
+                    if not fds:
+                        os.killpg(os.getpid(), signal.SIGKILL)
+                    socket.send_fds(line, [b"x"], fds)
+                    request = socket.socket(fileno=fds[0])
+                    for side in line, request:
+                        running[side.fileno()] = pid, line, request
+                        poll.register(side, 0)  # Only says that it closed.
+                    waiting = False
+                elif fd in running:
+                    child, end, asked = running.pop(fd)
+                    poll.unregister(fd)
+                    os.kill(child, signal.SIGKILL)
+                    if fd != end.fileno():
+                        continue
+                    _, status = os.waitpid(child, 0)
+                    if running.pop(asked.fileno(), None):
+                        poll.unregister(asked)
+                    code = os.waitstatus_to_exitcode(status)
+                    with suppress(OSError):
+                        asked.send(b"\n%d" % code, socket.MSG_DONTWAIT)
+                    asked.close()
+                    end.close()
+
+
+def _child(line: socket.socket) -> NoReturn:
+    """Wait for one request, answer it and end. Nothing else of the forker
+    stays open, least of all the requests of other children, but `line`:
+    that it closes tells the forker that this one ended."""
+    code = 1
+    try:
+        os.dup2(line.fileno(), 0)
+        os.dup2(1, 2)
+        os.closerange(3, line.fileno())
+        os.closerange(line.fileno() + 1, 1 << 12)
+        fds = socket.recv_fds(line, 1, 1)[1]
+        if fds:
+            os.dup2(fds[0], 0)
+            os.dup2(fds[0], 1)
+            os.close(fds[0])
+            _compile_child()
+            sys.stdout.buffer.write(b"\n0")
+            sys.stdout.flush()
+            # The server need not wait for the process to be taken down.
+            socket.socket(fileno=1).shutdown(socket.SHUT_WR)
+        code = 0
+    finally:
+        os._exit(code)
 
 
 def _child_request(
@@ -842,9 +907,10 @@ def _child_request(
         "source": source,
         "options": options.key(),
         "memory": memory,
-        # CPU seconds never exceed the wall clock deadline, so this
-        # only matters when the parent is gone and nobody kills us.
-        "cpu": math.ceil(timeout),
+        # Reached only after the wall clock deadline (a child has used
+        # some milliseconds before its request comes), so this matters
+        # when the parent is gone and nobody kills us.
+        "cpu": math.ceil(timeout) + 1,
     }
     if not compile:
         request["compile"] = False
@@ -1634,12 +1700,10 @@ def explain_isolated(
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["warm"]:
-        # The translator is only loaded: one that hangs on a rule must not
-        # cost the compile.
-        compile_rules("rule warm { condition: true }")
-        translator_build()
-        engine_version()  # The first look at the package takes 3 ms.
-    _compile_child()
-    sys.stdout.flush()
-    os._exit(0)  # The parent waits for the exit: skip the teardown.
+    # The translator is only loaded: one that hangs on a rule must not cost
+    # the compile.
+    compile_rules("rule warm { condition: true }")
+    translator_build()
+    engine_version()  # The first look at the package takes 3 ms.
+    if json.loads(sys.argv[1]) == list(_LOADED):
+        _serve(socket.socket(fileno=0))

@@ -34,6 +34,14 @@ RULE = 'rule marker { strings: $a = "MARKER_ABC" condition: $a }'
 SLOW_PATTERN = (
     'rule r { strings: $a = "MARKER_ABC" $b = { 00 } condition: $a and $b }'
 )
+# Takes YARA-X several seconds.
+SLOW_TO_COMPILE = (
+    "rule many { strings: %s condition: any of them }"
+    % " ".join(
+        f'$s{n} = "{n * 2654435761 % 2**32:08x}{n:08x}" ascii wide xor'
+        for n in range(20_000)
+    )
+)
 
 
 def configure(monkeypatch, **values):
@@ -122,55 +130,40 @@ def test_rule_that_takes_too_long_to_compile_is_not_remembered(
     env, monkeypatch
 ):
     configure(monkeypatch, compile_timeout=1)
-    real_run = yarax.subprocess.run
-
-    def stuck_compiler(command, **kwargs):
-        # A compiler that never comes back.
-        return real_run(
-            [command[0], "-c", "import time; time.sleep(60)"], **kwargs
-        )
-
-    monkeypatch.setattr(yarax.subprocess, "run", stuck_compiler)
     started = time.monotonic()
-    admitted = admission.admit(env.db, RULE)
-    assert time.monotonic() - started < 10
+    admitted = admission.admit(env.db, SLOW_TO_COMPILE)
+    assert time.monotonic() - started < 4
     assert admitted.error is None and admitted.unavailable is None
     assert "did not compile within 1 seconds" in admitted.too_slow
     assert env.rows(YaraxRuleset) == []
     # Asking again would end the same: the client is told so, not to
     # retry.
-    error = refused(env, monkeypatch, RULE)
+    error = refused(env, monkeypatch, SLOW_TO_COMPILE)
     assert error.status_code == 422 and not error.headers
     assert "compile_timeout" in error.detail
 
 
 def test_compiler_that_crashes_is_not_a_verdict_on_the_rule(env, monkeypatch):
-    real_run = yarax.subprocess.run
-
-    def crashing_compiler(command, **kwargs):
-        return real_run([command[0], "-c", "import os; os.abort()"], **kwargs)
-
-    monkeypatch.setattr(yarax.subprocess, "run", crashing_compiler)
+    configure(monkeypatch, compile_memory=1)
     admitted = admission.admit(env.db, RULE)
     assert admitted.error is None and admitted.ruleset_id is None
-    assert "compiler failed" in admitted.unavailable
+    assert "compiler failed (exit -6)" in admitted.unavailable
     assert env.rows(YaraxRuleset) == []
     # Once the compiler works again, the same rule gets compiled.
-    monkeypatch.setattr(yarax.subprocess, "run", real_run)
+    configure(monkeypatch, compile_memory=2 << 30)
     assert admission.admit(env.db, RULE).ruleset_id is not None
     assert env.rows(YaraxRuleset)[0].status == "compiled"
 
 
 def test_damaged_reply_is_not_a_verdict_either(env, monkeypatch):
-    real_run = yarax.subprocess.run
+    real_run = yarax._run_child
 
-    def truncated(command, **kwargs):
-        done = real_run(command, **kwargs)
+    def truncated(request, timeout):
+        output, code = real_run(request, timeout)
         # The artifact is cut short.
-        done.stdout = done.stdout[: done.stdout.index(b"\n") + 10]
-        return done
+        return output[: output.index(b"\n") + 10], code
 
-    monkeypatch.setattr(yarax.subprocess, "run", truncated)
+    monkeypatch.setattr(yarax, "_run_child", truncated)
     assert "damaged" in admission.admit(env.db, RULE).unavailable
     assert env.rows(YaraxRuleset) == []
 
@@ -212,7 +205,8 @@ def test_compiler_that_cannot_be_started_is_unavailable(env, monkeypatch):
     def no_fork(*args, **kwargs):
         raise BlockingIOError("cannot fork")
 
-    monkeypatch.setattr(yarax.subprocess, "run", no_fork)
+    monkeypatch.setattr(yarax, "_forker", None)
+    monkeypatch.setattr(yarax.subprocess, "Popen", no_fork)
     assert "could not start" in admission.admit(env.db, RULE).unavailable
 
 
@@ -287,15 +281,15 @@ def test_legacy_admission_uses_cached_translation_when_compiles_are_busy(
 
 def test_compile_child_has_a_cpu_limit(monkeypatch):
     seen = {}
-    real_run = yarax.subprocess.run
+    real_run = yarax._run_child
 
-    def spy(command, **kwargs):
-        seen.update(json.loads(kwargs["input"]))
-        return real_run(command, **kwargs)
+    def spy(request, timeout):
+        seen.update(request)
+        return real_run(request, timeout)
 
-    monkeypatch.setattr(yarax.subprocess, "run", spy)
+    monkeypatch.setattr(yarax, "_run_child", spy)
     yarax.compile_isolated(RULE, timeout=7.5)
-    assert seen["cpu"] == 8
+    assert seen["cpu"] == 9
 
 
 def test_compile_child_sets_rlimit_cpu(monkeypatch):
