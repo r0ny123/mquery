@@ -418,7 +418,7 @@ def test_real_ursadb_segment(tmp_path):
 
 @pytest.fixture
 def ursadb_hunt(database_url, monkeypatch, tmp_path):
-    db = dbmodule.Database()
+    db, certifier = dbmodule.Database(), app.certifier
     db.engine = create_engine(database_url, pool_size=20)
     with db.engine.begin() as conn:
         conn.execute(text("DROP SCHEMA public CASCADE"))
@@ -504,6 +504,7 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     )
     config.app_config.mquery.clear_cache()
     config.app_config.webhook.clear_cache()
+    certifier.submit(int).result()  # The next test drops the tables.
     db.engine.dispose()
 
 
