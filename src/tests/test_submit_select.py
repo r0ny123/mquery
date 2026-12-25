@@ -9,7 +9,7 @@ from threading import Event, Thread
 import pytest
 from sqlalchemy import text
 
-from .. import app, huntcertificate
+from .. import app, huntcertificate, library
 from .. import db as dbmodule
 from ..config import app_config
 from ..lib import indexbackend
@@ -106,6 +106,18 @@ def test_a_search_without_candidates_is_done_when_it_is_answered(small):
     assert small.db.lease("default") is None
     job = certified(small, job_id)
     assert job.finished and job.wall_ns and job.certificate["coverage_ok"]
+
+
+def test_a_library_rule_set_waits_for_no_worker_to_select(small):
+    """The daemon submits a whole collection faster than workers could."""
+    small.db.retire_catalog_files(list(small.hits))
+    library.save(small.db, {"r": MISS}, "admin")
+    assert library.search_pending(small.db)
+    assert small.db.lease("default") is None
+    library.certifier.submit(int).result()
+    found = library.listing(small.db, None, True)["rules"][0]["search"]
+    job = small.db.get_job(found["job"])
+    assert job.status == JobStatus.done and job.certificate["coverage_ok"]
 
 
 @pytest.mark.parametrize("broken", [None, 1])
