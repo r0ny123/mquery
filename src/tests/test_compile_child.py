@@ -109,7 +109,11 @@ def test_children_end_with_the_server(tmp_path, monkeypatch):
         forker = int(server.stdout.readline())
         wait_for(3, forker)
         server.kill()
-        wait_for(0, forker)
+        # Zombies stay in a container whose first process reaps none.
+        deadline = time.monotonic() + 20
+        while set(group(forker).values()) - {"Z"}:
+            assert time.monotonic() < deadline, group(forker)
+            time.sleep(0.02)
 
 
 def test_a_dead_waiting_child_is_replaced(forker):
