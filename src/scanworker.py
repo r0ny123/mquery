@@ -6,17 +6,19 @@ Each worker keeps one scan process, started with spawn and kept from one
 batch to the next. It has its plugins and a small cache of compiled
 rulesets, so the steady state is: fetch a file, read it once (or answer
 it from its file record), scan those bytes, note the outcome. Scans run
-away from the worker's heartbeat.
+away from the worker's heartbeat. Raw files with their registered stamps
+and no match, nearly all of a full scan, are done in a row by YARA-X's
+binding (Scanner.scan_files); any other file comes back to verify_file.
 
 The engine's own timeout is cooperative and doesn't cover everything (a
 module parsing a hostile file, a hung fetch), so the process publishes
 which file it is on and until when (Slot). The worker reads that from
 outside and kills a process that overruns. The process also keeps a
-journal of the batch, a line per finished file. When it is killed or
-dies, the worker keeps the outcomes already earned, gives the file it
-was on a timeout or an error, never "no match", and hands the files it
-never reached to a new process. One hostile file costs one file, not
-the whole batch.
+journal of the batch, a line for each file but those without a match.
+When it is killed or dies, the worker keeps the outcomes already earned,
+gives the file it was on a timeout or an error, never "no match", and
+hands the files it never reached to a new process. One hostile file
+costs one file, not the whole batch.
 
 Every file of a batch comes back with exactly one outcome. A file
 without a verdict counts against the search, which goes on and ends
@@ -32,15 +34,14 @@ import mmap
 import multiprocessing
 import os
 import resource
-import stat
+import sys
 import tempfile
 import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from json.encoder import encode_basestring_ascii
-from multiprocessing.sharedctypes import RawArray, RawValue
+from multiprocessing.sharedctypes import RawArray
 from typing import (
     Any,
     Callable,
@@ -53,19 +54,19 @@ from typing import (
     Union,
 )
 
+import yara_x
+
 from . import admission
 from .config import app_config
 from .db import Database, PermanentSearchError
 from .jobqueue import StepTimeout
 from .lib import filerecord, yarax
-from .lib.paths import decode_path, encode_path, fs_path
 from .metadata import CandidateChanged, changed_since
 from .models.match import match_row
 from .plugins import PluginManager
 from .util import setup_logging
 
 STAGES = ("fetch", "read", "scan", "compile")
-NAME_BYTES = 4096
 # Outcomes after which the engine's state in the process is suspect.
 RECYCLE_AFTER = ("engine_panic", "memory_limit")
 
@@ -111,32 +112,42 @@ class Found(NamedTuple):
     record: bytes
 
 
-# A file's name, its outcome (None when a filter plugin left it out) and
-# the row of a match: its rules, context and metadata (see
+# A file's place in the batch, its outcome (None when a filter plugin left it
+# out) and the row of a match: its rules, context and metadata (see
 # models.match.match_row).
-Result = Tuple[str, Optional[yarax.Outcome], Optional[str]]
+Result = Tuple[int, Optional[yarax.Outcome], Optional[str]]
 
 
 class ScanResults(List[Result]):
-    """A batch's outcomes, the scan process CPU time they took, and the
-    stamps and hashes of files hashed for the first time."""
+    """A batch's outcomes, but for the files that have no match, the scan
+    process CPU time they took, and the stamps and hashes of files hashed
+    for the first time."""
 
+    done = 0
+    """The number of files, from the first on, that have an outcome."""
+    size = disk = 0
+    """Bytes of the files without a match, scanned and read from disk."""
     cpu_ns = 0
     hashed: Dict[str, Tuple[str, str]] = {}
     crowded = False
     """Given up on a file that takes long: it and the rest are left."""
     exact = False
     """Every raw file had its registered stamp when it was scanned."""
-    clean = 0, 0
-    """Bytes of the files without a match, scanned and read from disk. They
-    share one outcome that does not say, to send less."""
     told: Dict[str, Dict[str, Optional[str]]] = {}
     """What YARA-X told of the files scanned as they were registered."""
 
+    def settle(self, done: int, listed: List[Result], slot: "Slot") -> None:
+        """Take in the next `done` files, which a process has settled."""
+        self.extend((self.done + at, out, row) for at, out, row in listed)
+        self.done += done
+        *_, size, more, _, cpu_ns = map(int, slot.numbers)
+        self.size += size
+        self.disk += size + more
+        self.cpu_ns += cpu_ns
+
 
 class InFlight(NamedTuple):
-    seq: int
-    name: Optional[str]  # None between two files of the batch
+    at: Optional[int]  # A place in the batch, None between two files.
     deadline: float
     stage: str
 
@@ -144,72 +155,49 @@ class InFlight(NamedTuple):
 class Slot:
     """What the scan process is doing right now, readable from outside.
 
-    Plain shared memory with a sequence counter (odd while a write is in
-    progress). No lock on purpose: the reader has to cope with a writer
-    that was killed at any point.
+    Plain shared memory, and no lock on purpose: the reader has to cope
+    with a writer that was killed at any point. So a file's place is there
+    before its deadline, which is 0 before that and once it is done.
     """
 
     def __init__(self) -> None:
-        # CPU time of the batch so far, still there if the process dies.
-        self.cpu_ns = RawValue(ctypes.c_uint64, 0)
-        self._seq = RawValue(ctypes.c_uint64, 0)
-        self._deadline = RawValue(ctypes.c_double, 0.0)
-        self._busy = RawValue(ctypes.c_int, 0)
-        self._stage = RawValue(ctypes.c_int, 0)
-        self._length = RawValue(ctypes.c_int, 0)
-        self._name = RawArray(ctypes.c_char, NAME_BYTES)
+        # The place in the batch of the file it is on (-1: it compiles),
+        # until when that may take, and its stage. Of the files so far
+        # without a match, the bytes scanned, and how many more were read;
+        # the number of the others. The CPU time of the batch, in ns.
+        # yara_x.Scanner.scan_files keeps the first four.
+        self.numbers = RawArray(ctypes.c_double, 7)
 
-    def batch(self, busy: bool) -> None:
-        self._seq.value += 1
-        self._busy.value = int(busy)
-        self._deadline.value = 0.0
-        self._seq.value += 1
+    def view(self) -> "memoryview[float]":
+        return memoryview(self.numbers).cast("B").cast("d")
 
-    def begin(self, name: str, deadline: float, stage: str = "fetch") -> None:
-        raw = encode_path(name)[:NAME_BYTES]
-        self._seq.value += 1
-        self._stage.value = STAGES.index(stage)
-        self._length.value = len(raw)
-        self._name.value = raw  # Faster than a slice, by 1.5 us a file.
-        self._deadline.value = deadline
-        self._seq.value += 1
+    def begin(self, at: int, limit: float, stage: str = "fetch") -> float:
+        """Start on a file, or go on with the one that scan_files ended at:
+        until when it may take."""
+        numbers = self.numbers
+        if not numbers[1]:
+            numbers[2] = STAGES.index(stage)
+            numbers[0] = at
+            numbers[1] = time.monotonic() + limit
+        return numbers[1]
 
     def stage(self, stage: str) -> None:
-        self._stage.value = STAGES.index(stage)
+        self.numbers[2] = STAGES.index(stage)
 
     def end(self) -> None:
-        self._seq.value += 1
-        self._deadline.value = 0.0
-        self._seq.value += 1
+        self.numbers[1] = 0
 
-    def read(self) -> Optional[InFlight]:
-        """The file in flight, None when idle."""
-        seq = self._seq.value
-        if seq % 2:
-            # Caught in the middle of an update. A live writer is done
-            # with it in no time; a dead one never will be.
-            time.sleep(0.001)
-            seq = self._seq.value
-        deadline = self._deadline.value
-        busy = self._busy.value
-        name = decode_path(bytes(self._name[: self._length.value]))
-        stage = STAGES[self._stage.value % len(STAGES)]
-        if seq % 2 == 0 and self._seq.value != seq:
-            return None  # it moved on while we were reading
-        if not busy:
-            return None
-        if seq % 2 or not deadline:
-            # Between files, or the writer died half way into an update:
-            # we know there is a batch, but can't name a file.
-            return InFlight(seq, None, 0.0, stage)
-        return InFlight(seq, name, deadline, stage)
+    def read(self) -> InFlight:
+        at, deadline, stage = self.numbers[:3]
+        place = int(at) if deadline else None
+        return InFlight(place, deadline, STAGES[int(stage)])
 
 
 class Journal:
     """The batch of the scan process, on disk, for the worker: a line
-    with its files, then a line for every file as soon as it has an
-    outcome. The shared mapping makes each line visible to the worker
-    without a write syscall."""
+    with its files, then a line for every file with another outcome than
+    "no match" as soon as it has it. The shared mapping makes each line
+    visible to the worker without a write syscall."""
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
@@ -242,16 +230,7 @@ class Journal:
         self._end = end
 
     def add(self, result: Result) -> None:
-        name, outcome, _ = result
-        if outcome is not None and outcome.kind == yarax.NO_MATCH:
-            # Nearly every file of a full scan: skip the general encoder.
-            fields = f'"{outcome.kind}", "", [], null, {outcome.size}'
-            self._write(
-                f"[{encode_basestring_ascii(name)},"
-                f" [{fields}, {outcome.disk}], null]"
-            )
-        else:
-            self._write(json.dumps(result))
+        self._write(json.dumps(result))
 
     def finish(self) -> None:
         if self._data is not None:
@@ -259,7 +238,7 @@ class Journal:
 
     @staticmethod
     def read(path: str) -> Optional[Tuple[List[str], List[Result]]]:
-        """The batch's files and the finished ones, or None if unusable."""
+        """The batch's files and its lines, or None if unusable."""
         try:
             with open(path, "rb") as handle:
                 lines = handle.read().split(b"\0", 1)[0].split(b"\n")
@@ -267,14 +246,14 @@ class Journal:
             done: List[Result] = []
             # Every published line ends in a newline.
             for line in lines[1:-1]:
-                name, fields, meta = json.loads(line)
+                at, fields, meta = json.loads(line)
                 outcome = None
                 if fields is not None:
                     kind, reason, rules, context, size, disk = fields[:6]
                     outcome = yarax.Outcome(
                         kind, reason, tuple(rules), context, size, disk
                     )
-                done.append((name, outcome, meta))
+                done.append((at, outcome, meta))
             return files, done
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return None
@@ -362,7 +341,7 @@ def load_scanner(
     """Compile a search's rules: their scanner, and the modules a file
     record has to answer for, when the rules can be answered from one."""
     config = app_config.yarax
-    state.slot.begin("", time.monotonic() + config.compile_timeout, "compile")
+    state.slot.begin(-1, config.compile_timeout, "compile")
     try:
         with memory_limit(config.compile_memory):
             rules = yarax.compile_rules(
@@ -435,9 +414,10 @@ def scan(
     deadline: float,
     stored: bool = False,
     sha256: Optional[Callable[[Union[bytes, memoryview]], str]] = None,
+    given: Any = None,
 ) -> Tuple[yarax.Outcome, Optional[str]]:
     """Scan the open file and hash the bytes of a match, with `sha256`
-    when given."""
+    when given (`given`: see FileScanner.scan)."""
     state.slot.stage("read")
     try:
         with yarax.scan_open(fd, info, settings.max_file_size, stored) as data:
@@ -445,11 +425,12 @@ def scan(
                 state,
                 scanner,
                 data,
-                info,
+                info.st_size,
                 name,
                 settings,
                 deadline,
                 sha256 or partial(yarax.digest, fd, info),
+                given,
             )
     except yarax.ReadFailed as failed:
         return failed.outcome, None
@@ -459,60 +440,30 @@ def scan_bytes(
     state: ProcessState,
     scanner: yarax.FileScanner,
     data: Union[bytes, memoryview],
-    info: os.stat_result,
+    disk: int,
     name: str,
     settings: Settings,
     deadline: float,
     sha256: Optional[Callable[[Union[bytes, memoryview]], str]] = None,
+    given: Any = None,
 ) -> Tuple[yarax.Outcome, Optional[str]]:
-    """Scan what was read of a file and hash that of a match, with `sha256`
-    when given."""
+    """Scan what was read of a file, `disk` bytes, and hash that of a match,
+    with `sha256` when given."""
     if time.monotonic() > deadline:
         return yarax.Outcome(
             yarax.TIMEOUT,
             "deadline:read",
             size=len(data),
-            disk=info.st_size,
+            disk=disk,
         ), None
     state.slot.stage("scan")
     externals = yarax.externals_for(name, settings.options)
-    outcome = scanner.scan(data, externals, deadline)
+    outcome = scanner.scan(data, externals, deadline, given=given)
     digest = None
-    if outcome.kind == yarax.NO_MATCH:  # Most files, and _replace is slow.
-        size, disk = outcome.size, info.st_size
-        return yarax.Outcome(yarax.NO_MATCH, size=size, disk=disk), None
     if outcome.kind == yarax.MATCH:
         digest = sha256(data) if sha256 else hashlib.sha256(data).hexdigest()
         outcome = outcome._replace(file_type=yarax.file_type(data))
-    return outcome._replace(disk=info.st_size), digest
-
-
-def read_registered(
-    state: ProcessState, name: str, raw_stamp: str, max_size: int
-) -> Optional[Tuple[bytes, os.stat_result]]:
-    """The bytes and the fstat of a small raw file, in one read, if it then
-    still has its registered stamp, as nearly every file of a full scan has.
-    None: open_candidate and scan have to say what it is."""
-    size = int(raw_stamp.split(":")[2])
-    if size > min(yarax.SMALL_FILE, max_size or size):
-        return None
-    try:
-        fd = os.open(fs_path(name), os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            state.slot.stage("read")
-            data = os.pread(fd, size + 1, 0)
-            info = os.fstat(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        return None
-    if (
-        len(data) != size
-        or filerecord.stamp(info) != raw_stamp
-        or not stat.S_ISREG(info.st_mode)
-    ):
-        return None
-    return data, info
+    return outcome._replace(disk=disk), digest
 
 
 def match_digest(
@@ -546,16 +497,19 @@ def match_digest(
     return digest
 
 
+def settled(stamp: str) -> bool:
+    """Whether a file with this stamp has its bytes for good: one just
+    written could change again under the same stamp."""
+    return not changed_since(int(stamp.rpartition(":")[2]), time.time_ns())
+
+
 def as_registered(
     info: os.stat_result, raw_stamp: Optional[str], stored: bool
 ) -> bool:
     """Whether an open file has the bytes that its catalog id stands for:
     only of those are values kept."""
-    return stored or (
-        filerecord.stamp(info) == raw_stamp
-        # One just written could change again under the same stamp.
-        and not changed_since(info.st_ctime_ns, time.time_ns())
-    )
+    stamp = filerecord.stamp(info)
+    return stored or (stamp == raw_stamp and settled(stamp))
 
 
 def verify_file(
@@ -565,14 +519,17 @@ def verify_file(
     name: str,
     settings: Settings,
     records: Dict[str, Found],
+    at: int = 0,
+    read: Optional[bytes] = None,
+    given: Any = None,
 ) -> Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]:
-    """Fetch, read and scan one file: its outcome (None when a filter
-    plugin left it out), with the metadata of a match. Raises
-    CandidateChanged when the file is not the one the search was pinned
-    to."""
+    """Fetch, read and scan one file, the one `at` that place: its outcome
+    (None when a filter plugin left it out), with the metadata of a match.
+    Raises CandidateChanged when the file is not the one the search was
+    pinned to. `read` and `given` are what FileScanner.scan_files knows of
+    it, with the stamp it was registered with."""
     scanner, modules = loaded
-    deadline = time.monotonic() + settings.hard_timeout
-    state.slot.begin(name, deadline)
+    deadline = state.slot.begin(at, settings.hard_timeout)
     try:
         source = job.stored.get(name)
         file_pin = 0 if source is not None else job.pin
@@ -580,15 +537,9 @@ def verify_file(
         fetched = state.plugins.filter(name)
         if fetched is None:
             return None, None
-        read, found = None, records.get(name)
-        # An extractor could read the file later than this.
-        plain = fetched == name and not state.plugins.active_plugins
-        if raw_stamp and plain and not found:
-            read = read_registered(
-                state, name, raw_stamp, settings.max_file_size
-            )
-        if read:
-            opened: Any = nullcontext((name, -1, read[1]))
+        found = records.get(name)
+        if read is not None:
+            opened: Any = nullcontext((name, -1, None))
         else:
             from .tasks import open_candidate
 
@@ -597,9 +548,16 @@ def verify_file(
             )
         with opened as (path, fd, info):
             outcome, digest = None, None
-            if read:
+            if read is not None:
                 outcome, digest = scan_bytes(
-                    state, scanner, *read, name, settings, deadline
+                    state,
+                    scanner,
+                    read,
+                    len(read),
+                    name,
+                    settings,
+                    deadline,
+                    given=given,
                 )
             elif source is None and (
                 fetched != name or filerecord.stamp(info) != raw_stamp
@@ -626,6 +584,7 @@ def verify_file(
                     partial(match_digest, state, job, name, fd, info)
                     if fetched == name
                     else None,
+                    given if filerecord.stamp(info) == raw_stamp else None,
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
@@ -644,7 +603,11 @@ def verify_file(
             scanner.told
             and outcome.is_verdict
             and fetched == name
-            and as_registered(info, raw_stamp, source is not None)
+            and (
+                raw_stamp and settled(raw_stamp)
+                if read is not None
+                else as_registered(info, raw_stamp, source is not None)
+            )
         ):
             state.told[name] = scanner.told
         return outcome, meta
@@ -667,7 +630,7 @@ Reply = Tuple[
     Dict[str, Tuple[str, str]],
     bool,
     Dict[str, Dict[str, Optional[str]]],
-    Tuple[int, int],
+    int,
 ]
 
 
@@ -677,16 +640,17 @@ def scan_batch(
     files: List[str],
     records: Dict[str, Found],
 ) -> Reply:
-    """Scan a batch: an outcome for each file, or a reason the batch
-    can't have any ("rejected", the rules don't compile; "changed", a
-    file is not the one the search was pinned to)."""
+    """Scan a batch: how many files have an outcome, and those that are not
+    "no match", or a reason the batch can't have any ("rejected", the rules
+    don't compile; "changed", a file is not the one the search was pinned
+    to)."""
     started = time.process_time_ns()
     settings = Settings.now()
     results: List[Result] = []
     state.hashed = {}
     state.exact = True
     state.told = {}
-    state.slot.batch(True)
+    slot, at = state.slot.view(), 0
     try:
         try:
             source = yarax.source_sha256(job.raw_yara)
@@ -697,45 +661,73 @@ def scan_batch(
                 ),
             )
         except yarax.RuleRejected as exc:
-            return results, ("rejected", str(exc)[:500]), {}, False, {}, (0, 0)
+            return results, ("rejected", str(exc)[:500]), {}, False, {}, 0
         state.journal.start(files)
         state.plugins.pin(job.pin)
-        scanning = noted = time.monotonic()
-        clean, size, disk = yarax.Outcome(yarax.NO_MATCH), 0, 0
+        scanner, scanning = loaded[0], time.monotonic()
+        # Of the files of which nothing is asked but a scan.
+        aside = {*job.stored, *records}
+        stamps = [
+            None if name in aside else job.raw_stamps.get(name)
+            for name in files
+        ]
+        if state.plugins.active_plugins:
+            stamps = [None] * len(files)
+        largest = most = settings.max_file_size or sys.maxsize
         try:
-            for name in files:
+            while at < len(files):
+                slot[6] = time.process_time_ns() - started
+                if at and time.monotonic() - scanning > job.share_after:
+                    break
+                read = given = None
+                if stamp := stamps[at]:
+                    first = files[at]
+                    at, read, given = scanner.scan_files(
+                        files, stamps, at, largest, settings.hard_timeout, slot
+                    )
+                    if not (given or slot[1]):  # It is between two files.
+                        if scanner.told and settled(stamp):
+                            state.told[first] = scanner.told
+                        continue
+                name = files[at]
                 try:
                     outcome, meta = verify_file(
-                        state, job, loaded, name, settings, records
+                        state,
+                        job,
+                        loaded,
+                        name,
+                        settings,
+                        records,
+                        at,
+                        read,
+                        given,
                     )
                 except CandidateChanged as exc:
-                    why = "changed", str(exc)
-                    return results, why, {}, False, {}, (0, 0)
+                    return results, ("changed", str(exc)), {}, False, {}, 0
                 row = None
                 if outcome is not None and outcome.kind == yarax.MATCH:
                     row = match_row(
                         name, meta or {}, outcome.rules, outcome.context or {}
                     )
                     outcome = outcome._replace(rules=(), context=None)
-                state.journal.add((name, outcome, row))
                 if outcome is not None and outcome.kind == yarax.NO_MATCH:
-                    size, disk = size + outcome.size, disk + outcome.disk
-                    outcome = clean
-                results.append((name, outcome, row))
-                now = time.monotonic()
-                if now - noted > 0.001:  # Not for each small file.
-                    state.slot.cpu_ns.value = time.process_time_ns() - started
-                    noted = now
-                if now - scanning > job.share_after:
-                    break
+                    slot[3] += outcome.size
+                    slot[4] += outcome.disk - outcome.size
+                else:
+                    results.append((at, outcome, row))
+                    state.journal.add(results[-1])
+                    slot[5] += 1
+                # A large match is opened again here. Where there is one,
+                # the next is likely one as well: it comes here right away.
+                largest = min(most, yarax.SMALL_FILE) if row else most
+                at += 1
+                slot[0] = at  # The slot has the bytes of those before it.
         finally:
             state.plugins.cleanup()
             state.journal.finish()
-        read = size, disk
-        return results, None, state.hashed, state.exact, state.told, read
+        return results, None, state.hashed, state.exact, state.told, at
     finally:
-        state.slot.cpu_ns.value = time.process_time_ns() - started
-        state.slot.batch(False)
+        slot[6] = time.process_time_ns() - started
 
 
 def settle(reply: Reply) -> List[Result]:
@@ -841,19 +833,17 @@ class ScanProcess:
             if self.process is None or not self.process.is_alive():
                 self.stop()
                 self.start()
-            self.slot.cpu_ns.value = 0
+            self.slot.numbers[:] = [-1] + [0] * 6
             try:
                 reply, lost = self._wait(job, rest, records, next_file)
             except Crowded:
-                results.extend(self._finished(rest))
-                results.cpu_ns += self.slot.cpu_ns.value
+                results.settle(*self._finished(rest), self.slot)
                 results.crowded = True
                 self.stop()
                 return results
             except BaseException:
                 self.stop()
                 raise
-            results.cpu_ns += self.slot.cpu_ns.value
             if reply is not None:
                 if any(
                     o and o.reason in RECYCLE_AFTER for _, o, _ in reply[0]
@@ -863,15 +853,14 @@ class ScanProcess:
                         "Scan process replaced after an engine fault"
                     )
                     self.stop()
-                results.extend(settle(reply))
+                results.settle(reply[5], settle(reply), self.slot)
                 results.hashed, results.told = reply[2], reply[4]
-                results.clean = reply[5]
                 # Not known of the files of a process that was lost.
                 results.exact = reply[3] and len(rest) == len(files)
                 return results
             self.stop()
-            results.extend(lost)
-            rest = rest[len(lost) :]
+            results.settle(*lost, self.slot)
+            rest = files[results.done :]
             if time.monotonic() - started > job.share_after:
                 break
         return results
@@ -882,9 +871,9 @@ class ScanProcess:
         files: List[str],
         records: Dict[str, Found],
         next_file: Callable[[], None],
-    ) -> Tuple[Optional[Reply], List[Result]]:
+    ) -> Tuple[Optional[Reply], Tuple[int, List[Result]]]:
         """The reply of the process, or what it settled before it was
-        lost."""
+        lost (see ScanResults.settle)."""
         assert self.conn is not None and self.process is not None
         mine = {name: records[name] for name in files if name in records}
         self.conn.send((job, files, mine))
@@ -893,7 +882,7 @@ class ScanProcess:
         while True:
             try:
                 if self.conn.poll(self.POLL):
-                    return self.conn.recv(), []
+                    return self.conn.recv(), (0, [])
             except (EOFError, OSError):
                 pass
             if self.lost.is_set():
@@ -906,10 +895,10 @@ class ScanProcess:
                 return None, self._lost(
                     files, flight, yarax.ERROR, "worker_exit"
                 )
-            if flight is None or flight.name is None:
+            if flight.at is None:
                 continue
-            if flight.seq != on:
-                on, since = flight.seq, time.monotonic()
+            if flight.at != on:
+                on, since = flight.at, time.monotonic()
                 next_file()
             now = time.monotonic()
             crowded = (
@@ -920,48 +909,50 @@ class ScanProcess:
             if now <= flight.deadline and not crowded:
                 continue
             # Read again: only kill if it is still on the same file.
-            again = self.slot.read()
-            if again is None or again.seq != flight.seq:
+            if self.slot.read()[:2] != flight[:2]:
                 continue
             self.process.kill()
             self.process.join(self.KILL_WAIT)
             if crowded:
-                raise Crowded(flight.name)
+                raise Crowded(files[flight.at])
             reason = f"watchdog:{flight.stage}"
             return None, self._lost(files, flight, yarax.TIMEOUT, reason)
 
-    def _finished(self, files: List[str]) -> List[Result]:
-        """What a process that was killed had finished of its batch."""
+    def _finished(self, files: List[str]) -> Tuple[int, List[Result]]:
+        """How many files a process that was killed had finished of its
+        batch, and those of them that are in its journal: the others have
+        no match."""
+        at, *_, others, _ = map(int, self.slot.numbers)
         saved = Journal.read(self.journal)
-        done = saved[1] if saved is not None and saved[0] == files else []
-        if [name for name, _, _ in done] != files[: len(done)]:
-            return []
-        return done
+        if saved is None or saved[0] != files or len(saved[1]) < others:
+            return 0, []
+        listed = saved[1]
+        if [place for place, _, _ in listed[-1:]] == [at]:
+            at += 1  # It was about to go on to the next one.
+        return max(at, 0), listed
 
     def _lost(
         self,
         files: List[str],
-        flight: Optional[InFlight],
+        flight: InFlight,
         kind: str,
         reason: str,
-    ) -> List[Result]:
+    ) -> Tuple[int, List[Result]]:
         """What a lost process settled: the files it finished, and the
         one it was on with `kind`. Raises ScanError when that is nothing,
         so that a batch can't go round forever."""
         logging.error(
             "Scan process lost on %s: %s",
-            (flight and flight.name) or "its batch",
+            "its batch" if flight.at in (None, -1) else files[flight.at],
             reason,
         )
-        done = self._finished(files)
-        lost: List[Result] = []
-        if flight is not None and files[len(done) : len(done) + 1] == [
-            flight.name
-        ]:
-            lost = [(files[len(done)], yarax.Outcome(kind, reason), None)]
-        if not done and not lost:
+        done, listed = self._finished(files)
+        if flight.at == done:
+            listed.append((done, yarax.Outcome(kind, reason), None))
+            done += 1
+        if not done:
             raise ScanError(f"The scan process was lost: {reason}")
-        return done + lost
+        return done, listed
 
 
 _process = ScanProcess()
@@ -993,9 +984,16 @@ def start() -> None:
 
 def check_config() -> None:
     """Refuse to start with settings that make the watchdog kill a scan
-    before YARA-X's own timeout had its chance."""
+    before YARA-X's own timeout had its chance, or with a YARA-X that lacks
+    what our build of it adds."""
     config = app_config.yarax
     if config.hard_timeout <= config.scan_timeout:
         raise SystemExit(
             "yarax.hard_timeout must be larger than yarax.scan_timeout"
+        )
+    added = {"changed_files", "keep_module_outputs", "scan_files"}
+    if missing := added - {*dir(yara_x), *dir(yara_x.Scanner)}:
+        raise SystemExit(
+            f"The installed yara-x has no {', '.join(sorted(missing))}:"
+            " install the one that third_party/yara-x builds"
         )

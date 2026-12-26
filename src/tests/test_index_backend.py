@@ -444,10 +444,8 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     monkeypatch.setattr(tasks.PluginManager, "__init__", plugins)
 
     def inline(job, files, records, next_file):
-        state = scanworker.ProcessState(db)
-        reply = scanworker.scan_batch(state, job, files, records)
-        results = scanworker.ScanResults(scanworker.settle(reply))
-        results.exact, results.told, results.clean = reply[3:]
+        results, reply = conftest.scan_here(db, job, files, records)
+        _, results.exact, results.told = reply
         return results
 
     monkeypatch.setattr(scanworker, "run", inline)
@@ -1777,9 +1775,30 @@ def test_a_miss_of_one_rule_leaves_the_verdicts_of_others(
     hunt.submit(missed)
     hunt.drain()
     assert seen == paths
-    hunt.submit(SCAN_ALL)
+    again = hunt.submit(SCAN_ALL)
     hunt.drain()
     assert seen == paths
+    counts = db.get_job(again).certificate["outcome_counts"]
+    assert (counts["match"], counts["no_match"]) == (1, 1)
+
+
+def test_matches_that_are_taken_over_stand_in_the_order_of_the_files(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, paths = hunt.add_files([(name, b"HIT") for name in "abc"])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    seen = scans(monkeypatch)
+    for scanned in paths, paths[1:2]:
+        search = hunt.submit(SCAN_ALL)
+        hunt.drain()
+        found = db.get_job_matches(search, limit=9).matches
+        assert [match["file"] for match in found] == paths
+        assert seen == scanned
+        seen.clear()
+        Path(paths[1]).write_bytes(b"another HIT")
+        time.sleep(0.05)
 
 
 @pytest.mark.parametrize(
@@ -1846,6 +1865,25 @@ def test_a_raw_file_is_older_than_every_search_that_may_have_scanned_it(
         search = hunt.submit(SCAN_ALL)
         hunt.drain()
         assert hunt.matched(search) == found
+
+
+@pytest.mark.parametrize("hours, scanned", ((-1, [0]), (1, [])))
+def test_a_wider_range_that_is_older_counts_as_well(
+    tmp_path, monkeypatch, hours, scanned
+):
+    """It may be the one that scanned the file, before it was written."""
+    path = tmp_path / "file"
+    path.write_bytes(b"new")
+    info, hour = path.stat(), 3600 * 10**9
+    pins = [(9, info.st_ctime_ns + hours * hour), (5, info.st_ctime_ns + hour)]
+    found = SimpleNamespace(pins=pins, matches=None)
+    monkeypatch.setattr(
+        reuse, "_EARLIER", lambda *_, **__: MagicMock(first=lambda: found)
+    )
+    monkeypatch.setattr(reuse, "vouches", lambda *_: True)
+    claim = MagicMock(ids=[3], reach=9, ledger=(1, 2, 3, 4))
+    claim.known = {}, {str(path): filerecord.stamp(info)}
+    assert reuse.earlier(MagicMock(), claim, [str(path)]) == (scanned, {})
 
 
 @pytest.mark.parametrize("seen", (True, False))

@@ -17,7 +17,7 @@ from bisect import bisect_left
 from contextlib import contextmanager
 from heapq import merge
 import importlib
-from itertools import chain, filterfalse, groupby, islice, zip_longest
+from itertools import chain, compress, groupby, islice, zip_longest
 import json
 import logging
 from operator import itemgetter
@@ -39,6 +39,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     TypedDict,
@@ -72,7 +73,7 @@ from ..models.jobagent import JobAgent
 from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from . import filerecord, learned
-from .paths import fs_path
+from .paths import decode_path, fs_path
 from .prepared import BY_INDEX, Prepared
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
@@ -759,6 +760,35 @@ _GENERATION = Prepared(
 )
 
 
+# The raw files of a group that are active at the pin. Each column is one
+# value: a row a file takes longer to read than to look at the file.
+_RAW = """
+    SELECT array_agg(id), string_agg(path, decode('00', 'hex')),
+        string_agg(coalesce(raw_stamp, ''), ' ')
+    FROM catalogfile
+    WHERE agent_group = :group AND source IS NULL
+        AND (retired_ns IS NULL OR retired_ns > :pin) AND """
+
+
+def _raw_files(
+    session: Session, group: str, pin: Optional[int], ids: Sequence[int]
+) -> Iterator[Tuple[List[int], List[str], List[str]]]:
+    """The ids, paths and stamps of the raw files with some `ids`, a chunk
+    at a time."""
+    for at in range(0, len(ids), RAW_CHUNK):
+        some, scope = ids[at : at + RAW_CHUNK], dict(group=group, pin=pin)
+        if isinstance(some, range):
+            which = "id BETWEEN :first AND :last"
+            scope.update(first=some[0], last=some[-1])
+        else:
+            which = "id = ANY(CAST(:ids AS bigint[]))"
+            scope.update(ids=learned.array(some))
+        raw, paths, stamps = session.execute(text(_RAW + which), scope).one()
+        if raw:
+            files = decode_path(bytes(paths)).split("\0")
+            yield raw, files, stamps.split(" ")
+
+
 def _selected(
     session: Session,
     group: str,
@@ -769,7 +799,7 @@ def _selected(
     index_read: Callable[[int], None] = lambda size: None,
     floor: int = 0,
     found: Optional[Set[int]] = None,
-    rewritten: Optional[Callable[[List[int]], Iterable[int]]] = None,
+    rewritten: Optional[Callable[..., Iterable[int]]] = None,
 ) -> Tuple[int, Optional[bytes], List[int]]:
     """The watermark, packed candidate ids and ids omitted from the index.
     None in place of the buffer means every id up to the watermark. An
@@ -818,24 +848,17 @@ def _selected(
         # match without one.
         if asked["left"] is not None:
             found.update(_ids(listed(json.dumps(asked["left"]))))
-        raw = sa_select(func.array_agg(CatalogFile.id)).where(
-            col(CatalogFile.agent_group) == group,
-            col(CatalogFile.id).between(floor + 1, gen.watermark),
-            col(CatalogFile.source).is_(None),
-            ~retired_at(asked["pin"]),
-        )
+        others: Sequence[int] = range(floor + 1, gen.watermark + 1)
         if ir != ALL:
-            wide = listed(ir)
-            found.intersection_update(_ids(wide))
-            if len(wide) <= 8 * RAW_CHUNK:
-                few = literal([*_ids(wide)], ARRAY(BigInteger))
-                raw = raw.where(col(CatalogFile.id) == any_(few))
+            wide = {*_ids(listed(ir))}
+            found &= wide
+            others = sorted(id for id in wide - found if id > floor)
         if rewritten:
-            others = session.execute(raw).scalar_one() or ()
-            if others and ir != ALL:
-                others = {*others}.intersection(_ids(wide))
-            others = sorted(filterfalse(found.__contains__, others))
-            found.update(rewritten(others))
+            for files in _raw_files(session, group, asked["pin"], others):
+                left = [id not in found for id in files[0]]
+                found.update(
+                    rewritten(*(list(compress(x, left)) for x in files))
+                )
         ids = pack(f"<{len(found)}Q", *sorted(found))
         return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
@@ -879,12 +902,6 @@ def _id_chunks(ids: bytes, omitted: List[int]) -> Iterator[List[int]]:
 
 def _ids(packed: bytes) -> Iterator[int]:
     return chain.from_iterable(_id_chunks(packed, []))
-
-
-_STAMPS = text(
-    "SELECT id, path, raw_stamp FROM catalogfile"
-    " WHERE id = ANY(CAST(:ids AS bigint[]))"
-)
 
 
 # The ledger in a statement that is built once: `bound` has its values.
@@ -966,20 +983,14 @@ def candidate_rows(
     `found` too): the web server may not see the files.
     """
 
-    def rewritten(raw: List[int]) -> Iterator[int]:
+    def rewritten(
+        ids: List[int], files: List[str], stamps: List[Optional[str]]
+    ) -> Iterator[int]:
         # A scan reads the bytes there are now, not those with the values.
-        if raw and most is not None:
+        if ids and most is not None:
             raise TooMany
-        for at in range(0, len(raw), RAW_CHUNK):
-            progress()
-            ids = learned.array(raw[at : at + RAW_CHUNK])
-            for id, path, stamp in session.execute(_STAMPS, {"ids": ids}):
-                try:
-                    if filerecord.stamp(os.stat(bytes(path))) == stamp:
-                        continue
-                except OSError:
-                    pass
-                yield id
+        progress()
+        return (ids[at] for at in filerecord.changed(files, stamps))
 
     watermark, ids, omitted = _selected(
         session,

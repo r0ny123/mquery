@@ -62,6 +62,9 @@ class FakeScanner:
     def fast_scan_keep_first(self, on):
         self.calls.append(("keep_first", on))
 
+    def keep_module_outputs(self, on):
+        self.calls.append(("keep_outputs", on))
+
     def set_global(self, name, value):
         self.calls.append(("global", name, value))
 
@@ -602,17 +605,26 @@ def test_every_scan_sets_timeout_cap_and_all_globals():
     assert len(made) == 1
     assert made[0].calls == [
         ("keep_first", True),
+        ("keep_outputs", False),
         ("timeout", 7),
-        ("cap", 7),
         ("global", "extension", ".exe"),
         ("global", "filename", "a.exe"),
+        ("cap", 7),
         ("scan", 5),
         ("timeout", 7),
-        ("cap", 3),
         ("global", "extension", ""),
         ("global", "filename", "b"),
+        ("cap", 3),
         ("scan", 1),
     ]
+
+
+def test_scans_leave_out_what_no_rule_reads_of_a_module():
+    """So there are no outputs of modules that somebody could take for
+    complete ones."""
+    scanner = scanner_for('import "pe" rule a { condition: not pe.is_pe }')
+    assert scanner.scan(b"MZ").rules == ("a",)
+    assert scanner._take_scanner().scan(b"MZ").module_outputs == {}
 
 
 def test_globals_do_not_carry_over_between_files():
@@ -693,6 +705,19 @@ def test_cap_that_cannot_be_proven_leaves_the_file_incomplete():
     assert made == []
 
 
+def test_a_row_of_files_ends_at_one_with_a_cap_that_cannot_be_proven(tmp_path):
+    path = tmp_path / "many"
+    path.write_bytes(b"ab" * 50)
+    files, stamps = [str(path)], [filerecord.stamp(path.stat())]
+    rule = 'rule many { strings: $a = "ab" condition: #a == 50 }'
+    for cap_limit, found in (0, True), (102, True), (101, False):
+        slot = memoryview(bytearray(7 * 8)).cast("d")
+        at, _, results = scanner_for(rule, cap_limit=cap_limit).scan_files(
+            files, stamps, 0, 1 << 20, 60, slot
+        )
+        assert at == 0 and slot[1] and bool(results) == found
+
+
 def test_capped_scan_is_incomplete_even_when_nothing_would_match():
     scanner = scanner_for(DENSE_RULES, cap_limit=1_000_000)
     outcome = scanner.scan(DENSE)
@@ -711,7 +736,7 @@ def test_no_scan_file_and_no_plain_fast_scan_in_the_worker():
     # belongs in this module.
     with open(yarax.__file__) as source:
         code = source.read()
-    assert ".scan_file" not in code and ".fast_scan(" not in code
+    assert ".scan_file(" not in code and ".fast_scan(" not in code
 
 
 def test_non_utf8_filename_external_in_scan_process_and_sweep(
@@ -789,7 +814,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.6")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -799,7 +824,7 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
     monkeypatch.setattr(yarax, "_version", lambda: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.6")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]

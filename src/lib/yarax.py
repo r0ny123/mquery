@@ -1505,6 +1505,10 @@ def match_context(
     return context
 
 
+# Seconds of small files between two looks at the time.
+STRETCH = 0.05
+
+
 class FileScanner:
     """One compiled ruleset and its reusable scanner.
 
@@ -1546,6 +1550,9 @@ class FileScanner:
             self.scanners_built += 1
             # A context shows the first match only (see match_context).
             scanner.fast_scan_keep_first(True)
+            # Nobody reads the outputs of modules here: they make only what
+            # the rules read of them.
+            scanner.keep_module_outputs(False)
             if self._learns:
                 scanner.console_log(self._hear)
         return scanner
@@ -1555,21 +1562,73 @@ class FileScanner:
             name, _, value = line.removeprefix(_TOLD_BY).partition("=")
             self.told[name] = value or None
 
+    def _ready(self, externals: Mapping[str, Union[str, bytes]]) -> Any:
+        """The scanner, with all that it keeps from one scan to the next."""
+        scanner = self._take_scanner()
+        scanner.set_timeout(self.timeout)
+        for name in self.options.externals:
+            value = externals[name]
+            if isinstance(value, str) and any(
+                0xD800 <= ord(ch) <= 0xDFFF for ch in value
+            ):
+                value = encode_path(value)
+            scanner.set_global(name, value)
+        return scanner
+
+    def scan_files(
+        self,
+        files: List[str],
+        stamps: List[Optional[str]],
+        at: int,
+        largest: int,
+        limit: float,
+        slot: "memoryview[float]",
+    ) -> Tuple[int, Optional[bytes], Any]:
+        """Scan files[at] and those after it in one go, for as long as each
+        has its stamp and no match: the place of the file it ended at (see
+        yara_x.Scanner.scan_files), the bytes of a small one with a match,
+        and what `scan` is `given` of it. What was `told` is of the first."""
+        self.told = {}
+        if self.cap_limit:
+            largest = min(largest, self.cap_limit - 2)
+        one = self._learns or self.options.externals
+        try:
+            scanner = self._ready(externals_for(files[at], self.options))
+            ended = scanner.scan_files(
+                files,
+                stamps,
+                at,
+                largest,
+                0 if one else STRETCH,
+                self._clock(),
+                limit,
+                slot,
+            )
+        except BaseException as exc:
+            if not (isinstance(exc, Exception) or _is_binding_panic(exc)):
+                raise
+            return max(at, int(slot[0])), None, exc
+        self._scanner = scanner
+        return ended
+
     def scan(
         self,
         data: Union[bytes, memoryview],
         externals: Optional[Mapping[str, Union[str, bytes]]] = None,
         deadline: Optional[float] = None,
         outputs: Optional[Dict[str, bytes]] = None,
+        given: Any = None,
     ) -> Outcome:
         """Scan one verified buffer and say what happened.
 
         `outputs` are serialized module outputs to use instead of what
-        the modules would make of the buffer.
+        the modules would make of the buffer. `given` are the results of a
+        scan that was made already, or the error it ended with.
         """
         size = len(data)
         externals = externals or {}
-        self.told = {}
+        if given is None:
+            self.told = {}
 
         # Each pattern keeps at most one match per start offset, and a
         # buffer of N bytes has N + 1 of those. A cap above that can't be
@@ -1585,16 +1644,8 @@ class FileScanner:
         # From here the scanner is ours. It goes back on the shelf only
         # at the very end, after a clean scan.
         try:
-            scanner = self._take_scanner()
-            scanner.set_timeout(self.timeout)
+            scanner = self._ready(externals)
             scanner.max_matches_per_pattern(cap)
-            for name in self.options.externals:
-                value = externals[name]
-                if isinstance(value, str) and any(
-                    0xD800 <= ord(ch) <= 0xDFFF for ch in value
-                ):
-                    value = encode_path(value)
-                scanner.set_global(name, value)
             for module, output in (outputs or {}).items():
                 scanner.set_module_output(module, output)
         except (ValueError, TypeError, OverflowError, yara_x.ScanError) as exc:
@@ -1603,7 +1654,9 @@ class FileScanner:
             )
 
         try:
-            matching = scanner.scan(data).matching_rules
+            if isinstance(given, BaseException):
+                raise given
+            matching = (given or scanner.scan(data)).matching_rules
             names = matching and tuple(
                 sorted(rule_name(rule, self._namespaced) for rule in matching)
             )

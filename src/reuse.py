@@ -13,7 +13,8 @@ was registered with, then and now (see earlier).
 
 import hashlib
 import json
-import os
+from bisect import bisect_right
+from itertools import pairwise
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import Row, and_, bindparam, func, literal_column, text
@@ -23,9 +24,7 @@ from sqlmodel import Session, col
 
 from .config import app_config
 from .lib import filerecord, indexbackend, yarax
-from .lib.paths import fs_path
 from .lib.prepared import BY_INDEX, Prepared
-from .metadata import changed_since
 from .models.huntrange import HuntMatch, HuntRange
 from .models.job import Job
 from .models.match import kept_row
@@ -259,53 +258,46 @@ _EARLIER = Prepared("earlier", _earlier(), first=BY_INDEX)
 
 def earlier(
     agent: Any, claim: Any, files: List[str]
-) -> Dict[str, Tuple[Optional[yarax.Outcome], Optional[str]]]:
-    """What scans of earlier searches of the plan found in the raw files
-    of a batch that have not changed since: an outcome and the row of a
-    match, by name. A file has not changed when it has the stamp it was
+) -> Tuple[Sequence[int], Dict[int, str]]:
+    """The files of a batch, by place, that have to be scanned. Of the
+    others, scans of earlier searches of the plan say it all: the rows of
+    those that match, by place, come along. They are raw files that have not
+    changed since. A file has not changed when it has the stamp it was
     registered with, as it had for those searches, and got it well before
     the first of them began: a later write would have moved its ctime.
-    The first, because any of them may be the one that scanned it. Any
-    other file is scanned."""
+    The first, because any of them may be the one that scanned it."""
     job, stamps = claim.job, claim.known and claim.known[1]
     if not stamps or not claim.ids or (claim.reach or 0) < min(claim.ids):
-        return {}
-    first, last = min(claim.ids), max(claim.ids)
+        return range(len(files)), {}
+    places = sorted(zip(claim.ids, range(len(files)), strict=True))
+    ids = [id for id, _ in places]
     params = indexbackend.bound(
         claim.ledger,
         job=job.internal_id,
         group=agent.group_id,
         pin=job.pinned_ns,
-        first=first,
-        last=last,
+        first=ids[0],
+        last=ids[-1],
     )
     with agent.db.session() as session:
         found = _EARLIER(session, **params).first()
         if not (found and found.pins and vouches(session, job, found)):
-            return {}
-        pins, rows = found.pins, found.matches or ()
-    matches: Dict[int, Tuple[Optional[yarax.Outcome], Optional[str]]] = {}
-    for range_id, ids in rows:
-        match = yarax.Outcome(yarax.MATCH), kept_row(range_id)
-        matches.update(dict.fromkeys(ids, match))
-    no_match = yarax.Outcome(yarax.NO_MATCH), None
-    kept: Dict[str, Tuple[Optional[yarax.Outcome], Optional[str]]] = {}
-    pin, wider = None, iter([*pins, (0, 0)])
-    last_id, pinned_ns = next(wider)
+            return range(len(files)), {}
+        pins, matches = found.pins, found.matches or ()
     # From the last id down, as each range covers all ids up to its last.
-    for id, name in sorted(zip(claim.ids, files, strict=True), reverse=True):
-        while id <= last_id:
-            pin = pinned_ns if pin is None else min(pin, pinned_ns)
-            last_id, pinned_ns = next(wider)
-        if pin is None or name not in stamps:
-            continue
-        try:
-            info = os.stat(fs_path(name))
-        except OSError:
-            continue  # The scan says what is wrong with it.
-        if filerecord.stamp(info) != stamps[name] or changed_since(
-            info.st_ctime_ns, pin
-        ):
-            continue
-        kept[name] = matches.get(id, no_match)
-    return kept
+    pin = pins[0][1]
+    again = {at for _, at in places[bisect_right(ids, pins[0][0]) :]}
+    for (last_id, pinned_ns), (floor, _) in pairwise([*pins, (0, 0)]):
+        pin = min(pin, pinned_ns)
+        some = places[bisect_right(ids, floor) : bisect_right(ids, last_id)]
+        names = [files[at] for _, at in some]
+        known = [stamps.get(name) for name in names]
+        again.update(some[i][1] for i in filerecord.changed(names, known, pin))
+    at = dict(places) if matches else {}
+    kept = {
+        at[id]: kept_row(range_id)
+        for range_id, some in matches
+        for id in some
+        if id in at and at[id] not in again
+    }
+    return sorted(again), kept

@@ -20,14 +20,16 @@ import re
 import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, NamedTuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 
 import yara_x
 import zstandard
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.descriptor import FieldDescriptor
 
+from .. import metadata
 from . import yarax
+from .paths import fs_path
 from .yarax import engine_version
 
 HEADER_BYTES = 4096
@@ -96,6 +98,24 @@ def stamp(info: os.stat_result) -> str:
         f"{info.st_dev}:{info.st_ino}:{info.st_size}"
         f":{info.st_mtime_ns}:{info.st_ctime_ns}"
     )
+
+
+def changed(
+    files: List[str], stamps: List[Optional[str]], pin: int = 1 << 62
+) -> Iterator[int]:
+    """The places in `files` of those that don't have the stamp at the same
+    place in `stamps`, or may have got it since `pin`."""
+    before = pin - metadata.COARSE_SLACK_NS
+    for at in yara_x.changed_files(files, stamps, before):
+        try:  # It leaves every file in doubt to this.
+            info = os.stat(fs_path(files[at]))
+            if stamp(info) == stamps[at] and not metadata.changed_since(
+                info.st_ctime_ns, pin
+            ):
+                continue
+        except OSError:
+            pass
+        yield at
 
 
 @lru_cache(maxsize=None)

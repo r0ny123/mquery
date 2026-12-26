@@ -1,0 +1,171 @@
+From f467b81f46fed26bc25bbe19c27ec052793cb680 Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:55:55 +0000
+Subject: [PATCH] feat(py): find the files that changed since they had a stamp
+
+changed_files compares device, inode, size, mtime and ctime of many files with what they were, in a third of the time that it takes in Python.
+---
+ py/src/lib.rs        | 60 ++++++++++++++++++++++++++++++++++++++++++++
+ py/tests/test_api.py | 32 +++++++++++++++++++++++
+ py/yara_x.pyi        | 13 ++++++++++
+ 3 files changed, 105 insertions(+)
+
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 6efee98..04e2fcc 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -16,9 +16,11 @@ matches = rules.scan(b'some dummy data')
+ #![deny(missing_docs)]
+ use std::borrow::Cow;
+ use std::collections::HashMap;
++use std::fs::{self, Metadata};
+ use std::io::{Read, Write};
+ use std::marker::PhantomPinned;
+ use std::ops::Deref;
++use std::os::unix::fs::MetadataExt;
+ use std::path::PathBuf;
+ use std::pin::Pin;
+ use std::str::FromStr;
+@@ -34,6 +36,7 @@ use pyo3::exceptions::{
+     PyValueError,
+ };
+ use pyo3::prelude::*;
++use pyo3::pybacked::PyBackedStr;
+ use pyo3::sync::PyOnceLock;
+ use pyo3::types::{
+     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString,
+@@ -1246,6 +1249,62 @@ impl Scanner {
+     }
+ }
+ 
++/// Which file it is, and which version of it: device, inode, size, mtime and
++/// ctime, the last two in ns. `None` if it is not a regular file.
++fn stamp_of(file: &Metadata) -> Option<String> {
++    let mtime = ns(file.mtime(), file.mtime_nsec());
++    let ctime = ns(file.ctime(), file.ctime_nsec());
++    let (dev, ino, size) = (file.dev(), file.ino(), file.size());
++    file.is_file().then(|| format!("{dev}:{ino}:{size}:{mtime}:{ctime}"))
++}
++
++fn ns(s: i64, ns: i64) -> i128 {
++    i128::from(s) * 1_000_000_000 + i128::from(ns)
++}
++
++/// The path and the stamp at a position of the two lists. `None` if there
++/// is no stamp, or the path is not UTF-8.
++fn with_stamp(
++    files: &Bound<'_, PyList>,
++    stamps: &Bound<'_, PyList>,
++    position: usize,
++) -> PyResult<Option<(PyBackedStr, PyBackedStr)>> {
++    let path = files.get_item(position)?.extract().ok();
++    Ok(path.zip(stamps.get_item(position)?.extract().ok()))
++}
++
++/// The positions of the files that may have changed: those that don't have
++/// the stamp at their place in `stamps`, and those with a ctime of `before`
++/// (in ns) or later.
++#[pyfunction]
++fn changed_files(
++    py: Python<'_>,
++    files: &Bound<'_, PyList>,
++    stamps: &Bound<'_, PyList>,
++    before: i64,
++) -> PyResult<Vec<usize>> {
++    let mut changed = Vec::new();
++    for first in (0..files.len()).step_by(256) {
++        let some = (first..files.len().min(first + 256))
++            .map(|position| with_stamp(files, stamps, position))
++            .collect::<PyResult<Vec<_>>>()?;
++        // Other threads run meanwhile, and signals after each few files.
++        py.detach(|| {
++            changed.extend((first..).zip(&some).filter_map(|(i, file)| {
++                let same = file.as_ref().is_some_and(|(path, stamp)| {
++                    fs::metadata(&**path).is_ok_and(|now| {
++                        ns(now.ctime(), now.ctime_nsec()) < before.into()
++                            && stamp_of(&now).as_deref() == Some(&**stamp)
++                    })
++                });
++                (!same).then_some(i)
++            }))
++        });
++        py.check_signals()?;
++    }
++    Ok(changed)
++}
++
+ /// Results produced by a scan operation.
+ #[pyclass]
+ struct ScanResults {
+@@ -1848,6 +1907,7 @@ fn yara_x(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add("ScanError", m.py().get_type::<ScanError>())?;
+     m.add_function(wrap_pyfunction!(compile, m)?)?;
+     m.add_function(wrap_pyfunction!(module_names, m)?)?;
++    m.add_function(wrap_pyfunction!(changed_files, m)?)?;
+     m.add_class::<Rules>()?;
+     m.add_class::<Scanner>()?;
+     m.add_class::<ScanOptions>()?;
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index 94306b3..f0c2e8f 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -875,3 +875,35 @@ def test_scan_writable_buffers_are_copied(tmp_path):
+     finally:
+       view.release()
+       mm.close()
++
++
++def test_changed_files(tmp_path):
++  import os
++
++  files = []
++  for name in ('same', 'changed', 'gone', 'folder', 'without', 'link'):
++    path = tmp_path / name
++    if name == 'folder':
++      path.mkdir()
++    elif name == 'link':
++      path.symlink_to(tmp_path / 'same')
++    else:
++      path.write_bytes(b'x')
++    files.append(str(path))
++  stats = [os.stat(path) for path in files]
++  stamps = [
++      f'{i.st_dev}:{i.st_ino}:{i.st_size}:{i.st_mtime_ns}:{i.st_ctime_ns}'
++      for i in stats]
++  (tmp_path / 'changed').write_bytes(b'xx')
++  (tmp_path / 'gone').unlink()
++  stamps[4] = None
++
++  assert yara_x.changed_files(files, stamps, 1 << 62) == [1, 2, 3, 4]
++  assert yara_x.changed_files(files * 200, stamps * 200, 1 << 62) == [
++      i for i in range(1200) if i % 6 in (1, 2, 3, 4)]
++  # A ctime of `before` or later may be that of a change.
++  newest = stats[0].st_ctime_ns
++  assert yara_x.changed_files(files[:1], stamps[:1], newest + 1) == []
++  assert yara_x.changed_files(files[:1], stamps[:1], newest) == [0]
++  # A name that is not UTF-8, as Python has it.
++  assert yara_x.changed_files(['\udcff'], stamps[:1], 1 << 62) == [0]
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index 2dc2265..f721f1e 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -626,6 +626,19 @@ def compile(src: str) -> Rules:
+     """
+     ...
+ 
++def changed_files(
++    files: List[str], stamps: List[Optional[str]], before: int
++) -> List[int]:
++    r"""
++    The positions of the files that may have changed: those that don't have the
++    stamp at their place in `stamps`, and those with a ctime of `before` (in
++    ns) or later.
++
++    A stamp is a file's device, inode, size, mtime and ctime, the last two in
++    ns, with colons in between.
++    """
++    ...
++
+ @final
+ class Module:
+     r"""A YARA-X module."""
