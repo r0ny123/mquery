@@ -890,7 +890,10 @@ def matches(
     previous page) or with the older `offset`. `size`, `type`, `rule` and
     `tag` keep the matches with that facet value (see `/api/facets`).
     """
-    return db.get_job_matches(job_id, offset, limit, after, keep)
+    try:
+        return db.get_job_matches(job_id, offset, limit, after, keep)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
 
 
 def _job_or_404(job_id: str) -> Job:
@@ -977,7 +980,10 @@ def job_info(job_id: str) -> JobDetail:
     """Returns a metadata for a single job. May be useful for monitoring
     a job progress.
     """
-    return db.get_job_detail(job_id)
+    try:
+        return db.get_job_detail(job_id)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
 
 
 @app.get(

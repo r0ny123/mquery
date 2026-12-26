@@ -79,6 +79,19 @@ def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F
     assert client._http.get(url).text == "\n".join(hashes) + "\n"
 
 
+@pytest.mark.parametrize("path", ["job/{}", "matches/{}?limit=1"])
+def test_unknown_and_removed_jobs_return_404(hunt, client, path):  # noqa: F811
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.drain()
+    assert client._http.get("/api/" + path.format(job_id)).status_code == 200
+    hunt.db.remove_query(job_id)
+    for missing in (job_id, "UNKNOWN"):
+        response = client._http.get("/api/" + path.format(missing))
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Job not found"}
+
+
 def test_facets_tags_and_exports(hunt, client, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     for name, data in [
