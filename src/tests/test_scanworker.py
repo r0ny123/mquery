@@ -693,7 +693,7 @@ def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
         assert sha256(row) == hashlib.sha256(b"needle").hexdigest()
 
 
-@pytest.mark.parametrize("name", ["keep_module_outputs"])
+@pytest.mark.parametrize("name", ["changed_files", "keep_module_outputs"])
 def test_a_worker_needs_what_our_yara_x_adds(monkeypatch, name):
     names = {*dir(yara_x), *dir(yara_x.Scanner)} - {name, *dir(None)}
     other = SimpleNamespace(**dict.fromkeys(names))

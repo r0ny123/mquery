@@ -15,7 +15,7 @@ import yara_x
 from sqlalchemy import create_engine, event
 from sqlmodel import SQLModel, select
 
-from .. import indexer, scanworker, tasks
+from .. import indexer, metadata, scanworker, tasks
 from ..db import Database
 from ..lib import filerecord, yarax
 from ..models.yarax import YaraxFilePath, YaraxFileRecord
@@ -200,6 +200,29 @@ def test_stored_output_reads_back_as_yara_x_made_it():
 
 
 SOURCE = 'import "pe"\nrule big_pe { condition: pe.is_pe and filesize > 8KB }'
+
+
+def test_changed_files_are_those_that_may_have_been_written(tmp_path):
+    names = ["same", "written", "gone", "same \udcff", "written \udcff", "new"]
+    files = [str(tmp_path / name) for name in names]
+    for name in files:
+        with open(name, "wb") as file:
+            file.write(b"x")
+    stamps = [filerecord.stamp(os.stat(name)) for name in files]
+    for name in files[1], files[4]:
+        with open(name, "ab") as file:
+            file.write(b"x")
+    os.remove(files[2])
+    stamps[5] = None
+    assert [*filerecord.changed(files, stamps)] == [1, 2, 4, 5]
+
+    # A write may not show in a stamp from shortly before the pin.
+    for name, known in (files[0], stamps[0]), (files[3], stamps[3]):
+        since = os.stat(name).st_ctime_ns
+        for slack in metadata.FINE_SLACK_NS, metadata.COARSE_SLACK_NS:
+            for pin in since + slack - 1, since + slack, since + slack + 1:
+                found = [*filerecord.changed([name], [known], pin)] == [0]
+                assert found == metadata.changed_since(since, pin)
 
 
 @pytest.fixture

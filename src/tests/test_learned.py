@@ -9,6 +9,7 @@ from random import Random
 from types import SimpleNamespace
 
 import pytest
+import yara_x
 from sqlalchemy import text
 
 from .. import (
@@ -430,6 +431,7 @@ def test_a_raw_file_written_over_is_scanned(
     ids = hunt.add(files, stored=False)
     hunt.search(ALL, 13)
     new, stat, seen = has(b"new AAAA"), os.stat, []
+    changed = yara_x.changed_files
     assert hunt.search(rule(new), 0) == set()
     with hunt.db.session() as session:
         raw, same, gone = (session.get(CatalogFile, id).path for id in ids)
@@ -440,7 +442,12 @@ def test_a_raw_file_written_over_is_scanned(
         seen.append(os.fsdecode(path))
         return stat(path, *args, **kwargs)
 
+    def looks_at_all(files, *args):
+        seen.extend(files)
+        return changed(files, *args)
+
     monkeypatch.setattr(os, "stat", looks)
+    monkeypatch.setattr(yara_x, "changed_files", looks_at_all)
     for source, looked in [
         (rule(new), {raw, same, gone}),
         (rule(f"$a and {new}", A), {raw, same}),
@@ -468,6 +475,27 @@ def test_a_raw_file_written_over_is_scanned(
     # Stored files don't change: a search that finds no other is done.
     hunt.submit(rule(f"$c and {new}", 'strings: $c = "other"'))
     assert (hunt.db.lease("default") is None) == (admitted > 0)
+
+
+def test_raw_files_are_looked_at_by_their_own_name_and_stamp(hunt):
+    """Beside those with names that aren't UTF-8, one from before stamps were
+    kept, one that is retired and one of another group."""
+    new, names = b"new", ["a \udcff", "b \udcff", "legacy", "retired", "z"]
+    with hunt.db.session() as session:
+        session.add(CatalogFile(agent_group="other", path="/none"))
+        session.commit()
+    ids = hunt.add({name: os.fsencode(name) for name in names}, stored=False)
+    hunt.search(ALL, 15)
+    with hunt.db.session() as session:
+        rows = [session.get(CatalogFile, id) for id in ids]
+        files = [row.path for row in rows]
+        rows[2].raw_stamp, rows[3].retired_ns = None, 1
+        session.commit()
+    for name in files[1], files[3]:
+        with open(name, "wb") as file:
+            file.write(new)
+    (name,) = hunt.search(rule(has(new)), 2)
+    assert name.startswith("b ")
 
 
 def test_a_file_retired_since_the_pin_is_scanned(hunt):

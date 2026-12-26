@@ -1002,7 +1002,7 @@ def check_config() -> None:
         raise SystemExit(
             "yarax.hard_timeout must be larger than yarax.scan_timeout"
         )
-    added = {"keep_module_outputs"}
+    added = {"changed_files", "keep_module_outputs"}
     if missing := added - {*dir(yara_x), *dir(yara_x.Scanner)}:
         raise SystemExit(
             f"The installed yara-x has no {', '.join(sorted(missing))}:"

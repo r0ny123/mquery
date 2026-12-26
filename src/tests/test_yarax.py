@@ -801,7 +801,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.4")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.5")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -811,7 +811,7 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
     monkeypatch.setattr(yarax, "_version", lambda: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.4")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.5")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]

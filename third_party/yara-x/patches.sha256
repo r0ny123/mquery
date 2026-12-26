@@ -5,3 +5,4 @@ b5f69d16e049a889225176af51edc94c76d0e01d087c567f62d3e369cdba61a6  patches/0002-p
 a60b71f4eb02caaef6380ff0d7fee6233a39e10a72641ab59eb49eb027ec4725  patches/0005-end-the-search-early.patch
 1df4bedf1089cea9f0fe16682c98f6b20660ace9135cd34e46fa4c4762bfbcad  patches/0006-make-only-what-rules-read.patch
 d50ea0111f0f4099acc65154ac70db50cdd1e78ba31b2d1b5f2744251cee714d  patches/0007-compile-a-constant-regex-once.patch
+acced2c3ddf04b5e812f604a3dd745b892968dc65eae1cc32ca50619e3e54530  patches/0008-find-changed-files.patch
