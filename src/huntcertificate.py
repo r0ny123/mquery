@@ -207,6 +207,28 @@ _COUNTS = """
 _COUNTED = Prepared("counted_scope", COUNTED_SCOPE + _COUNTS)
 _EACH = Prepared("each_scope", SCOPE + _COUNTS)
 _CHOSEN = Prepared("chosen_scope", _SCOPE.format(rows=CHOSEN) + _COUNTS)
+# A streamed batch of raw files above the reuse floor consists entirely
+# of mandatory candidates. Compare the actual array with the ordered
+# catalog slice, including any gaps left by retirements or other groups.
+_RAW_STREAM = Prepared(
+    "raw_stream",
+    f"""
+    SELECT count(*) FROM (SELECT * FROM jobdelivery WHERE {_DONE}) t
+    JOIN jobdataset d ON d.id = t.dataset_id AND d.stream_floor IS NOT NULL
+    JOIN jobagent b ON b.id = d.job_agent_id AND b.job_id = t.job_id
+        AND b.agent_id = t.agent_id
+    JOIN agentgroup a ON a.id = b.agent_id
+    WHERE t.candidate_ids = ARRAY(
+        SELECT f.id FROM catalogfile f
+        WHERE f.agent_group = a.name AND f.source IS NULL
+          AND f.id > coalesce(b.reuse_floor, 0) AND f.id <= b.tail_watermark
+          AND (f.retired_ns IS NULL OR f.retired_ns > :pin)
+          AND f.id BETWEEN t.candidate_ids[1]
+                       AND t.candidate_ids[cardinality(t.candidate_ids)]
+        ORDER BY f.id LIMIT cardinality(t.candidate_ids)
+    )
+    """,
+)
 _BATCHES = Prepared(
     "done_batches",
     f"""
@@ -280,7 +302,18 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
             counts[member].update(tally)
             if count == id_count == sum(tally.values()):
                 covered_batches[member] += 1
-    if parts:
+    queued = sum(map(len, parts)) // 8
+    if (
+        parts
+        and work.total_files > MANY_IDS
+        and work.total_files == required == catalog == fields["raw_rows"]
+        and _RAW_STREAM(
+            session, work=work.internal_id, pin=work.pinned_ns
+        ).scalar_one()
+        == batches
+    ):
+        valid = required_seen = queued
+    elif parts:
         valid, _, _, inherited_seen, required_seen, *_ = _CHOSEN(
             session, **_scope(work)
         ).one()
@@ -297,7 +330,6 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
         selected += len(part) // 8
         digest.update(part)
     # Twice in `valid`, an id in two batches could make up for a wrong one.
-    queued = sum(map(len, parts)) // 8
     # Those in a batch were scanned all the same.
     inherited -= inherited_seen
     return ScopeEvidence(
