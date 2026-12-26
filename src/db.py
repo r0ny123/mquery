@@ -159,6 +159,14 @@ def job_matches_query(
         query = query.offset(offset)
     if limit:
         query = query.limit(limit)
+        if 0 < limit < offset:
+            # Skip ids in the index before fetching the page's payloads.
+            page = query.with_only_columns(col(Match.id)).subquery()
+            return (
+                select(Match)
+                .join(page, col(Match.id) == page.c.id)
+                .order_by(col(Match.id))
+            )
     return query
 
 

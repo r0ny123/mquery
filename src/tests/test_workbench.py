@@ -252,7 +252,11 @@ def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F81
                 ),
                 {"id": job_id},
             )
-        conn.execute(text("ANALYZE match"))
+    # The index alone can identify the page once these rows are all visible.
+    with db.engine.connect().execution_options(
+        isolation_level="AUTOCOMMIT"
+    ) as conn:
+        conn.execute(text("VACUUM ANALYZE match"))
     for job_id in jobs:
         with rows_read(db.engine) as read:
             page = db.get_job_matches(job_id, limit=50)
@@ -261,6 +265,12 @@ def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F81
             )
         files = [m["file"] for m in page.matches + after.matches]
         assert files == [f"f{n}" for n in range(1, 101)]
+        assert read["match"] < 200
+        with rows_read(db.engine) as read:
+            last = db.get_job_matches(job_id, offset=1950, limit=50)
+        assert [m["file"] for m in last.matches] == [
+            f"f{n}" for n in range(1951, 2001)
+        ]
         assert read["match"] < 200
 
 
