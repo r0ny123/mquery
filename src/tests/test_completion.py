@@ -121,11 +121,10 @@ def hunt(database_url, monkeypatch, tmp_path):
     def inline(job, files, records, next_file):
         """The scan process's work, done in this process."""
         state = scanworker.ProcessState(db)
-        return scanworker.ScanResults(
-            scanworker.settle(
-                scanworker.scan_batch(state, job, files, records)
-            )
-        )
+        reply = scanworker.scan_batch(state, job, files, records)
+        results = scanworker.ScanResults(scanworker.settle(reply))
+        results.clean = reply[5]
+        return results
 
     monkeypatch.setattr(scanworker, "run", inline)
 

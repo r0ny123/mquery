@@ -2,6 +2,7 @@
 outside, and what it settles when the process is lost. The process
 itself is exercised in test_completion."""
 
+import gc
 import hashlib
 import json
 import mmap
@@ -167,10 +168,30 @@ def test_process_is_replaced_after_an_engine_fault(
     monkeypatch.setattr(
         process,
         "_wait",
-        lambda *args: (([("a", outcome, None)], None, {}, True, {}), []),
+        lambda *args: (
+            ([("a", outcome, None)], None, {}, True, {}, (0, 0)),
+            [],
+        ),
     )
     assert process.run(None, ["a"], {}, lambda: None) == [("a", outcome, None)]
     assert child.killed == replaced
+
+
+def test_the_bytes_of_clean_files_outlast_a_lost_process(monkeypatch):
+    process = scanworker.ScanProcess()
+    process.process = Child()
+    monkeypatch.setattr(process, "start", lambda: None)
+    kept = yarax.Outcome(yarax.NO_MATCH, size=3, disk=2)
+    clean = yarax.Outcome(yarax.NO_MATCH)
+    answers = [
+        (None, [("a", kept, None)]),
+        (([("b", clean, None)], None, {}, True, {}, (5, 4)), []),
+    ]
+    monkeypatch.setattr(process, "_wait", lambda *args: answers.pop(0))
+    job = scanworker.ScanJob("query", NEEDLE, 0)
+    batch = process.run(job, ["a", "b"], {}, lambda: None)
+    assert batch == [("a", kept, None), ("b", clean, None)]
+    assert batch.clean == (5, 4)
 
 
 def test_scan_process_reports_batch_cpu_time(tmp_path):
@@ -395,12 +416,17 @@ def test_a_process_started_early_reads_its_settings_at_the_first_batch(
     main = threading.Thread(
         target=scanworker._main, args=(child, None, str(tmp_path / "journal"))
     )
+    frozen = gc.get_freeze_count()
     main.start()
     assert not made.wait(0.2)
     conn.send(("batch",))
-    assert conn.recv() == "batch" and made.is_set()
+    said, skipped = conn.recv(), gc.get_freeze_count()
+    gc.unfreeze()
     conn.close()
     main.join()
+    assert said == "batch" and made.is_set()
+    # The collector skips what was loaded by then.
+    assert skipped > frozen
 
 
 def test_worker_opens_each_file_once(tmp_path, monkeypatch):
@@ -550,6 +576,25 @@ def test_a_small_registered_file_is_read_at_once(tmp_path, monkeypatch, state):
             assert scan(limit) == reply
 
 
+def test_files_without_a_match_share_one_outcome(tmp_path, state):
+    """Their bytes come apart from it. A lost process leaves its journal,
+    which has those of each file."""
+    files, noted = [str(tmp_path / name) for name in "abc"], []
+    for name, content in dict(a=b"no", b=b"needle", c=b"none").items():
+        (tmp_path / name).write_bytes(content)
+    state.journal = SimpleNamespace(
+        start=lambda files: None, add=noted.append, finish=lambda: None
+    )
+    job = scanworker.ScanJob("query", NEEDLE, 0)
+    results, *_, clean = scanworker.scan_batch(state, job, files, {})
+    one, hit, other = (outcome for _, outcome, _ in results)
+    assert one is other and one.kind == yarax.NO_MATCH
+    assert (hit.kind, hit.size, hit.disk) == (yarax.MATCH, 6, 6)
+    assert clean == (6, 6)
+    sizes = [(name, out.size, out.disk) for name, out, _ in noted]
+    assert sizes == list(zip(files, (2, 6, 4), (2, 6, 4), strict=True))
+
+
 def test_a_small_file_read_short_is_read_again(tmp_path, monkeypatch, state):
     path = tmp_path / "sample"
     path.write_bytes(b"needle")
@@ -636,7 +681,7 @@ def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
     job = scanworker.ScanJob(
         "query", NEEDLE, 1, raw_stamps={str(path): stamp}, digests={}
     )
-    results, error, _, exact, _ = scanworker.scan_batch(
+    results, error, _, exact, *_ = scanworker.scan_batch(
         state, job, [str(path)], {}
     )
     if when != "scanning":

@@ -24,6 +24,7 @@ incomplete (see Database._finalize).
 """
 
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -126,6 +127,9 @@ class ScanResults(List[Result]):
     """Given up on a file that takes long: it and the rest are left."""
     exact = False
     """Every raw file had its registered stamp when it was scanned."""
+    clean = 0, 0
+    """Bytes of the files without a match, scanned and read from disk. They
+    share one outcome that does not say, to send less."""
     told: Dict[str, Dict[str, Optional[str]]] = {}
     """What YARA-X told of the files scanned as they were registered."""
 
@@ -474,6 +478,9 @@ def scan_bytes(
     externals = yarax.externals_for(name, settings.options)
     outcome = scanner.scan(data, externals, deadline)
     digest = None
+    if outcome.kind == yarax.NO_MATCH:  # Most files, and _replace is slow.
+        size, disk = outcome.size, info.st_size
+        return yarax.Outcome(yarax.NO_MATCH, size=size, disk=disk), None
     if outcome.kind == yarax.MATCH:
         digest = sha256(data) if sha256 else hashlib.sha256(data).hexdigest()
         outcome = outcome._replace(file_type=yarax.file_type(data))
@@ -660,6 +667,7 @@ Reply = Tuple[
     Dict[str, Tuple[str, str]],
     bool,
     Dict[str, Dict[str, Optional[str]]],
+    Tuple[int, int],
 ]
 
 
@@ -689,10 +697,11 @@ def scan_batch(
                 ),
             )
         except yarax.RuleRejected as exc:
-            return results, ("rejected", str(exc)[:500]), {}, False, {}
+            return results, ("rejected", str(exc)[:500]), {}, False, {}, (0, 0)
         state.journal.start(files)
         state.plugins.pin(job.pin)
-        scanning = time.monotonic()
+        scanning = noted = time.monotonic()
+        clean, size, disk = yarax.Outcome(yarax.NO_MATCH), 0, 0
         try:
             for name in files:
                 try:
@@ -700,22 +709,30 @@ def scan_batch(
                         state, job, loaded, name, settings, records
                     )
                 except CandidateChanged as exc:
-                    return results, ("changed", str(exc)), {}, False, {}
+                    why = "changed", str(exc)
+                    return results, why, {}, False, {}, (0, 0)
                 row = None
                 if outcome is not None and outcome.kind == yarax.MATCH:
                     row = match_row(
                         name, meta or {}, outcome.rules, outcome.context or {}
                     )
                     outcome = outcome._replace(rules=(), context=None)
+                state.journal.add((name, outcome, row))
+                if outcome is not None and outcome.kind == yarax.NO_MATCH:
+                    size, disk = size + outcome.size, disk + outcome.disk
+                    outcome = clean
                 results.append((name, outcome, row))
-                state.journal.add(results[-1])
-                state.slot.cpu_ns.value = time.process_time_ns() - started
-                if time.monotonic() - scanning > job.share_after:
+                now = time.monotonic()
+                if now - noted > 0.001:  # Not for each small file.
+                    state.slot.cpu_ns.value = time.process_time_ns() - started
+                    noted = now
+                if now - scanning > job.share_after:
                     break
         finally:
             state.plugins.cleanup()
             state.journal.finish()
-        return results, None, state.hashed, state.exact, state.told
+        read = size, disk
+        return results, None, state.hashed, state.exact, state.told, read
     finally:
         state.slot.cpu_ns.value = time.process_time_ns() - started
         state.slot.batch(False)
@@ -754,9 +771,11 @@ def _main(conn: Any, slot: Slot, journal_path: str) -> None:
             return
         # Not before the first batch: a process started ahead of it would
         # keep the plugin settings of that time.
-        state = state or ProcessState(
-            Database(), slot=slot, journal=Journal(journal_path)
-        )
+        if state is None:
+            state = ProcessState(
+                Database(), slot=slot, journal=Journal(journal_path)
+            )
+            gc.freeze()  # As in tasks.serve.
         conn.send(scan_batch(state, *request))
 
 
@@ -846,6 +865,7 @@ class ScanProcess:
                     self.stop()
                 results.extend(settle(reply))
                 results.hashed, results.told = reply[2], reply[4]
+                results.clean = reply[5]
                 # Not known of the files of a process that was lost.
                 results.exact = reply[3] and len(rest) == len(files)
                 return results

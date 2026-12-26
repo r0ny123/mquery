@@ -148,7 +148,7 @@ def test_values_are_kept_of_the_registered_bytes_alone(
     state = scanworker.ProcessState(None, plugins)
     # Another search with the same rules has its own.
     other = scanworker.scan_batch(state, job._replace(learns=()), [name], {})
-    assert other[1:] == (None, {}, other[3], {})
+    assert other[1:] == (None, {}, other[3], {}, (0, 0))
     reply = scanworker.scan_batch(state, job, [name], {})
     data = b"data" if case == "stored" else path.read_bytes()
     assert reply[1] is None

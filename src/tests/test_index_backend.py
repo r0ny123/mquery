@@ -447,7 +447,7 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
         state = scanworker.ProcessState(db)
         reply = scanworker.scan_batch(state, job, files, records)
         results = scanworker.ScanResults(scanworker.settle(reply))
-        results.exact, results.told = reply[3:]
+        results.exact, results.told, results.clean = reply[3:]
         return results
 
     monkeypatch.setattr(scanworker, "run", inline)
@@ -1496,9 +1496,11 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(ursadb_hunt, fake_ursadb):
     """What a search reads is the files' size on disk (a stored sample
     compressed), apart from the bytes it scans (decoded)."""
     padding = b"x" * 5000
-    ids, paths = ursadb_hunt.add_files([("a", b"HIT a" + padding)])
+    ids, paths = ursadb_hunt.add_files(
+        [("a", b"HIT a" + padding), ("c", b"no" + padding)]
+    )
     more, stored = ursadb_hunt.add_files(
-        [("b", b"HIT b" + padding)], stored=True
+        [("b", b"HIT b" + padding), ("d", b"no" + padding)], stored=True
     )
     ursadb_hunt.db.publish_generation(
         "default", more[-1], [ursadb_hunt.segment("g1", ids + more)]
@@ -1507,11 +1509,11 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(ursadb_hunt, fake_ursadb):
     ursadb_hunt.drain()
     detail = ursadb_hunt.db.get_job_detail(job_id)
     assert detail.status == JobStatus.done and detail.files_matched == 2
-    compressed = Path(stored[0]).stat().st_size
-    on_disk = Path(paths[0]).stat().st_size + compressed
+    compressed = sum(Path(path).stat().st_size for path in stored)
+    on_disk = sum(Path(path).stat().st_size for path in paths) + compressed
     assert compressed < 1000
     assert detail.accounting.bytes_read == on_disk
-    assert detail.accounting.bytes_scanned == 2 * len(b"HIT a" + padding)
+    assert detail.accounting.bytes_scanned == 2 * (5 + 2 + 2 * 5000)
     assert detail.accounting.bytes_read < detail.accounting.bytes_scanned
 
 
