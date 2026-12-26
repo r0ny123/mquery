@@ -21,7 +21,9 @@ from .test_index_backend import (  # noqa: F401 (fixtures)
 )
 
 HIT = 'rule hit { strings: $a = "HIT!" condition: $a }'
+ALL = "rule every { condition: true }"
 MISS = 'rule miss { strings: $a = "ABSENT" condition: $a }'
+DEFAULT_ADMIT_FILES = dbmodule.ADMIT_FILES
 
 
 @pytest.fixture
@@ -97,6 +99,109 @@ def test_workers_get_batches_at_once(small):
     claim = small.db.lease("default")
     assert claim.part == 0 and len(claim.files) == 4
     assert small.db.get_job_detail(job_id).files_in_progress == 4
+
+
+def test_a_broad_select_starts_with_a_cancellable_batch(
+    ursadb_hunt,  # noqa: F811
+    fake_ursadb,  # noqa: F811
+    monkeypatch,
+):
+    hunt = ursadb_hunt
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", DEFAULT_ADMIT_FILES)
+    monkeypatch.setattr(indexbackend, "ADMIT_MS", 60_000)
+    ids, paths = hunt.add_files(
+        [(str(i), b"HIT!") for i in range(dbmodule.STREAM_LONG_FILES)]
+    )
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    fake_ursadb.select = lambda *_: (ids, True)
+    job_id = hunt.submit(HIT)
+    assert hunt.db.get_job(job_id).total_files == len(ids)
+    claim = hunt.db.lease("default")
+    assert (
+        claim.part == 0 and claim.files == paths[: dbmodule.STREAM_BATCH_FILES]
+    )
+    hunt.db.cancel_job(job_id)
+    assert not hunt.db.heartbeat(claim.token)
+    assert hunt.db.lease("default") is None
+    assert hunt.db.get_job(job_id).status == JobStatus.cancelled
+
+
+@pytest.mark.parametrize("case", ["known", "unknown", "limited"])
+def test_a_long_admitted_select_uses_the_worker_batch_sizes(
+    small, monkeypatch, case
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 3)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 4)
+    spans = [(0, 3), (3, 4)]
+    if case == "unknown":
+        with small.db.engine.begin() as conn:
+            conn.execute(text("UPDATE catalogfile SET size = NULL"))
+    if case == "limited":
+        monkeypatch.setenv("MQUERY_YARA_LIMIT", "100")
+        app_config.mquery.clear_cache()
+    if case != "known":
+        spans = [(i, i + 1) for i in range(4)]
+    job_id = small.submit(HIT)
+    job = small.db.get_job(job_id)
+    assert job.total_files == 4
+    with small.db.session() as session:
+        assert (
+            session.execute(
+                text(
+                    "SELECT start_offset, end_offset FROM jobdelivery "
+                    "WHERE state = 'queued' ORDER BY part"
+                )
+            ).all()
+            == spans
+        )
+    small.drain()
+    assert small.matched(job_id) == small.hits
+    assert certified(small, job_id).certificate["coverage_ok"]
+
+
+def test_full_scan_starts_with_batches_and_refills(small, monkeypatch):
+    monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 2)
+    first = small.submit(ALL)
+    assert small.db.get_job(first).total_files == 6
+    with small.db.session() as session:
+        assert session.execute(
+            text("SELECT part, count FROM jobdelivery WHERE state = 'queued'")
+        ).all() == [(0, 2)]
+    small.drain()
+    job = certified(small, first)
+    assert job.files_processed == job.files_matched == 6
+    assert job.certificate["coverage_ok"]
+    again = small.submit(ALL)
+    small.drain()
+    job = certified(small, again)
+    assert (job.candidates_reused, job.total_files) == (5, 1)
+    assert small.matched(again) == small.matched(first)
+    assert job.certificate["coverage_ok"]
+
+
+def test_a_repeated_raw_scan_starts_in_the_submission(
+    ursadb_hunt,  # noqa: F811
+    fake_ursadb,  # noqa: F811
+    monkeypatch,
+):
+    hunt = ursadb_hunt
+    ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", 1)
+    monkeypatch.setattr(indexbackend, "ADMIT_MS", 60_000)
+    time.sleep(0.05)
+    for _ in range(2):
+        job_id = hunt.submit(ALL)
+        assert hunt.db.get_job(job_id).total_files == 2
+        hunt.drain()
+        job = certified(hunt, job_id)
+        assert job.certificate["coverage_ok"] and hunt.matched(job_id) == set(
+            paths
+        )
+    assert job.bytes_scanned == 0
 
 
 def test_a_search_without_candidates_is_done_when_it_is_answered(small):
@@ -229,19 +334,20 @@ def revocation(small):
         session.commit()
 
 
-def test_a_submission_waits_for_a_revocation_in_flight(small):
-    first = small.submit(HIT)
+@pytest.mark.parametrize("rule,count", [(HIT, 4), (ALL, 6)])
+def test_a_submission_waits_for_a_revocation_in_flight(small, rule, count):
+    first = small.submit(rule)
     small.drain()
     certified(small, first)
     again = []
     with revocation(small) as session:
-        submission = Thread(target=lambda: again.append(small.submit(HIT)))
+        submission = Thread(target=lambda: again.append(small.submit(rule)))
         submission.start()
         _wait_for_blocked(session, submission)
     submission.join()
     small.drain()
     job = small.db.get_job(again[0])
-    assert (job.candidates_reused, job.total_files) == (0, 4)
+    assert (job.candidates_reused, job.total_files) == (0, count)
 
 
 def test_a_close_waits_for_a_revocation_in_flight(small):
@@ -365,7 +471,16 @@ def too_slow(hunt, monkeypatch):
         (unpacks, {}),
         (unpacks_here_too, {}),
         (None, dict(files_limit=2)),
-        (None, dict(raw_yara="rule every { condition: true }")),
+        (None, dict(raw_yara=ALL, files_limit=5)),
+        (too_slow, dict(raw_yara=ALL)),
+        (unread, dict(raw_yara=ALL)),
+        (unpacks, dict(raw_yara=ALL)),
+        (
+            None,
+            dict(
+                raw_yara='import "pe" rule hash { condition: pe.imphash() == "f34d5f2d4577ed6d9ceec516c1f5a744" }'
+            ),
+        ),
     ],
 )
 def test_other_searches_are_left_to_a_worker(small, monkeypatch, why, how):

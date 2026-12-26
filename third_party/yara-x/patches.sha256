@@ -8,3 +8,4 @@ d50ea0111f0f4099acc65154ac70db50cdd1e78ba31b2d1b5f2744251cee714d  patches/0007-c
 acced2c3ddf04b5e812f604a3dd745b892968dc65eae1cc32ca50619e3e54530  patches/0008-find-changed-files.patch
 b2d928d17a310fa3c88f37a4dc02ea22723a7c3374ea2df44db8713f3a6ccccc  patches/0009-scan-files-in-a-row.patch
 08d1592b87a14e6445b0ffdccdd7a71eeaa98967edb4e4f4562bfb81e04cad8b  patches/0010-upstream-match-fixes.patch
+56c3a26b128ca843dbe6a0574f26709d1f6206213c2bc3e168c107094a8101ba  patches/0011-stamped-file-buffers.patch

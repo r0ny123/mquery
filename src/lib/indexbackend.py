@@ -14,10 +14,12 @@ promises.
 
 from array import array
 from bisect import bisect_left
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from heapq import merge
 import importlib
-from itertools import chain, compress, groupby, islice, zip_longest
+from itertools import chain, groupby, islice, zip_longest
 import json
 import logging
 from operator import itemgetter
@@ -73,7 +75,7 @@ from ..models.jobagent import JobAgent
 from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from . import filerecord, learned
-from .paths import decode_path, fs_path
+from .paths import fs_path
 from .prepared import BY_INDEX, Prepared
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
@@ -91,6 +93,10 @@ CAP_UNITS = 32
 ID_CHUNK = 100_000
 # Raw files looked at before a step's timeout starts again.
 RAW_CHUNK = 10_000
+# Overlap the catalog read with checks of the preceding chunks. Only
+# stat calls leave the worker's main thread, never the session or lease.
+CHECKERS = 4
+_CHECKS = ThreadPoolExecutor(max_workers=CHECKERS)
 # Milliseconds a submission spends on finding its own candidates: enough
 # for 400 rules. What a slower one read is in memory for the worker's try.
 ADMIT_MS = 500
@@ -771,12 +777,16 @@ _RAW = """
 
 
 def _raw_files(
-    session: Session, group: str, pin: Optional[int], ids: Sequence[int]
-) -> Iterator[Tuple[List[int], List[str], List[str]]]:
-    """The ids, paths and stamps of the raw files with some `ids`, a chunk
-    at a time."""
-    for at in range(0, len(ids), RAW_CHUNK):
-        some, scope = ids[at : at + RAW_CHUNK], dict(group=group, pin=pin)
+    session: Session,
+    group: str,
+    pin: Optional[int],
+    ids: Sequence[int],
+    size: int,
+) -> Iterator[Tuple[List[int], bytes, str]]:
+    """The ids, paths and stamps of the raw files with some `ids`, those of
+    `size` ids at a time."""
+    for at in range(0, len(ids), size):
+        some, scope = ids[at : at + size], dict(group=group, pin=pin)
         if isinstance(some, range):
             which = "id BETWEEN :first AND :last"
             scope.update(first=some[0], last=some[-1])
@@ -785,8 +795,7 @@ def _raw_files(
             scope.update(ids=learned.array(some))
         raw, paths, stamps = session.execute(text(_RAW + which), scope).one()
         if raw:
-            files = decode_path(bytes(paths)).split("\0")
-            yield raw, files, stamps.split(" ")
+            yield raw, bytes(paths), stamps
 
 
 def _selected(
@@ -854,11 +863,7 @@ def _selected(
             found &= wide
             others = sorted(id for id in wide - found if id > floor)
         if rewritten:
-            for files in _raw_files(session, group, asked["pin"], others):
-                left = [id not in found for id in files[0]]
-                found.update(
-                    rewritten(*(list(compress(x, left)) for x in files))
-                )
+            found.update(rewritten(asked["pin"], others, found))
         ids = pack(f"<{len(found)}Q", *sorted(found))
         return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
@@ -984,13 +989,29 @@ def candidate_rows(
     """
 
     def rewritten(
-        ids: List[int], files: List[str], stamps: List[Optional[str]]
+        pin: Optional[int], others: Sequence[int], selected: Set[int]
     ) -> Iterator[int]:
-        # A scan reads the bytes there are now, not those with the values.
-        if ids and most is not None:
-            raise TooMany
-        progress()
-        return (ids[at] for at in filerecord.changed(files, stamps))
+        # A value only rules a file out while it has its registered stamp.
+        # Already selected ids are harmless: the answer is a set.
+        # All that is being looked at is one RAW_CHUNK, for slow disks.
+        many = len(others) > RAW_CHUNK
+        size = max(1, RAW_CHUNK // CHECKERS) if many else RAW_CHUNK
+        pending = deque()
+        for chunk in _raw_files(session, group, pin, others, size):
+            if most is not None:
+                if any(id not in selected for id in chunk[0]):
+                    raise TooMany  # Only a worker sees the raw files.
+                continue
+            progress()
+            if not many:
+                yield from filerecord.changed_rows(*chunk)
+                continue
+            if len(pending) == CHECKERS:
+                yield from pending.popleft().result()
+            pending.append(_CHECKS.submit(filerecord.changed_rows, *chunk))
+        for result in pending:
+            yield from result.result()
+            progress()
 
     watermark, ids, omitted = _selected(
         session,
@@ -1105,6 +1126,8 @@ def candidate_count(
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     ledger: Ledger = None,
     floor: int = 0,
+    *,
+    submitting: bool = False,
 ) -> Tuple[int, int]:
     """How many files a search of every file scans, the catalog files of
     the active pinned scope, and how many of those the `ledger` answers
@@ -1118,6 +1141,14 @@ def candidate_count(
         session, group=group, floor=floor, last=tail_watermark, pin=pinned_ns
     ).one()
     if not stored or ledger is None:
+        return active, 0
+    if submitting:
+        # Counting and copying stored answers can take a whole select.
+        could_answer = sa_select(col(HuntRange.id)).where(
+            col(HuntRange.agent_group) == group, closed_range(ledger)
+        )
+        if session.scalar(could_answer.limit(1)) is not None:
+            raise TooMany
         return active, 0
     known = session.execute(
         sa_select(func.count()).where(
@@ -1213,11 +1244,16 @@ class Selected(NamedTuple):
     """The candidates of a group, found while the search is submitted."""
 
     ids: List[int]
-    sizes: List[int]
+    sizes: List[Optional[int]]
     lookup_ns: int
     index_bytes: int
     reused: int
     matched: List[int]
+    stream: int = 0
+
+    @property
+    def expected(self) -> int:
+        return self.stream or len(self.ids)
 
 
 def select_small(
@@ -1229,12 +1265,11 @@ def select_small(
     ledger: Ledger,
     most: int,
 ) -> Optional[Selected]:
-    """The candidates select_dataset would list, if there are at most
-    `most` of them and they are found within ADMIT_MS. None leaves the
-    select to a worker, whatever the reason."""
+    """List up to `most` candidates, or count a full scan to stream, within
+    ADMIT_MS. None leaves the select to a worker, whatever the reason."""
     started = monotonic_ns()
     # Import hashes are those of a YARA-X build: a worker knows its own.
-    if scope.tail_watermark is None or ir == ALL or '"imphash ' in ir:
+    if scope.tail_watermark is None or most < 0 or '"imphash ' in ir:
         return None
     index_bytes: List[int] = []
     reused: List[int] = []
@@ -1248,6 +1283,29 @@ def select_small(
 
     session.execute(_TRY, {"ms": ADMIT_MS})
     try:
+        if ir == ALL:
+            # Only a worker may wait for a certificate (see await_close)
+            # or copy an unbounded number of stored matches.
+            if (
+                ledger is not None
+                and session.scalar(text(_UNCERTIFIED), {"plan": ledger[0]})
+                is not None
+            ):
+                return None
+            count, _ = candidate_count(
+                session,
+                group,
+                scope.generation_id,
+                scope.tail_watermark,
+                pinned_ns,
+                remaining_ms,
+                ledger,
+                submitting=True,
+            )
+            remaining_ms()
+            if not count:
+                return None
+            return Selected([], [], monotonic_ns() - started, 0, 0, [], count)
         found = candidate_rows(
             session,
             group,
@@ -1277,7 +1335,7 @@ def select_small(
         return None
     return Selected(
         [id for id, _ in files],
-        [size or 0 for _, size in files],
+        [size for _, size in files],
         monotonic_ns() - started,
         sum(index_bytes),
         sum(reused),
@@ -1289,13 +1347,15 @@ def select_small(
 # certificate so far: if its row is locked, it is about to get it, and to
 # close its ranges. Only one: to hold a row and wait for the next could
 # deadlock with a certifier of both.
+_UNCERTIFIED = (
+    "SELECT internal_id FROM job WHERE reuse_key = :plan AND status = 'done'"
+    " AND certificate IS NULL AND bytes_scanned > 0 ORDER BY finished DESC LIMIT 1"
+)
 _CLOSING = Prepared(
     "closing",
     # Chosen first: with a LIMIT here, one that has its certificate after the
     # wait would stay locked while Postgres goes on to the next.
-    "SELECT 1 FROM job WHERE internal_id = (SELECT internal_id FROM job"
-    " WHERE reuse_key = :plan AND status = 'done' AND certificate IS NULL"
-    " AND bytes_scanned > 0 ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
+    f"SELECT 1 FROM job WHERE internal_id = ({_UNCERTIFIED}) FOR KEY SHARE",
     first="SELECT set_config('lock_timeout', :wait, true);",
 )
 
@@ -1395,14 +1455,14 @@ def select_dataset(
     if claim.tail_watermark is None:
         raise BackendError("The search was not pinned on an ursadb index")
     deadline = monotonic() + claim.timeout  # As the lease has it.
+    goes_on = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     def progress() -> None:
         # Restart the step's timeout, here and in the database, and know
         # when it runs out.
         nonlocal deadline
         deadline = monotonic() + claim.timeout
-        renew()
-        agent.db.renew_deadline(claim.token, claim.timeout)
+        goes_on(claim.timeout)
 
     def remaining_ms() -> Optional[int]:
         # ursadb blocks in Rust, past the step's alarm.

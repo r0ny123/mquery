@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from random import Random
@@ -138,11 +139,11 @@ def test_values_are_kept_of_the_registered_bytes_alone(
         stamp = "1" + stamp
     if case == "no verdict":
         verdict = yarax.Outcome(yarax.TIMEOUT, "scan")
-        scan = yarax.FileScanner.scan
+        result = yarax.FileScanner.result
         monkeypatch.setattr(
             yarax.FileScanner,
-            "scan",
-            lambda *args, **kwargs: scan(*args, **kwargs) and verdict,
+            "result",
+            lambda *args, **kwargs: result(*args, **kwargs) and verdict,
         )
     job = scanworker.ScanJob(
         "query",
@@ -437,7 +438,7 @@ def test_a_raw_file_written_over_is_scanned(
     ids = hunt.add(files, stored=False)
     hunt.search(ALL, 13)
     new, stat, seen = has(b"new AAAA"), os.stat, []
-    changed = yara_x.changed_files
+    changed = yara_x.changed_rows
     assert hunt.search(rule(new), 0) == set()
     with hunt.db.session() as session:
         raw, same, gone = (session.get(CatalogFile, id).path for id in ids)
@@ -448,12 +449,12 @@ def test_a_raw_file_written_over_is_scanned(
         seen.append(os.fsdecode(path))
         return stat(path, *args, **kwargs)
 
-    def looks_at_all(files, *args):
-        seen.extend(files)
-        return changed(files, *args)
+    def looks_at_all(paths, stamps, count, before):
+        seen.extend(os.fsdecode(path) for path in paths.split(b"\0"))
+        return changed(paths, stamps, count, before)
 
     monkeypatch.setattr(os, "stat", looks)
-    monkeypatch.setattr(yara_x, "changed_files", looks_at_all)
+    monkeypatch.setattr(yara_x, "changed_rows", looks_at_all)
     for source, looked in [
         (rule(new), {raw, same, gone}),
         (rule(f"$a and {new}", A), {raw, same}),
@@ -481,6 +482,87 @@ def test_a_raw_file_written_over_is_scanned(
     # Stored files don't change: a search that finds no other is done.
     hunt.submit(rule(f"$c and {new}", 'strings: $c = "other"'))
     assert (hunt.db.lease("default") is None) == (admitted > 0)
+
+
+def test_a_hash_select_checks_chunks_together(hunt, monkeypatch):
+    """Two changed files in different chunks must both be scanned, even
+    when a later chunk is checked while the first is outstanding."""
+    ids = hunt.add({f"sample{i}": b"old" for i in range(10)}, stored=False)
+    hunt.search(ALL, 20)
+    with hunt.db.session() as session:
+        paths = [session.get(CatalogFile, i).path for i in (ids[0], ids[-1])]
+    for path in paths:
+        with open(path, "wb") as file:
+            file.write(b"new")
+    together, checked = threading.Event(), []
+    changed = filerecord.changed_rows
+
+    def check(chunk, names, stamps):
+        if ids[0] in chunk:
+            checked.append(together.wait(3))
+        else:
+            together.set()
+        return changed(chunk, names, stamps)
+
+    monkeypatch.setattr(indexbackend, "RAW_CHUNK", 2)
+    monkeypatch.setattr(filerecord, "changed_rows", check)
+    assert hunt.search(rule(has(b"new")), 2) == {"sample0", "sample9"}
+    assert checked == [True]
+
+
+def test_a_hash_select_on_a_slow_disk_says_that_it_goes_on(hunt, monkeypatch):
+    """A disk that answers for one file after another: no more than one
+    RAW_CHUNK is asked for at once, and each answer is progress."""
+    ids = hunt.add({f"file{i}": b"raw" for i in range(12)}, stored=False)
+    hunt.search(ALL, 22)
+    monkeypatch.setattr(indexbackend, "RAW_CHUNK", 4)
+    changed, disk = filerecord.changed_rows, threading.Lock()
+    lock, asked, most, answers = threading.Lock(), [0], [0], []
+
+    def one_at_a_time(chunk, *args):
+        with lock:
+            asked[0] += len(chunk)
+            most[0] = max(most[0], asked[0])
+        with disk:
+            time.sleep(0.02)
+        with lock:
+            asked[0] -= len(chunk)
+            answers.append(time.monotonic())
+        return changed(chunk, *args)
+
+    monkeypatch.setattr(filerecord, "changed_rows", one_at_a_time)
+    told = []
+    monkeypatch.setattr(
+        hunt.db,
+        "deadline_keeper",
+        lambda *args: lambda budget: told.append(time.monotonic()),
+    )
+    assert hunt.search(rule(has(b"none")), 0) == set()
+    assert len(answers) == len(ids) and most[0] <= 4
+    assert sum(at > answers[0] for at in told) >= len(ids) - 1
+
+
+def test_a_failed_chunk_cannot_certify_an_empty_answer(hunt, monkeypatch):
+    ids = hunt.add({f"file{i}": b"raw" for i in range(6)}, stored=False)
+    hunt.search(ALL, 16)
+    monkeypatch.setattr(indexbackend, "RAW_CHUNK", 2)
+    changed = filerecord.changed_rows
+
+    def fail_one(chunk, paths, stamps):
+        if ids[-1] in chunk:
+            raise OSError("checking the last chunk")
+        return changed(chunk, paths, stamps)
+
+    job_id = hunt.submit(rule(has(b"missing")))
+    with monkeypatch.context() as patch:
+        patch.setattr(filerecord, "changed_rows", fail_one)
+        hunt.drain()
+    job = hunt.db.get_job(job_id)
+    assert job.status == JobStatus.incomplete and job.retry_at
+    assert job.certificate is None
+    hunt.db.watch_searches(job.retry_at + 1)
+    hunt.drain()
+    assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_raw_files_are_looked_at_by_their_own_name_and_stamp(hunt):

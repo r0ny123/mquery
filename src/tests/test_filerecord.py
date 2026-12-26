@@ -216,6 +216,15 @@ def test_changed_files_are_those_that_may_have_been_written(tmp_path):
     stamps[5] = None
     assert [*filerecord.changed(files, stamps)] == [1, 2, 4, 5]
 
+    paths = b"\0".join(map(os.fsencode, files))
+    packed = " ".join(s or "" for s in stamps)
+    assert filerecord.changed_rows(list(range(10, 16)), paths, packed) == [
+        11,
+        12,
+        14,
+        15,
+    ]
+
     # A write may not show in a stamp from shortly before the pin.
     for name, known in (files[0], stamps[0]), (files[3], stamps[3]):
         since = os.stat(name).st_ctime_ns
@@ -223,6 +232,9 @@ def test_changed_files_are_those_that_may_have_been_written(tmp_path):
             for pin in since + slack - 1, since + slack, since + slack + 1:
                 found = [*filerecord.changed([name], [known], pin)] == [0]
                 assert found == metadata.changed_since(since, pin)
+                assert filerecord.changed_rows(
+                    [7], os.fsencode(name), known, pin
+                ) == ([7] if found else [])
 
 
 @pytest.fixture

@@ -506,18 +506,23 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     db.engine.dispose()
 
 
-@pytest.mark.parametrize("stored", (False, True))
+@pytest.mark.parametrize(
+    ("stored", "tail"), [(False, False), (True, False), (True, True)]
+)
 def test_a_long_history_slows_no_search_down(
-    ursadb_hunt, fake_ursadb, monkeypatch, stored
+    ursadb_hunt, fake_ursadb, monkeypatch, stored, tail
 ):
     """Postgres keeps the plans that it made while the tables were small."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
     monkeypatch.setattr(indexbackend, "COUNT_STEP", 1)
-    ids, (path, *_) = hunt.add_files(
-        [("a", b"HIT")] + [(f"b{n}", b"no") for n in range(2000)], stored
-    )
+    files = [("a", b"HIT"), ("b", b"no")]
+    rest = [(f"b{n}", b"no") for n in range(2000)]
+    ids, paths = hunt.add_files(rest if tail else files + rest, stored)
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
-    fake_ursadb.select = lambda *_: (ids[:2], True)
+    if tail:
+        _, paths = hunt.add_files(files, stored)
+    path = paths[0]
+    fake_ursadb.select = lambda *_: ([] if tail else ids[:2], True)
     time.sleep(0.05)
 
     @event.listens_for(db.engine, "begin")
@@ -2095,6 +2100,8 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
     workers = [threading.Thread(target=hunt.drain)]
     workers[0].start()
     assert storing.wait(30) and seen == paths
+    # Even when the submission could count and start the scan itself.
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", 1000)
     again = hunt.submit(SCAN_ALL)
     workers.append(threading.Thread(target=hunt.drain))
     workers[1].start()

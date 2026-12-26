@@ -1023,8 +1023,8 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
         (0, 0, 3),
         (1, 3, 6),
         (2, 6, 9),
-        (3, 9, 11),
-        (4, 11, 13),
+        (3, 9, 12),
+        (4, 12, 13),
     ]
 
 
@@ -1062,7 +1062,7 @@ def test_batches_of_a_stream_grow_with_the_measured_speed(
     assert (job.status, job.files_matched) == (JobStatus.done, 100)
     assert hunt.scanned == hunt.datasets["a"]
     counts = [step.count for step in hunt.steps(job_id) if step.part >= 0]
-    assert counts[:4] == [2 if large else 4] * 4 and max(counts) > 80
+    assert counts == ([2, 2, 96] if large else [4, 4, 92])
 
 
 @pytest.mark.parametrize("sized, files", [(True, 4), (False, 2)])
@@ -1081,7 +1081,48 @@ def test_long_stream_queues_enough_for_every_worker(
             session.commit()
     hunt.run_one()
     parts = [s for s in hunt.steps(job_id) if s.part >= 0]
-    assert [s.count for s in parts] == [files] * 8
+    assert [s.count for s in parts] == [files] * 3
+    # The first to finish need not be part zero. While that one is still
+    # running, the next worker should already be able to take a larger batch.
+    first = hunt.lease()
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    hunt.run_one()
+    waiting = hunt.steps(job_id, "queued")
+    assert [s.part for s in waiting] == ([2, 3] if sized else [2, 3, 4])
+    assert waiting[1].count == (38 if sized else 2)
+    hunt.run(first)
+    hunt.drain()
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+    assert hunt.db.get_job(job_id).status == JobStatus.done
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_workers_keep_scanning_while_the_next_refill_is_in_flight(
+    hunt, monkeypatch, known
+):
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 4)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_MOST_FILES", 6)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    if known:
+        monkeypatch.setattr(dbmodule.reuse, "raw_reach", lambda *_: 10**9)
+    hunt.files("a", 100)
+    job_id = hunt.submit()
+    hunt.run_one()  # Select.
+    initial = [6] * 8 if known else [4] * 4
+    assert [s.count for s in hunt.steps(job_id, "queued")] == initial
+    for _ in range(4):
+        hunt.run_one()  # Part zero finishes first.
+    slow = hunt.lease()
+    assert slow.part == 4
+    for _ in range(3):
+        hunt.run_one()
+    assert [s.count for s in hunt.steps(job_id, "queued")] == [6] * 4
+    hunt.run(slow)
+    hunt.drain()
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+    assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_kept_hashes_are_read_for_the_large_files(hunt, monkeypatch, tmp_path):
@@ -1176,7 +1217,11 @@ def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
             assert dbapi is not listening and not dbapi.autocommit
 
 
-def test_concurrent_leases_never_share_a_step(hunt):
+@pytest.mark.parametrize("workers", [16, 36])
+def test_concurrent_leases_never_share_a_step(hunt, monkeypatch, workers):
+    # A window of the first 16 batches, or all 36. Sixteen callers
+    # should claim every queued batch exactly once in either case.
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: workers)
     hunt.files("a", 1800)
     job_id = hunt.submit()
     hunt.run_one()
@@ -1196,10 +1241,10 @@ def test_concurrent_leases_never_share_a_step(hunt):
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(claims) == 36
-    assert len({claim.token for claim in claims}) == 36
-    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 36
-    assert len(hunt.steps(job_id, "claimed")) == 36
+    assert len(claims) == workers
+    assert len({claim.token for claim in claims}) == workers
+    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == workers
+    assert len(hunt.steps(job_id, "claimed")) == workers
 
 
 @pytest.mark.parametrize("joined", [False, True])

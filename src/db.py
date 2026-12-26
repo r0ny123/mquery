@@ -185,7 +185,7 @@ BATCH_WINDOW = 128
 # Most candidates a submission lists itself, for no worker to select: a
 # select by a worker costs 0.1 s of queueing. Fewer batches than
 # BATCH_WINDOW, so all of them are queued.
-ADMIT_FILES = 50 * BATCH_SIZE
+ADMIT_FILES = 100 * BATCH_SIZE
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 4
@@ -285,6 +285,25 @@ def _split(
         spans.append((start, end))
         start = end
     return spans
+
+
+def _select_spans(
+    sizes: Sequence[Optional[int]], end: int
+) -> List[Tuple[int, int]]:
+    """Cut a select's candidates the same way in a submission and in a
+    worker. Only grow batches when all the file sizes are known."""
+    if (
+        end >= STREAM_LONG_FILES
+        and not app_config.mquery.yara_limit
+        and None not in sizes
+    ):
+        return _split(
+            sizes, repeat(STREAM_BATCH_FILES), STREAM_BATCH_BYTES, BATCH_SIZE
+        )
+    return [
+        (i, min(i + BATCH_SIZE, len(sizes)))
+        for i in range(0, len(sizes), BATCH_SIZE)
+    ]
 
 
 def id_array(ids: Sequence[int]) -> str:
@@ -2060,15 +2079,7 @@ class Database:
         if not files:
             raise RuntimeError("Invalid batch range")
         end = start + len(files)
-        size, limit = BATCH_SIZE, None
-        if (
-            end >= STREAM_LONG_FILES
-            and not app_config.mquery.yara_limit
-            and all(bytes is not None for _, bytes in files)
-        ):  # As a long full scan's first ones.
-            size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
-        bytes = [size for _, size in files]
-        batches = _split(bytes, repeat(size), limit, BATCH_SIZE)
+        batches = _select_spans([size for _, size in files], end)
         with self.session() as session:
             held = self._claimed_select(session, job_id, token, end)
             if held is None:
@@ -2295,7 +2306,8 @@ class Database:
         rows = [select_step]
         if found is not None and found.ids:
             expected, spans = len(found.ids), None
-            big = sum(found.sizes) >= 2 * SPREAD_MIN_BYTES
+            total = sum(size or 0 for size in found.sizes)
+            big = total >= 2 * SPREAD_MIN_BYTES
             # Raw ranges of the ledger have the verdicts of files up to this.
             reach = (big or expected > BATCH_SIZE) and reuse.raw_reach(
                 session, job, ledger, group
@@ -2303,7 +2315,10 @@ class Database:
             if (reach or 0) < found.ids[-1]:
                 if big:
                     workers = self._may_spread(session, held, expected)
-                    spans = self._spans(found.sizes, workers)
+                    if workers:
+                        spans = self._spans(
+                            [size or 0 for size in found.sizes], workers
+                        )
             elif expected > BATCH_SIZE:
                 # Few of these are scanned, unless they changed.
                 workers = self._live_workers(session, step.agent_id)
@@ -2315,8 +2330,7 @@ class Database:
                 )
                 starts = [0, *(end for end in ends if end < expected)]
                 spans = list(zip(starts, [*starts[1:], expected], strict=True))
-            plain = range(0, expected, BATCH_SIZE)
-            spans = spans or [(start, start + BATCH_SIZE) for start in plain]
+            spans = spans or _select_spans(found.sizes, expected)
             token = f"admitted-{dataset.id}"
             for part, (start, end) in enumerate(spans):
                 ids = found.ids[start:end]
@@ -2441,13 +2455,14 @@ class Database:
             )
             limit = SWEEP_BATCH_BYTES
         elif not follow and not app_config.mquery.yara_limit:
-            # Beyond a refill, enough for every worker until the next one.
             workers = self._live_workers(session, binding.agent_id)
+            # Start one batch per worker until the first one tells us the
+            # pace. Always include a part that triggers the next refill.
+            window = max(workers, STREAM_REFILL)
+            if pace[0]:
+                window += STREAM_REFILL
             sizes = stream_batch_files(
-                expected - position,
-                workers,
-                min(batches, STREAM_REFILL + 2 * workers),
-                pace[0],
+                expected - position, workers, min(batches, window), pace[0]
             )
             limit = max(STREAM_BATCH_BYTES, int(pace[1]))
             limit = min(SWEEP_BATCH_BYTES, limit)
@@ -2845,12 +2860,25 @@ class Database:
                 batch_ns=STREAM_BATCH_NS,
             ).one()
             # A streamed select gets one more batch for each done in a
-            # sweep, whose batches are big. Other batches come STREAM_REFILL
-            # at a time, read when the first of the last ones is done.
+            # sweep, whose batches are big. Other batches come in groups.
+            # Even a small window must reach the next refill trigger.
+            interval = min(STREAM_REFILL, BATCH_WINDOW)
             if job.shared_sweep:
                 refill = 1
-            elif step.part % STREAM_REFILL == 0 and not shared:
-                refill = STREAM_REFILL
+            elif not shared and (
+                step.part % interval == 0 or dataset.covered == 0
+            ):
+                refill = interval
+                # Part zero can be both the first sample back and a
+                # regular refill. Leave work to scan during the next
+                # refill unless a larger window or a split did so.
+                if (
+                    step.part == 0
+                    and dataset.covered == 0
+                    and step.count <= STREAM_BATCH_FILES
+                    and not rest
+                ):
+                    refill = min(BATCH_WINDOW, 2 * interval)
             else:
                 refill = 0
             if (
@@ -3683,8 +3711,8 @@ class Database:
         `yarax_ruleset` too.
 
         With `later`, which takes a call to make once the caller has
-        answered, a select that finds at most ADMIT_FILES candidates is
-        done here: workers get batches to scan, and a search with none is
+        answered, the submission can list up to ADMIT_FILES candidates or
+        start a full scan. Workers get batches to scan, and a search with none is
         done when this returns (its certificate is made `later`).
 
         A search for the sweep lane pins nothing and queues nothing: it
@@ -3789,7 +3817,13 @@ class Database:
                 )
             reuse_seq = None
             found: Dict[str, indexbackend.Selected] = {}
-            if later and lane != lanes.SWEEP and self._narrowed(agents):
+            if (
+                later
+                and lane != lanes.SWEEP
+                and self._narrowed(agents)
+                # A worker advances the watermarks before a full scan.
+                and not (learns and ir == indexbackend.ALL)
+            ):
                 if ledger is not None:
                     # As begin_select reads it.
                     reuse_seq = start.place
@@ -3807,14 +3841,14 @@ class Database:
                     if selected is not None:
                         found[group] = selected
                 if files_limit and files_limit < sum(
-                    len(selected.ids) for selected in found.values()
+                    selected.expected for selected in found.values()
                 ):
                     found = {}  # A worker's select ends it at the limit.
             left = {
                 group
                 for group, scope in pinned.items()
                 if scope.datasets
-                and not (group in found and not found[group].ids)
+                and not (group in found and not found[group].expected)
             }
             # Nothing to scan: the search is over before it is queued.
             over = total and not left
@@ -3847,7 +3881,7 @@ class Database:
                 files_retired=0
                 if waits
                 else sum(a.retired for a in agents.values()),
-                total_files=sum(len(s.ids) for s in found.values()),
+                total_files=sum(s.expected for s in found.values()),
                 candidates_reused=sum(s.reused for s in found.values()),
                 index_bytes=sum(s.index_bytes for s in found.values()),
                 lookup_ns=sum(s.lookup_ns for s in found.values()),
@@ -3896,7 +3930,10 @@ class Database:
                             id=agent.dataset,
                             job_agent_id=agent.binding,
                             dataset_id=dataset,
-                            expected=len(selected.ids) if selected else None,
+                            expected=selected.expected if selected else None,
+                            stream_floor=0
+                            if selected and selected.stream
+                            else None,
                             covered=0,
                         )
                     )
@@ -3927,7 +3964,21 @@ class Database:
                 *ranges,
                 *[f"NOTIFY {jobqueue.CHANNEL}"] * queued,
             )
-            for selected in found.values():
+            for group, selected in found.items():
+                if selected.stream:
+                    # The job is still private. Queue the same first window
+                    # as open_stream, with the select already counted.
+                    obj = session.get_one(Job, internal_id)
+                    stream = session.get_one(JobDataset, agents[group].dataset)
+                    if not self._stream(
+                        session,
+                        obj,
+                        stream,
+                        BATCH_WINDOW,
+                        app_config.queue.job_timeout,
+                        now,
+                    ):
+                        break
                 if selected.matched:
                     matched = col(CatalogFile.id).in_(selected.matched)
                     self._reuse_matches(session, obj, ledger, matched)

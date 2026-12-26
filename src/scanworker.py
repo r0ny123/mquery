@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import partial
 from multiprocessing.sharedctypes import RawArray
 from typing import (
@@ -471,27 +471,33 @@ def match_digest(
     job: ScanJob,
     name: str,
     fd: int,
-    info: os.stat_result,
+    info: Optional[os.stat_result],
     data: Union[bytes, memoryview],
 ) -> str:
     """The sha256 of a match's bytes. To hash a large file takes longer
     than to scan it, so the hash is kept with the file's stamp, for the
     next search it matches while it has that stamp."""
-    if job.digests is None:
-        return yarax.digest(fd, info, data)
-    stamp = filerecord.stamp(info)
+    # No stat here for a match from scan_files. Its caller checks the
+    # mapping against the registered stamp on both sides of the hash.
+    stamp = (
+        filerecord.stamp(info) if info is not None else job.raw_stamps[name]
+    )
     if name in job.stored:
         # Of what is stored in the file: not the file's own hash, should
         # the same path be a raw file as well.
         stamp = f"stored:{stamp}"
-    known = job.digests.get(name)
+    known = job.digests.get(name) if job.digests is not None else None
     if known is not None and known[0] == stamp:
         return known[1]
-    digest = yarax.digest(fd, info, data)
+    digest = (
+        yarax.digest(fd, info, data)
+        if info is not None
+        else hashlib.sha256(data).hexdigest()
+    )
     if (
-        len(data) > yarax.SMALL_FILE
-        # One just written could change again under the same stamp.
-        and not changed_since(info.st_ctime_ns, time.time_ns())
+        job.digests is not None
+        and len(data) > yarax.SMALL_FILE
+        and settled(stamp)
     ):
         state.hashed[name] = stamp, digest
     return digest
@@ -520,7 +526,7 @@ def verify_file(
     settings: Settings,
     records: Dict[str, Found],
     at: int = 0,
-    read: Optional[bytes] = None,
+    read: Any = None,
     given: Any = None,
 ) -> Tuple[Optional[yarax.Outcome], Optional[Dict[str, Any]]]:
     """Fetch, read and scan one file, the one `at` that place: its outcome
@@ -528,9 +534,40 @@ def verify_file(
     Raises CandidateChanged when the file is not the one the search was
     pinned to. `read` and `given` are what FileScanner.scan_files knows of
     it, with the stamp it was registered with."""
+    from .tasks import match_metadata, open_candidate
+
     scanner, modules = loaded
     deadline = state.slot.begin(at, settings.hard_timeout)
     try:
+        if read is not None:
+            stamp = job.raw_stamps[name]
+            mapped = not isinstance(read, bytes)
+            if not mapped or read.current(name, stamp):
+                # No plugins, records or stored samples in a row of scans.
+                data = memoryview(read) if mapped else read
+                out = scanner.result(
+                    data, given.matching_rules, deadline, raw=True
+                )
+                if out.kind != yarax.MATCH:
+                    return out, None
+                changed = f"{name!r} changed while it was scanned"
+                if mapped and not read.current(name, stamp):
+                    raise CandidateChanged(changed)
+                digest = (
+                    match_digest(state, job, name, -1, None, data)
+                    if mapped
+                    else hashlib.sha256(data).hexdigest()
+                )
+                if mapped and not read.current(name, stamp):
+                    raise CandidateChanged(changed)
+                if scanner.told and settled(stamp):
+                    state.told[name] = scanner.told
+                return out, match_metadata(
+                    state.plugins, job.id, name, name, digest, out.file_type
+                )
+            # Another file may have taken its place. Check the pin and
+            # for a live search scan what is there now.
+            given = None
         source = job.stored.get(name)
         file_pin = 0 if source is not None else job.pin
         raw_stamp = None if source is not None else job.raw_stamps.get(name)
@@ -538,28 +575,11 @@ def verify_file(
         if fetched is None:
             return None, None
         found = records.get(name)
-        if read is not None:
-            opened: Any = nullcontext((name, -1, None))
-        else:
-            from .tasks import open_candidate
-
-            opened = open_candidate(
-                file_pin, name, fetched, raw_stamp, source is not None
-            )
-        with opened as (path, fd, info):
+        with open_candidate(
+            file_pin, name, fetched, raw_stamp, source is not None
+        ) as (path, fd, info):
             outcome, digest = None, None
-            if read is not None:
-                outcome, digest = scan_bytes(
-                    state,
-                    scanner,
-                    read,
-                    len(read),
-                    name,
-                    settings,
-                    deadline,
-                    given=given,
-                )
-            elif source is None and (
+            if source is None and (
                 fetched != name or filerecord.stamp(info) != raw_stamp
             ):
                 state.exact = False
@@ -588,8 +608,6 @@ def verify_file(
                 )
             meta = None
             if outcome.kind == yarax.MATCH:
-                from .tasks import match_metadata
-
                 assert digest is not None
                 meta = match_metadata(
                     state.plugins,
@@ -603,11 +621,7 @@ def verify_file(
             scanner.told
             and outcome.is_verdict
             and fetched == name
-            and (
-                raw_stamp and settled(raw_stamp)
-                if read is not None
-                else as_registered(info, raw_stamp, source is not None)
-            )
+            and as_registered(info, raw_stamp, source is not None)
         ):
             state.told[name] = scanner.told
         return outcome, meta
@@ -673,7 +687,7 @@ def scan_batch(
         ]
         if state.plugins.active_plugins:
             stamps = [None] * len(files)
-        largest = most = settings.max_file_size or sys.maxsize
+        largest = settings.max_file_size or sys.maxsize
         try:
             while at < len(files):
                 slot[6] = time.process_time_ns() - started
@@ -717,9 +731,6 @@ def scan_batch(
                     results.append((at, outcome, row))
                     state.journal.add(results[-1])
                     slot[5] += 1
-                # A large match is opened again here. Where there is one,
-                # the next is likely one as well: it comes here right away.
-                largest = min(most, yarax.SMALL_FILE) if row else most
                 at += 1
                 slot[0] = at  # The slot has the bytes of those before it.
         finally:
@@ -991,7 +1002,13 @@ def check_config() -> None:
         raise SystemExit(
             "yarax.hard_timeout must be larger than yarax.scan_timeout"
         )
-    added = {"changed_files", "keep_module_outputs", "scan_files"}
+    added = {
+        "changed_files",
+        "changed_rows",
+        "keep_module_outputs",
+        "scan_files",
+        "MappedMatch",
+    }
     if missing := added - {*dir(yara_x), *dir(yara_x.Scanner)}:
         raise SystemExit(
             f"The installed yara-x has no {', '.join(sorted(missing))}:"
