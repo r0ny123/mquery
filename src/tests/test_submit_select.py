@@ -23,6 +23,7 @@ from .test_index_backend import (  # noqa: F401 (fixtures)
 HIT = 'rule hit { strings: $a = "HIT!" condition: $a }'
 ALL = "rule every { condition: true }"
 MISS = 'rule miss { strings: $a = "ABSENT" condition: $a }'
+DEFAULT_ADMIT_FILES = dbmodule.ADMIT_FILES
 
 
 @pytest.fixture
@@ -98,6 +99,31 @@ def test_workers_get_batches_at_once(small):
     claim = small.db.lease("default")
     assert claim.part == 0 and len(claim.files) == 4
     assert small.db.get_job_detail(job_id).files_in_progress == 4
+
+
+def test_a_broad_select_starts_with_a_cancellable_batch(
+    ursadb_hunt,  # noqa: F811
+    fake_ursadb,  # noqa: F811
+    monkeypatch,
+):
+    hunt = ursadb_hunt
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", DEFAULT_ADMIT_FILES)
+    monkeypatch.setattr(indexbackend, "ADMIT_MS", 60_000)
+    ids, paths = hunt.add_files(
+        [(str(i), b"HIT!") for i in range(dbmodule.STREAM_LONG_FILES)]
+    )
+    hunt.db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    fake_ursadb.select = lambda *_: (ids, True)
+    job_id = hunt.submit(HIT)
+    assert hunt.db.get_job(job_id).total_files == len(ids)
+    claim = hunt.db.lease("default")
+    assert (
+        claim.part == 0 and claim.files == paths[: dbmodule.STREAM_BATCH_FILES]
+    )
+    hunt.db.cancel_job(job_id)
+    assert not hunt.db.heartbeat(claim.token)
+    assert hunt.db.lease("default") is None
+    assert hunt.db.get_job(job_id).status == JobStatus.cancelled
 
 
 @pytest.mark.parametrize("case", ["known", "unknown", "limited"])
