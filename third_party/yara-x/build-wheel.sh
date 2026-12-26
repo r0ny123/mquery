@@ -17,12 +17,12 @@ done < "$root/patches.sha256"
 
 # Give the patched binding a distinct Python version. The engine finds the same
 # matches as the upstream release.
-sed -i "s/^dynamic = .*$/version = \"$version+mquery.5\"/" "$work/src/py/pyproject.toml"
+sed -i "s/^dynamic = .*$/version = \"$version+mquery.6\"/" "$work/src/py/pyproject.toml"
 export RUSTUP_TOOLCHAIN=1.97.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 maturin build --release --locked --compatibility linux \
     --manifest-path "$work/src/py/Cargo.toml" --out "$work/dist"
-set -- "$work"/dist/yara_x-"$version"+mquery.5-cp311-abi3-linux_*.whl
+set -- "$work"/dist/yara_x-"$version"+mquery.6-cp311-abi3-linux_*.whl
 test -f "$1"
 mkdir -p "$out"
 cp "$@" "$out/"

@@ -229,19 +229,22 @@ def test_changed_files_are_those_that_may_have_been_written(tmp_path):
 def records(env, monkeypatch):
     configure(monkeypatch, file_records="true")
     read_paths = []
-    read, read_small = yarax.scan_open, scanworker.read_registered
+    read, read_all = yarax.scan_open, yarax.FileScanner.scan_files
 
     def counting_read(fd, *args, **kwargs):
         # The worker reads the file it has open, by its descriptor.
         read_paths.append(os.path.realpath(f"/proc/self/fd/{fd}"))
         return read(fd, *args, **kwargs)
 
-    def counting_small_read(state, name, *args):
-        read_paths.append(name)
-        return read_small(state, name, *args)
+    def counting_all_read(scanner, files, stamps, at, *args):
+        ended = read_all(scanner, files, stamps, at, *args)
+        read_paths.extend(files[at : ended[0]])
+        if ended[1] is not None:
+            read_paths.append(files[ended[0]])
+        return ended
 
     monkeypatch.setattr(yarax, "scan_open", counting_read)
-    monkeypatch.setattr(scanworker, "read_registered", counting_small_read)
+    monkeypatch.setattr(yarax.FileScanner, "scan_files", counting_all_read)
     env.read_paths = read_paths
     return env
 
@@ -255,7 +258,8 @@ def outcomes(env, files, source=SOURCE):
     job = SimpleNamespace(raw_yara=source)
     env.read_paths.clear()
     state = scanworker.ProcessState(env.db, PluginManager("", env.db))
-    results = scanworker.settle(
+    clean = yarax.Outcome(yarax.NO_MATCH)
+    listed = scanworker.settle(
         scanworker.scan_batch(
             state,
             scanworker.ScanJob(
@@ -272,11 +276,11 @@ def outcomes(env, files, source=SOURCE):
             agent.records(job, files),
         )
     )
-    return {
-        name: outcome._replace(rules=json.loads(row)["matches"])
+    return dict.fromkeys(files, clean) | {
+        files[at]: outcome._replace(rules=json.loads(row)["matches"])
         if row
         else outcome
-        for name, outcome, row in results
+        for at, outcome, row in listed
     }
 
 

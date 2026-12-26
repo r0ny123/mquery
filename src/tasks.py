@@ -357,61 +357,50 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     keep = agent.db.deadline_keeper(claim.token, 2 * budget, renew)
 
     started = monotonic_ns()
-    kept = reuse.earlier(agent, claim, files)
+    todo, rows = reuse.earlier(agent, claim, files)
     results = scanworker.ScanResults()
     results.exact = True
-    if left := [name for name in files if name not in kept]:
+    if todo:
         results = agent.execute_yara(
             job,
-            left,
+            [files[at] for at in todo],
             lambda: keep(budget),
             claim.tail_watermark,
             claim.ids or None,
             claim.known,
         )
-    if kept:
-        kept |= {name: (found, meta) for name, found, meta in results}
-        results[:] = [(name, *kept[name]) for name in files if name in kept]
     scan_ns = monotonic_ns() - started
-    if results.crowded and not results:
+    rest = todo[results.done :]
+    if results.crowded and len(rest) == len(files):
         agent.db.give_back(job.id, claim.token)
         return
-    ids, rest = claim.ids or [], []
-    if ids and 0 < len(results) < len(files):
-        done = {name for name, _, _ in results}
-        rest = [
-            id for name, id in zip(files, ids, strict=True) if name not in done
-        ]
-        ids = [id for name, id in zip(files, ids, strict=True) if name in done]
-        files = [name for name in files if name in done]
-    complete = [name for name, _, _ in results] == files
-    ids = ids if complete and ids else [None] * len(results)
-    matches = []
+    ids: List[Any] = claim.ids or [None] * len(files)
     exceptions: List[List[Any]] = []
-    outcomes: Counter[str] = Counter()
+    outcomes = Counter({yarax.MATCH: len(rows)})
     filtered = errored = timeouts = 0
-    scanned_bytes, read_bytes = results.clean
-    for cid, (name, outcome, row) in zip(ids, results, strict=True):
+    scanned_bytes, read_bytes = results.size, results.disk
+    for place, outcome, row in results:
+        at = todo[place]
         outcomes[outcome.kind if outcome else FILTERED] += 1
         read_bytes += outcome.disk if outcome else 0
         if outcome is None:
             filtered += 1
-            exceptions.append([name, FILTERED, cid])
+            exceptions.append([files[at], FILTERED, ids[at]])
         elif not outcome.is_verdict:
             errored += 1
             timeouts += outcome.kind == yarax.TIMEOUT
-            exceptions.append(
-                [name, f"{outcome.kind}:{outcome.reason}"[:200], cid]
-            )
+            reason = f"{outcome.kind}:{outcome.reason}"[:200]
+            exceptions.append([files[at], reason, ids[at]])
         else:
             scanned_bytes += max(0, outcome.size)
-            if outcome.kind == yarax.MATCH:
-                assert row is not None
-                matches.append(NewMatch(row, cid))
+            assert row is not None
+            rows[at] = row
+    done = len(files) - len(rest)
+    outcomes[yarax.NO_MATCH] += done - outcomes.total()
     agent.db.acknowledge_batch(
         job.id,
         claim.token,
-        matches,
+        [NewMatch(rows[at], ids[at]) for at in sorted(rows)],
         filtered,
         exceptions,
         scanned_bytes,
@@ -420,13 +409,12 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
         scan_cpu_ns=results.cpu_ns,
         scan_ns=scan_ns,
         read_bytes=read_bytes,
-        outcome_counts={str(job.internal_id): dict(outcomes)}
-        if complete
-        else None,
+        outcome_counts={str(job.internal_id): dict(+outcomes)},
         exact=results.exact,
-        rest=rest,
-        vouched=complete
-        and (lambda session: not job.reuse_key or reuse.vouches(session, job)),
+        rest=[ids[at] for at in rest],  # Refused when they have none.
+        vouched=lambda session: (
+            not job.reuse_key or reuse.vouches(session, job)
+        ),
     )
     agent.db.save_digests(results.hashed)
     agent.db.save_told(claim, results.told)

@@ -183,9 +183,9 @@ class Soak:
         return sorted(found - lost), True
 
     def _earlier(self, *args):
-        kept = self.earlier(*args)
-        self.counts["raw_reused"] += len(kept)
-        return kept
+        left, kept = self.earlier(*args)
+        self.counts["raw_reused"] += len(args[2]) - len(left)
+        return left, kept
 
     def _may_have(self, *args):
         found = self.may_have(*args)

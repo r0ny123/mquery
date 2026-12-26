@@ -39,7 +39,12 @@ from ..models.job import JobStatus
 from ..models.jobdataset import JobDelivery
 from ..models.match import NewMatch, match_row
 from ..schema import QueryRequestSchema
-from .conftest import move_clock, reset_database
+from .conftest import (
+    move_clock,
+    one_by_one,
+    reset_database,
+    scan_here,
+)
 from .test_auth import parse_metrics, request
 
 # Every sample holds "candidate". A rule that needs it narrows: its select
@@ -118,17 +123,13 @@ def hunt(database_url, monkeypatch, tmp_path):
     move_clock(db.engine, lambda now: f"{now} + {state.clock_ahead}")
     monkeypatch.setattr(tasks, "Database", lambda *args: db)
     monkeypatch.setattr(scanworker, "scan", scan)
-    monkeypatch.setattr(scanworker, "read_registered", lambda *_: None)
+    monkeypatch.setattr(yarax.FileScanner, "scan_files", one_by_one)
 
-    def inline(job, files, records, next_file):
-        """The scan process's work, done in this process."""
-        state = scanworker.ProcessState(db)
-        reply = scanworker.scan_batch(state, job, files, records)
-        results = scanworker.ScanResults(scanworker.settle(reply))
-        results.clean = reply[5]
-        return results
-
-    monkeypatch.setattr(scanworker, "run", inline)
+    monkeypatch.setattr(
+        scanworker,
+        "run",
+        lambda job, files, records, _: scan_here(db, job, files, records)[0],
+    )
 
     def plugins(manager, *args):
         manager.active_plugins = state.active_plugins
@@ -1514,8 +1515,8 @@ def test_result_waiting_for_the_job_lock_sees_its_lease_taken_back(hunt):
 
 
 SLOW_RULE = (
-    "rule slow { condition: filesize != 4 or for all i in (0..100000) "
-    ": (for all j in (0..100000) : (i + j >= 0)) }"
+    "rule slow { condition: filesize > 4 or filesize == 4 and for all i in "
+    "(0..100000) : (for all j in (0..100000) : (i + j >= 0)) }"
 )
 
 
@@ -1702,9 +1703,13 @@ def test_file_the_scan_process_overruns_costs_that_file(
     hunt, scan_process, monkeypatch, tmp_path
 ):
     """The process is killed on a file it takes too long on, which is a
-    timeout, and a new one scans the files after it."""
+    timeout, and a new one scans the files after it. The one before it, in
+    the same row, keeps its verdict."""
     monkeypatch.setenv("YARAX_HARD_TIMEOUT", "2")
     tasks.app_config.yarax.clear_cache()
+    before = tmp_path / "before"
+    before.write_bytes(b"no")
+    hunt.datasets["a"].append(str(before))
     job_id, after = submit_slow(hunt, tmp_path, 1)
     slow = tmp_path / "slow0"
     started = time.monotonic()
@@ -1713,7 +1718,7 @@ def test_file_the_scan_process_overruns_costs_that_file(
 
     job = hunt.db.get_job(job_id)
     assert job.status.value == "incomplete" and job.retry_at is None
-    assert (job.files_processed, job.files_errored) == (2, 1)
+    assert (job.files_processed, job.files_errored) == (3, 1)
     (match,) = hunt.db.get_job_matches(job_id).matches
     assert match["file"] == str(after)
     (batch,) = [step for step in hunt.steps(job_id) if step.part >= 0]

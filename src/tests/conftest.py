@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from contextlib import contextmanager
 
@@ -196,3 +197,22 @@ def reset_database(engine):
                 "'cancelled', 'processing', 'incomplete')"
             )
         )
+
+
+def one_by_one(scanner, files, stamps, at, largest, limit, slot):
+    """FileScanner.scan_files, if every file needed a closer look."""
+    slot[0], slot[1] = at, time.monotonic() + limit
+    return at, None, None
+
+
+def scan_here(db, job, files, records):
+    """The scan process's work, done in this process: what scanworker.run
+    has of it, and the rest of its reply."""
+    scanworker = importlib.import_module("..scanworker", __package__)
+    state = scanworker.ProcessState(db)
+    listed, error, *reply, done = scanworker.scan_batch(
+        state, job, files, records
+    )
+    results = scanworker.ScanResults()
+    results.settle(done, scanworker.settle((listed, error)), state.slot)
+    return results, reply

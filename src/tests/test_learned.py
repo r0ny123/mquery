@@ -106,10 +106,12 @@ def test_rules_match_as_if_nothing_was_told():
     "case, kept",
     [
         ("raw", True),
+        ("no match", True),
         ("stored", True),
         ("another stamp", False),
         ("no stamp", False),
         ("just written", False),
+        ("no match, just written", False),
         ("filtered", False),
         ("no verdict", False),
     ],
@@ -122,10 +124,12 @@ def test_values_are_kept_of_the_registered_bytes_alone(
     fetched = tmp_path / "b"
     os.link(path, fetched)
     name, stamp = str(path), filerecord.stamp(path.stat())
-    now = time.time_ns() + (0 if case == "just written" else 3600 * 10**9)
+    recent = case.endswith("just written")
+    now = time.time_ns() + (0 if recent else 3600 * 10**9)
     monkeypatch.setattr(scanworker.time, "time_ns", lambda: now)
+    fetcher = SimpleNamespace(is_extractor=False)
     plugins = SimpleNamespace(
-        active_plugins=[],
+        active_plugins=[fetcher] if case == "filtered" else [],
         pin=lambda pin: None,
         cleanup=lambda: None,
         filter=lambda name: str(fetched) if case == "filtered" else name,
@@ -136,11 +140,13 @@ def test_values_are_kept_of_the_registered_bytes_alone(
         verdict = yarax.Outcome(yarax.TIMEOUT, "scan")
         scan = yarax.FileScanner.scan
         monkeypatch.setattr(
-            yarax.FileScanner, "scan", lambda *args: scan(*args) and verdict
+            yarax.FileScanner,
+            "scan",
+            lambda *args, **kwargs: scan(*args, **kwargs) and verdict,
         )
     job = scanworker.ScanJob(
         "query",
-        rule("true"),
+        rule("false" if case.startswith("no match") else "true"),
         now + 10**10,
         stored={name: "a"} if case == "stored" else {},
         raw_stamps={} if case in ("stored", "no stamp") else {name: stamp},
@@ -149,7 +155,7 @@ def test_values_are_kept_of_the_registered_bytes_alone(
     state = scanworker.ProcessState(None, plugins)
     # Another search with the same rules has its own.
     other = scanworker.scan_batch(state, job._replace(learns=()), [name], {})
-    assert other[1:] == (None, {}, other[3], {}, (0, 0))
+    assert other[1:] == (None, {}, other[3], {}, 1)
     reply = scanworker.scan_batch(state, job, [name], {})
     data = b"data" if case == "stored" else path.read_bytes()
     assert reply[1] is None

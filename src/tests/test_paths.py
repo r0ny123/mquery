@@ -22,7 +22,7 @@ def test_non_utf8_name_to_scan(tmp_path):
     # Through the real scan process: the name crosses its pipe and its
     # journal.
     try:
-        ((name, outcome, row),) = scanworker.run(
+        ((at, outcome, row),) = scanworker.run(
             scanworker.ScanJob(
                 "job1",
                 'rule hit { strings: $a = "unique_marker_0xff" condition: $a }',
@@ -34,14 +34,14 @@ def test_non_utf8_name_to_scan(tmp_path):
         )
     finally:
         scanworker._process.stop()
-    assert encode_path(name) == raw_path
+    assert at == 0
     assert outcome.kind == yarax.MATCH and outcome.size == len(payload)
     found = json.loads(row)
     assert found["matches"] == ["hit"] and found["meta"]["sha256"]
     assert base64.b64decode(found["file_b64"]) == raw_path
 
     fspath = FsPath()
-    stored_bytes = fspath.process_bind_param(name, None)
+    stored_bytes = fspath.process_bind_param(names[0], None)
     assert stored_bytes == raw_path
     assert fspath.process_result_value(stored_bytes, None) == decode_path(
         raw_path
