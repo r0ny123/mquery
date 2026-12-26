@@ -508,6 +508,108 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     db.engine.dispose()
 
 
+@pytest.mark.parametrize("stored", (False, True))
+def test_a_long_history_slows_no_search_down(
+    ursadb_hunt, fake_ursadb, monkeypatch, stored
+):
+    """Postgres keeps the plans that it made while the tables were small."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(indexbackend, "COUNT_STEP", 1)
+    ids, (path, *_) = hunt.add_files(
+        [("a", b"HIT")] + [(f"b{n}", b"no") for n in range(2000)], stored
+    )
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    fake_ursadb.select = lambda *_: (ids[:2], True)
+    time.sleep(0.05)
+
+    @event.listens_for(db.engine, "begin")
+    def keep_the_first_plan(conn):  # As after some searches.
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+
+    def search(name):
+        for _ in range(2):  # Again takes over what the first found.
+            job_id = hunt.submit(RULE.replace("rule r", f"rule {name}"))
+            hunt.drain()
+            assert hunt.matched(job_id) == {path}
+            assert db.get_job(job_id).certificate["coverage_ok"]
+
+    search("a")
+    with db.engine.begin() as conn:
+        conn.execute(text("ANALYZE"))
+    search("b")
+    with db.engine.begin() as conn:
+        for add in (
+            "huntmatch SELECT id, n, '{}', '{}', '{}'",
+            "match (job_id, file, context)"
+            " SELECT job_id, CAST('f' || n AS bytea), '{}'",
+        ):
+            conn.execute(
+                text(
+                    f"INSERT INTO {add} FROM huntrange,"
+                    " generate_series(10, 2000) AS n"
+                )
+            )
+    with conftest.rows_read(db.engine) as read:
+        search("c")
+    assert max(read.values()) < 1000, read
+
+
+@pytest.mark.parametrize("wrong", (None, "twice", "foreign", "hidden"))
+def test_batches_of_two_groups_may_overlap(
+    ursadb_hunt, fake_ursadb, monkeypatch, wrong
+):
+    """The certificate names each file once, in order, and each group's
+    range gets that group's matches. It does not cover the search when a
+    file is in two batches, or in one of the other group, nor when the one
+    makes up for the other."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    db.register_active_agent("other", {}, [])
+    root, ids = hunt.segment("s", []).parent, {"default": [], "other": []}
+    for n, group in enumerate([*ids] * 3):
+        (root / f"f{n}").write_bytes(b"HIT" if n < 4 else b"no")
+        ids[group] += db.register_catalog_files(group, [str(root / f"f{n}")])
+    for group, own in ids.items():
+        db.publish_generation(group, own[-1], [hunt.segment(group, own)])
+    time.sleep(0.05)
+    evidence, exact = huntcertificate.scope_evidence, []
+
+    def tampered(session, work):
+        batches = session.exec(
+            select(JobDelivery).where(JobDelivery.part == 0)
+        )
+        first, second = batches.all()
+        mine = first.candidate_ids
+        if wrong == "hidden":
+            first.candidate_ids = [*mine[:2], 10**9]
+            again = first.model_dump(exclude={"id", "candidate_ids", "part"})
+            again = JobDelivery(**again, candidate_ids=mine[:1], part=1)
+            session.add(again)
+        elif wrong:
+            first.candidate_ids = second.candidate_ids
+        if wrong == "foreign":
+            second.candidate_ids = mine
+        session.flush()
+        found = evidence(session, work)
+        exact.append(found.exact_candidates)
+        return found
+
+    monkeypatch.setattr(huntcertificate, "scope_evidence", tampered)
+    search = hunt.submit(SCAN_ALL)
+    for group in ids:
+        while (claim := db.lease(group)) is not None:
+            tasks.run_claim(db, group, claim)
+    record = db.get_job(search).certificate
+    assert exact == [not wrong] and record["coverage_ok"] == (not wrong)
+    assert record["candidate_count"] == (3 if wrong == "twice" else 6)
+    if not wrong:
+        every = sorted(ids["default"] + ids["other"])
+        digest = huntcertificate.candidate_digest(every)
+        assert record["candidate_digest"] == digest
+        assert ledger(db, search) == [
+            (own[-1], True, own[:2]) for own in ids.values()
+        ]
+
+
 def test_finished_hunt_certificate_replays_its_pinned_coverage(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
@@ -533,7 +635,7 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
     )
     fake_ursadb.select = lambda *args: ([ids[0]], True)
     job_id = ursadb_hunt.submit(full_run=True)
-    monkeypatch.setattr(huntcertificate, "DIGEST_IDS", 1)
+    monkeypatch.setattr(huntcertificate, "MANY_IDS", 1)
     assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
     ursadb_hunt.drain()
     detail = app.job_info(job_id)

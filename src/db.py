@@ -105,7 +105,7 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
-from .lib.prepared import Prepared, at_once
+from .lib.prepared import BY_INDEX, Prepared, at_once
 from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
@@ -413,9 +413,11 @@ ADD_MATCHES = Prepared(
         FROM huntmatch k JOIN catalogfile c ON c.id = k.catalog_file_id
         WHERE m.range_id IS NOT NULL
             AND k.range_id = m.range_id AND k.catalog_file_id = m.file_id
+        OFFSET 0  -- One by one.
     ) AS h ON true
     ON CONFLICT DO NOTHING
     """,
+    first=BY_INDEX,
 )
 
 
@@ -490,6 +492,9 @@ CERTIFY = Prepared(
     ), judged AS (
         SELECT r.id, r.job_id, r.agent_group, r.last_id,
             coalesce(b.reuse_floor, 0) AS floor,
+            -- Then all matches are of its files.
+            (SELECT count(*) = 1 FROM jobagent
+             WHERE job_id = r.job_id) AS alone,
             d.plain AND NOT EXISTS (
                 SELECT 1 FROM match
                 WHERE job_id = r.job_id AND catalog_file_id IS NULL
@@ -529,12 +534,13 @@ CERTIFY = Prepared(
         WHERE r.job_id = ANY(CAST(:works AS int[])) AND NOT r.closed
     ), filled AS (
         INSERT INTO huntmatch (range_id, catalog_file_id, rules, context, meta)
-        SELECT r.id, c.id, m.matches, m.context, m.meta
-        FROM judged r JOIN match m ON m.job_id = r.job_id
-        JOIN catalogfile c
-            ON c.id = m.catalog_file_id AND c.agent_group = r.agent_group
-            AND c.id > r.floor AND c.id <= r.last_id
-        WHERE r.whole
+        SELECT r.id, m.catalog_file_id, m.matches, m.context, m.meta
+        FROM judged r JOIN match m
+            ON m.job_id = r.job_id AND m.catalog_file_id > r.floor
+            AND m.catalog_file_id <= r.last_id
+        WHERE r.whole AND (r.alone OR r.agent_group = (
+            SELECT agent_group FROM catalogfile WHERE id = m.catalog_file_id
+        ))
     ), dropped AS (
         DELETE FROM huntrange
         WHERE id IN (SELECT id FROM judged WHERE NOT whole)
@@ -922,7 +928,7 @@ ENDED = Prepared(
     .where(text("job.status = 'done'"), text("job.certificate IS NULL"))
     .options(*_DEFERRED_JOB_COLUMNS, defer(YaraxJob.translation))
     .with_for_update(of=Job),
-    first="SET LOCAL plan_cache_mode = force_generic_plan;",
+    first=f"SET LOCAL plan_cache_mode = force_generic_plan; {BY_INDEX}",
 )
 
 # Seconds between two rounds of certificates for a burst of searches.

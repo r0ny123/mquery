@@ -2,10 +2,11 @@
 
 from collections import Counter, defaultdict
 from hashlib import sha256
-from itertools import groupby
+from heapq import merge
+from itertools import groupby, pairwise
 import json
 import logging
-from struct import Struct
+from struct import Struct, iter_unpack
 from typing import Any, Iterable, NamedTuple
 
 from sqlalchemy import text, update
@@ -23,8 +24,8 @@ from .models.yarax import YaraxJob, YaraxRuleset
 # Files of a shared sweep's batch that a member's own select leaves out,
 # in the member's outcome counts.
 INDEX_EXCLUDED = "index_excluded"
-# Candidate ids the database packs into one value for their digest.
-DIGEST_IDS = 1 << 16
+# Of a search with more candidates, batches are read some at a time.
+MANY_IDS = 1 << 16
 
 
 def _json_hash(value: Any) -> str:
@@ -87,12 +88,22 @@ WITH pins AS (
     FROM pins p JOIN ({rows}) AS c
       ON c.agent_group = p.name AND c.id <= p.tail_watermark
     LEFT JOIN omitted o ON o.pin_id = p.id AND o.id = c.id AND NOT c.plain
+    OFFSET 0  -- Judge a row once, not for each count.
 )
 """
 # The catalog rows of a scope, one by one.
 EACH = """
     SELECT id, agent_group, source, retired_ns, 1 AS n, false AS plain
     FROM catalogfile
+"""
+_DONE = "job_id = :work AND part >= 0 AND state = 'done'"
+# Those that the batches name, each for its own group's worker.
+CHOSEN = f"""
+    SELECT f.id, f.agent_group, f.source, f.retired_ns, 1 AS n, false AS plain
+    FROM jobdelivery JOIN agentgroup a ON a.id = agent_id
+    JOIN catalogfile f
+      ON f.id = ANY(candidate_ids) AND f.agent_group = a.name
+    WHERE {_DONE}
 """
 # The same rows, counted. A row is judged by its id, by whether it is a
 # stored sample, by when it was retired and by whether the index left it
@@ -195,33 +206,15 @@ _COUNTS = """
 """
 _COUNTED = Prepared("counted_scope", COUNTED_SCOPE + _COUNTS)
 _EACH = Prepared("each_scope", SCOPE + _COUNTS)
+_CHOSEN = Prepared("chosen_scope", _SCOPE.format(rows=CHOSEN) + _COUNTS)
 _BATCHES = Prepared(
     "done_batches",
-    "SELECT count, cardinality(candidate_ids), outcome_counts "
-    "FROM jobdelivery WHERE job_id = :work AND part >= 0 AND state = 'done'",
-)
-_CHOSEN = Prepared(
-    "chosen",
-    SCOPE
-    + f"""
-    , chosen AS (
-        SELECT DISTINCT ON (n.id) n.id, s.id IS NOT NULL AS valid,
-               s.mandatory AND NOT s.inherited AS required, s.inherited
-        FROM jobdelivery d
-        CROSS JOIN LATERAL unnest(d.candidate_ids) AS n(id)
-        LEFT JOIN scope s ON s.id = n.id AND s.agent_id = d.agent_id
-                          AND NOT s.retired
-        WHERE d.job_id = :work AND d.part >= 0 AND d.state = 'done'
-          AND n.id IS NOT NULL
-        ORDER BY n.id
+    f"""
+    SELECT count, cardinality(candidate_ids), outcome_counts, (
+        SELECT string_agg(int8send(id), '' ORDER BY id)
+        FROM unnest(candidate_ids) AS id
     )
-    SELECT count(*), count(*) FILTER (WHERE valid),
-           count(*) FILTER (WHERE required),
-           count(*) FILTER (WHERE inherited),
-           string_agg(int8send(id), '' ORDER BY id)
-    FROM (SELECT *, (row_number() OVER (ORDER BY id) - 1) / {DIGEST_IDS}
-              AS part FROM chosen) AS parts
-    GROUP BY part ORDER BY part
+    FROM jobdelivery WHERE {_DONE}
     """,
 )
 
@@ -237,14 +230,17 @@ class ScopeEvidence(NamedTuple):
     unindexed: int = 0
 
 
+def _scope(work: Job) -> dict[str, Any]:
+    return dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
+
+
 def catalog_evidence(
     session: Session, work: Job, scope: Prepared = _COUNTED
 ) -> tuple[dict[str, Any], int, int, int]:
     """The catalog side of the certificate, read as of the scope pin:
     its fields, the inherited, the required and the active unindexed
     file counts."""
-    params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
-    *counts, pins = scope(session, **params).one()
+    *counts, pins = scope(session, **_scope(work)).one()
     catalog, raw, retired, inherited, required, unindexed = counts
     pins = pins or []
     omitted_ids = sorted(
@@ -267,34 +263,42 @@ def catalog_evidence(
 
 def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
     """Check the actual queued IDs against the catalog as of the scope pin."""
-    params = dict(work=work.internal_id, pin=work.pinned_ns, salt=INDEX_SALT)
     fields, inherited, required, unindexed = catalog_evidence(session, work)
     catalog = fields["catalog_files"]
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     covered_batches: Counter[str] = Counter()
-    batches = queued = 0
-    many = work.shared_sweep or work.total_files > DIGEST_IDS
-    for count, id_count, outcomes in _BATCHES(
-        session, 1024 if many else 0, work=work.internal_id
+    batches = valid = required_seen = inherited_seen = 0
+    parts: list[bytes] = []
+    many = work.shared_sweep or work.total_files > MANY_IDS
+    for count, id_count, outcomes, ids in _BATCHES(
+        session, 256 if many else 0, work=work.internal_id
     ):
         batches += 1
-        queued += id_count or 0
+        if ids:
+            parts.append(bytes(ids))
         for member, tally in (outcomes or {}).items():
             counts[member].update(tally)
             if count == id_count == sum(tally.values()):
                 covered_batches[member] += 1
+    if parts:
+        valid, _, _, inherited_seen, required_seen, *_ = _CHOSEN(
+            session, **_scope(work)
+        ).one()
 
-    # The bytes of candidate_digest, some at a time.
-    selected = valid = required_seen = inherited_seen = 0
-    digest = sha256()
-    chosen = _CHOSEN(session, int(many), **params) if queued else ()
-    for count, in_scope, required_ids, reused, ids in chosen:
-        selected += count
-        valid += in_scope
-        required_seen += required_ids
-        inherited_seen += reused
-        digest.update(ids)
-    # An id counts once even if two batches hold it.
+    # The bytes of candidate_digest: batches by their first ids. Those of
+    # two groups may overlap.
+    parts.sort()
+    distinct: Iterable[bytes] = parts
+    if any(one[-8:] >= next[:8] for one, next in pairwise(parts)):
+        ids = merge(*(iter_unpack("8s", part) for part in parts))
+        distinct = (id for (id,), _ in groupby(ids))
+    selected, digest = 0, sha256()
+    for part in distinct:
+        selected += len(part) // 8
+        digest.update(part)
+    # Twice in `valid`, an id in two batches could make up for a wrong one.
+    queued = sum(map(len, parts)) // 8
+    # Those in a batch were scanned all the same.
     inherited -= inherited_seen
     return ScopeEvidence(
         dict(
@@ -306,7 +310,7 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
         covered_batches,
         batches,
         bool(fields["raw_rechecked_ns"])
-        and selected == valid == work.total_files
+        and queued == selected == valid == work.total_files
         and required_seen == required,
         inherited,
         catalog - valid - inherited,
