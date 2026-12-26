@@ -30,6 +30,7 @@ class QueryPageInner extends Component {
         this.state = INITIAL_STATE;
         this.editorRef = React.createRef();
         this.trackJobTimeout = null;
+        this.trackRun = 0;
 
         this.handleCollapsePane = this.handleCollapsePane.bind(this);
         this.handleYaraUpdate = this.handleYaraUpdate.bind(this);
@@ -141,30 +142,18 @@ class QueryPageInner extends Component {
         }));
     }
 
-    async fetchJob() {
-        // Go to the job mode
-        // Load initial job information and start tracking results
-        const response = await api.get(`/job/${this.queryHash}`);
+    fetchJob() {
+        // The first page includes the job and its rule.
         this.facetsFinal = false;
-        // A single batch often finishes while the page is loading.
-        const files = response.data.total_files;
-        this.pollDelay = files > 0 && files <= 100 ? 15 : 50;
-        this.setState(
-            {
-                ...INITIAL_STATE,
-                rawYara: response.data.raw_yara,
-                isCollapsed: true,
-                job: response.data,
-            },
-            () => {
-                this.trackJob();
-            },
+        this.pollDelay = null;
+        this.setState({ ...INITIAL_STATE, isCollapsed: true }, () =>
+            this.trackJob(),
         );
     }
 
     async trackJob(checkCertificate = true) {
         // The canary can report after the hunt finishes.
-        const run = (this.trackRun = (this.trackRun ?? 0) + 1);
+        const run = ++this.trackRun;
         const loaded = await this.loadMatches();
         if (run !== this.trackRun) {
             return; // A newer poll goes on instead.
@@ -178,7 +167,7 @@ class QueryPageInner extends Component {
             return;
         }
         const { job, matches } = loaded;
-        this.setState({ job, matches });
+        this.setState({ job, matches, rawYara: job.raw_yara });
         // Facets read all the matches: they load once the job is done
         // (and when the filter changes).
         const finished = isStatusFinished(job.status, job.retry_at);
@@ -189,7 +178,9 @@ class QueryPageInner extends Component {
         if (!finished) {
             // Most searches end within a moment: look often at first, then
             // back off to once a second.
-            this.pollDelay = Math.min(1000, (this.pollDelay ?? 50) * 1.5);
+            const small = job.total_files > 0 && job.total_files <= 1000;
+            this.pollDelay ??= small ? 10 : 50;
+            this.pollDelay = Math.min(1000, this.pollDelay * 1.5);
             this.trackJobTimeout = setTimeout(
                 () => this.trackJob(),
                 this.pollDelay,
@@ -262,7 +253,8 @@ class QueryPageInner extends Component {
     }
 
     cancelJobReload() {
-        // Cancels perodic job status reload
+        // An outstanding page must not restart polling after we leave.
+        this.trackRun++;
         if (this.trackJobTimeout !== null) {
             clearTimeout(this.trackJobTimeout);
             this.trackJobTimeout = null;

@@ -327,13 +327,17 @@ test("matches shown are those of the latest filter", async () => {
 
 function pollingPage() {
     const asked = [];
+    const paths = [];
     const polls = [];
     const timers = { setTimeout: (_, ms) => polls.push(ms), clearTimeout() {} };
     const QueryPage = load(
         "QueryPage",
         {
             "../api": {
-                get: () => new Promise((resolve) => asked.push(resolve)),
+                get: (path, params) => {
+                    paths.push({ path, params });
+                    return new Promise((resolve) => asked.push(resolve));
+                },
                 errorText: (error) => error.message,
             },
             "../utils": { isStatusFinished: () => false },
@@ -341,7 +345,7 @@ function pollingPage() {
             "./QueryLayoutManager": "layout",
             "../components/ErrorBoundary": "boundary",
             "react-router": {
-                useParams: () => ({}),
+                useParams: () => ({ hash: "hunt" }),
                 useLocation: () => ({}),
                 useNavigate: () => () => {},
             },
@@ -354,20 +358,37 @@ function pollingPage() {
         page.state = { ...page.state, ...state };
         then?.();
     };
-    return { page, asked, polls };
+    return { page, asked, polls, paths };
 }
 
-test("only a short candidate list gets an early poll", async () => {
-    for (const total_files of [0, 5, 40000]) {
-        const { page, asked, polls } = pollingPage();
-        const job = { status: "processing", total_files };
-        const fetched = page.fetchJob();
-        asked[0]({ data: job });
-        await fetched;
-        asked[1]({ data: { job, matches: [] } });
+test("the first results page supplies the rule, job and poll interval", async () => {
+    for (const total_files of [0, 5, 400, 40000]) {
+        const { page, asked, polls, paths } = pollingPage();
+        page.state = { ...page.state, activePage: 2, keep: { tag: "old" } };
+        const job = { status: "processing", total_files, raw_yara: "rule r" };
+        page.fetchJob();
+        assert.deepEqual(paths, [
+            { path: "/matches/hunt", params: { offset: 0, limit: 20 } },
+        ]);
+        asked[0]({ data: { job, matches: ["first"] } });
         await new Promise(setImmediate);
-        assert.deepEqual(polls, [total_files === 5 ? 22.5 : 75]);
+        assert.equal(page.state.job, job);
+        assert.equal(page.state.rawYara, job.raw_yara);
+        assert.deepEqual(page.state.matches, ["first"]);
+        assert.deepEqual(polls, [[5, 400].includes(total_files) ? 15 : 75]);
     }
+});
+
+test("leaving a search while the page loads stops its polling", async () => {
+    const { page, asked, polls } = pollingPage();
+    const pending = page.trackJob();
+    page.cancelJobReload();
+    const job = { status: "processing", raw_yara: "old rule" };
+    asked[0]({ data: { job, matches: ["old"] } });
+    await pending;
+    assert.equal(page.state.job, null);
+    assert.equal(page.state.rawYara, "");
+    assert.deepEqual(polls, []);
 });
 
 test("an overtaken poll of the job does not start a second one", async () => {
