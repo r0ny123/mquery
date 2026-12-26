@@ -696,8 +696,9 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
 @pytest.mark.parametrize(
     "fault", [None, "duplicate", "overlap", "outside", "foreign"]
 )
+@pytest.mark.parametrize("cursor", [False, True])
 def test_raw_stream_certificate_checks_each_batch_against_the_pin(
-    ursadb_hunt, monkeypatch, fault
+    ursadb_hunt, monkeypatch, fault, cursor
 ):
     hunt, db = ursadb_hunt, ursadb_hunt.db
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 3)
@@ -732,9 +733,17 @@ def test_raw_stream_certificate_checks_each_batch_against_the_pin(
                 text("SELECT id FROM agentgroup WHERE name = 'other'")
             )
         session.flush()
-        expected = evidence(session, work)
+        # Force the general membership check for comparison.
         with monkeypatch.context() as patch:
-            patch.setattr(huntcertificate, "MANY_IDS", 1)
+            patch.setattr(
+                huntcertificate,
+                "_RAW_STREAM",
+                lambda *a, **kw: SimpleNamespace(scalar_one=lambda: 0),
+            )
+            expected = evidence(session, work)
+        with monkeypatch.context() as patch:
+            if cursor:
+                patch.setattr(huntcertificate, "MANY_IDS", 1)
             patch.setattr(huntcertificate, "_CHOSEN", lookup)
             actual = evidence(session, work)
         checked.append(actual == expected)
