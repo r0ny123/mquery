@@ -6,6 +6,8 @@ import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
 import { useParams, useLocation, useNavigate } from "react-router";
 
+const CERTIFICATE_WAIT = 5000;
+
 const INITIAL_STATE = {
     isCollapsed: false,
     rawYara: "",
@@ -152,7 +154,7 @@ class QueryPageInner extends Component {
         );
     }
 
-    async trackJob(checkCertificate = true) {
+    async trackJob(certificateWait = CERTIFICATE_WAIT) {
         // The canary can report after the hunt finishes.
         const run = ++this.trackRun;
         const loaded = await this.loadMatches();
@@ -162,7 +164,7 @@ class QueryPageInner extends Component {
         if (loaded === undefined) {
             // A filter or page change answered meanwhile: poll again.
             this.trackJobTimeout = setTimeout(
-                () => this.trackJob(checkCertificate),
+                () => this.trackJob(certificateWait),
                 1000,
             );
             return;
@@ -194,11 +196,20 @@ class QueryPageInner extends Component {
         ) {
             this.trackJobTimeout = setTimeout(() => this.trackJob(), 5000);
         } else if (
-            checkCertificate &&
+            certificateWait > 0 &&
             job.status === "done" &&
             !job.certificate
         ) {
-            this.trackJobTimeout = setTimeout(() => this.trackJob(false), 5000);
+            // An early page can beat the certificate. Searches with no
+            // candidates have their certificates grouped for 200 ms.
+            const early =
+                certificateWait === CERTIFICATE_WAIT && job.total_files <= 1000;
+            const soon = job.total_files === 0 ? 250 : 25;
+            const delay = early ? soon : certificateWait;
+            this.trackJobTimeout = setTimeout(
+                () => this.trackJob(certificateWait - delay),
+                delay,
+            );
         } else {
             this.trackJobTimeout = null;
         }

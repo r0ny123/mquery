@@ -329,7 +329,14 @@ function pollingPage() {
     const asked = [];
     const paths = [];
     const polls = [];
-    const timers = { setTimeout: (_, ms) => polls.push(ms), clearTimeout() {} };
+    const ticks = [];
+    const timers = {
+        setTimeout(tick, ms) {
+            ticks.push(tick);
+            return polls.push(ms);
+        },
+        clearTimeout() {},
+    };
     const QueryPage = load(
         "QueryPage",
         {
@@ -340,7 +347,7 @@ function pollingPage() {
                 },
                 errorText: (error) => error.message,
             },
-            "../utils": { isStatusFinished: () => false },
+            "../utils": { isStatusFinished: (status) => status === "done" },
             "./latest": latest,
             "./QueryLayoutManager": "layout",
             "../components/ErrorBoundary": "boundary",
@@ -358,7 +365,7 @@ function pollingPage() {
         page.state = { ...page.state, ...state };
         then?.();
     };
-    return { page, asked, polls, paths };
+    return { page, asked, polls, paths, ticks };
 }
 
 test("the first results page supplies the rule, job and poll interval", async () => {
@@ -401,6 +408,32 @@ test("leaving a search while the page loads stops its polling", async () => {
     assert.equal(page.state.job, null);
     assert.equal(page.state.rawYara, "");
     assert.deepEqual(polls, []);
+});
+
+test("an early final page catches the certificate and keeps a last check", async () => {
+    for (const total_files of [0, 5, 40000]) {
+        const { page, asked, polls, ticks } = pollingPage();
+        page.loadFacets = () => {};
+        const job = { status: "done", total_files };
+        const answer = async (pending) => {
+            asked.shift()({ data: { job, matches: [] } });
+            await pending;
+        };
+        await answer(page.trackJob());
+        const first = total_files === 0 ? 250 : 25;
+        if (total_files <= 1000) {
+            assert.deepEqual(polls, [first]);
+            await answer(ticks.shift()());
+            assert.deepEqual(polls, [first, 5000 - first]);
+        } else {
+            assert.deepEqual(polls, [5000]);
+        }
+        await answer(ticks.shift()());
+        assert.equal(ticks.length, 0);
+        job.certificate = { coverage_ok: true };
+        await answer(page.trackJob());
+        assert.equal(ticks.length, 0);
+    }
 });
 
 test("late facets do not replace the counts of a different search", async () => {
