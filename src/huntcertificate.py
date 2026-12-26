@@ -305,7 +305,6 @@ def scope_evidence(session: Session, work: Job) -> ScopeEvidence:
     queued = sum(map(len, parts)) // 8
     if (
         parts
-        and work.total_files > MANY_IDS
         and work.total_files == required == catalog == fields["raw_rows"]
         and _RAW_STREAM(
             session, work=work.internal_id, pin=work.pinned_ns
