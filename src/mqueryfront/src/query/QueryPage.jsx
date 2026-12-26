@@ -146,7 +146,9 @@ class QueryPageInner extends Component {
         // Load initial job information and start tracking results
         const response = await api.get(`/job/${this.queryHash}`);
         this.facetsFinal = false;
-        this.pollDelay = 50;
+        // A single batch often finishes while the page is loading.
+        const files = response.data.total_files;
+        this.pollDelay = files > 0 && files <= 100 ? 15 : 50;
         this.setState(
             {
                 ...INITIAL_STATE,

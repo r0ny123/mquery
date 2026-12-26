@@ -2,6 +2,7 @@
 
 from asyncio import sleep as async_sleep
 from collections.abc import AsyncIterator, Callable, Iterator
+from itertools import chain, repeat
 from math import isfinite
 from time import monotonic, sleep
 from typing import Any
@@ -102,12 +103,19 @@ def _deadline(timeout: float | None) -> float | None:
     return None if timeout is None else monotonic() + timeout
 
 
-def _poll_delays(deadline: float | None) -> Iterator[float]:
-    yield 0.0
-    delay = 0.25
-    while deadline is None or (remaining := deadline - monotonic()) > 0:
-        yield delay if deadline is None else min(delay, remaining)
-        delay = min(delay * 2, 5.0)
+def _poll_delays(deadline: float | None, job: Job) -> Iterator[float]:
+    # A single batch often finishes in tens of milliseconds. Split the
+    # first wait for these searches, then resume the usual backoff.
+    small = (
+        job["status"] == "processing" and 0 < job.get("total_files", 0) <= 100
+    )
+    first = (0.025, 0.05, 0.175) if small else (0.25,)
+    for delay in chain(first, (0.5, 1.0, 2.0, 4.0), repeat(5.0)):
+        if deadline is not None:
+            delay = min(delay, deadline - monotonic())
+            if delay <= 0:
+                return
+        yield delay
 
 
 # Each operation is (method, path, request options, parse). Both clients
@@ -307,12 +315,13 @@ class Client:
         uses the client's HTTP timeout. Even a zero timeout checks once.
         """
         deadline = _deadline(timeout)
-        job = None
-        for delay in _poll_delays(deadline):
-            if delay:
-                sleep(delay)
-                if deadline is not None and monotonic() >= deadline:
-                    break
+        job = self.job(job_id)
+        if is_finished(job):
+            return job
+        for delay in _poll_delays(deadline, job):
+            sleep(delay)
+            if deadline is not None and monotonic() >= deadline:
+                break
             job = self.job(job_id)
             if is_finished(job):
                 return job
@@ -508,12 +517,13 @@ class AsyncClient:
     async def wait(self, job_id: str, *, timeout: float | None = None) -> Job:
         """Poll to a terminal status, with the same timeout as Client.wait."""
         deadline = _deadline(timeout)
-        job = None
-        for delay in _poll_delays(deadline):
-            if delay:
-                await async_sleep(delay)
-                if deadline is not None and monotonic() >= deadline:
-                    break
+        job = await self.job(job_id)
+        if is_finished(job):
+            return job
+        for delay in _poll_delays(deadline, job):
+            await async_sleep(delay)
+            if deadline is not None and monotonic() >= deadline:
+                break
             job = await self.job(job_id)
             if is_finished(job):
                 return job

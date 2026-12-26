@@ -325,7 +325,7 @@ test("matches shown are those of the latest filter", async () => {
     assert.equal(page.state.keep.rule, "b");
 });
 
-test("an overtaken poll of the job does not start a second one", async () => {
+function pollingPage() {
     const asked = [];
     const polls = [];
     const timers = { setTimeout: (_, ms) => polls.push(ms), clearTimeout() {} };
@@ -354,6 +354,24 @@ test("an overtaken poll of the job does not start a second one", async () => {
         page.state = { ...page.state, ...state };
         then?.();
     };
+    return { page, asked, polls };
+}
+
+test("only a short candidate list gets an early poll", async () => {
+    for (const total_files of [0, 5, 40000]) {
+        const { page, asked, polls } = pollingPage();
+        const job = { status: "processing", total_files };
+        const fetched = page.fetchJob();
+        asked[0]({ data: job });
+        await fetched;
+        asked[1]({ data: { job, matches: [] } });
+        await new Promise(setImmediate);
+        assert.deepEqual(polls, [total_files === 5 ? 22.5 : 75]);
+    }
+});
+
+test("an overtaken poll of the job does not start a second one", async () => {
+    const { page, asked, polls } = pollingPage();
     const first = page.trackJob(); // Still loading when kept live:
     const second = page.trackJob(); // a new poll starts.
     const running = { data: { job: { status: "processing" } } };

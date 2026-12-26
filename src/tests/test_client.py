@@ -196,6 +196,46 @@ def test_wait_retries_scheduled_incomplete_and_stops_on_final_incomplete(
     assert sleeps == [0.25, 0.5, 1.0]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_wait_catches_a_small_search_before_a_short_deadline(
+    monkeypatch, asynchronous
+):
+    now = 0.0
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    async def pause(delay):
+        sleep(delay)
+
+    def handle(request):
+        job = (
+            JOB
+            if now >= 0.04
+            else dict(JOB, status="processing", total_files=5)
+        )
+        return httpx.Response(200, json=job)
+
+    monkeypatch.setattr(sdk, "monotonic", lambda: now)
+    monkeypatch.setattr(sdk, "sleep", sleep)
+    monkeypatch.setattr(sdk, "async_sleep", pause)
+    transport = httpx.MockTransport(handle)
+
+    async def run():
+        async with AsyncClient(
+            "https://example.test", transport=transport
+        ) as client:
+            return await client.wait("hunt", timeout=0.1)
+
+    if asynchronous:
+        assert asyncio.run(run()) == JOB
+    else:
+        with Client("https://example.test", transport=transport) as client:
+            assert client.wait("hunt", timeout=0.1) == JOB
+    assert 0.04 <= now < 0.1
+
+
 def test_async_wait_timeout_does_not_poll_after_deadline(monkeypatch):
     now = 10.0
     sleeps = []
