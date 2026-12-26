@@ -66,6 +66,19 @@ def export(client, job_id, format, **keep):
     return b"".join(client.export(job_id, format, keep)).decode()
 
 
+def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F811
+    hunt.files("a", 3)
+    job_id = hunt.submit()
+    url = f"/api/download/hashes/{job_id}"
+    assert client._http.get(url).content == b"\n"
+    hunt.drain()
+    rows = hunt.db.get_job_matches(job_id).matches
+    hashes = [row["meta"]["sha256"]["display_text"] for row in rows]
+    assert len(hashes) == 3
+    monkeypatch.setattr(hunt.db, "get_job_matches", lambda *_: pytest.fail())
+    assert client._http.get(url).text == "\n".join(hashes) + "\n"
+
+
 def test_facets_tags_and_exports(hunt, client, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     for name, data in [

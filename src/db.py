@@ -4343,6 +4343,16 @@ class Database:
                 "webhooks": webhooks.deliveries(session, [job.id])[job.id],
             }
 
+    def get_job_hashes(self, job_id: JobId) -> Sequence[str]:
+        """SHA-256 values in the same order and up to the same stable
+        boundary as the match list."""
+        with self.session() as session:
+            job = self.__get_job(session, job_id)
+            query = job_matches_query(
+                job, last=self._settled(session, job)
+            ).with_only_columns(workbench.SHA256)
+            return session.execute(query).scalars().all()
+
     def get_job_download_targets(self, job_id: JobId) -> List[Tuple[str, str]]:
         """Return (sha256, raw_path) pairs for every match in `job_id`."""
         with self.session() as session:

@@ -565,13 +565,8 @@ def download(
     "/api/download/hashes/{job_id}", dependencies=[Depends(can_view_queries)]
 )
 def download_hashes(job_id: str) -> Response:
-    """Returns a list of job matches as a sha256 strings joined with newlines."""
-
-    hashes = "\n".join(
-        d["meta"]["sha256"]["display_text"]
-        for d in db.get_job_matches(job_id).matches
-    )
-    return Response(hashes + "\n")
+    """Return one SHA-256 per match, separated by newlines."""
+    return Response("\n".join(db.get_job_hashes(job_id)) + "\n")
 
 
 def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:

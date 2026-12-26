@@ -1418,6 +1418,9 @@ def test_a_reader_who_pages_misses_no_match(hunt, monkeypatch):
             after = page.next_cursor
         rest = hunt.db.get_job_matches(job_id, offset=count).matches
         assert rest == seen[count:]
+        hashes = [m["meta"]["sha256"]["display_text"] for m in seen]
+        expected = ("\n".join(hashes) + "\n").encode()
+        assert app.download_hashes(job_id).body == expected
         assert [new["id"] for new in diff] == [match["id"] for match in rest]
         return [match["file"] for match in rest]
 
