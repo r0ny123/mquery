@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from sqlalchemy import BigInteger, and_, any_, literal, or_, true
+from sqlalchemy import BigInteger, and_, any_, func, literal, or_, true
 from sqlmodel import Session, col, select
 
 from . import admission
@@ -55,6 +55,7 @@ def _matches(job: Job) -> Any:
             col(Match.catalog_file_id) == CatalogFile.id,
             and_(
                 col(Match.catalog_file_id).is_(None),
+                func.md5(col(Match.file)) == func.md5(col(CatalogFile.path)),
                 col(Match.file) == CatalogFile.path,
             ),
         ),
