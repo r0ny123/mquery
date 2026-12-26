@@ -1105,6 +1105,8 @@ def candidate_count(
     remaining_ms: Callable[[], Optional[int]] = lambda: None,
     ledger: Ledger = None,
     floor: int = 0,
+    *,
+    submitting: bool = False,
 ) -> Tuple[int, int]:
     """How many files a search of every file scans, the catalog files of
     the active pinned scope, and how many of those the `ledger` answers
@@ -1118,6 +1120,14 @@ def candidate_count(
         session, group=group, floor=floor, last=tail_watermark, pin=pinned_ns
     ).one()
     if not stored or ledger is None:
+        return active, 0
+    if submitting:
+        # Counting and copying stored answers can take a whole select.
+        could_answer = sa_select(col(HuntRange.id)).where(
+            col(HuntRange.agent_group) == group, closed_range(ledger)
+        )
+        if session.scalar(could_answer.limit(1)) is not None:
+            raise TooMany
         return active, 0
     known = session.execute(
         sa_select(func.count()).where(
@@ -1218,6 +1228,11 @@ class Selected(NamedTuple):
     index_bytes: int
     reused: int
     matched: List[int]
+    stream: int = 0
+
+    @property
+    def expected(self) -> int:
+        return self.stream or len(self.ids)
 
 
 def select_small(
@@ -1229,12 +1244,11 @@ def select_small(
     ledger: Ledger,
     most: int,
 ) -> Optional[Selected]:
-    """The candidates select_dataset would list, if there are at most
-    `most` of them and they are found within ADMIT_MS. None leaves the
-    select to a worker, whatever the reason."""
+    """List up to `most` candidates, or count a full scan to stream, within
+    ADMIT_MS. None leaves the select to a worker, whatever the reason."""
     started = monotonic_ns()
     # Import hashes are those of a YARA-X build: a worker knows its own.
-    if scope.tail_watermark is None or ir == ALL or '"imphash ' in ir:
+    if scope.tail_watermark is None or most < 0 or '"imphash ' in ir:
         return None
     index_bytes: List[int] = []
     reused: List[int] = []
@@ -1248,6 +1262,29 @@ def select_small(
 
     session.execute(_TRY, {"ms": ADMIT_MS})
     try:
+        if ir == ALL:
+            # Only a worker may wait for a certificate (see await_close)
+            # or copy an unbounded number of stored matches.
+            if (
+                ledger is not None
+                and session.scalar(text(_UNCERTIFIED), {"plan": ledger[0]})
+                is not None
+            ):
+                return None
+            count, _ = candidate_count(
+                session,
+                group,
+                scope.generation_id,
+                scope.tail_watermark,
+                pinned_ns,
+                remaining_ms,
+                ledger,
+                submitting=True,
+            )
+            remaining_ms()
+            if not count:
+                return None
+            return Selected([], [], monotonic_ns() - started, 0, 0, [], count)
         found = candidate_rows(
             session,
             group,
@@ -1289,13 +1326,15 @@ def select_small(
 # certificate so far: if its row is locked, it is about to get it, and to
 # close its ranges. Only one: to hold a row and wait for the next could
 # deadlock with a certifier of both.
+_UNCERTIFIED = (
+    "SELECT internal_id FROM job WHERE reuse_key = :plan AND status = 'done'"
+    " AND certificate IS NULL AND bytes_scanned > 0 ORDER BY finished DESC LIMIT 1"
+)
 _CLOSING = Prepared(
     "closing",
     # Chosen first: with a LIMIT here, one that has its certificate after the
     # wait would stay locked while Postgres goes on to the next.
-    "SELECT 1 FROM job WHERE internal_id = (SELECT internal_id FROM job"
-    " WHERE reuse_key = :plan AND status = 'done' AND certificate IS NULL"
-    " AND bytes_scanned > 0 ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
+    f"SELECT 1 FROM job WHERE internal_id = ({_UNCERTIFIED}) FOR KEY SHARE",
     first="SELECT set_config('lock_timeout', :wait, true);",
 )
 

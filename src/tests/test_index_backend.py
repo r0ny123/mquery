@@ -2095,6 +2095,8 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
     workers = [threading.Thread(target=hunt.drain)]
     workers[0].start()
     assert storing.wait(30) and seen == paths
+    # Even when the submission could count and start the scan itself.
+    monkeypatch.setattr(dbmodule, "ADMIT_FILES", 1000)
     again = hunt.submit(SCAN_ALL)
     workers.append(threading.Thread(target=hunt.drain))
     workers[1].start()

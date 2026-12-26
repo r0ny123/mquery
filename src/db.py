@@ -3683,8 +3683,8 @@ class Database:
         `yarax_ruleset` too.
 
         With `later`, which takes a call to make once the caller has
-        answered, a select that finds at most ADMIT_FILES candidates is
-        done here: workers get batches to scan, and a search with none is
+        answered, the submission can list up to ADMIT_FILES candidates or
+        start a full scan. Workers get batches to scan, and a search with none is
         done when this returns (its certificate is made `later`).
 
         A search for the sweep lane pins nothing and queues nothing: it
@@ -3789,7 +3789,13 @@ class Database:
                 )
             reuse_seq = None
             found: Dict[str, indexbackend.Selected] = {}
-            if later and lane != lanes.SWEEP and self._narrowed(agents):
+            if (
+                later
+                and lane != lanes.SWEEP
+                and self._narrowed(agents)
+                # A worker advances the watermarks before a full scan.
+                and not (learns and ir == indexbackend.ALL)
+            ):
                 if ledger is not None:
                     # As begin_select reads it.
                     reuse_seq = start.place
@@ -3807,14 +3813,14 @@ class Database:
                     if selected is not None:
                         found[group] = selected
                 if files_limit and files_limit < sum(
-                    len(selected.ids) for selected in found.values()
+                    selected.expected for selected in found.values()
                 ):
                     found = {}  # A worker's select ends it at the limit.
             left = {
                 group
                 for group, scope in pinned.items()
                 if scope.datasets
-                and not (group in found and not found[group].ids)
+                and not (group in found and not found[group].expected)
             }
             # Nothing to scan: the search is over before it is queued.
             over = total and not left
@@ -3847,7 +3853,7 @@ class Database:
                 files_retired=0
                 if waits
                 else sum(a.retired for a in agents.values()),
-                total_files=sum(len(s.ids) for s in found.values()),
+                total_files=sum(s.expected for s in found.values()),
                 candidates_reused=sum(s.reused for s in found.values()),
                 index_bytes=sum(s.index_bytes for s in found.values()),
                 lookup_ns=sum(s.lookup_ns for s in found.values()),
@@ -3896,7 +3902,10 @@ class Database:
                             id=agent.dataset,
                             job_agent_id=agent.binding,
                             dataset_id=dataset,
-                            expected=len(selected.ids) if selected else None,
+                            expected=selected.expected if selected else None,
+                            stream_floor=0
+                            if selected and selected.stream
+                            else None,
                             covered=0,
                         )
                     )
@@ -3927,7 +3936,21 @@ class Database:
                 *ranges,
                 *[f"NOTIFY {jobqueue.CHANNEL}"] * queued,
             )
-            for selected in found.values():
+            for group, selected in found.items():
+                if selected.stream:
+                    # The job is still private. Queue the same first window
+                    # as open_stream, with the select already counted.
+                    obj = session.get_one(Job, internal_id)
+                    stream = session.get_one(JobDataset, agents[group].dataset)
+                    if not self._stream(
+                        session,
+                        obj,
+                        stream,
+                        BATCH_WINDOW,
+                        app_config.queue.job_timeout,
+                        now,
+                    ):
+                        break
                 if selected.matched:
                     matched = col(CatalogFile.id).in_(selected.matched)
                     self._reuse_matches(session, obj, ledger, matched)
