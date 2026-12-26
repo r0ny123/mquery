@@ -2868,6 +2868,16 @@ class Database:
                 step.part % STREAM_REFILL == 0 or dataset.covered == 0
             ):
                 refill = STREAM_REFILL
+                # Part zero can be both the first sample back and a
+                # regular refill. Leave work to scan during the next
+                # refill unless a larger window or a split did so.
+                if (
+                    step.part == 0
+                    and dataset.covered == 0
+                    and step.count <= STREAM_BATCH_FILES
+                    and not rest
+                ):
+                    refill = min(BATCH_WINDOW, 2 * STREAM_REFILL)
             else:
                 refill = 0
             if (

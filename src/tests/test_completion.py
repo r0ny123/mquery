@@ -1096,6 +1096,35 @@ def test_long_stream_queues_enough_for_every_worker(
     assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
+@pytest.mark.parametrize("known", [False, True])
+def test_workers_keep_scanning_while_the_next_refill_is_in_flight(
+    hunt, monkeypatch, known
+):
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 4)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_MOST_FILES", 6)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    if known:
+        monkeypatch.setattr(dbmodule.reuse, "raw_reach", lambda *_: 10**9)
+    hunt.files("a", 100)
+    job_id = hunt.submit()
+    hunt.run_one()  # Select.
+    initial = [6] * 8 if known else [4] * 4
+    assert [s.count for s in hunt.steps(job_id, "queued")] == initial
+    for _ in range(4):
+        hunt.run_one()  # Part zero finishes first.
+    slow = hunt.lease()
+    assert slow.part == 4
+    for _ in range(3):
+        hunt.run_one()
+    assert [s.count for s in hunt.steps(job_id, "queued")] == [6] * 4
+    hunt.run(slow)
+    hunt.drain()
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+    assert hunt.db.get_job(job_id).status == JobStatus.done
+
+
 def test_kept_hashes_are_read_for_the_large_files(hunt, monkeypatch, tmp_path):
     """Of a batch of any size."""
     monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 60)
