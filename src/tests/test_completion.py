@@ -121,11 +121,10 @@ def hunt(database_url, monkeypatch, tmp_path):
     def inline(job, files, records, next_file):
         """The scan process's work, done in this process."""
         state = scanworker.ProcessState(db)
-        return scanworker.ScanResults(
-            scanworker.settle(
-                scanworker.scan_batch(state, job, files, records)
-            )
-        )
+        reply = scanworker.scan_batch(state, job, files, records)
+        results = scanworker.ScanResults(scanworker.settle(reply))
+        results.clean = reply[5]
+        return results
 
     monkeypatch.setattr(scanworker, "run", inline)
 
@@ -987,13 +986,13 @@ def test_batches_of_a_stream_get_smaller_towards_the_end():
     assert sizes(10**6, 4, 3, 0) == [400] * 3  # not measured yet
     assert sizes(10**6, 4, 3, 10) == [400] * 3  # a cold disk
     assert sizes(10**6, 4, 2, 2000.5) == [2000] * 2
-    assert sizes(10**6, 4, 1, 10**9) == [dbmodule.SWEEP_BATCH_FILES]
+    assert sizes(10**6, 4, 1, 10**9) == [dbmodule.STREAM_MOST_FILES]
     assert sizes(8000, 4, 8, 2000) == [
         *(2000, 1500, 1125, 843, 633),
         *(500, 500, 500),
     ]
     assert sizes(1000, 4, 6, 0) == [250, 187, 140, 105, 100, 100]
-    assert sizes(10, 4, 1, 10**9) == [dbmodule.SWEEP_BATCH_FILES // 4]
+    assert sizes(10, 4, 1, 10**9) == [dbmodule.STREAM_MOST_FILES // 4]
 
 
 @pytest.mark.parametrize("large", [False, True])
@@ -1077,6 +1076,25 @@ def test_later_search_gets_workers_before_an_earlier_one_drains(
     assert hunt.db.get_job(second).status == JobStatus.done
     last_of_first = len(order) - 1 - order[::-1].index(first)
     assert order.index(second) < 4 < last_of_first
+
+
+def test_a_search_goes_before_the_waiting_batches_of_a_full_scan(hunt):
+    """Those queued ahead for the workers, up to a second before it."""
+    hunt.files("a", 500)
+    now = int(time.time())
+    move_clock(hunt.db.engine, lambda _: now)
+    full = hunt.submit()
+    hunt.run_one()
+    assert len([s for s in hunt.steps(full) if s.state == "queued"]) > 1
+    search = hunt.submit()
+    with hunt.db.engine.begin() as conn:  # Sent in the same second.
+        same = text("UPDATE jobdelivery SET queued_at = :now WHERE part < 0")
+        conn.execute(same, {"now": now})
+    order = []
+    while claim := hunt.lease():
+        order.append(claim.job.id)
+        hunt.run(claim)
+    assert order[:3] == [search, full, full]
 
 
 # Several workers at once, for real: Postgres hands each step to one of

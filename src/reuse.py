@@ -24,7 +24,7 @@ from sqlmodel import Session, col
 from .config import app_config
 from .lib import filerecord, indexbackend, yarax
 from .lib.paths import fs_path
-from .lib.prepared import Prepared
+from .lib.prepared import BY_INDEX, Prepared
 from .metadata import changed_since
 from .models.huntrange import HuntMatch, HuntRange
 from .models.job import Job
@@ -254,7 +254,7 @@ def _earlier() -> Any:
     )
 
 
-_EARLIER = Prepared("earlier", _earlier())
+_EARLIER = Prepared("earlier", _earlier(), first=BY_INDEX)
 
 
 def earlier(

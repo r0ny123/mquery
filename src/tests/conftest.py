@@ -9,7 +9,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
+from contextlib import contextmanager
 
+from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 import pytest
 from sqlalchemy import create_engine, event, text
 
@@ -145,6 +148,41 @@ def move_clock(engine, moved):
         return statement, params
 
     event.listen(engine, "before_cursor_execute", asked, retval=True)
+
+
+@contextmanager
+def rows_read(engine):
+    """The rows of each table that `engine` reads in the meantime, by
+    transactions that do not fail."""
+    before, read = {}, Counter()
+
+    def rows(raw):
+        with raw.cursor() as cursor:
+            cursor.execute(
+                "SELECT relname, seq_tup_read + coalesce(idx_tup_fetch, 0)"
+                " FROM pg_stat_xact_user_tables"
+            )
+            return Counter(dict(cursor.fetchall()))
+
+    def begin(conn):
+        raw = conn.connection.driver_connection
+        before[raw] = rows(raw)
+
+    def end(conn):
+        raw = conn.connection.driver_connection
+        start = before.pop(raw, None)
+        failed = raw.info.transaction_status == TRANSACTION_STATUS_INERROR
+        if start is not None and not failed:
+            read.update(rows(raw) - start)
+
+    hooks = ("begin", begin), ("commit", end), ("rollback", end)
+    for name, hook in hooks:
+        event.listen(engine, name, hook)
+    try:
+        yield read
+    finally:
+        for name, hook in hooks:
+            event.remove(engine, name, hook)
 
 
 def reset_database(engine):

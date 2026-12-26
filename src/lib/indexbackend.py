@@ -1273,27 +1273,29 @@ def select_small(
     )
 
 
-# The last search of the plan to finish without a certificate so far: if its
-# row is locked, it is about to get it, and to close its ranges. Only one: to
-# hold a row and wait for the next could deadlock with a certifier of both.
+# The last search of the plan that scanned files and finished without a
+# certificate so far: if its row is locked, it is about to get it, and to
+# close its ranges. Only one: to hold a row and wait for the next could
+# deadlock with a certifier of both.
 _CLOSING = Prepared(
     "closing",
     # Chosen first: with a LIMIT here, one that has its certificate after the
     # wait would stay locked while Postgres goes on to the next.
     "SELECT 1 FROM job WHERE internal_id = (SELECT internal_id FROM job"
     " WHERE reuse_key = :plan AND status = 'done' AND certificate IS NULL"
-    " ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
-    first="SET LOCAL lock_timeout = '10s';",
+    " AND bytes_scanned > 0 ORDER BY finished DESC LIMIT 1) FOR KEY SHARE",
+    first="SELECT set_config('lock_timeout', :wait, true);",
 )
 
 
-def await_close(session: Session, job: Job) -> None:
-    """Before a search of every file fixes what it takes over: wait for the
-    ranges of its plan that are about to close (see Database._certify). To
-    scan the files again takes longer, for this search and for others."""
+def await_close(session: Session, job: Job, seconds: float) -> None:
+    """Before a search of every file fixes what it takes over: wait, not
+    longer than some `seconds`, for the ranges of its plan that are about to
+    close (see Database._certify). To scan the files again takes longer, for
+    this search and for others."""
     if job.reuse_key and job.reuse_seq is None:
         try:
-            _CLOSING(session, plan=job.reuse_key)
+            _CLOSING(session, plan=job.reuse_key, wait=f"{seconds}s")
         except OperationalError:
             logging.info("Not waiting any longer for a range to close")
         session.rollback()
@@ -1418,7 +1420,7 @@ def select_dataset(
         ).one()
         floor = floor or 0
         if ir == ALL and not blind:
-            await_close(session, job)
+            await_close(session, job, min(30, claim.timeout / 2))
         if not begin_select(session, agent.db, claim, binding, blind):
             return
         ledger = search_ledger(session, job, binding)

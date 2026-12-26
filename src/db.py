@@ -105,7 +105,7 @@ from .lib.paths import (
     encodable,
     fs_path,
 )
-from .lib.prepared import Prepared, at_once
+from .lib.prepared import BY_INDEX, Prepared, at_once
 from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
@@ -150,14 +150,10 @@ def job_matches_query(
     keep: Optional[workbench.MatchFilter] = None,
     last: Optional[int] = None,
 ):
-    query = select(Match).where(Match.job == job)
-    if keep is not None:
-        query = workbench.narrowed(query, job, keep)
-    if after is not None:
-        query = query.where(col(Match.id) > after)
+    keep = keep or workbench.MatchFilter()
+    query = workbench.narrowed(select(Match), job, keep, after=after or 0)
     if last is not None:
         query = query.where(col(Match.id) <= last)
-    query = query.order_by(col(Match.id))
     if offset:
         query = query.offset(offset)
     if limit:
@@ -201,8 +197,10 @@ STREAM_BATCH_BYTES = 16 << 20
 # Once some are scanned, a batch of a full scan takes the files and bytes
 # that this many nanoseconds are enough for, if that is more: small files in
 # the page cache are read at 20,000 a second and more, those on a cold disk
-# at 100.
+# at 100. STREAM_MOST_FILES of a known verdict take a worker that long, much
+# of it outside the scan.
 STREAM_BATCH_NS = 100 * 10**6
+STREAM_MOST_FILES = 1 << 13
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
 # get smaller, down to SWEEP_MIN_FILES, so the workers finish together
@@ -255,7 +253,7 @@ def stream_batch_files(
     files to go, of which STREAM_BATCH_NS are enough for `files` (0: not
     known yet). Towards the end they get smaller, so the workers finish
     together."""
-    measured = min(SWEEP_BATCH_FILES, int(files))
+    measured = min(STREAM_MOST_FILES, int(files))
     most = max(STREAM_BATCH_FILES, measured)
     least = max(BATCH_SIZE, measured // 4)
     sizes: List[int] = []
@@ -413,9 +411,11 @@ ADD_MATCHES = Prepared(
         FROM huntmatch k JOIN catalogfile c ON c.id = k.catalog_file_id
         WHERE m.range_id IS NOT NULL
             AND k.range_id = m.range_id AND k.catalog_file_id = m.file_id
+        OFFSET 0  -- One by one.
     ) AS h ON true
     ON CONFLICT DO NOTHING
     """,
+    first=BY_INDEX,
 )
 
 
@@ -490,6 +490,9 @@ CERTIFY = Prepared(
     ), judged AS (
         SELECT r.id, r.job_id, r.agent_group, r.last_id,
             coalesce(b.reuse_floor, 0) AS floor,
+            -- Then all matches are of its files.
+            (SELECT count(*) = 1 FROM jobagent
+             WHERE job_id = r.job_id) AS alone,
             d.plain AND NOT EXISTS (
                 SELECT 1 FROM match
                 WHERE job_id = r.job_id AND catalog_file_id IS NULL
@@ -529,12 +532,13 @@ CERTIFY = Prepared(
         WHERE r.job_id = ANY(CAST(:works AS int[])) AND NOT r.closed
     ), filled AS (
         INSERT INTO huntmatch (range_id, catalog_file_id, rules, context, meta)
-        SELECT r.id, c.id, m.matches, m.context, m.meta
-        FROM judged r JOIN match m ON m.job_id = r.job_id
-        JOIN catalogfile c
-            ON c.id = m.catalog_file_id AND c.agent_group = r.agent_group
-            AND c.id > r.floor AND c.id <= r.last_id
-        WHERE r.whole
+        SELECT r.id, m.catalog_file_id, m.matches, m.context, m.meta
+        FROM judged r JOIN match m
+            ON m.job_id = r.job_id AND m.catalog_file_id > r.floor
+            AND m.catalog_file_id <= r.last_id
+        WHERE r.whole AND (r.alone OR r.agent_group = (
+            SELECT agent_group FROM catalogfile WHERE id = m.catalog_file_id
+        ))
     ), dropped AS (
         DELETE FROM huntrange
         WHERE id IN (SELECT id FROM judged WHERE NOT whole)
@@ -922,7 +926,7 @@ ENDED = Prepared(
     .where(text("job.status = 'done'"), text("job.certificate IS NULL"))
     .options(*_DEFERRED_JOB_COLUMNS, defer(YaraxJob.translation))
     .with_for_update(of=Job),
-    first="SET LOCAL plan_cache_mode = force_generic_plan;",
+    first=f"SET LOCAL plan_cache_mode = force_generic_plan; {BY_INDEX}",
 )
 
 # Seconds between two rounds of certificates for a burst of searches.
@@ -2388,7 +2392,7 @@ class Database:
         ahead = reuse.raw_reach(session, job, ledger, group)
         if ahead and ahead > (dataset.stream_next or 0):
             # Few files of these are scanned, unless they changed.
-            pace = SWEEP_BATCH_FILES, SWEEP_BATCH_BYTES
+            pace = max(pace[0], SWEEP_BATCH_FILES), SWEEP_BATCH_BYTES
         if not job.candidates_reused:
             ledger = None  # It answers none of these files.
         if job.shared_sweep:
@@ -2464,7 +2468,8 @@ class Database:
                     count=count,
                     timeout=timeout,
                     state=QUEUED,
-                    queued_at=now,
+                    # A search submitted within the second goes first.
+                    queued_at=now if follow else now + 1,
                     attempts=0,
                     start_offset=position,
                     end_offset=position + count,
@@ -4244,10 +4249,10 @@ class Database:
         """Return (sha256, raw_path) pairs for every match in `job_id`."""
         with self.session() as session:
             job = self.__get_job(session, job_id)
+            every = workbench.MatchFilter()
+            query = select(Match.meta, Match.file)
             rows = session.exec(
-                select(Match.meta, Match.file)
-                .where(Match.job_id == job.internal_id)
-                .order_by(col(Match.id))
+                workbench.narrowed(query, job, every, after=0)
             ).all()
             return [
                 (meta["sha256"]["display_text"], path) for meta, path in rows

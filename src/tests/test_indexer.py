@@ -179,11 +179,10 @@ def ursadb_env(pg_database_url, monkeypatch, tmp_path):
 
     def inline(job, files, records, next_file):
         state = scanworker.ProcessState(db)
-        return scanworker.ScanResults(
-            scanworker.settle(
-                scanworker.scan_batch(state, job, files, records)
-            )
-        )
+        reply = scanworker.scan_batch(state, job, files, records)
+        results = scanworker.ScanResults(scanworker.settle(reply))
+        results.clean = reply[5]
+        return results
 
     monkeypatch.setattr(scanworker, "run", inline)
     db.register_active_agent("default", {}, [])

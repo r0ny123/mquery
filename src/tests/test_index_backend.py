@@ -447,7 +447,7 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
         state = scanworker.ProcessState(db)
         reply = scanworker.scan_batch(state, job, files, records)
         results = scanworker.ScanResults(scanworker.settle(reply))
-        results.exact, results.told = reply[3:]
+        results.exact, results.told, results.clean = reply[3:]
         return results
 
     monkeypatch.setattr(scanworker, "run", inline)
@@ -508,6 +508,108 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     db.engine.dispose()
 
 
+@pytest.mark.parametrize("stored", (False, True))
+def test_a_long_history_slows_no_search_down(
+    ursadb_hunt, fake_ursadb, monkeypatch, stored
+):
+    """Postgres keeps the plans that it made while the tables were small."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(indexbackend, "COUNT_STEP", 1)
+    ids, (path, *_) = hunt.add_files(
+        [("a", b"HIT")] + [(f"b{n}", b"no") for n in range(2000)], stored
+    )
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    fake_ursadb.select = lambda *_: (ids[:2], True)
+    time.sleep(0.05)
+
+    @event.listens_for(db.engine, "begin")
+    def keep_the_first_plan(conn):  # As after some searches.
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+
+    def search(name):
+        for _ in range(2):  # Again takes over what the first found.
+            job_id = hunt.submit(RULE.replace("rule r", f"rule {name}"))
+            hunt.drain()
+            assert hunt.matched(job_id) == {path}
+            assert db.get_job(job_id).certificate["coverage_ok"]
+
+    search("a")
+    with db.engine.begin() as conn:
+        conn.execute(text("ANALYZE"))
+    search("b")
+    with db.engine.begin() as conn:
+        for add in (
+            "huntmatch SELECT id, n, '{}', '{}', '{}'",
+            "match (job_id, file, context)"
+            " SELECT job_id, CAST('f' || n AS bytea), '{}'",
+        ):
+            conn.execute(
+                text(
+                    f"INSERT INTO {add} FROM huntrange,"
+                    " generate_series(10, 2000) AS n"
+                )
+            )
+    with conftest.rows_read(db.engine) as read:
+        search("c")
+    assert max(read.values()) < 1000, read
+
+
+@pytest.mark.parametrize("wrong", (None, "twice", "foreign", "hidden"))
+def test_batches_of_two_groups_may_overlap(
+    ursadb_hunt, fake_ursadb, monkeypatch, wrong
+):
+    """The certificate names each file once, in order, and each group's
+    range gets that group's matches. It does not cover the search when a
+    file is in two batches, or in one of the other group, nor when the one
+    makes up for the other."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    db.register_active_agent("other", {}, [])
+    root, ids = hunt.segment("s", []).parent, {"default": [], "other": []}
+    for n, group in enumerate([*ids] * 3):
+        (root / f"f{n}").write_bytes(b"HIT" if n < 4 else b"no")
+        ids[group] += db.register_catalog_files(group, [str(root / f"f{n}")])
+    for group, own in ids.items():
+        db.publish_generation(group, own[-1], [hunt.segment(group, own)])
+    time.sleep(0.05)
+    evidence, exact = huntcertificate.scope_evidence, []
+
+    def tampered(session, work):
+        batches = session.exec(
+            select(JobDelivery).where(JobDelivery.part == 0)
+        )
+        first, second = batches.all()
+        mine = first.candidate_ids
+        if wrong == "hidden":
+            first.candidate_ids = [*mine[:2], 10**9]
+            again = first.model_dump(exclude={"id", "candidate_ids", "part"})
+            again = JobDelivery(**again, candidate_ids=mine[:1], part=1)
+            session.add(again)
+        elif wrong:
+            first.candidate_ids = second.candidate_ids
+        if wrong == "foreign":
+            second.candidate_ids = mine
+        session.flush()
+        found = evidence(session, work)
+        exact.append(found.exact_candidates)
+        return found
+
+    monkeypatch.setattr(huntcertificate, "scope_evidence", tampered)
+    search = hunt.submit(SCAN_ALL)
+    for group in ids:
+        while (claim := db.lease(group)) is not None:
+            tasks.run_claim(db, group, claim)
+    record = db.get_job(search).certificate
+    assert exact == [not wrong] and record["coverage_ok"] == (not wrong)
+    assert record["candidate_count"] == (3 if wrong == "twice" else 6)
+    if not wrong:
+        every = sorted(ids["default"] + ids["other"])
+        digest = huntcertificate.candidate_digest(every)
+        assert record["candidate_digest"] == digest
+        assert ledger(db, search) == [
+            (own[-1], True, own[:2]) for own in ids.values()
+        ]
+
+
 def test_finished_hunt_certificate_replays_its_pinned_coverage(
     ursadb_hunt, fake_ursadb, monkeypatch
 ):
@@ -533,7 +635,7 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
     )
     fake_ursadb.select = lambda *args: ([ids[0]], True)
     job_id = ursadb_hunt.submit(full_run=True)
-    monkeypatch.setattr(huntcertificate, "DIGEST_IDS", 1)
+    monkeypatch.setattr(huntcertificate, "MANY_IDS", 1)
     assert indexer.recheck_raw(db, "default", ids[-1], 10) == 0
     ursadb_hunt.drain()
     detail = app.job_info(job_id)
@@ -1394,9 +1496,11 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(ursadb_hunt, fake_ursadb):
     """What a search reads is the files' size on disk (a stored sample
     compressed), apart from the bytes it scans (decoded)."""
     padding = b"x" * 5000
-    ids, paths = ursadb_hunt.add_files([("a", b"HIT a" + padding)])
+    ids, paths = ursadb_hunt.add_files(
+        [("a", b"HIT a" + padding), ("c", b"no" + padding)]
+    )
     more, stored = ursadb_hunt.add_files(
-        [("b", b"HIT b" + padding)], stored=True
+        [("b", b"HIT b" + padding), ("d", b"no" + padding)], stored=True
     )
     ursadb_hunt.db.publish_generation(
         "default", more[-1], [ursadb_hunt.segment("g1", ids + more)]
@@ -1405,11 +1509,11 @@ def test_a_hunt_records_the_bytes_it_read_from_disk(ursadb_hunt, fake_ursadb):
     ursadb_hunt.drain()
     detail = ursadb_hunt.db.get_job_detail(job_id)
     assert detail.status == JobStatus.done and detail.files_matched == 2
-    compressed = Path(stored[0]).stat().st_size
-    on_disk = Path(paths[0]).stat().st_size + compressed
+    compressed = sum(Path(path).stat().st_size for path in stored)
+    on_disk = sum(Path(path).stat().st_size for path in paths) + compressed
     assert compressed < 1000
     assert detail.accounting.bytes_read == on_disk
-    assert detail.accounting.bytes_scanned == 2 * len(b"HIT a" + padding)
+    assert detail.accounting.bytes_scanned == 2 * (5 + 2 + 2 * 5000)
     assert detail.accounting.bytes_read < detail.accounting.bytes_scanned
 
 
@@ -1852,6 +1956,33 @@ def test_a_repeated_full_scan_is_read_to_its_end(
         assert len(parts) == batches
 
 
+def test_batches_of_a_repeat_grow_with_their_speed(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule.Database, "_live_workers", lambda *_: 1)
+    ids, _ = hunt.add_files([(f"f{i}", b"no") for i in range(120)])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    hunt.submit(SCAN_ALL)
+    hunt.drain()
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    job = db.get_job(hunt.submit(SCAN_ALL))
+    hunt.drain()
+    with db.session() as session:
+        counts = session.exec(
+            select(JobDelivery.count)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(JobDelivery.part >= 0)
+            .order_by(col(JobDelivery.part))
+        ).all()
+    assert counts[:6] == [4] * 6 and sum(counts) == 120
+    assert max(counts) > 20
+    assert db.get_job(job.id).certificate["coverage_ok"]
+
+
 def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
     """A closed range has every answer of a search sent again, so another
     copy of its matches is not kept. A search leaves a range of its own when
@@ -1893,12 +2024,15 @@ def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
         assert search() == (found, [])
 
 
-@pytest.mark.parametrize("patience", ("10s", "50ms"))
+@pytest.mark.parametrize("waited", (True, False))
 def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
-    ursadb_hunt, fake_ursadb, monkeypatch, patience
+    ursadb_hunt, fake_ursadb, monkeypatch, waited
 ):
     """Sent while the certificate of the first is being stored, it takes
-    over the verdicts then. When that takes too long, it scans the files."""
+    over the verdicts then. When that takes too long, half the time that the
+    step has, it scans the files."""
+    queue = type(config.app_config.queue)
+    monkeypatch.setattr(queue, "job_timeout", 10**6 if waited else 20)
     hunt, db = ursadb_hunt, ursadb_hunt.db
     ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
@@ -1912,9 +2046,13 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
         return store(*args, **values)
 
     monkeypatch.setattr(dbmodule, "CERTIFY", slowly)
-    waiting = indexbackend._CLOSING
-    run = waiting.run.replace("10s", patience)
-    monkeypatch.setattr(waiting, "run", run)
+    wait, waits = indexbackend.await_close, []
+
+    def shortly(session, job, seconds):
+        waits.append(seconds)
+        wait(session, job, seconds if waited else 0.05)
+
+    monkeypatch.setattr(indexbackend, "await_close", shortly)
     first = hunt.submit(SCAN_ALL)
     workers = [threading.Thread(target=hunt.drain)]
     workers[0].start()
@@ -1927,7 +2065,7 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
     go.set()
     for worker in workers:
         worker.join(30)
-    waited = patience == "10s"
+    assert waits == [30 if waited else 10] * 2
     assert selected == (not waited)
     assert seen == paths * (1 if waited else 2)
     assert db.get_job(again).status == JobStatus.done
@@ -1953,7 +2091,7 @@ def test_a_repeat_that_waits_for_a_close_holds_no_lock(
         session.execute(lock, {"id": last})
         job = repeat.exec(select(Job).where(Job.id == again)).one()
         waiting = threading.Thread(
-            target=indexbackend.await_close, args=(repeat, job)
+            target=indexbackend.await_close, args=(repeat, job, 30)
         )
         waiting.start()
         _wait_for_blocked(session, waiting)
@@ -1980,7 +2118,7 @@ def test_a_repeat_waits_for_one_close_only(ursadb_hunt, fake_ursadb):
         b.execute(lock, {"id": first})
         job = repeat.exec(select(Job).where(Job.id == again)).one()
         waiting = threading.Thread(
-            target=indexbackend.await_close, args=(repeat, job)
+            target=indexbackend.await_close, args=(repeat, job, 30)
         )
         waiting.start()
         _wait_for_blocked(a, waiting)
@@ -1994,6 +2132,32 @@ def test_a_repeat_waits_for_one_close_only(ursadb_hunt, fake_ursadb):
         b.rollback()
         waiting.join(30)
     assert not waited
+
+
+def test_a_repeat_waits_for_no_other_repeat(ursadb_hunt, fake_ursadb):
+    """One that scanned nothing adds nothing to the ledger."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    time.sleep(0.05)
+    for _ in range(2):
+        last = hunt.submit(SCAN_ALL)
+        hunt.drain()
+    assert db.get_job(last).bytes_scanned == 0
+    again = hunt.submit(SCAN_ALL)
+    with db.session() as holder, db.session() as repeat:
+        holder.execute(
+            text("UPDATE job SET certificate = NULL WHERE id = :id"),
+            {"id": last},
+        )
+        holder.commit()
+        holder.execute(
+            text("SELECT 1 FROM job WHERE id = :id FOR UPDATE"), {"id": last}
+        )
+        job = repeat.exec(select(Job).where(Job.id == again)).one()
+        started = time.monotonic()
+        indexbackend.await_close(repeat, job, 10)
+        assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize("lost", ["one", "all"])

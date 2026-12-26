@@ -18,6 +18,7 @@ from .. import app, scanworker, workbench
 from ..lib import yarax
 from ..models.job import Job
 from ..workbench import MatchFilter, TagRequest, as_csv
+from .conftest import rows_read
 from .test_completion import REAL_SCAN, hunt  # noqa: F401
 
 RULE = 'rule hit { strings: $a = "candidate" condition: $a }'
@@ -207,3 +208,31 @@ def test_stalled_exports_hold_their_own_connections(
     for stream in streams:
         with pytest.raises(httpx.RemoteProtocolError):
             list(stream)
+
+
+def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F811
+    """However many came before, and whatever Postgres knows of them."""
+    (tmp_path / "a").write_bytes(b"")
+    hunt.datasets["a"].append(str(tmp_path / "a"))
+    db, jobs = hunt.db, [hunt.submit(f"{RULE} // {n}") for n in range(3)]
+    with db.engine.begin() as conn:
+        for job_id in jobs[-1:] + jobs[:-1]:
+            conn.execute(
+                text(
+                    "INSERT INTO match (job_id, file, context, matches)"
+                    " SELECT internal_id, CAST('f' || n AS bytea), '{}',"
+                    " ARRAY[repeat('r', 1000)]"
+                    " FROM job, generate_series(1, 2000) AS n WHERE id = :id"
+                ),
+                {"id": job_id},
+            )
+        conn.execute(text("ANALYZE match"))
+    for job_id in jobs:
+        with rows_read(db.engine) as read:
+            page = db.get_job_matches(job_id, limit=50)
+            after = db.get_job_matches(
+                job_id, limit=50, after=page.next_cursor
+            )
+        files = [m["file"] for m in page.matches + after.matches]
+        assert files == [f"f{n}" for n in range(1, 101)]
+        assert read["match"] < 200

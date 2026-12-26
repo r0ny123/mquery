@@ -3,6 +3,7 @@ from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 from time import monotonic_ns
 import logging
+import gc
 from contextlib import contextmanager
 from sqlalchemy.exc import DBAPIError, NoResultFound
 
@@ -388,7 +389,8 @@ def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
     matches = []
     exceptions: List[List[Any]] = []
     outcomes: Counter[str] = Counter()
-    filtered = errored = timeouts = scanned_bytes = read_bytes = 0
+    filtered = errored = timeouts = 0
+    scanned_bytes, read_bytes = results.clean
     for cid, (name, outcome, row) in zip(ids, results, strict=True):
         outcomes[outcome.kind if outcome else FILTERED] += 1
         read_bytes += outcome.disk if outcome else 0
@@ -481,4 +483,5 @@ def serve(group: str, last_lane: int = lanes.LAST_LANE) -> None:
     of that lane and the ones before."""
     db = Database()
     scanworker.start()
+    gc.freeze()  # What is loaded by now stays: 50 ms to look through.
     jobqueue.serve(db.engine, lambda: work_once(db, group, last_lane))

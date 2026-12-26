@@ -10,7 +10,15 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, exists, func, literal, literal_column, select
+from sqlalchemy import (
+    delete,
+    exists,
+    func,
+    literal,
+    literal_column,
+    select,
+    tuple_,
+)
 from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.orm import aliased
 from sqlmodel import col
@@ -67,14 +75,31 @@ class TagRequest(MatchFilter):
     remove: bool = False
 
 
+def by_id(query: Any, job_id: Any, after: int) -> Any:
+    """`query` over the matches of one search with a higher id than `after`,
+    in that order: a range of ix_match_job_id, the only index that has it.
+    For the first few of one job_id, Postgres may read all matches by id,
+    those of every earlier search too."""
+    of, id = col(Match.job_id), col(Match.id)
+    later = tuple_(of, id) > tuple_(job_id, literal(after))
+    return query.where(later, of <= job_id).order_by(of, id)
+
+
 def narrowed(
-    query: Any, job: Job, keep: MatchFilter, sizes: bool = False
+    query: Any,
+    job: Job,
+    keep: MatchFilter,
+    sizes: bool = False,
+    after: Optional[int] = None,
 ) -> Any:
     """`query` over the job's matches the filter keeps, joined with their
-    catalog files when it reads them (`sizes`)."""
-    query = query.select_from(Match).where(
-        col(Match.job_id) == job.internal_id
-    )
+    catalog files when it reads them (`sizes`). With `after`, those with a
+    higher id, by id."""
+    query = query.select_from(Match)
+    if after is None:
+        query = query.where(col(Match.job_id) == job.internal_id)
+    else:
+        query = by_id(query, job.internal_id, after)
     if sizes or keep.size:
         query = query.outerjoin(
             CatalogFile, col(CatalogFile.id) == col(Match.catalog_file_id)
@@ -189,7 +214,7 @@ def batches(
         col(Match.matches),
         TAGS,
     )
-    query = narrowed(columns, job, keep, True).order_by(col(Match.id))
+    query = narrowed(columns, job, keep, True, after=0)
     failed = 0
     with connection, connection.begin():
         connection.exec_driver_sql(

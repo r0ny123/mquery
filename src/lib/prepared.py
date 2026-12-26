@@ -12,6 +12,10 @@ from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
 PLAIN = {"no_parameters": True}  # A "%" is one.
+# To run `first` where a few rows of a large table are looked up: Postgres
+# keeps a plan that reads all of it if the table was small when it made the
+# plan. Without an index, a statement seems dear enough then to compile it.
+BY_INDEX = "SET LOCAL enable_seqscan = off; SET LOCAL jit = off;"
 
 
 class Prepared:

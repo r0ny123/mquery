@@ -11,7 +11,8 @@ import re
 import secrets
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
-from sqlalchemy import text
+from sqlalchemy import literal, text
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from . import admission, lanes, reuse, sweep, webhooks
@@ -24,6 +25,7 @@ from .models.jobagent import JobAgent
 from .models.jobdataset import JobDataset, JobDelivery
 from .models.livehunt import Livehunt, LivehuntVersion
 from .models.match import Match, NewMatch, match_rows
+from .workbench import by_id
 
 LIVEHUNT_LOCK = 0x4C48554E  # "LHUN"
 _T = TypeVar("_T")
@@ -443,9 +445,8 @@ def get_matches(
     """Livehunt matches in id order, after the id `after`. With `owner`,
     only the rules of the rule sets that `owner` has now."""
     with db.session() as session:
-        q = select(Match, LivehuntVersion.version).join(
-            LivehuntVersion, col(LivehuntVersion.job_id) == Match.job_id
-        )
+        # The next of each version, then of all.
+        q: Any = by_id(select(Match), LivehuntVersion.job_id, after or 0)
         mine: Tuple[str, ...] = ("",)
         if owner is not None:
             latest = _latest(session)
@@ -461,11 +462,12 @@ def get_matches(
                     " WHERE split_part(r, ':', 1) = ANY(:owned))"
                 ).bindparams(owned=owned)
             )
+        match = aliased(Match, q.limit(limit).lateral())
+        q = select(match, LivehuntVersion.version)
+        q = q.select_from(LivehuntVersion).join(match, literal(True))
         if version is not None:
             q = q.where(LivehuntVersion.version == version)
-        if after is not None:
-            q = q.where(col(Match.id) > after)
-        rows = session.exec(q.order_by(col(Match.id)).limit(limit)).all()
+        rows = session.exec(q.order_by(match.id).limit(limit)).all()
         items = [
             {
                 "id": m.id,
@@ -499,7 +501,10 @@ def ensure(
         .where(CatalogFile.agent_group == group)
         .where(col(CatalogFile.id) > JobDataset.stream_next)
         .where(col(CatalogFile.retired_ns).is_(None))
-        .exists()
+        # In order: for any one, Postgres would read all files that there are.
+        .order_by(col(CatalogFile.id))
+        .limit(1)
+        .scalar_subquery()
     )
     found = session.exec(
         select(Livehunt, JobDataset, JobAgent, new)
@@ -508,8 +513,8 @@ def ensure(
         .where(Livehunt.agent_group == group)
     ).one_or_none()
     if found is not None:
-        _, dataset, binding, waiting = found
-        return (dataset, binding) if waiting else None
+        _, dataset, binding, first = found
+        return (dataset, binding) if first is not None else None
     agent = session.exec(
         select(AgentGroup).where(AgentGroup.name == group)
     ).one_or_none()
