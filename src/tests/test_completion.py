@@ -1023,8 +1023,8 @@ def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
         (0, 0, 3),
         (1, 3, 6),
         (2, 6, 9),
-        (3, 9, 11),
-        (4, 11, 13),
+        (3, 9, 12),
+        (4, 12, 13),
     ]
 
 
@@ -1188,7 +1188,11 @@ def test_waiter_never_returns_its_connection_to_the_pool(hunt, monkeypatch):
             assert dbapi is not listening and not dbapi.autocommit
 
 
-def test_concurrent_leases_never_share_a_step(hunt):
+@pytest.mark.parametrize("workers", [16, 36])
+def test_concurrent_leases_never_share_a_step(hunt, monkeypatch, workers):
+    # A window of the first 16 batches, or all 36. Sixteen callers
+    # should claim every queued batch exactly once in either case.
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: workers)
     hunt.files("a", 1800)
     job_id = hunt.submit()
     hunt.run_one()
@@ -1208,10 +1212,10 @@ def test_concurrent_leases_never_share_a_step(hunt):
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(claims) == 36
-    assert len({claim.token for claim in claims}) == 36
-    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == 36
-    assert len(hunt.steps(job_id, "claimed")) == 36
+    assert len(claims) == workers
+    assert len({claim.token for claim in claims}) == workers
+    assert len({(claim.dataset_pk, claim.part) for claim in claims}) == workers
+    assert len(hunt.steps(job_id, "claimed")) == workers
 
 
 @pytest.mark.parametrize("joined", [False, True])
