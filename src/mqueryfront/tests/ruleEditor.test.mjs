@@ -391,6 +391,17 @@ test("leaving a search while the page loads stops its polling", async () => {
     assert.deepEqual(polls, []);
 });
 
+test("late facets do not replace the counts of a different search", async () => {
+    const { page, asked } = pollingPage();
+    const pending = page.loadFacets();
+    const previous = page.props;
+    page.props = { ...previous, params: { hash: "another" } };
+    page.componentDidUpdate(previous);
+    asked[0]({ data: { total: 7 } });
+    await pending;
+    assert.equal(page.state.facets, null);
+});
+
 test("an overtaken poll of the job does not start a second one", async () => {
     const { page, asked, polls } = pollingPage();
     const first = page.trackJob(); // Still loading when kept live:

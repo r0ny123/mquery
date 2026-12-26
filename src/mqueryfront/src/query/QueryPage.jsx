@@ -214,10 +214,13 @@ class QueryPageInner extends Component {
     }
 
     async loadFacets() {
+        const hash = this.queryHash;
         const response = await this.latestFacets(() =>
-            api.get(`/facets/${this.queryHash}`, this.state.keep),
+            api.get(`/facets/${hash}`, this.state.keep),
         );
-        if (response !== undefined) this.setState({ facets: response.data });
+        if (response !== undefined && hash === this.queryHash) {
+            this.setState({ facets: response.data });
+        }
     }
 
     async submitJob(method) {
