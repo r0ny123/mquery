@@ -2024,12 +2024,15 @@ def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
         assert search() == (found, [])
 
 
-@pytest.mark.parametrize("patience", ("10s", "50ms"))
+@pytest.mark.parametrize("waited", (True, False))
 def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
-    ursadb_hunt, fake_ursadb, monkeypatch, patience
+    ursadb_hunt, fake_ursadb, monkeypatch, waited
 ):
     """Sent while the certificate of the first is being stored, it takes
-    over the verdicts then. When that takes too long, it scans the files."""
+    over the verdicts then. When that takes too long, half the time that the
+    step has, it scans the files."""
+    queue = type(config.app_config.queue)
+    monkeypatch.setattr(queue, "job_timeout", 10**6 if waited else 20)
     hunt, db = ursadb_hunt, ursadb_hunt.db
     ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
@@ -2043,9 +2046,13 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
         return store(*args, **values)
 
     monkeypatch.setattr(dbmodule, "CERTIFY", slowly)
-    waiting = indexbackend._CLOSING
-    run = waiting.run.replace("10s", patience)
-    monkeypatch.setattr(waiting, "run", run)
+    wait, waits = indexbackend.await_close, []
+
+    def shortly(session, job, seconds):
+        waits.append(seconds)
+        wait(session, job, seconds if waited else 0.05)
+
+    monkeypatch.setattr(indexbackend, "await_close", shortly)
     first = hunt.submit(SCAN_ALL)
     workers = [threading.Thread(target=hunt.drain)]
     workers[0].start()
@@ -2058,7 +2065,7 @@ def test_a_repeated_full_scan_waits_for_the_range_about_to_close(
     go.set()
     for worker in workers:
         worker.join(30)
-    waited = patience == "10s"
+    assert waits == [30 if waited else 10] * 2
     assert selected == (not waited)
     assert seen == paths * (1 if waited else 2)
     assert db.get_job(again).status == JobStatus.done
@@ -2084,7 +2091,7 @@ def test_a_repeat_that_waits_for_a_close_holds_no_lock(
         session.execute(lock, {"id": last})
         job = repeat.exec(select(Job).where(Job.id == again)).one()
         waiting = threading.Thread(
-            target=indexbackend.await_close, args=(repeat, job)
+            target=indexbackend.await_close, args=(repeat, job, 30)
         )
         waiting.start()
         _wait_for_blocked(session, waiting)
@@ -2111,7 +2118,7 @@ def test_a_repeat_waits_for_one_close_only(ursadb_hunt, fake_ursadb):
         b.execute(lock, {"id": first})
         job = repeat.exec(select(Job).where(Job.id == again)).one()
         waiting = threading.Thread(
-            target=indexbackend.await_close, args=(repeat, job)
+            target=indexbackend.await_close, args=(repeat, job, 30)
         )
         waiting.start()
         _wait_for_blocked(a, waiting)
@@ -2125,6 +2132,32 @@ def test_a_repeat_waits_for_one_close_only(ursadb_hunt, fake_ursadb):
         b.rollback()
         waiting.join(30)
     assert not waited
+
+
+def test_a_repeat_waits_for_no_other_repeat(ursadb_hunt, fake_ursadb):
+    """One that scanned nothing adds nothing to the ledger."""
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    ids, _ = hunt.add_files([("a", b"HIT")])
+    db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
+    time.sleep(0.05)
+    for _ in range(2):
+        last = hunt.submit(SCAN_ALL)
+        hunt.drain()
+    assert db.get_job(last).bytes_scanned == 0
+    again = hunt.submit(SCAN_ALL)
+    with db.session() as holder, db.session() as repeat:
+        holder.execute(
+            text("UPDATE job SET certificate = NULL WHERE id = :id"),
+            {"id": last},
+        )
+        holder.commit()
+        holder.execute(
+            text("SELECT 1 FROM job WHERE id = :id FOR UPDATE"), {"id": last}
+        )
+        job = repeat.exec(select(Job).where(Job.id == again)).one()
+        started = time.monotonic()
+        indexbackend.await_close(repeat, job, 10)
+        assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize("lost", ["one", "all"])
