@@ -210,9 +210,7 @@ def test_matches_grow_pages_only_on_demand(use_async):
                 assert next(stream) == rows[0]
                 assert limits == [100]
                 assert list(stream) == rows[1:]
-        assert limits == (
-            [100] * 5 if kwargs else [100, 500, 2500, 5000, 5000]
-        )
+        assert limits == ([100] * 5 if kwargs else [100] + [1000] * 4)
 
 
 def test_wait_retries_scheduled_incomplete_and_stops_on_final_incomplete(

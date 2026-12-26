@@ -86,7 +86,8 @@ def _page_params(limit: int, after: int | None) -> dict[str, int]:
 def _page_sizes(page_size: int | None) -> Iterator[int]:
     if page_size is not None:
         return repeat(page_size)
-    return chain((100, 500, 2500), repeat(5000))
+    # No larger: a match can carry many kilobytes of strings and metadata.
+    return chain((100,), repeat(1000))
 
 
 def _next_cursor(page: MatchPage, after: int | None) -> int | None:
@@ -343,7 +344,7 @@ class Client:
         self, job_id: str, *, page_size: int | None = None
     ) -> Iterator[Match]:
         """Iterate available matches in ID order. Wait first for full results.
-        Pages grow from 100 to 5000 unless you specify a fixed page_size.
+        Pages grow from 100 to 1000 unless you specify a fixed page_size.
         """
         after = None
         for limit in _page_sizes(page_size):
@@ -548,7 +549,7 @@ class AsyncClient:
     async def matches(
         self, job_id: str, *, page_size: int | None = None
     ) -> AsyncIterator[Match]:
-        """Pages grow from 100 to 5000 unless you specify a fixed page_size."""
+        """Pages grow from 100 to 1000 unless you specify a fixed page_size."""
         after = None
         for limit in _page_sizes(page_size):
             page = await self.match_page(job_id, limit=limit, after=after)
