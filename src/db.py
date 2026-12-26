@@ -4400,13 +4400,9 @@ class Database:
         with self.session() as session:
             job = self.__get_job(session, job_id)
             every = workbench.MatchFilter()
-            query = select(Match.meta, Match.file)
-            rows = session.exec(
-                workbench.narrowed(query, job, every, after=0)
-            ).all()
-            return [
-                (meta["sha256"]["display_text"], path) for meta, path in rows
-            ]
+            query = select(workbench.SHA256, Match.file)
+            rows = session.exec(workbench.narrowed(query, job, every, after=0))
+            return [(sha256, path) for sha256, path in rows]
 
     @staticmethod
     def _narrowed(agents: Dict[str, AgentGroup]) -> bool:

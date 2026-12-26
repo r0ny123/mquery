@@ -12,7 +12,7 @@ import httpx
 import pytest
 import uvicorn
 from mquery_client import Client
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from .. import app, scanworker, workbench
 from ..lib import yarax
@@ -64,6 +64,27 @@ def client(hunt):  # noqa: F811
 
 def export(client, job_id, format, **keep):
     return b"".join(client.export(job_id, format, keep)).decode()
+
+
+def test_zip_targets_skip_full_metadata(hunt):  # noqa: F811
+    hunt.files("a", 3)
+    job_id = hunt.submit()
+    hunt.drain()
+    rows = hunt.db.get_job_matches(job_id).matches
+    expected = [(m["meta"]["sha256"]["display_text"], m["file"]) for m in rows]
+    assert len(expected) == 3
+    columns = []
+
+    def capture(conn, cursor, *args):
+        if cursor.description:
+            columns.extend(field.name for field in cursor.description)
+
+    event.listen(hunt.db.engine, "after_cursor_execute", capture)
+    try:
+        assert hunt.db.get_job_download_targets(job_id) == expected
+    finally:
+        event.remove(hunt.db.engine, "after_cursor_execute", capture)
+    assert "file" in columns and "meta" not in columns
 
 
 def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F811
