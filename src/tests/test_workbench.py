@@ -66,6 +66,40 @@ def export(client, job_id, format, **keep):
     return b"".join(client.export(job_id, format, keep)).decode()
 
 
+def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F811
+    hunt.files("a", 3)
+    job_id = hunt.submit()
+    url = f"/api/download/hashes/{job_id}"
+    assert client._http.get(url).content == b"\n"
+    hunt.drain()
+    rows = hunt.db.get_job_matches(job_id).matches
+    hashes = [row["meta"]["sha256"]["display_text"] for row in rows]
+    assert len(hashes) == 3
+    monkeypatch.setattr(hunt.db, "get_job_matches", lambda *_: pytest.fail())
+    assert client._http.get(url).text == "\n".join(hashes) + "\n"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "job/{}",
+        "matches/{}?limit=1",
+        "download/hashes/{}",
+        "download/files/{}",
+    ],
+)
+def test_unknown_and_removed_jobs_return_404(hunt, client, path):  # noqa: F811
+    hunt.files("a", 1)
+    job_id = hunt.submit()
+    hunt.drain()
+    assert client._http.get("/api/" + path.format(job_id)).status_code == 200
+    hunt.db.remove_query(job_id)
+    for missing in (job_id, "UNKNOWN"):
+        response = client._http.get("/api/" + path.format(missing))
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Job not found"}
+
+
 def test_facets_tags_and_exports(hunt, client, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     for name, data in [
@@ -226,7 +260,11 @@ def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F81
                 ),
                 {"id": job_id},
             )
-        conn.execute(text("ANALYZE match"))
+    # The index alone can identify the page once these rows are all visible.
+    with db.engine.connect().execution_options(
+        isolation_level="AUTOCOMMIT"
+    ) as conn:
+        conn.execute(text("VACUUM ANALYZE match"))
     for job_id in jobs:
         with rows_read(db.engine) as read:
             page = db.get_job_matches(job_id, limit=50)
@@ -235,6 +273,12 @@ def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F81
             )
         files = [m["file"] for m in page.matches + after.matches]
         assert files == [f"f{n}" for n in range(1, 101)]
+        assert read["match"] < 200
+        with rows_read(db.engine) as read:
+            last = db.get_job_matches(job_id, offset=1950, limit=50)
+        assert [m["file"] for m in last.matches] == [
+            f"f{n}" for n in range(1951, 2001)
+        ]
         assert read["match"] < 200
 
 

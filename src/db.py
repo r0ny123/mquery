@@ -159,6 +159,14 @@ def job_matches_query(
         query = query.offset(offset)
     if limit:
         query = query.limit(limit)
+        if 0 < limit < offset:
+            # Skip ids in the index before fetching the page's payloads.
+            page = query.with_only_columns(col(Match.id)).subquery()
+            return (
+                select(Match)
+                .join(page, col(Match.id) == page.c.id)
+                .order_by(col(Match.id))
+            )
     return query
 
 
@@ -4342,6 +4350,16 @@ class Database:
                 "gone": [display_path(p) for p in gone],
                 "webhooks": webhooks.deliveries(session, [job.id])[job.id],
             }
+
+    def get_job_hashes(self, job_id: JobId) -> Sequence[str]:
+        """SHA-256 values in the same order and up to the same stable
+        boundary as the match list."""
+        with self.session() as session:
+            job = self.__get_job(session, job_id)
+            query = job_matches_query(
+                job, last=self._settled(session, job)
+            ).with_only_columns(workbench.SHA256)
+            return session.execute(query).scalars().all()
 
     def get_job_download_targets(self, job_id: JobId) -> List[Tuple[str, str]]:
         """Return (sha256, raw_path) pairs for every match in `job_id`."""
