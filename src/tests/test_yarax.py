@@ -62,6 +62,9 @@ class FakeScanner:
     def fast_scan_keep_first(self, on):
         self.calls.append(("keep_first", on))
 
+    def keep_module_outputs(self, on):
+        self.calls.append(("keep_outputs", on))
+
     def set_global(self, name, value):
         self.calls.append(("global", name, value))
 
@@ -602,6 +605,7 @@ def test_every_scan_sets_timeout_cap_and_all_globals():
     assert len(made) == 1
     assert made[0].calls == [
         ("keep_first", True),
+        ("keep_outputs", False),
         ("timeout", 7),
         ("cap", 7),
         ("global", "extension", ".exe"),
@@ -613,6 +617,14 @@ def test_every_scan_sets_timeout_cap_and_all_globals():
         ("global", "filename", "b"),
         ("scan", 1),
     ]
+
+
+def test_scans_leave_out_what_no_rule_reads_of_a_module():
+    """So there are no outputs of modules that somebody could take for
+    complete ones."""
+    scanner = scanner_for('import "pe" rule a { condition: not pe.is_pe }')
+    assert scanner.scan(b"MZ").rules == ("a",)
+    assert scanner._take_scanner().scan(b"MZ").module_outputs == {}
 
 
 def test_globals_do_not_carry_over_between_files():
@@ -789,7 +801,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.4")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -799,7 +811,7 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
     monkeypatch.setattr(yarax, "_version", lambda: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.3")
+    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.4")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]

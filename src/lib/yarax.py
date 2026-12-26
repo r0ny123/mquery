@@ -1546,6 +1546,9 @@ class FileScanner:
             self.scanners_built += 1
             # A context shows the first match only (see match_context).
             scanner.fast_scan_keep_first(True)
+            # Nobody reads the outputs of modules here: they make only what
+            # the rules read of them.
+            scanner.keep_module_outputs(False)
             if self._learns:
                 scanner.console_log(self._hear)
         return scanner

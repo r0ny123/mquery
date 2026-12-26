@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import yara_x
 
 from .. import scanworker
 from ..lib import filerecord, samples, yarax
@@ -690,3 +691,12 @@ def test_a_small_file_written_meanwhile(tmp_path, monkeypatch, state, when):
         ((_, outcome, row),) = results
         assert error is None and exact and outcome.kind == yarax.MATCH
         assert sha256(row) == hashlib.sha256(b"needle").hexdigest()
+
+
+@pytest.mark.parametrize("name", ["keep_module_outputs"])
+def test_a_worker_needs_what_our_yara_x_adds(monkeypatch, name):
+    names = {*dir(yara_x), *dir(yara_x.Scanner)} - {name, *dir(None)}
+    other = SimpleNamespace(**dict.fromkeys(names))
+    monkeypatch.setattr(scanworker, "yara_x", other)
+    with pytest.raises(SystemExit, match=name):
+        scanworker.check_config()
