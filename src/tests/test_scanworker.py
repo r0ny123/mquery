@@ -569,7 +569,7 @@ def registered(folder, contents):
 def test_plain_files_are_scanned_in_a_row(tmp_path, monkeypatch, state):
     """With the results that they have one by one. A file that is not as it
     was registered, or too large, still goes the usual way, and so does a
-    large one with a match, but without a second scan."""
+    large one with a match only if it changed after the scan."""
     contents = dict(
         large=b"needle".rjust(yarax.SMALL_FILE + 1, b"x"),
         next=b"needle".rjust(yarax.SMALL_FILE + 2, b"x"),
@@ -630,8 +630,8 @@ def test_plain_files_are_scanned_in_a_row(tmp_path, monkeypatch, state):
     usual = ["written", "replaced", "unknown", "odd\udcff"]
     usual += ["null", "version", "folder"]
     for limit, large, by_hand in (
-        # Large files after one with a match are not tried in a row.
-        (0, ["large", "next", "dull"], 6),
+        # Even consecutive large hits use the bytes that matched in the loop.
+        (0, [], 4),
         (6, ["large", "next", "dull", "flat", "small"], 3),
         (3, ["large", "next", "dull", "flat", "hit", "small"], 0),
     ):
@@ -735,7 +735,7 @@ def test_a_file_written_meanwhile(
     """One written before it is read is not the one the search was pinned
     to, and a large one not until its scan is over. The bytes of a small one
     have been read by then, and have a verdict, unless a plugin may read it
-    too: of a match, as it is opened again for that if it is large."""
+    too. A large match still needs its mapping for context and hashing."""
     path, found = tmp_path / "sample", word == b"needle"
     path.write_bytes(content := word.ljust(size, b"x"))
     os.utime(path, (0, 0))
@@ -793,6 +793,32 @@ def test_a_file_written_meanwhile(
     for _, outcome, row in results:
         assert outcome.kind == yarax.MATCH
         assert sha256(row) == hashlib.sha256(content).hexdigest()
+
+
+def test_a_mapping_must_still_have_its_stamp_after_hashing(
+    tmp_path, monkeypatch, state
+):
+    files, stamps = registered(tmp_path, {"large": b"needle".ljust(100_000)})
+    job = scanworker.ScanJob("query", NEEDLE, 1, raw_stamps=stamps, digests={})
+    digest = scanworker.match_digest
+    mapped = []
+
+    def replace_after_hash(*args):
+        mapped.append(
+            isinstance(args[-1].obj, yara_x.MappedMatch) and args[-1].readonly
+        )
+        value = digest(*args)
+        other = tmp_path / "new"
+        other.write_bytes(b"cactus")
+        other.replace(files[0])
+        return value
+
+    monkeypatch.setattr(scanworker, "match_digest", replace_after_hash)
+    results, error, kept, exact, told, done = scanworker.scan_batch(
+        state, job, files, {}
+    )
+    assert mapped == [True] and error and error[0] == "changed"
+    assert (results, kept, exact, told, done) == ([], {}, False, {}, 0)
 
 
 def test_a_match_is_of_the_bytes_it_was_found_in(tmp_path, monkeypatch, state):
@@ -873,10 +899,10 @@ def test_an_error_in_a_row_is_that_of_its_file(
         def __init__(self, rules):
             self.real = yara_x.Scanner(rules)
 
-        def scan_files(self, *args):
+        def scan_files(self, *args, **kwargs):
             *_, limit, slot = args
             if slot[3]:
-                return self.real.scan_files(*args)
+                return self.real.scan_files(*args, **kwargs)
             slot[0], slot[1], slot[3] = 1, time.monotonic() + limit, 3
             raise error
 
@@ -921,7 +947,14 @@ def test_a_row_of_files_ends_for_a_look_at_the_time(
 
 
 @pytest.mark.parametrize(
-    "name", ["changed_files", "keep_module_outputs", "scan_files"]
+    "name",
+    [
+        "changed_files",
+        "changed_rows",
+        "keep_module_outputs",
+        "scan_files",
+        "MappedMatch",
+    ],
 )
 def test_a_worker_needs_what_our_yara_x_adds(monkeypatch, name):
     names = {*dir(yara_x), *dir(yara_x.Scanner)} - {name, *dir(None)}

@@ -1583,11 +1583,11 @@ class FileScanner:
         largest: int,
         limit: float,
         slot: "memoryview[float]",
-    ) -> Tuple[int, Optional[bytes], Any]:
+    ) -> Tuple[int, Any, Any]:
         """Scan files[at] and those after it in one go, for as long as each
         has its stamp and no match: the place of the file it ended at (see
-        yara_x.Scanner.scan_files), the bytes of a small one with a match,
-        and what `scan` is `given` of it. What was `told` is of the first."""
+        yara_x.Scanner.scan_files), the bytes or mapping of a match,
+        and its scan results or error. What was `told` is of the first."""
         self.told = {}
         if self.cap_limit:
             largest = min(largest, self.cap_limit - 2)
@@ -1603,6 +1603,7 @@ class FileScanner:
                 self._clock(),
                 limit,
                 slot,
+                mapped=True,
             )
         except BaseException as exc:
             if not (isinstance(exc, Exception) or _is_binding_panic(exc)):
@@ -1657,9 +1658,7 @@ class FileScanner:
             if isinstance(given, BaseException):
                 raise given
             matching = (given or scanner.scan(data)).matching_rules
-            names = matching and tuple(
-                sorted(rule_name(rule, self._namespaced) for rule in matching)
-            )
+            result = self.result(data, matching, deadline)
         except yara_x.TimeoutError:
             return Outcome(TIMEOUT, "engine", size=size)
         except yara_x.ScanError as exc:
@@ -1675,12 +1674,32 @@ class FileScanner:
                 return Outcome(ERROR, "engine_panic", size=size)
             raise
 
+        if result.is_verdict:
+            self._scanner = scanner
+        return result
+
+    def result(
+        self,
+        data: Union[bytes, memoryview],
+        matching: Any,
+        deadline: Optional[float],
+        *,
+        raw: bool = False,
+    ) -> Outcome:
+        """The verdict on a scanned buffer. A raw hit in scan_files also
+        has all the bytes needed for match metadata."""
+        size = len(data)
+        names = matching and tuple(
+            sorted(rule_name(rule, self._namespaced) for rule in matching)
+        )
         # A result that shows up after the attempt's deadline is late,
         # however good it looks.
         if deadline is not None and self._clock() > deadline:
-            return Outcome(TIMEOUT, "deadline:scan", size=size)
+            self._scanner = None
+            return Outcome(
+                TIMEOUT, "deadline:scan", size=size, disk=size if raw else 0
+            )
 
-        self._scanner = scanner
         if not names:
             return Outcome(NO_MATCH, size=size)
         try:
@@ -1688,7 +1707,14 @@ class FileScanner:
         except Exception:
             # The verdict stands even if the nice-to-have part fails.
             context = {}
-        return Outcome(MATCH, rules=names, context=context, size=size)
+        return Outcome(
+            MATCH,
+            rules=names,
+            context=context,
+            size=size,
+            disk=size if raw else 0,
+            file_type=file_type(data) if raw else "",
+        )
 
 
 # What an explanation shows of a pattern: its first few hits, each with

@@ -138,11 +138,11 @@ def test_values_are_kept_of_the_registered_bytes_alone(
         stamp = "1" + stamp
     if case == "no verdict":
         verdict = yarax.Outcome(yarax.TIMEOUT, "scan")
-        scan = yarax.FileScanner.scan
+        result = yarax.FileScanner.result
         monkeypatch.setattr(
             yarax.FileScanner,
-            "scan",
-            lambda *args, **kwargs: scan(*args, **kwargs) and verdict,
+            "result",
+            lambda *args, **kwargs: result(*args, **kwargs) and verdict,
         )
     job = scanworker.ScanJob(
         "query",
