@@ -70,7 +70,7 @@ from irev import Chunker  # noqa: E402
 
 # The fuzz generator makes no rule on a module value: only the cases do.
 CASES_ONLY = ["rdn", "ordinal", "hashpart"]
-MUTATIONS = ["not", "eq0", "rewide", "b64", "inline", "size", *CASES_ONLY]
+MUTATIONS = ["not", "eq0", "rewide", "b64", "size", *CASES_ONLY]
 
 
 def load_regressions(path=os.path.join(HERE, "regressions.jsonl")):

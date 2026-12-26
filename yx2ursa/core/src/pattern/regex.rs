@@ -188,12 +188,12 @@ pub fn regexp(
     let Some((src, mut ast)) = parse_re_ast(r.src, relaxed) else {
         return Err("unsupported regular expression");
     };
-    // YARA-X 1.25.0 does not honour inline flags on every code path: its
-    // literal fast path matches `/(?-i:ABCDEF)/i` against `abcdef` (fixed
-    // upstream after 1.25.0). The HIR built here does honour them, so it can be
-    // narrower than the scanner. Until the pinned scanner has the fix, a regex
-    // with any inline flag gives no constraint at all.
-    if has_inline_flags(&ast) && !crate::mutate("inline") {
+    // The release YARA-X 1.25.0 does not honour inline flags on every code
+    // path: its literal fast path matches `/(?-i:ABCDEF)/i` against `abcdef`.
+    // The HIR built here does honour them, so it would be narrower. The build
+    // in third_party/yara-x has the fix, but no public rule is known to use
+    // them: a regex with any inline flag gives no constraint at all.
+    if has_inline_flags(&ast) {
         return Ok((Pat::gap(), None));
     }
     fix_angles(&mut ast);
