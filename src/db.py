@@ -4402,7 +4402,13 @@ class Database:
             every = workbench.MatchFilter()
             query = select(workbench.SHA256, Match.file)
             rows = session.exec(workbench.narrowed(query, job, every, after=0))
-            return [(sha256, path) for sha256, path in rows]
+            targets = []
+            for sha256, path in rows:
+                if sha256 is None:
+                    # ZipFile.write would use the original path as the name.
+                    raise KeyError("sha256")
+                targets.append((sha256, path))
+            return targets
 
     @staticmethod
     def _narrowed(agents: Dict[str, AgentGroup]) -> bool:

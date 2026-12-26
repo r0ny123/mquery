@@ -2443,6 +2443,20 @@ def test_requeued_step_keeps_its_timeout(hunt, monkeypatch):
     assert (select_step.timeout, select_step.attempts) == (2000, 2)
 
 
+def test_download_targets_require_a_hash_for_every_file(hunt):
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    hunt.drain()
+    match = hunt.db.get_job_matches(job_id).matches[-1]
+    with hunt.db.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE match SET meta = '{}' WHERE id = :id"),
+            dict(id=match["id"]),
+        )
+    with pytest.raises(KeyError, match="sha256"):
+        hunt.db.get_job_download_targets(job_id)
+
+
 def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
     import asyncio
     import zipfile
