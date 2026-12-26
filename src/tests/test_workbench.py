@@ -1,12 +1,14 @@
 """Facets, tags and exports of a search's matches, on Postgres."""
 
 import csv
+import hashlib
 import io
 import json
 import socket
 import threading
 import time
 from types import SimpleNamespace
+import zipfile
 
 import httpx
 import pytest
@@ -64,6 +66,35 @@ def client(hunt):  # noqa: F811
 
 def export(client, job_id, format, **keep):
     return b"".join(client.export(job_id, format, keep)).decode()
+
+
+def test_zip_stream_groups_small_files_after_the_first(tmp_path, monkeypatch):
+    entries = []
+    for i in range(96):
+        path = tmp_path / str(i)
+        data = bytes([i]) * 1024
+        path.write_bytes(data)
+        entries.append((hashlib.sha256(data).hexdigest(), str(path)))
+
+    seen = []
+
+    def include(path):
+        seen.append(path)
+        return path
+
+    monkeypatch.setattr(app.db, "stored_sources", lambda paths: {})
+    monkeypatch.setattr(
+        app, "PluginManager", lambda *args: SimpleNamespace(filter=include)
+    )
+    stream = iter(app.zip_files(entries))
+    first = next(stream)
+    assert first.startswith(b"PK") and seen == [entries[0][1]]
+    rest = list(stream)
+    assert 1 < len(rest) < 5
+    with zipfile.ZipFile(io.BytesIO(first + b"".join(rest))) as archive:
+        assert archive.namelist() == [name for name, _ in entries]
+        for i, name in enumerate(archive.namelist()):
+            assert archive.read(name) == bytes([i]) * 1024
 
 
 def test_zip_targets_skip_full_metadata(hunt):  # noqa: F811
