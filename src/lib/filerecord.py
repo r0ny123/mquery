@@ -121,7 +121,6 @@ def changed_rows(
 ) -> List[int]:
     """As changed, from packed catalog columns. Only unpack if in doubt."""
     before = pin - metadata.COARSE_SLACK_NS
-    assert hasattr(yara_x, "changed_rows")  # Required at worker startup.
     possible = yara_x.changed_rows(paths, stamps, len(ids), before)
     if not possible:
         return []

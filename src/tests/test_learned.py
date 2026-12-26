@@ -510,6 +510,38 @@ def test_a_hash_select_checks_chunks_together(hunt, monkeypatch):
     assert checked == [True]
 
 
+def test_a_hash_select_on_a_slow_disk_says_that_it_goes_on(hunt, monkeypatch):
+    """A disk that answers for one file after another: no more than one
+    RAW_CHUNK is asked for at once, and each answer is progress."""
+    ids = hunt.add({f"file{i}": b"raw" for i in range(12)}, stored=False)
+    hunt.search(ALL, 22)
+    monkeypatch.setattr(indexbackend, "RAW_CHUNK", 4)
+    changed, disk = filerecord.changed_rows, threading.Lock()
+    lock, asked, most, answers = threading.Lock(), [0], [0], []
+
+    def one_at_a_time(chunk, *args):
+        with lock:
+            asked[0] += len(chunk)
+            most[0] = max(most[0], asked[0])
+        with disk:
+            time.sleep(0.02)
+        with lock:
+            asked[0] -= len(chunk)
+            answers.append(time.monotonic())
+        return changed(chunk, *args)
+
+    monkeypatch.setattr(filerecord, "changed_rows", one_at_a_time)
+    told = []
+    monkeypatch.setattr(
+        hunt.db,
+        "deadline_keeper",
+        lambda *args: lambda budget: told.append(time.monotonic()),
+    )
+    assert hunt.search(rule(has(b"none")), 0) == set()
+    assert len(answers) == len(ids) and most[0] <= 4
+    assert sum(at > answers[0] for at in told) >= len(ids) - 1
+
+
 def test_a_failed_chunk_cannot_certify_an_empty_answer(hunt, monkeypatch):
     ids = hunt.add({f"file{i}": b"raw" for i in range(6)}, stored=False)
     hunt.search(ALL, 16)

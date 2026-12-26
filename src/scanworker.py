@@ -550,15 +550,16 @@ def verify_file(
                 )
                 if out.kind != yarax.MATCH:
                     return out, None
+                changed = f"{name!r} changed while it was scanned"
+                if mapped and not read.current(name, stamp):
+                    raise CandidateChanged(changed)
                 digest = (
                     match_digest(state, job, name, -1, None, data)
                     if mapped
                     else hashlib.sha256(data).hexdigest()
                 )
                 if mapped and not read.current(name, stamp):
-                    raise CandidateChanged(
-                        f"{name!r} changed while it was scanned"
-                    )
+                    raise CandidateChanged(changed)
                 if scanner.told and settled(stamp):
                     state.told[name] = scanner.told
                 return out, match_metadata(

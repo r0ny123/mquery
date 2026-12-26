@@ -777,12 +777,16 @@ _RAW = """
 
 
 def _raw_files(
-    session: Session, group: str, pin: Optional[int], ids: Sequence[int]
+    session: Session,
+    group: str,
+    pin: Optional[int],
+    ids: Sequence[int],
+    size: int,
 ) -> Iterator[Tuple[List[int], bytes, str]]:
-    """The ids, paths and stamps of the raw files with some `ids`, a chunk
-    at a time."""
-    for at in range(0, len(ids), RAW_CHUNK):
-        some, scope = ids[at : at + RAW_CHUNK], dict(group=group, pin=pin)
+    """The ids, paths and stamps of the raw files with some `ids`, those of
+    `size` ids at a time."""
+    for at in range(0, len(ids), size):
+        some, scope = ids[at : at + size], dict(group=group, pin=pin)
         if isinstance(some, range):
             which = "id BETWEEN :first AND :last"
             scope.update(first=some[0], last=some[-1])
@@ -989,14 +993,17 @@ def candidate_rows(
     ) -> Iterator[int]:
         # A value only rules a file out while it has its registered stamp.
         # Already selected ids are harmless: the answer is a set.
+        # All that is being looked at is one RAW_CHUNK, for slow disks.
+        many = len(others) > RAW_CHUNK
+        size = max(1, RAW_CHUNK // CHECKERS) if many else RAW_CHUNK
         pending = deque()
-        for chunk in _raw_files(session, group, pin, others):
+        for chunk in _raw_files(session, group, pin, others, size):
             if most is not None:
                 if any(id not in selected for id in chunk[0]):
                     raise TooMany  # Only a worker sees the raw files.
                 continue
             progress()
-            if len(others) <= RAW_CHUNK:
+            if not many:
                 yield from filerecord.changed_rows(*chunk)
                 continue
             if len(pending) == CHECKERS:
@@ -1004,6 +1011,7 @@ def candidate_rows(
             pending.append(_CHECKS.submit(filerecord.changed_rows, *chunk))
         for result in pending:
             yield from result.result()
+            progress()
 
     watermark, ids, omitted = _selected(
         session,
@@ -1447,14 +1455,14 @@ def select_dataset(
     if claim.tail_watermark is None:
         raise BackendError("The search was not pinned on an ursadb index")
     deadline = monotonic() + claim.timeout  # As the lease has it.
+    goes_on = agent.db.deadline_keeper(claim.token, claim.timeout, renew)
 
     def progress() -> None:
         # Restart the step's timeout, here and in the database, and know
         # when it runs out.
         nonlocal deadline
         deadline = monotonic() + claim.timeout
-        renew()
-        agent.db.renew_deadline(claim.token, claim.timeout)
+        goes_on(claim.timeout)
 
     def remaining_ms() -> Optional[int]:
         # ursadb blocks in Rust, past the step's alarm.

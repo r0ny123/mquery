@@ -821,6 +821,27 @@ def test_a_mapping_must_still_have_its_stamp_after_hashing(
     assert (results, kept, exact, told, done) == ([], {}, False, {}, 0)
 
 
+def test_a_file_cut_before_it_is_hashed_is_not_read(
+    tmp_path, monkeypatch, state
+):
+    """Reading a mapping past the end of its file kills the process."""
+    files, stamps = registered(tmp_path, {"large": b"needle".ljust(100_000)})
+    job = scanworker.ScanJob("query", NEEDLE, 1, raw_stamps=stamps, digests={})
+    result, hashed = yarax.FileScanner.result, []
+
+    def then_cut(*args, **kwargs):
+        value = result(*args, **kwargs)
+        os.truncate(files[0], 10)
+        return value
+
+    monkeypatch.setattr(yarax.FileScanner, "result", then_cut)
+    monkeypatch.setattr(
+        scanworker, "match_digest", lambda *a: hashed.append(a)
+    )
+    results, error, *_ = scanworker.scan_batch(state, job, files, {})
+    assert error and error[0] == "changed" and results == hashed == []
+
+
 def test_a_match_is_of_the_bytes_it_was_found_in(tmp_path, monkeypatch, state):
     """A livehunt scans files as they are. A large one that is written after
     it matched in a row is scanned again."""
