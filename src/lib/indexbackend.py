@@ -14,10 +14,12 @@ promises.
 
 from array import array
 from bisect import bisect_left
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from heapq import merge
 import importlib
-from itertools import chain, compress, groupby, islice, zip_longest
+from itertools import chain, groupby, islice, zip_longest
 import json
 import logging
 from operator import itemgetter
@@ -73,7 +75,7 @@ from ..models.jobagent import JobAgent
 from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from . import filerecord, learned
-from .paths import decode_path, fs_path
+from .paths import fs_path
 from .prepared import BY_INDEX, Prepared
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
@@ -91,6 +93,10 @@ CAP_UNITS = 32
 ID_CHUNK = 100_000
 # Raw files looked at before a step's timeout starts again.
 RAW_CHUNK = 10_000
+# Overlap the catalog read with checks of the preceding chunks. Only
+# stat calls leave the worker's main thread, never the session or lease.
+CHECKERS = 4
+_CHECKS = ThreadPoolExecutor(max_workers=CHECKERS)
 # Milliseconds a submission spends on finding its own candidates: enough
 # for 400 rules. What a slower one read is in memory for the worker's try.
 ADMIT_MS = 500
@@ -772,7 +778,7 @@ _RAW = """
 
 def _raw_files(
     session: Session, group: str, pin: Optional[int], ids: Sequence[int]
-) -> Iterator[Tuple[List[int], List[str], List[str]]]:
+) -> Iterator[Tuple[List[int], bytes, str]]:
     """The ids, paths and stamps of the raw files with some `ids`, a chunk
     at a time."""
     for at in range(0, len(ids), RAW_CHUNK):
@@ -785,8 +791,7 @@ def _raw_files(
             scope.update(ids=learned.array(some))
         raw, paths, stamps = session.execute(text(_RAW + which), scope).one()
         if raw:
-            files = decode_path(bytes(paths)).split("\0")
-            yield raw, files, stamps.split(" ")
+            yield raw, bytes(paths), stamps
 
 
 def _selected(
@@ -854,11 +859,7 @@ def _selected(
             found &= wide
             others = sorted(id for id in wide - found if id > floor)
         if rewritten:
-            for files in _raw_files(session, group, asked["pin"], others):
-                left = [id not in found for id in files[0]]
-                found.update(
-                    rewritten(*(list(compress(x, left)) for x in files))
-                )
+            found.update(rewritten(asked["pin"], others, found))
         ids = pack(f"<{len(found)}Q", *sorted(found))
         return gen.watermark, ids, gen.not_indexed
     if ir == ALL:
@@ -984,13 +985,25 @@ def candidate_rows(
     """
 
     def rewritten(
-        ids: List[int], files: List[str], stamps: List[Optional[str]]
+        pin: Optional[int], others: Sequence[int], selected: Set[int]
     ) -> Iterator[int]:
-        # A scan reads the bytes there are now, not those with the values.
-        if ids and most is not None:
-            raise TooMany
-        progress()
-        return (ids[at] for at in filerecord.changed(files, stamps))
+        # A value only rules a file out while it has its registered stamp.
+        # Already selected ids are harmless: the answer is a set.
+        pending = deque()
+        for chunk in _raw_files(session, group, pin, others):
+            if most is not None:
+                if any(id not in selected for id in chunk[0]):
+                    raise TooMany  # Only a worker sees the raw files.
+                continue
+            progress()
+            if len(others) <= RAW_CHUNK:
+                yield from filerecord.changed_rows(*chunk)
+                continue
+            if len(pending) == CHECKERS:
+                yield from pending.popleft().result()
+            pending.append(_CHECKS.submit(filerecord.changed_rows, *chunk))
+        for result in pending:
+            yield from result.result()
 
     watermark, ids, omitted = _selected(
         session,

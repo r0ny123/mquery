@@ -20,7 +20,7 @@ import re
 import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence
 
 import yara_x
 import zstandard
@@ -29,7 +29,7 @@ from google.protobuf.descriptor import FieldDescriptor
 
 from .. import metadata
 from . import yarax
-from .paths import fs_path
+from .paths import decode_path, fs_path
 from .yarax import engine_version
 
 HEADER_BYTES = 4096
@@ -112,7 +112,30 @@ def changed(
     """The places in `files` of those that don't have the stamp at the same
     place in `stamps`, or may have got it since `pin`."""
     before = pin - metadata.COARSE_SLACK_NS
-    for at in yara_x.changed_files(files, stamps, before):
+    possible = yara_x.changed_files(files, stamps, before)
+    yield from _check(files, stamps, possible, pin)
+
+
+def changed_rows(
+    ids: List[int], paths: bytes, stamps: str, pin: int = 1 << 62
+) -> List[int]:
+    """As changed, from packed catalog columns. Only unpack if in doubt."""
+    before = pin - metadata.COARSE_SLACK_NS
+    assert hasattr(yara_x, "changed_rows")  # Required at worker startup.
+    possible = yara_x.changed_rows(paths, stamps, len(ids), before)
+    if not possible:
+        return []
+    names = decode_path(paths).split("\0")
+    return [ids[i] for i in _check(names, stamps.split(" "), possible, pin)]
+
+
+def _check(
+    files: List[str],
+    stamps: Sequence[Optional[str]],
+    possible: List[int],
+    pin: int,
+) -> Iterator[int]:
+    for at in possible:
         try:  # It leaves every file in doubt to this.
             info = os.stat(fs_path(files[at]))
             if stamp(info) == stamps[at] and not metadata.changed_since(
