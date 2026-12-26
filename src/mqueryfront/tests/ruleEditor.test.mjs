@@ -379,6 +379,18 @@ test("the first results page supplies the rule, job and poll interval", async ()
     }
 });
 
+test("a submitted rule stays until its page is here", async () => {
+    const { page, asked } = pollingPage();
+    page.state.rawYara = "submitted";
+    page.fetchJob();
+    assert.equal(page.state.rawYara, "submitted");
+    assert.equal(page.state.isCollapsed, false);
+    const job = { status: "processing", raw_yara: "submitted" };
+    asked[0]({ data: { job, matches: [] } });
+    await new Promise(setImmediate);
+    assert.equal(page.state.isCollapsed, true);
+});
+
 test("leaving a search while the page loads stops its polling", async () => {
     const { page, asked, polls } = pollingPage();
     const pending = page.trackJob();

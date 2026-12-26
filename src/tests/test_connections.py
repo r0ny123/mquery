@@ -89,6 +89,18 @@ def test_a_new_connection_prepares_its_own(db, other, monkeypatch):
     assert not connections(db) & ended
 
 
+def test_a_lost_connection_costs_one_read_not_the_whole_pool(
+    db, other, monkeypatch
+):
+    monkeypatch.setattr(dbmodule, "PING_IDLE", 3600)
+    end = text("SELECT pg_terminate_backend(:pid, 5000)")
+    for pid in connections(db, some=3):
+        assert other.execute(end, {"pid": pid}).scalar()
+    with pytest.raises(OperationalError):
+        PID.read(db.engine, value="a")
+    assert len(connections(db, some=3)) == 3
+
+
 def test_a_statement_that_was_interrupted_is_prepared_anew(db, other):
     """It may be prepared or not, so its connection is not used again. The
     transaction goes on, and can be taken back to before it."""

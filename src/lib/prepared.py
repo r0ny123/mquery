@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import event, text
 from sqlalchemy.dialects.postgresql import asyncpg, psycopg2
 from sqlalchemy.engine import Connection, Engine, Result
-from sqlalchemy.exc import MultipleResultsFound, NotSupportedError
+from sqlalchemy.exc import NotSupportedError
 from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
@@ -68,17 +68,12 @@ class Prepared:
         with engine.connect() as connection:
             connection.execution_options(isolation_level="AUTOCOMMIT")
             self._plan(connection)
-            driver: Any = connection.connection.dbapi_connection
             try:
-                with driver.cursor() as cursor:
-                    cursor.execute(self.run, {**self.fixed, **values})
-                    if cursor.rowcount > 1:
-                        raise MultipleResultsFound()
-                    row = cursor.fetchone()
-                    if row is None:
-                        return None
-                    names = (field.name for field in cursor.description)
-                    return dict(zip(names, row, strict=True))
+                result = connection.exec_driver_sql(
+                    self.run, {**self.fixed, **values}
+                )
+                row = result.mappings().one_or_none()
+                return None if row is None else dict(row)
             except BaseException:
                 connection.invalidate()
                 raise

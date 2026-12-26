@@ -146,7 +146,8 @@ class QueryPageInner extends Component {
         // The first page includes the job and its rule.
         this.facetsFinal = false;
         this.pollDelay = null;
-        this.setState({ ...INITIAL_STATE, isCollapsed: true }, () =>
+        // Until it is here, or if it fails, the submitted rule stays.
+        this.setState({ ...INITIAL_STATE, rawYara: this.state.rawYara }, () =>
             this.trackJob(),
         );
     }
@@ -167,7 +168,8 @@ class QueryPageInner extends Component {
             return;
         }
         const { job, matches } = loaded;
-        this.setState({ job, matches, rawYara: job.raw_yara });
+        const isCollapsed = this.state.job ? this.state.isCollapsed : true;
+        this.setState({ job, matches, rawYara: job.raw_yara, isCollapsed });
         // Facets read all the matches: they load once the job is done
         // (and when the filter changes).
         const finished = isStatusFinished(job.status, job.retry_at);
