@@ -566,7 +566,10 @@ def download(
 )
 def download_hashes(job_id: str) -> Response:
     """Return one SHA-256 per match, separated by newlines."""
-    return Response("\n".join(db.get_job_hashes(job_id)) + "\n")
+    try:
+        return Response("\n".join(db.get_job_hashes(job_id)) + "\n")
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
 
 
 def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
@@ -616,7 +619,11 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
 def download_files(
     job_id: str, plugins: PluginManager = Depends(with_plugins)
 ) -> StreamingResponse:
-    return StreamingResponse(zip_files(db.get_job_download_targets(job_id)))
+    try:
+        entries = db.get_job_download_targets(job_id)
+    except NoResultFound as exc:
+        raise HTTPException(404, "Job not found") from exc
+    return StreamingResponse(zip_files(entries))
 
 
 # Rule names, for a rule the translator could not take apart. They only

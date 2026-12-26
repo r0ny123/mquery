@@ -79,7 +79,15 @@ def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F
     assert client._http.get(url).text == "\n".join(hashes) + "\n"
 
 
-@pytest.mark.parametrize("path", ["job/{}", "matches/{}?limit=1"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "job/{}",
+        "matches/{}?limit=1",
+        "download/hashes/{}",
+        "download/files/{}",
+    ],
+)
 def test_unknown_and_removed_jobs_return_404(hunt, client, path):  # noqa: F811
     hunt.files("a", 1)
     job_id = hunt.submit()
