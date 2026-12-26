@@ -35,7 +35,7 @@ from ..lib import indexbackend, yarax
 from ..metadata import CandidateChanged
 from ..models.agentgroup import AgentGroup
 from ..models.generation import CatalogFile
-from ..models.job import JobStatus
+from ..models.job import Job, JobStatus
 from ..models.jobdataset import JobDelivery
 from ..models.match import NewMatch, match_row
 from ..schema import QueryRequestSchema
@@ -2443,6 +2443,20 @@ def test_requeued_step_keeps_its_timeout(hunt, monkeypatch):
     assert (select_step.timeout, select_step.attempts) == (2000, 2)
 
 
+def test_download_targets_require_a_hash_for_every_file(hunt):
+    hunt.files("a", 2)
+    job_id = hunt.submit()
+    hunt.drain()
+    match = hunt.db.get_job_matches(job_id).matches[-1]
+    with hunt.db.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE match SET meta = '{}' WHERE id = :id"),
+            dict(id=match["id"]),
+        )
+    with pytest.raises(KeyError, match="sha256"):
+        hunt.db.get_job_download_targets(job_id)
+
+
 def test_non_utf8_file_name_round_trip(hunt, tmp_path, monkeypatch):
     import asyncio
     import zipfile
@@ -2653,3 +2667,39 @@ def test_jobs_are_listed_in_pages(hunt):
     assert page(9, rule_name="other") == ([], 0, values)
     whole = app.job_statuses(None, 0, None, None, None, app.User(None))
     assert ({job.id for job in whole.jobs}, whole.total) == (set(ids), None)
+
+
+def test_job_page_counts_and_lists_choices_in_one_read(hunt):
+    hunt.files("a", 1)
+    own = hunt.submit()
+    hunt.db.cancel_job(own)
+    hunt.submit("rule draft { condition: true }")
+    other = hunt.submit("rule hidden { condition: true }")
+    with hunt.db.session() as session:
+        job = session.exec(select(Job).where(Job.id == other)).one()
+        job.rule_author = "other"
+        session.commit()
+
+    only = dict(rule_name="r", rule_author=None, status="cancelled")
+    statements = []
+
+    def capture(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(hunt.db.engine, "before_cursor_execute", capture)
+    try:
+        jobs, total, values = hunt.db.get_jobs_page("anonymous", 1, 0, only)
+    finally:
+        event.remove(hunt.db.engine, "before_cursor_execute", capture)
+    assert ([j.id for j in jobs], total) == ([own], 1)
+    assert values == {
+        "rule_name": ["draft", "r"],
+        "rule_author": ["anonymous"],
+        "status": ["cancelled", "processing"],
+    }
+    assert len(statements) == 2  # Page, then one summary of all visible jobs.
+    assert hunt.db.get_jobs_page("absent", 1, 0, only) == (
+        [],
+        0,
+        {name: [] for name in only},
+    )

@@ -585,6 +585,7 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
         with open(writer.name, "rb") as reader:
             with zipfile.ZipFile(writer, mode="w") as zipwriter:
                 missing = []
+                sent = 0
                 for sha256, raw_path in entries:
                     file_path = plugins.filter(raw_path)
                     if file_path is None:
@@ -605,7 +606,13 @@ def zip_files(entries: Iterable[Tuple[str, str]]) -> Iterable[bytes]:
                         # E.g. a retired sample whose pack was compacted.
                         logging.warning("Not zipping %s: %s", raw_path, exc)
                         missing.append(f"{sha256}\t{exc}\n")
-                    yield reader.read()
+                    # Send the first file promptly, then share a write across
+                    # small entries instead of a thread-pool trip per file.
+                    end = writer.tell()
+                    if (not sent and end) or end - sent >= 64 * 1024:
+                        writer.flush()
+                        yield reader.read()
+                        sent = end
                 if missing:
                     zipwriter.writestr("MISSING.txt", "".join(missing))
             writer.flush()

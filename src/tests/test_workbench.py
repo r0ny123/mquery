@@ -1,18 +1,20 @@
 """Facets, tags and exports of a search's matches, on Postgres."""
 
 import csv
+import hashlib
 import io
 import json
 import socket
 import threading
 import time
 from types import SimpleNamespace
+import zipfile
 
 import httpx
 import pytest
 import uvicorn
 from mquery_client import Client
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from .. import app, scanworker, workbench
 from ..lib import yarax
@@ -66,6 +68,56 @@ def export(client, job_id, format, **keep):
     return b"".join(client.export(job_id, format, keep)).decode()
 
 
+def test_zip_stream_groups_small_files_after_the_first(tmp_path, monkeypatch):
+    entries = []
+    for i in range(96):
+        path = tmp_path / str(i)
+        data = bytes([i]) * 1024
+        path.write_bytes(data)
+        entries.append((hashlib.sha256(data).hexdigest(), str(path)))
+
+    seen = []
+
+    def include(path):
+        seen.append(path)
+        return path
+
+    monkeypatch.setattr(app.db, "stored_sources", lambda paths: {})
+    monkeypatch.setattr(
+        app, "PluginManager", lambda *args: SimpleNamespace(filter=include)
+    )
+    stream = iter(app.zip_files(entries))
+    first = next(stream)
+    assert first.startswith(b"PK") and seen == [entries[0][1]]
+    rest = list(stream)
+    assert 1 < len(rest) < 5
+    with zipfile.ZipFile(io.BytesIO(first + b"".join(rest))) as archive:
+        assert archive.namelist() == [name for name, _ in entries]
+        for i, name in enumerate(archive.namelist()):
+            assert archive.read(name) == bytes([i]) * 1024
+
+
+def test_zip_targets_skip_full_metadata(hunt):  # noqa: F811
+    hunt.files("a", 3)
+    job_id = hunt.submit()
+    hunt.drain()
+    rows = hunt.db.get_job_matches(job_id).matches
+    expected = [(m["meta"]["sha256"]["display_text"], m["file"]) for m in rows]
+    assert len(expected) == 3
+    columns = []
+
+    def capture(conn, cursor, *args):
+        if cursor.description:
+            columns.extend(field.name for field in cursor.description)
+
+    event.listen(hunt.db.engine, "after_cursor_execute", capture)
+    try:
+        assert hunt.db.get_job_download_targets(job_id) == expected
+    finally:
+        event.remove(hunt.db.engine, "after_cursor_execute", capture)
+    assert "file" in columns and "meta" not in columns
+
+
 def test_hash_download_skips_full_results(hunt, client, monkeypatch):  # noqa: F811
     hunt.files("a", 3)
     job_id = hunt.submit()
@@ -98,6 +150,38 @@ def test_unknown_and_removed_jobs_return_404(hunt, client, path):  # noqa: F811
         response = client._http.get("/api/" + path.format(missing))
         assert response.status_code == 404
         assert response.json() == {"detail": "Job not found"}
+
+
+def test_facet_counts_read_one_row_per_type(hunt):  # noqa: F811
+    hunt.files("a", 5)
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    matches = hunt.db.get_job_matches(job_id).matches
+    with hunt.db.engine.begin() as conn:
+        for match, size in zip(
+            matches, (65535, 65536, 1048576, 16777216, None), strict=True
+        ):
+            conn.execute(
+                text("UPDATE catalogfile SET size = :size WHERE id = :id"),
+                dict(size=size, id=match["catalog_file_id"]),
+            )
+
+    counts = []
+
+    def capture(conn, cursor, *args):
+        counts.append(cursor.rowcount)
+
+    with hunt.db.session() as session:
+        event.listen(session.connection(), "after_cursor_execute", capture)
+        facets = workbench.facets(session, job, MatchFilter())
+    assert facets["total"] == 5
+    assert facets["size"] == dict.fromkeys(workbench.SIZES, 1)
+    assert list(facets["type"].values()) == [5]
+    assert counts[0] == 1
+    filtered = app.match_facets(job_id, MatchFilter(size="64K-1M"))
+    assert filtered["size"] == {"64K-1M": 1}
+    assert filtered["total"] == 1
 
 
 def test_facets_tags_and_exports(hunt, client, tmp_path, monkeypatch):  # noqa: F811

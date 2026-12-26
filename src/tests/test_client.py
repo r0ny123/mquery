@@ -175,6 +175,44 @@ def test_async_client():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_matches_grow_pages_only_on_demand(use_async):
+    limits = []
+    rows = [{"id": i} for i in (4, 7, 9, 10, 14)]
+
+    def handle(request):
+        params = request.url.params
+        i = len(limits)
+        assert params.get("after") == (str(rows[i - 1]["id"]) if i else None)
+        limits.append(int(params["limit"]))
+        cursor = rows[i]["id"] if i + 1 < len(rows) else None
+        return httpx.Response(
+            200, json={"matches": [rows[i]], "next_cursor": cursor}
+        )
+
+    async def read_async(kwargs):
+        async with AsyncClient(
+            "https://example.test", transport=transport
+        ) as client:
+            stream = client.matches("hunt", **kwargs)
+            assert await anext(stream) == rows[0]
+            assert limits == [100]
+            assert [m async for m in stream] == rows[1:]
+
+    for kwargs in ({}, {"page_size": 100}):
+        limits.clear()
+        transport = httpx.MockTransport(handle)
+        if use_async:
+            asyncio.run(read_async(kwargs))
+        else:
+            with Client("https://example.test", transport=transport) as client:
+                stream = client.matches("hunt", **kwargs)
+                assert next(stream) == rows[0]
+                assert limits == [100]
+                assert list(stream) == rows[1:]
+        assert limits == ([100] * 5 if kwargs else [100] + [1000] * 4)
+
+
 def test_wait_retries_scheduled_incomplete_and_stops_on_final_incomplete(
     monkeypatch,
 ):

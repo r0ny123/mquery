@@ -134,17 +134,19 @@ def _top(session: Any, query: Any) -> Dict[str, int]:
 
 def facets(session: Any, job: Job, keep: MatchFilter) -> Dict[str, Any]:
     """How many of the matches the filter keeps have each value."""
-    sizes: Dict[str, int] = {}
+    sizes = dict.fromkeys(SIZES, 0)
     types: Dict[str, int] = {}
-    # Cheaper than GROUPING SETS: there are few (size, type) pairs.
+    # Grouping by size too can make Postgres sort the entire result.
+    counts = [func.count().filter(SIZE == size) for size in SIZES]
     rows = session.execute(
-        narrowed(select(SIZE, TYPE, func.count()), job, keep, True).group_by(
-            literal_column("1"), literal_column("2")
+        narrowed(select(TYPE, *counts), job, keep, True).group_by(
+            literal_column("1")
         )
     )
-    for size, kind, count in rows:
-        sizes[size] = sizes.get(size, 0) + count
-        types[kind] = types.get(kind, 0) + count
+    for kind, *bins in rows:
+        types[kind] = sum(bins)
+        for size, count in zip(SIZES, bins, strict=True):
+            sizes[size] += count
     rule = func.unnest(col(Match.matches)).label("rule")
     rules = narrowed(select(rule), job, keep).subquery()
     tags = narrowed(select(col(FileTag.tag)), job, keep).join(
@@ -152,7 +154,7 @@ def facets(session: Any, job: Job, keep: MatchFilter) -> Dict[str, Any]:
     )
     return {
         "total": sum(sizes.values()),
-        "size": {s: sizes[s] for s in SIZES if s in sizes},
+        "size": {s: n for s, n in sizes.items() if n},
         "type": dict(sorted(types.items(), key=lambda t: -t[1])),
         "rule": _top(session, select(rules.c.rule)),
         "tag": _top(session, tags),

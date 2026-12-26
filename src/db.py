@@ -1488,7 +1488,7 @@ class Database:
         the values those columns have among all valid jobs."""
         listed = self._listed(username_filter)
         columns = {name: cast(getattr(Job, name), String) for name in only}
-        where = listed + [
+        filters = [
             columns[name] == value
             for name, value in only.items()
             if value is not None
@@ -1497,7 +1497,7 @@ class Database:
             jobs = list(
                 session.exec(
                     select(Job)
-                    .where(*where)
+                    .where(*listed, *filters)
                     .order_by(
                         col(Job.submitted).desc(), col(Job.internal_id).desc()
                     )
@@ -1506,19 +1506,19 @@ class Database:
                 ).all()
             )
             self._with_progress(session, jobs)
-            total = session.execute(
-                sa_select(func.count()).select_from(Job).where(*where)
-            ).scalar_one()
+            # Only the count uses the filters. Choices cover every visible job.
+            choices = [
+                func.array_agg(aggregate_order_by(column.distinct(), column))
+                for column in columns.values()
+            ]
+            total, *arrays = session.execute(
+                sa_select(func.count().filter(*filters), *choices)
+                .select_from(Job)
+                .where(*listed)
+            ).one()
             values = {
-                name: list(
-                    session.execute(
-                        sa_select(column)
-                        .where(*listed)
-                        .group_by(column)
-                        .order_by(column)
-                    ).scalars()
-                )
-                for name, column in columns.items()
+                name: items or []
+                for name, items in zip(columns, arrays, strict=True)
             }
             return jobs, total, values
 
@@ -4400,13 +4400,15 @@ class Database:
         with self.session() as session:
             job = self.__get_job(session, job_id)
             every = workbench.MatchFilter()
-            query = select(Match.meta, Match.file)
-            rows = session.exec(
-                workbench.narrowed(query, job, every, after=0)
-            ).all()
-            return [
-                (meta["sha256"]["display_text"], path) for meta, path in rows
-            ]
+            query = select(workbench.SHA256, Match.file)
+            rows = session.exec(workbench.narrowed(query, job, every, after=0))
+            targets = []
+            for sha256, path in rows:
+                if sha256 is None:
+                    # ZipFile.write would use the original path as the name.
+                    raise KeyError("sha256")
+                targets.append((sha256, path))
+            return targets
 
     @staticmethod
     def _narrowed(agents: Dict[str, AgentGroup]) -> bool:
