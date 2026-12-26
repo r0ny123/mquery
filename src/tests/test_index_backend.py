@@ -506,18 +506,23 @@ def ursadb_hunt(database_url, monkeypatch, tmp_path):
     db.engine.dispose()
 
 
-@pytest.mark.parametrize("stored", (False, True))
+@pytest.mark.parametrize(
+    ("stored", "tail"), [(False, False), (True, False), (True, True)]
+)
 def test_a_long_history_slows_no_search_down(
-    ursadb_hunt, fake_ursadb, monkeypatch, stored
+    ursadb_hunt, fake_ursadb, monkeypatch, stored, tail
 ):
     """Postgres keeps the plans that it made while the tables were small."""
     hunt, db = ursadb_hunt, ursadb_hunt.db
     monkeypatch.setattr(indexbackend, "COUNT_STEP", 1)
-    ids, (path, *_) = hunt.add_files(
-        [("a", b"HIT")] + [(f"b{n}", b"no") for n in range(2000)], stored
-    )
+    files = [("a", b"HIT"), ("b", b"no")]
+    rest = [(f"b{n}", b"no") for n in range(2000)]
+    ids, paths = hunt.add_files(rest if tail else files + rest, stored)
     db.publish_generation("default", ids[-1], [hunt.segment("g", ids)])
-    fake_ursadb.select = lambda *_: (ids[:2], True)
+    if tail:
+        _, paths = hunt.add_files(files, stored)
+    path = paths[0]
+    fake_ursadb.select = lambda *_: ([] if tail else ids[:2], True)
     time.sleep(0.05)
 
     @event.listens_for(db.engine, "begin")
