@@ -503,6 +503,34 @@ def test_livehunt_cursor_waits_for_gaps_and_handles_sequence_gaps(
     ]
 
 
+def test_livehunt_reads_few_of_many_rows(lh_env):
+    """To see that the catalog has no new file, as idle workers do all the
+    time, and to list its matches, which come after those of a search."""
+    db = lh_env.db
+    create()
+    files = [(f"{n}.bin", b"no") for n in range(2000)]
+    lh_env.add_files([*files, ("a.bin", b"HIT")])
+    with db.session() as session:
+        search = livehunt._new_job(session, "search", "x", JobStatus.done)
+        session.execute(
+            text(
+                "INSERT INTO match (job_id, file, context, matches)"
+                " SELECT :job, CAST('f' || n AS bytea), '{}',"
+                " ARRAY[repeat('r', 1000)] FROM generate_series(1, 2000) AS n"
+            ),
+            {"job": search.internal_id},
+        )
+        session.commit()
+    lh_env.drain()
+    with db.engine.begin() as conn:
+        conn.execute(text("ANALYZE"))
+    with conftest.rows_read(db.engine) as read:
+        assert db.lease("default") is None
+        (match,) = app.livehunt_matches(None, 10, None, ANON)["matches"]
+    assert match["file"].endswith("/a.bin")
+    assert max(read.values()) < 100, read
+
+
 def test_livehunt_reaches_a_group_added_after_the_rules(lh_env):
     db = lh_env.db
     create()

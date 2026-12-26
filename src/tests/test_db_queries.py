@@ -29,9 +29,9 @@ def sql(query) -> str:
 def test_matches_query_is_ordered_and_keyset():
     job = Job(id="x", internal_id=1)
     plain = sql(db.job_matches_query(job, offset=10, limit=5))
-    assert "ORDER BY match.id" in plain and "OFFSET" in plain
+    assert "ORDER BY match.job_id, match.id" in plain and "OFFSET" in plain
     keyset = sql(db.job_matches_query(job, limit=5, after=7))
-    assert "match.id >" in keyset and "OFFSET" not in keyset
+    assert "(match.job_id, match.id) > " in keyset and "OFFSET" not in keyset
 
 
 def test_match_keys_distinguish_catalog_hits_from_legacy_paths():

@@ -150,14 +150,10 @@ def job_matches_query(
     keep: Optional[workbench.MatchFilter] = None,
     last: Optional[int] = None,
 ):
-    query = select(Match).where(Match.job == job)
-    if keep is not None:
-        query = workbench.narrowed(query, job, keep)
-    if after is not None:
-        query = query.where(col(Match.id) > after)
+    keep = keep or workbench.MatchFilter()
+    query = workbench.narrowed(select(Match), job, keep, after=after or 0)
     if last is not None:
         query = query.where(col(Match.id) <= last)
-    query = query.order_by(col(Match.id))
     if offset:
         query = query.offset(offset)
     if limit:
@@ -4250,10 +4246,10 @@ class Database:
         """Return (sha256, raw_path) pairs for every match in `job_id`."""
         with self.session() as session:
             job = self.__get_job(session, job_id)
+            every = workbench.MatchFilter()
+            query = select(Match.meta, Match.file)
             rows = session.exec(
-                select(Match.meta, Match.file)
-                .where(Match.job_id == job.internal_id)
-                .order_by(col(Match.id))
+                workbench.narrowed(query, job, every, after=0)
             ).all()
             return [
                 (meta["sha256"]["display_text"], path) for meta, path in rows
