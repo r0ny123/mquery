@@ -18,7 +18,6 @@ from typing import (
     Tuple,
     Union,
 )
-from struct import unpack
 from time import monotonic, monotonic_ns, sleep, time, time_ns
 import hashlib
 import json
@@ -324,11 +323,6 @@ def _array(items: Iterable[Any]) -> str:
     """The text of a Postgres array of `items` that need no quotes."""
     values = ("NULL" if item is None else str(item) for item in items)
     return f"{{{','.join(values)}}}"
-
-
-def _unpacked(values: Optional[bytes]) -> Tuple[int, ...]:
-    """What int8send packed."""
-    return unpack(f">{len(values) // 8}q", values) if values else ()
 
 
 def any_id(ids: Sequence[int]) -> Any:
@@ -851,6 +845,71 @@ BATCH = Prepared(
 BATCH_RANGE = Prepared(
     "batch_range", _BATCH.format(wanted="id BETWEEN :first AND :last")
 )
+# The next window of a stream. Keep the actual ordered ids, gaps and all,
+# in Postgres for the manifest and the queue. One missing size caps every
+# ordinary batch in this window, even those before it.
+_LISTING = text(
+    """
+    SELECT CAST(count(*) AS int) AS n, array_agg(id ORDER BY id) AS ids,
+        array_agg(size ORDER BY id) AS sizes, max(size) AS largest,
+        bool_or(size IS NULL) AS unknown
+    FROM files
+    """
+).columns(n=Integer)
+# Each cut starts where the previous one ended. If the batch could reach
+# the byte limit, bisect its sizes for the first prefix that does (or take
+# the whole batch). Going right discounts the bytes of the left half.
+_QUEUE = text(
+    """
+    WITH RECURSIVE cuts(i, lo, hi) AS (
+        VALUES (0, 0, 0)
+        UNION ALL
+        SELECT i + 1, hi, hi + CASE
+            WHEN cap > :minimum AND largest * CAST(cap AS numeric) >= :bytes
+            THEN greatest(:minimum, (
+                WITH RECURSIVE seek(a, b, need) AS (
+                    SELECT 1, cap, CAST(:bytes AS numeric)
+                    UNION ALL
+                    SELECT CASE WHEN total < need THEN mid + 1 ELSE a END,
+                        CASE WHEN total < need THEN b ELSE mid END,
+                        CASE WHEN total < need THEN need - total ELSE need END
+                    FROM seek, LATERAL (SELECT (a + b) / 2 AS mid) AS half,
+                    LATERAL (
+                        SELECT coalesce(sum(x), 0) AS total
+                        FROM unnest(sizes[hi + a : hi + mid]) x
+                    ) AS bytes WHERE a < b
+                )
+                SELECT a FROM seek WHERE a = b
+            ))
+            ELSE cap END
+        FROM cuts, listing, LATERAL (
+            SELECT least(n - hi, CASE WHEN unknown AND :minimum > 1
+                THEN :minimum ELSE (CAST(:widths AS int[]))[i + 1] END) AS cap
+        ) AS batch
+        WHERE hi < n AND i < cardinality(CAST(:widths AS int[]))
+            AND (:follow OR n <= :remaining)
+    )
+    INSERT INTO jobdelivery
+        (dataset_id, job_id, agent_id, part, lane, count, timeout, state,
+         queued_at, attempts, start_offset, end_offset, manifest_sha256,
+         candidate_ids, filtered, matched)
+    SELECT :dataset, :job, :agent, CAST(:part AS bigint) + (i - 1),
+        CASE WHEN :follow AND hi - lo = :small THEN :batch ELSE :lane END,
+        hi - lo, :timeout, 'queued', :queued, 0,
+        CAST(:pos AS bigint) + lo, CAST(:pos AS bigint) + hi,
+        encode(sha256(convert_to(array_to_string(names, chr(10)), 'UTF8')), 'hex'),
+        names, 0, 0
+    FROM cuts, listing, LATERAL (SELECT ids[lo + 1 : hi] AS names) AS slice
+    WHERE i > 0 ORDER BY i
+    RETURNING count
+    """
+).columns(count=BigInteger)
+_REFILL = text(
+    """
+    SELECT n, coalesce(taken, 0) AS taken, ids[coalesce(taken, n)] AS last
+    FROM listing, (SELECT CAST(sum(count) AS int) AS taken FROM queued) AS used
+    """
+).columns(n=Integer, taken=Integer, last=BigInteger)
 # What save_digests kept of the files of a batch.
 HASHED = Prepared(
     "hashed",
@@ -2517,77 +2576,39 @@ class Database:
             .where(indexbackend.to_scan(job.pinned_ns, ledger))
             .order_by(col(CatalogFile.id))
             .limit(wanted)
-            .subquery()
+            .cte("files")
         )
-        # Keep ids in the form used by both the manifest and the array
-        # insert. Only the cursor needs converting to a number.
-        size = files.c.size
-        listed, packed, unknown = session.execute(
-            select(
-                func.string_agg(
-                    cast(files.c.id, String),
-                    aggregate_order_by(literal_column("','"), files.c.id),
-                ),
-                func.string_agg(
-                    func.int8send(func.coalesce(size, 0)),
-                    aggregate_order_by(literal_column("''"), files.c.id),
-                ),
-                func.bool_or(size.is_(None)),
-            )
+        listed, taken, last_id = session.execute(
+            _REFILL.add_cte(
+                files, _LISTING.cte("listing"), _QUEUE.cte("queued")
+            ),
+            dict(
+                widths=sizes,
+                minimum=minimum,
+                bytes=limit,
+                remaining=expected - position,
+                follow=follow,
+                dataset=dataset.id,
+                job=job.internal_id,
+                agent=binding.agent_id,
+                part=part,
+                pos=position,
+                lane=lanes.PRIORITY[job.lane],
+                small=BATCH_SIZE,
+                batch=lanes.PRIORITY[lanes.BATCH],
+                timeout=timeout,
+                # A search submitted within the second goes first.
+                queued=now if follow else now + 1,
+            ),
         ).one()
-        ids, bytes = listed.split(",") if listed else [], _unpacked(packed)
-        if minimum > 1 and unknown:
-            sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
-        start, over = cursor, not follow and position + len(ids) > expected
-        spans = [] if over else _split(bytes, sizes, limit, minimum)
-        taken = spans[-1][1] if spans else 0
-        if 0 < taken < len(ids):
-            cursor = int(ids[taken - 1])  # a batch filled up on bytes
-        elif ids and (follow or len(ids) == wanted):
-            cursor = int(ids[-1])
+        start, over = cursor, not follow and position + listed > expected
+        if 0 < taken < listed or (listed and (follow or listed == wanted)):
+            cursor = last_id
         elif not follow:
             cursor = end
-        rows: List[Dict[str, Any]] = []
-        for first, last in spans:
-            count, names = last - first, ids[first:last]
-            rows.append(
-                dict(
-                    dataset_id=dataset.id,
-                    job_id=job.internal_id,
-                    agent_id=binding.agent_id,
-                    part=part,
-                    lane=lanes.PRIORITY[
-                        lanes.BATCH
-                        if follow and count == BATCH_SIZE
-                        else job.lane
-                    ],
-                    count=count,
-                    timeout=timeout,
-                    state=QUEUED,
-                    # A search submitted within the second goes first.
-                    queued_at=now if follow else now + 1,
-                    attempts=0,
-                    start_offset=position,
-                    end_offset=position + count,
-                    # Its ids name the files (see lease).
-                    manifest_sha256=manifest_digest(names),
-                    ids=f"{{{','.join(names)}}}",
-                    filtered=0,
-                    matched=0,
-                )
-            )
-            part, position = part + 1, position + count
-        if rows:
-            session.execute(
-                insert(JobDelivery.__table__).values(  # type: ignore
-                    candidate_ids=cast(
-                        bindparam("ids", type_=String), ARRAY(BigInteger)
-                    )
-                ),
-                rows,
-            )
-            if not follow:  # The worker that asked for it takes it.
-                self._notify(session)
+        position += taken
+        if taken and not follow:  # A following worker takes its own batch.
+            self._notify(session)
         self._reuse_matches(
             session,
             job,
