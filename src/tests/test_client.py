@@ -197,8 +197,11 @@ def test_wait_retries_scheduled_incomplete_and_stops_on_final_incomplete(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "files,finish,timeout", [(5, 0.04, 0.1), (400, 0.12, 0.2)]
+)
 def test_wait_catches_a_small_search_before_a_short_deadline(
-    monkeypatch, asynchronous
+    monkeypatch, asynchronous, files, finish, timeout
 ):
     now = 0.0
 
@@ -212,8 +215,8 @@ def test_wait_catches_a_small_search_before_a_short_deadline(
     def handle(request):
         job = (
             JOB
-            if now >= 0.04
-            else dict(JOB, status="processing", total_files=5)
+            if now >= finish
+            else dict(JOB, status="processing", total_files=files)
         )
         return httpx.Response(200, json=job)
 
@@ -226,14 +229,14 @@ def test_wait_catches_a_small_search_before_a_short_deadline(
         async with AsyncClient(
             "https://example.test", transport=transport
         ) as client:
-            return await client.wait("hunt", timeout=0.1)
+            return await client.wait("hunt", timeout=timeout)
 
     if asynchronous:
         assert asyncio.run(run()) == JOB
     else:
         with Client("https://example.test", transport=transport) as client:
-            assert client.wait("hunt", timeout=0.1) == JOB
-    assert 0.04 <= now < 0.1
+            assert client.wait("hunt", timeout=timeout) == JOB
+    assert finish <= now < timeout
 
 
 def test_async_wait_timeout_does_not_poll_after_deadline(monkeypatch):

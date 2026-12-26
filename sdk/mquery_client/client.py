@@ -104,12 +104,12 @@ def _deadline(timeout: float | None) -> float | None:
 
 
 def _poll_delays(deadline: float | None, job: Job) -> Iterator[float]:
-    # A single batch often finishes in tens of milliseconds. Split the
+    # A few batches often finish in tens of milliseconds. Split the
     # first wait for these searches, then resume the usual backoff.
     small = (
-        job["status"] == "processing" and 0 < job.get("total_files", 0) <= 100
+        job["status"] == "processing" and 0 < job.get("total_files", 0) <= 1000
     )
-    first = (0.025, 0.05, 0.175) if small else (0.25,)
+    first = (0.025, 0.05, 0.075, 0.1) if small else (0.25,)
     for delay in chain(first, (0.5, 1.0, 2.0, 4.0), repeat(5.0)):
         if deadline is not None:
             delay = min(delay, deadline - monotonic())
