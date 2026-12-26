@@ -152,6 +152,38 @@ def test_unknown_and_removed_jobs_return_404(hunt, client, path):  # noqa: F811
         assert response.json() == {"detail": "Job not found"}
 
 
+def test_facet_counts_read_one_row_per_type(hunt):  # noqa: F811
+    hunt.files("a", 5)
+    job_id = hunt.submit()
+    hunt.drain()
+    job = hunt.db.get_job(job_id)
+    matches = hunt.db.get_job_matches(job_id).matches
+    with hunt.db.engine.begin() as conn:
+        for match, size in zip(
+            matches, (65535, 65536, 1048576, 16777216, None), strict=True
+        ):
+            conn.execute(
+                text("UPDATE catalogfile SET size = :size WHERE id = :id"),
+                dict(size=size, id=match["catalog_file_id"]),
+            )
+
+    counts = []
+
+    def capture(conn, cursor, *args):
+        counts.append(cursor.rowcount)
+
+    with hunt.db.session() as session:
+        event.listen(session.connection(), "after_cursor_execute", capture)
+        facets = workbench.facets(session, job, MatchFilter())
+    assert facets["total"] == 5
+    assert facets["size"] == dict.fromkeys(workbench.SIZES, 1)
+    assert list(facets["type"].values()) == [5]
+    assert counts[0] == 1
+    filtered = app.match_facets(job_id, MatchFilter(size="64K-1M"))
+    assert filtered["size"] == {"64K-1M": 1}
+    assert filtered["total"] == 1
+
+
 def test_facets_tags_and_exports(hunt, client, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(scanworker, "scan", REAL_SCAN)
     for name, data in [
