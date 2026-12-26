@@ -107,7 +107,7 @@ class YaraxFileRecord(SQLModel, table=True):
 
     sha256: str = Field(primary_key=True)
     build: str = Field(primary_key=True)
-    """The YARA-X release that made the record. A record made by another
+    """The YARA-X build that made the record. A record made by another
     one is not used."""
     size: int = Field(sa_column=Column(BigInteger, nullable=False))
     record: bytes = Field(sa_column=Column(LargeBinary, nullable=False))

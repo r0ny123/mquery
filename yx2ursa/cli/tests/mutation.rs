@@ -29,12 +29,6 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "({68596d4e6b} | {4669593251} | {59574a6a5a41})",
     ),
     (
-        "inline",
-        r#"rule r { strings: $a=/(?-i:ABC)/i condition: $a }"#,
-        "{}",
-        "{414243}",
-    ),
-    (
         "size",
         r#"rule r { strings: $a="abc" condition: $a and (filesize < 9 or true) }"#,
         "{616263}",

@@ -65,6 +65,12 @@ def usable() -> bool:
     return engine_version() == PROTOS_FROM
 
 
+def build() -> str:
+    """What records are kept under: a build of the same release can have
+    other module outputs, and older records would hide matches then."""
+    return yarax.build_version()
+
+
 def eligible(source: str) -> bool:
     """Can every rule of the source be answered from records alone?
 
@@ -362,7 +368,7 @@ def save(db: Any, path: str, max_size: int = 0) -> None:
             path,
             stamp(info),
             hashlib.sha256(data).hexdigest(),
-            yarax.engine_version(),
+            build(),
             len(data),
             extract(data),
         )

@@ -178,7 +178,7 @@ class Agent:
         ):
             return {}
         try:
-            rows = self.db.file_records(files, yarax.engine_version())
+            rows = self.db.file_records(files, filerecord.build())
         except StepTimeout:
             raise
         except Exception:

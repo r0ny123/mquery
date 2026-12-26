@@ -306,7 +306,7 @@ def test_batch_looks_up_its_records_in_one_query(records, tmp_path):
         for path, data, build in zip(
             files,
             contents,
-            [yarax.engine_version()] * 2 + ["older"],
+            [filerecord.build()] * 2 + ["older"],
             strict=True,
         ):
             path.write_bytes(data)
@@ -354,13 +354,13 @@ def test_name_that_is_not_utf8_does_not_stop_the_lookup(tmp_path):
         session.add(
             YaraxFileRecord(
                 sha256=digest,
-                build=yarax.engine_version(),
+                build=filerecord.build(),
                 size=len(data),
                 record=filerecord.extract(data),
             )
         )
         session.commit()
-    found = db.file_records(["/ok", "/caf\udce9"], yarax.engine_version())
+    found = db.file_records(["/ok", "/caf\udce9"], filerecord.build())
     assert list(found) == ["/ok"]
 
 
@@ -392,7 +392,7 @@ def test_added_files_get_their_records_once(records):
 def test_record_of_another_release_is_not_used(records, monkeypatch):
     path = records.sample("old", FILES["kernel32_big"])
     with monkeypatch.context() as patch:
-        patch.setattr(yarax, "engine_version", lambda: "1.24.0")
+        patch.setattr(yarax, "build_version", lambda: "1.24.0")
         filerecord.save(records.db, path)
     found = scan(records, [path])
     assert records.read_paths == [path] and found == {path: ["big_pe"]}
