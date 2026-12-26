@@ -1236,7 +1236,7 @@ class Selected(NamedTuple):
     """The candidates of a group, found while the search is submitted."""
 
     ids: List[int]
-    sizes: List[int]
+    sizes: List[Optional[int]]
     lookup_ns: int
     index_bytes: int
     reused: int
@@ -1327,7 +1327,7 @@ def select_small(
         return None
     return Selected(
         [id for id, _ in files],
-        [size or 0 for _, size in files],
+        [size for _, size in files],
         monotonic_ns() - started,
         sum(index_bytes),
         sum(reused),

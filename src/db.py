@@ -185,7 +185,7 @@ BATCH_WINDOW = 128
 # Most candidates a submission lists itself, for no worker to select: a
 # select by a worker costs 0.1 s of queueing. Fewer batches than
 # BATCH_WINDOW, so all of them are queued.
-ADMIT_FILES = 50 * BATCH_SIZE
+ADMIT_FILES = 100 * BATCH_SIZE
 # A streamed select refills when a part divisible by STREAM_REFILL
 # finishes. Any STREAM_REFILL consecutive parts include one.
 STREAM_REFILL = 4
@@ -285,6 +285,25 @@ def _split(
         spans.append((start, end))
         start = end
     return spans
+
+
+def _select_spans(
+    sizes: Sequence[Optional[int]], end: int
+) -> List[Tuple[int, int]]:
+    """Cut a select's candidates the same way in a submission and in a
+    worker. Only grow batches when all the file sizes are known."""
+    if (
+        end >= STREAM_LONG_FILES
+        and not app_config.mquery.yara_limit
+        and None not in sizes
+    ):
+        return _split(
+            sizes, repeat(STREAM_BATCH_FILES), STREAM_BATCH_BYTES, BATCH_SIZE
+        )
+    return [
+        (i, min(i + BATCH_SIZE, len(sizes)))
+        for i in range(0, len(sizes), BATCH_SIZE)
+    ]
 
 
 def id_array(ids: Sequence[int]) -> str:
@@ -2060,15 +2079,7 @@ class Database:
         if not files:
             raise RuntimeError("Invalid batch range")
         end = start + len(files)
-        size, limit = BATCH_SIZE, None
-        if (
-            end >= STREAM_LONG_FILES
-            and not app_config.mquery.yara_limit
-            and all(bytes is not None for _, bytes in files)
-        ):  # As a long full scan's first ones.
-            size, limit = STREAM_BATCH_FILES, STREAM_BATCH_BYTES
-        bytes = [size for _, size in files]
-        batches = _split(bytes, repeat(size), limit, BATCH_SIZE)
+        batches = _select_spans([size for _, size in files], end)
         with self.session() as session:
             held = self._claimed_select(session, job_id, token, end)
             if held is None:
@@ -2295,7 +2306,8 @@ class Database:
         rows = [select_step]
         if found is not None and found.ids:
             expected, spans = len(found.ids), None
-            big = sum(found.sizes) >= 2 * SPREAD_MIN_BYTES
+            total = sum(size or 0 for size in found.sizes)
+            big = total >= 2 * SPREAD_MIN_BYTES
             # Raw ranges of the ledger have the verdicts of files up to this.
             reach = (big or expected > BATCH_SIZE) and reuse.raw_reach(
                 session, job, ledger, group
@@ -2303,7 +2315,10 @@ class Database:
             if (reach or 0) < found.ids[-1]:
                 if big:
                     workers = self._may_spread(session, held, expected)
-                    spans = self._spans(found.sizes, workers)
+                    if workers:
+                        spans = self._spans(
+                            [size or 0 for size in found.sizes], workers
+                        )
             elif expected > BATCH_SIZE:
                 # Few of these are scanned, unless they changed.
                 workers = self._live_workers(session, step.agent_id)
@@ -2315,8 +2330,7 @@ class Database:
                 )
                 starts = [0, *(end for end in ends if end < expected)]
                 spans = list(zip(starts, [*starts[1:], expected], strict=True))
-            plain = range(0, expected, BATCH_SIZE)
-            spans = spans or [(start, start + BATCH_SIZE) for start in plain]
+            spans = spans or _select_spans(found.sizes, expected)
             token = f"admitted-{dataset.id}"
             for part, (start, end) in enumerate(spans):
                 ids = found.ids[start:end]

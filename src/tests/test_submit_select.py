@@ -100,6 +100,40 @@ def test_workers_get_batches_at_once(small):
     assert small.db.get_job_detail(job_id).files_in_progress == 4
 
 
+@pytest.mark.parametrize("case", ["known", "unknown", "limited"])
+def test_a_long_admitted_select_uses_the_worker_batch_sizes(
+    small, monkeypatch, case
+):
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 1)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 3)
+    monkeypatch.setattr(dbmodule, "STREAM_LONG_FILES", 4)
+    spans = [(0, 3), (3, 4)]
+    if case == "unknown":
+        with small.db.engine.begin() as conn:
+            conn.execute(text("UPDATE catalogfile SET size = NULL"))
+    if case == "limited":
+        monkeypatch.setenv("MQUERY_YARA_LIMIT", "100")
+        app_config.mquery.clear_cache()
+    if case != "known":
+        spans = [(i, i + 1) for i in range(4)]
+    job_id = small.submit(HIT)
+    job = small.db.get_job(job_id)
+    assert job.total_files == 4
+    with small.db.session() as session:
+        assert (
+            session.execute(
+                text(
+                    "SELECT start_offset, end_offset FROM jobdelivery "
+                    "WHERE state = 'queued' ORDER BY part"
+                )
+            ).all()
+            == spans
+        )
+    small.drain()
+    assert small.matched(job_id) == small.hits
+    assert certified(small, job_id).certificate["coverage_ok"]
+
+
 def test_full_scan_starts_with_batches_and_refills(small, monkeypatch):
     monkeypatch.setattr(dbmodule, "BATCH_WINDOW", 1)
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
@@ -123,7 +157,9 @@ def test_full_scan_starts_with_batches_and_refills(small, monkeypatch):
 
 
 def test_a_repeated_raw_scan_starts_in_the_submission(
-    ursadb_hunt, fake_ursadb, monkeypatch  # noqa: F811
+    ursadb_hunt,  # noqa: F811
+    fake_ursadb,  # noqa: F811
+    monkeypatch,
 ):
     hunt = ursadb_hunt
     ids, paths = hunt.add_files([("a", b"HIT"), ("b", b"no")])
