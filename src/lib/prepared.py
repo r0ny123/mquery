@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import event, text
 from sqlalchemy.dialects.postgresql import asyncpg, psycopg2
 from sqlalchemy.engine import Connection, Engine, Result
-from sqlalchemy.exc import NotSupportedError
+from sqlalchemy.exc import MultipleResultsFound, NotSupportedError
 from sqlmodel import Session
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
@@ -60,6 +60,28 @@ class Prepared:
         except NotSupportedError:  # A migration changed what it returns.
             connection.detach()
             raise
+
+    def read(self, engine: Engine, **values: Any) -> dict[str, Any] | None:
+        """One independent lookup, as the driver returns it. Avoid the
+        round trips to start and roll back a read-only transaction. The
+        pool restores the isolation level on return."""
+        with engine.connect() as connection:
+            connection.execution_options(isolation_level="AUTOCOMMIT")
+            self._plan(connection)
+            driver: Any = connection.connection.dbapi_connection
+            try:
+                with driver.cursor() as cursor:
+                    cursor.execute(self.run, {**self.fixed, **values})
+                    if cursor.rowcount > 1:
+                        raise MultipleResultsFound()
+                    row = cursor.fetchone()
+                    if row is None:
+                        return None
+                    names = (field.name for field in cursor.description)
+                    return dict(zip(names, row, strict=True))
+            except BaseException:
+                connection.invalidate()
+                raise
 
     def _plan(self, connection: Connection) -> None:
         if self.name not in connection.info:

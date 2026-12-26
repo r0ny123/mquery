@@ -11,11 +11,13 @@ from itertools import groupby
 from types import SimpleNamespace
 
 import pytest
+from psycopg2.extensions import cursor as PgCursor
 from sqlalchemy import create_engine, event, inspect, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import MultipleResultsFound, OperationalError
 from sqlmodel import SQLModel, col, delete, select, update
 
 from .. import (
+    admission,
     app,
     db as dbmodule,
     jobqueue,
@@ -195,6 +197,49 @@ def hunt(database_url, monkeypatch, tmp_path):
     state.lease_expiry = lease_expiry
     yield state
     db.engine.dispose()
+
+
+def test_single_reads_on_the_search_path(hunt):
+    hunt.files("a", 3)
+    job_id = hunt.submit(NARROW)
+    hunt.run_one()  # Select.
+    claim = hunt.lease()
+    assert claim.count == 3
+    modes = []
+
+    class Cursor(PgCursor):
+        def execute(self, statement, *args, **kwargs):
+            if not statement.startswith("PREPARE "):
+                modes.append(self.connection.autocommit)
+            return super().execute(statement, *args, **kwargs)
+
+    @event.listens_for(hunt.db.engine, "do_connect")
+    def observe(dialect, record, args, params):
+        params["cursor_factory"] = Cursor
+
+    hunt.db.engine.dispose()
+    assert hunt.db.get_mquery_config_key("query_allow_slow") == "true"
+    assert admission.admit(hunt.db, NARROW).ruleset_id
+    assert hunt.db.get_job_detail(job_id).files_in_progress == 3
+    assert modes == [True, True, True]
+
+    # A writer reusing the connection still has a transaction.
+    with hunt.db.session() as session:
+        session.execute(text("DELETE FROM configentry"))
+    assert not modes[-1]
+    assert hunt.db.get_mquery_config_key("query_allow_slow") == "true"
+
+    # Ambiguous settings still fail closed.
+    with hunt.db.session() as session:
+        session.execute(
+            text(
+                "INSERT INTO configentry (plugin, key, value)"
+                " VALUES ('Mquery', 'query_allow_slow', 'false')"
+            )
+        )
+        session.commit()
+    with pytest.raises(MultipleResultsFound):
+        hunt.db.get_mquery_config_key("query_allow_slow")
 
 
 def test_file_scan_error_costs_that_file_only(hunt):
