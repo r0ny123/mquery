@@ -107,14 +107,14 @@ def engine_replaced() -> bool:
 
 
 @cache
-def _version() -> str:
+def build_version() -> str:
     """Of the binding this process runs: one installed later is another."""
     return metadata.version("yara-x")
 
 
 def engine_version() -> str:
     """Upstream engine release, shared with the translator and file records."""
-    return _version().partition("+mquery.")[0]
+    return build_version().partition("+mquery.")[0]
 
 
 @cache
@@ -131,7 +131,7 @@ def _engine_build_hash(version: str) -> str:
 
 def engine_build_hash() -> str:
     """Fingerprint the native binding and its full distribution version."""
-    return _engine_build_hash(_version())
+    return _engine_build_hash(build_version())
 
 
 class Options(NamedTuple):

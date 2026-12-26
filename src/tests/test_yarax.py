@@ -814,7 +814,7 @@ def test_non_utf8_filename_external_in_scan_process_and_sweep(
 
 
 def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.6")
+    monkeypatch.setattr(yarax, "build_version", lambda: "1.25.0+mquery.6")
     assert yarax.engine_version() == yarax.CAP_BOUND_CHECKED_FOR
     assert (
         yarax.parser_mismatch(SimpleNamespace(PARSER_VERSION="1.25.0")) is None
@@ -822,9 +822,9 @@ def test_patched_wheel_uses_the_upstream_engine_version(monkeypatch):
 
 
 def test_engine_build_distinguishes_the_local_patch(monkeypatch):
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0")
+    monkeypatch.setattr(yarax, "build_version", lambda: "1.25.0")
     upstream = admission._ruleset_key(RULES, yarax.Options())
-    monkeypatch.setattr(yarax, "_version", lambda: "1.25.0+mquery.6")
+    monkeypatch.setattr(yarax, "build_version", lambda: "1.25.0+mquery.6")
     patched = admission._ruleset_key(RULES, yarax.Options())
     assert patched["engine_version"] == upstream["engine_version"]
     assert patched["engine_build_hash"] != upstream["engine_build_hash"]
@@ -835,7 +835,7 @@ def test_engine_build_distinguishes_rebuilds_of_the_same_version(
     tmp_path, monkeypatch
 ):
     native = tmp_path / "binding"
-    monkeypatch.setattr(yarax, "_version", lambda: "test-build")
+    monkeypatch.setattr(yarax, "build_version", lambda: "test-build")
     monkeypatch.setattr(
         yarax.importlib,
         "import_module",
@@ -1201,3 +1201,43 @@ def test_sweep_child_reports_read_failures(engine, tmp_path, file_kind):
     assert outcomes is not None and set(outcomes) == {1, 2}
     assert {(o.kind, o.reason) for o in outcomes.values()} == {expected}
     assert (size, disk, digest) == (0, 0, None)
+
+
+def _wide(text: str) -> bytes:
+    return text.encode("utf-16-le")
+
+
+@pytest.mark.parametrize(
+    "strings, condition, data, matches",
+    [
+        # The first pattern is only used in a loop without a pass.
+        (
+            '$a = "EVILCFG" $b = "BEACON"',
+            "(for any s in pe.sections : ($a at s.raw_data_offset)) or $b",
+            b"xx BEACON",
+            True,
+        ),
+        (
+            "$a = /abcd.{0,300}wxyz/s wide",
+            "$a",
+            _wide("abcd" + "q" * 200 + "wxyz"),
+            True,
+        ),
+        (
+            "$a = /abcd.{250,400}wxyz/s wide",
+            "$a",
+            _wide("abcd" + "q" * 150 + "wxyz"),
+            False,
+        ),
+        ('$a = "foo"', "none of them at pe.entry_point", b"hello", False),
+        ("", "any of (pe.number_of_sections > 3, filesize > 0)", b"x", True),
+    ],
+)
+def test_results_that_the_release_gets_wrong(
+    strings, condition, data, matches
+):
+    strings = strings and f"strings: {strings}"
+    rules = yara_x.compile(
+        f'import "pe" rule t {{ {strings} condition: {condition} }}'
+    )
+    assert bool(yarax.FileScanner(rules).scan(data).rules) is matches
