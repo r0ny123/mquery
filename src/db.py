@@ -910,6 +910,22 @@ DETAIL = Prepared(
         ).label("busy"),
     ).where(Job.id == bindparam("id")),
 )
+# A poll for results often precedes the first match. Look for visible
+# rows here rather than trusting a job counter on an old or live search.
+PAGE_JOB = Prepared(
+    "page_job",
+    select(
+        Job,
+        literal_column(
+            "EXISTS (SELECT FROM jobagent WHERE job_id = job.internal_id"
+            " AND start_id <> 0)"
+        ).label("live"),
+        workbench.by_id(sa_select(col(Match.id)), col(Job.internal_id), 0)
+        .limit(1)
+        .scalar_subquery()
+        .label("first_match"),
+    ).where(Job.id == bindparam("id")),
+)
 IN_PROGRESS = Prepared(
     "in_progress",
     f"""
@@ -1313,17 +1329,21 @@ class Database:
             self._with_progress(session, [found])
             return found
 
+    def _job_fields(self, query: Prepared, job_id: JobId) -> Dict[str, Any]:
+        row = query.read(self.engine, id=job_id)
+        if row is None:
+            raise NoResultFound()
+        row["status"] = JobStatus(row["status"])
+        row["live"] = row["live"] and not row["livehunt"]
+        return row
+
     def get_job_detail(self, job_id: JobId) -> JobDetail:
         """A job with what its current attempt has cost so far: running
         totals the acknowledgements keep. A search in a shared sweep gets
         the sweep's work, and the timeouts of its own scans."""
-        row = DETAIL.read(self.engine, id=job_id)
-        if row is None:
-            raise NoResultFound()
-        row["status"] = JobStatus(row["status"])
+        row = self._job_fields(DETAIL, job_id)
         row["files_in_progress"] = row.pop("busy") or 0
         job = Job.model_construct(**row)
-        row["live"] = row["live"] and not job.livehunt
         with self.session() as session:
             work = session.get(Job, job.sweep_id) if job.sweep_id else job
             assert work is not None
@@ -4181,11 +4201,24 @@ class Database:
         skip or repeat rows when matches are still being added. `offset`
         is still honoured (on top of the stable ordering) for old clients.
         """
+        row = self._job_fields(PAGE_JOB, job_id)
+        job = Job.model_construct(**row)
         with self.session() as session:
-            job = self.__get_job(session, job_id)
-            last = self._settled(session, job)
-            query = job_matches_query(job, offset, limit, after, keep, last)
-            found = session.execute(query.add_columns(workbench.TAGS)).all()
+            found = []
+            # Let Postgres reject invalid bounds even on an empty page.
+            if (
+                row["first_match"] is not None
+                or (after is not None and after < 0)
+                or offset < 0
+                or (limit is not None and limit < 0)
+            ):
+                last = self._settled(session, job)
+                query = job_matches_query(
+                    job, offset, limit, after, keep, last
+                )
+                found = session.execute(
+                    query.add_columns(workbench.TAGS)
+                ).all()
             next_cursor = None
             if limit and len(found) == limit:
                 next_cursor = found[-1][0].id
@@ -4204,13 +4237,8 @@ class Database:
                     }
                 )
             return MatchesSchema(
-                job=JobResult.model_validate(
-                    job, from_attributes=True
-                ).model_copy(
-                    update=dict(
-                        live=self._kept_live(session, job),
-                        new_matches=self._new_matches(session, job),
-                    )
+                job=JobResult(
+                    **row, new_matches=self._new_matches(session, job)
                 ),
                 matches=serialized,
                 next_cursor=next_cursor,

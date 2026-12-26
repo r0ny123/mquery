@@ -221,7 +221,9 @@ def test_single_reads_on_the_search_path(hunt):
     assert hunt.db.get_mquery_config_key("query_allow_slow") == "true"
     assert admission.admit(hunt.db, NARROW).ruleset_id
     assert hunt.db.get_job_detail(job_id).files_in_progress == 3
-    assert modes == [True, True, True]
+    page = hunt.db.get_job_matches(job_id, limit=20)
+    assert page.matches == [] and page.job.status == JobStatus.processing
+    assert modes == [True] * 4
 
     # A writer reusing the connection still has a transaction.
     with hunt.db.session() as session:
