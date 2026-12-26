@@ -2860,14 +2860,15 @@ class Database:
                 batch_ns=STREAM_BATCH_NS,
             ).one()
             # A streamed select gets one more batch for each done in a
-            # sweep, whose batches are big. Other batches come STREAM_REFILL
-            # at a time, read when the first of the last ones is done.
+            # sweep, whose batches are big. Other batches come in groups.
+            # Even a small window must reach the next refill trigger.
+            interval = min(STREAM_REFILL, BATCH_WINDOW)
             if job.shared_sweep:
                 refill = 1
             elif not shared and (
-                step.part % STREAM_REFILL == 0 or dataset.covered == 0
+                step.part % interval == 0 or dataset.covered == 0
             ):
-                refill = STREAM_REFILL
+                refill = interval
                 # Part zero can be both the first sample back and a
                 # regular refill. Leave work to scan during the next
                 # refill unless a larger window or a split did so.
@@ -2877,7 +2878,7 @@ class Database:
                     and step.count <= STREAM_BATCH_FILES
                     and not rest
                 ):
-                    refill = min(BATCH_WINDOW, 2 * STREAM_REFILL)
+                    refill = min(BATCH_WINDOW, 2 * interval)
             else:
                 refill = 0
             if (
