@@ -73,7 +73,7 @@ from ..models.jobdataset import SELECT_PART, JobDataset
 from ..models.yarax import YaraxJob
 from . import filerecord, learned
 from .paths import fs_path
-from .prepared import Prepared
+from .prepared import BY_INDEX, Prepared
 
 # Stored in job.index_backend and jobagent.ursadb_url. The value dates from
 # when the engine was called s2; it stays so that existing rows still match.
@@ -929,13 +929,14 @@ _LISTED = Prepared(
         col(CatalogFile.id) == any_(bindparam("ids", type_=ARRAY(BigInteger)))
     ),
     # Postgres thinks that a plan for each list would be worth its time.
-    first="SET LOCAL plan_cache_mode = force_generic_plan;",
+    first=f"SET LOCAL plan_cache_mode = force_generic_plan; {BY_INDEX}",
 )
 _TAIL = Prepared(
     "tail",
     _files.where(
         col(CatalogFile.id).between(bindparam("after"), bindparam("tail"))
     ).limit(bindparam("most")),
+    first=BY_INDEX,
 )
 
 

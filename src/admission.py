@@ -154,9 +154,10 @@ def _known(
     db: Database, key: Dict[str, str], wanted: yarax.TranslateRequest
 ) -> Tuple[Optional[YaraxRuleset], Any]:
     params = dict(key, translator=translator.request_key(wanted))
-    with db.session() as session:
-        found: Any = _KNOWN(session, **params).first()
-        return found or (None, None)
+    found = _KNOWN.read(db.engine, **params)
+    if found is None:
+        return None, None
+    return YaraxRuleset(**found), found["translation"]
 
 
 # What may come before the first rule: blanks, comments, imports and

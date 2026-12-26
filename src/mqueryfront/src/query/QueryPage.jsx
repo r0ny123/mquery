@@ -6,6 +6,8 @@ import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
 import { useParams, useLocation, useNavigate } from "react-router";
 
+const CERTIFICATE_WAIT = 5000;
+
 const INITIAL_STATE = {
     isCollapsed: false,
     rawYara: "",
@@ -30,6 +32,7 @@ class QueryPageInner extends Component {
         this.state = INITIAL_STATE;
         this.editorRef = React.createRef();
         this.trackJobTimeout = null;
+        this.trackRun = 0;
 
         this.handleCollapsePane = this.handleCollapsePane.bind(this);
         this.handleYaraUpdate = this.handleYaraUpdate.bind(this);
@@ -141,28 +144,19 @@ class QueryPageInner extends Component {
         }));
     }
 
-    async fetchJob() {
-        // Go to the job mode
-        // Load initial job information and start tracking results
-        const response = await api.get(`/job/${this.queryHash}`);
+    fetchJob() {
+        // The first page includes the job and its rule.
         this.facetsFinal = false;
-        this.pollDelay = 50;
-        this.setState(
-            {
-                ...INITIAL_STATE,
-                rawYara: response.data.raw_yara,
-                isCollapsed: true,
-                job: response.data,
-            },
-            () => {
-                this.trackJob();
-            },
+        this.pollDelay = null;
+        // Until it is here, or if it fails, the submitted rule stays.
+        this.setState({ ...INITIAL_STATE, rawYara: this.state.rawYara }, () =>
+            this.trackJob(),
         );
     }
 
-    async trackJob(checkCertificate = true) {
+    async trackJob(certificateWait = CERTIFICATE_WAIT) {
         // The canary can report after the hunt finishes.
-        const run = (this.trackRun = (this.trackRun ?? 0) + 1);
+        const run = ++this.trackRun;
         const loaded = await this.loadMatches();
         if (run !== this.trackRun) {
             return; // A newer poll goes on instead.
@@ -170,13 +164,14 @@ class QueryPageInner extends Component {
         if (loaded === undefined) {
             // A filter or page change answered meanwhile: poll again.
             this.trackJobTimeout = setTimeout(
-                () => this.trackJob(checkCertificate),
+                () => this.trackJob(certificateWait),
                 1000,
             );
             return;
         }
         const { job, matches } = loaded;
-        this.setState({ job, matches });
+        const isCollapsed = this.state.job ? this.state.isCollapsed : true;
+        this.setState({ job, matches, rawYara: job.raw_yara, isCollapsed });
         // Facets read all the matches: they load once the job is done
         // (and when the filter changes).
         const finished = isStatusFinished(job.status, job.retry_at);
@@ -187,7 +182,9 @@ class QueryPageInner extends Component {
         if (!finished) {
             // Most searches end within a moment: look often at first, then
             // back off to once a second.
-            this.pollDelay = Math.min(1000, (this.pollDelay ?? 50) * 1.5);
+            const small = job.total_files > 0 && job.total_files <= 1000;
+            this.pollDelay ??= small ? 10 : 50;
+            this.pollDelay = Math.min(1000, this.pollDelay * 1.5);
             this.trackJobTimeout = setTimeout(
                 () => this.trackJob(),
                 this.pollDelay,
@@ -199,11 +196,20 @@ class QueryPageInner extends Component {
         ) {
             this.trackJobTimeout = setTimeout(() => this.trackJob(), 5000);
         } else if (
-            checkCertificate &&
+            certificateWait > 0 &&
             job.status === "done" &&
             !job.certificate
         ) {
-            this.trackJobTimeout = setTimeout(() => this.trackJob(false), 5000);
+            // An early page can beat the certificate. Searches with no
+            // candidates have their certificates grouped for 200 ms.
+            const early =
+                certificateWait === CERTIFICATE_WAIT && job.total_files <= 1000;
+            const soon = job.total_files === 0 ? 250 : 25;
+            const delay = early ? soon : certificateWait;
+            this.trackJobTimeout = setTimeout(
+                () => this.trackJob(certificateWait - delay),
+                delay,
+            );
         } else {
             this.trackJobTimeout = null;
         }
@@ -221,10 +227,13 @@ class QueryPageInner extends Component {
     }
 
     async loadFacets() {
+        const hash = this.queryHash;
         const response = await this.latestFacets(() =>
-            api.get(`/facets/${this.queryHash}`, this.state.keep),
+            api.get(`/facets/${hash}`, this.state.keep),
         );
-        if (response !== undefined) this.setState({ facets: response.data });
+        if (response !== undefined && hash === this.queryHash) {
+            this.setState({ facets: response.data });
+        }
     }
 
     async submitJob(method) {
@@ -260,7 +269,8 @@ class QueryPageInner extends Component {
     }
 
     cancelJobReload() {
-        // Cancels perodic job status reload
+        // An outstanding page must not restart polling after we leave.
+        this.trackRun++;
         if (this.trackJobTimeout !== null) {
             clearTimeout(this.trackJobTimeout);
             this.trackJobTimeout = null;

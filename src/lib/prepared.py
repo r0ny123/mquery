@@ -61,6 +61,23 @@ class Prepared:
             connection.detach()
             raise
 
+    def read(self, engine: Engine, **values: Any) -> dict[str, Any] | None:
+        """One independent lookup, as the driver returns it. Avoid the
+        round trips to start and roll back a read-only transaction. The
+        pool restores the isolation level on return."""
+        with engine.connect() as connection:
+            connection.execution_options(isolation_level="AUTOCOMMIT")
+            self._plan(connection)
+            try:
+                result = connection.exec_driver_sql(
+                    self.run, {**self.fixed, **values}
+                )
+                row = result.mappings().one_or_none()
+                return None if row is None else dict(row)
+            except BaseException:
+                connection.invalidate()
+                raise
+
     def _plan(self, connection: Connection) -> None:
         if self.name not in connection.info:
             try:

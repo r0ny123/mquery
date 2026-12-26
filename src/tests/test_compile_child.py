@@ -4,6 +4,7 @@ do to the others (nothing), and how all of it ends."""
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -53,6 +54,25 @@ def wait_for(size, leader):
         assert time.monotonic() < deadline, found
         time.sleep(0.02)
     return found
+
+
+def test_only_an_idle_child_warms_up(monkeypatch):
+    warmed = []
+    compile_rules = yarax.compile_rules
+
+    def warm(source, **kwargs):
+        warmed.append(compile_rules(source, **kwargs))
+
+    monkeypatch.setattr(yarax, "compile_rules", warm)
+    ours, child = socket.socketpair()
+    with ours, child:
+        yarax._warm_if_idle(child)
+        assert len(warmed) == 1
+        ours.sendall(b"x")
+        yarax._warm_if_idle(child)
+        assert len(warmed) == 1
+        child.settimeout(1)
+        assert child.recv(1) == b"x"
 
 
 @pytest.fixture

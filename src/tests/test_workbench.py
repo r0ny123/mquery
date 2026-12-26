@@ -236,3 +236,27 @@ def test_a_page_reads_no_matches_of_other_searches(hunt, tmp_path):  # noqa: F81
         files = [m["file"] for m in page.matches + after.matches]
         assert files == [f"f{n}" for n in range(1, 101)]
         assert read["match"] < 200
+
+
+def test_explain_finds_one_old_match_by_path(hunt):  # noqa: F811
+    from .. import explain
+
+    hunt.files("a", 1)
+    db, job_id = hunt.db, hunt.submit()
+    with db.engine.begin() as c:
+        c.execute(
+            text(
+                "DROP INDEX IF EXISTS ix_match_file;"
+                " INSERT INTO catalogfile(id,agent_group,path)"
+                " VALUES (5000,'default','old2000');"
+                " INSERT INTO match(job_id,file,context)"
+                " SELECT internal_id, CAST('old'||n AS bytea), '{}'"
+                " FROM job, generate_series(1,2000) n; ANALYZE match"
+            )
+        )
+    job = db.get_job(job_id)
+    pins = {"default": SimpleNamespace(tail_watermark=5000)}
+    with rows_read(db.engine) as reads, db.session() as session:
+        row, matched = explain._row(session, job, job, pins, "5000")
+        assert matched and row.id == 5000
+    assert reads["match"] < 20

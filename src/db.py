@@ -50,7 +50,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import BYTEA, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, Row
-from sqlalchemy.exc import InvalidatePoolError
+from sqlalchemy.exc import InvalidatePoolError, NoResultFound
 from sqlalchemy.orm import defer, object_session
 from sqlmodel import (
     Session,
@@ -110,8 +110,9 @@ from . import costestimate, huntcertificate, jobqueue, lanes, reuse, webhooks
 
 # "Magic" plugin name, used for configuration of mquery itself
 MQUERY_PLUGIN_NAME = "Mquery"
-CONFIG_VALUE = text(
-    "SELECT value FROM configentry WHERE plugin = :plugin AND key = :key"
+CONFIG_VALUE = Prepared(
+    "config_value",
+    "SELECT value FROM configentry WHERE plugin = :plugin AND key = :key",
 )
 # The reference of the searches of rule quality checks (see quality.py),
 # left out of job lists.
@@ -896,15 +897,39 @@ _LIVE = literal_column(
     "EXISTS (SELECT 1 FROM jobagent"
     " WHERE job_id = job.internal_id AND start_id IS NOT NULL)"
 ).label("live")
-DETAIL = Prepared(
-    "detail", select(Job, _LIVE).where(Job.id == bindparam("id"))
-)
 # How many files the batches hold that workers have right now, by search.
+_BUSY = "CAST(sum(count) AS bigint) FROM jobdelivery WHERE state = 'claimed'"
+DETAIL = Prepared(
+    "detail",
+    select(
+        Job,
+        _LIVE,
+        literal_column(
+            "CASE WHEN job.status = 'processing' THEN"
+            f" (SELECT {_BUSY} AND job_id = job.internal_id) END"
+        ).label("busy"),
+    ).where(Job.id == bindparam("id")),
+)
+# A poll for results often precedes the first match. Look for visible
+# rows here rather than trusting a job counter on an old or live search.
+PAGE_JOB = Prepared(
+    "page_job",
+    select(
+        Job,
+        literal_column(
+            "EXISTS (SELECT FROM jobagent WHERE job_id = job.internal_id"
+            " AND start_id <> 0)"
+        ).label("live"),
+        workbench.by_id(sa_select(col(Match.id)), col(Job.internal_id), 0)
+        .limit(1)
+        .scalar_subquery()
+        .label("first_match"),
+    ).where(Job.id == bindparam("id")),
+)
 IN_PROGRESS = Prepared(
     "in_progress",
-    """
-    SELECT job_id, CAST(sum(count) AS bigint) FROM jobdelivery
-    WHERE job_id = ANY(CAST(:jobs AS int[])) AND state = 'claimed'
+    f"""
+    SELECT job_id, {_BUSY} AND job_id = ANY(CAST(:jobs AS int[]))
     GROUP BY job_id
     """,
 )
@@ -1304,18 +1329,32 @@ class Database:
             self._with_progress(session, [found])
             return found
 
+    def _job_fields(self, query: Prepared, job_id: JobId) -> Dict[str, Any]:
+        row = query.read(self.engine, id=job_id)
+        if row is None:
+            raise NoResultFound()
+        row["status"] = JobStatus(row["status"])
+        row["live"] = row["live"] and not row["livehunt"]
+        return row
+
     def get_job_detail(self, job_id: JobId) -> JobDetail:
         """A job with what its current attempt has cost so far: running
         totals the acknowledgements keep. A search in a shared sweep gets
         the sweep's work, and the timeouts of its own scans."""
+        row = self._job_fields(DETAIL, job_id)
+        row["files_in_progress"] = row.pop("busy") or 0
+        job = Job.model_construct(**row)
         with self.session() as session:
-            job, live = DETAIL(session, id=job_id).one()
-            self._with_progress(session, [job])
             work = session.get(Job, job.sweep_id) if job.sweep_id else job
             assert work is not None
+            if job.sweep_id and job.status == JobStatus.processing:
+                row.update(
+                    total_files=work.total_files,
+                    files_processed=work.files_processed,
+                    files_filtered=work.files_filtered,
+                )
             return JobDetail(
-                **job.model_dump(),
-                live=live and not job.livehunt,
+                **row,
                 new_matches=self._new_matches(session, job),
                 accounting=HuntAccounting(
                     candidates=work.total_files,
@@ -4162,11 +4201,24 @@ class Database:
         skip or repeat rows when matches are still being added. `offset`
         is still honoured (on top of the stable ordering) for old clients.
         """
+        row = self._job_fields(PAGE_JOB, job_id)
+        job = Job.model_construct(**row)
         with self.session() as session:
-            job = self.__get_job(session, job_id)
-            last = self._settled(session, job)
-            query = job_matches_query(job, offset, limit, after, keep, last)
-            found = session.execute(query.add_columns(workbench.TAGS)).all()
+            found = []
+            # Let Postgres reject invalid bounds even on an empty page.
+            if (
+                row["first_match"] is not None
+                or (after is not None and after < 0)
+                or offset < 0
+                or (limit is not None and limit < 0)
+            ):
+                last = self._settled(session, job)
+                query = job_matches_query(
+                    job, offset, limit, after, keep, last
+                )
+                found = session.execute(
+                    query.add_columns(workbench.TAGS)
+                ).all()
             next_cursor = None
             if limit and len(found) == limit:
                 next_cursor = found[-1][0].id
@@ -4185,13 +4237,8 @@ class Database:
                     }
                 )
             return MatchesSchema(
-                job=JobResult.model_validate(
-                    job, from_attributes=True
-                ).model_copy(
-                    update=dict(
-                        live=self._kept_live(session, job),
-                        new_matches=self._new_matches(session, job),
-                    )
+                job=JobResult(
+                    **row, new_matches=self._new_matches(session, job)
                 ),
                 matches=serialized,
                 next_cursor=next_cursor,
@@ -4366,10 +4413,10 @@ class Database:
             return {e.key: e.value for e in entries}
 
     def get_mquery_config_key(self, key: str) -> Optional[str]:
-        with self.engine.connect() as connection:
-            return connection.execute(
-                CONFIG_VALUE, dict(plugin=MQUERY_PLUGIN_NAME, key=key)
-            ).scalar_one_or_none()
+        row = CONFIG_VALUE.read(
+            self.engine, plugin=MQUERY_PLUGIN_NAME, key=key
+        )
+        return None if row is None else row["value"]
 
     def set_config_key(self, plugin_name: str, key: str, value: str) -> None:
         if plugin_name == MQUERY_PLUGIN_NAME:

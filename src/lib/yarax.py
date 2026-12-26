@@ -881,6 +881,15 @@ def _fork() -> Tuple[int, socket.socket]:
     return pid, line
 
 
+def _warm_if_idle(line: socket.socket) -> None:
+    # A first compile dirties many pages shared with the forker. Pay
+    # that cost while waiting, but skip the extra work during a burst.
+    ready = select.poll()
+    ready.register(line, select.POLLIN)
+    if not ready.poll(35):
+        compile_rules("rule warm { condition: true }", serialize=False)
+
+
 def _child(line: socket.socket) -> NoReturn:
     """Wait for one request, answer it and end. Nothing else of the forker
     stays open, least of all the requests of other children, but `line`:
@@ -891,6 +900,7 @@ def _child(line: socket.socket) -> NoReturn:
         os.dup2(1, 2)
         os.closerange(3, line.fileno())
         os.closerange(line.fileno() + 1, 1 << 12)
+        _warm_if_idle(line)
         fds = socket.recv_fds(line, 1, 1)[1]
         if fds:
             os.dup2(fds[0], 0)
@@ -1711,9 +1721,10 @@ def explain_isolated(
 
 
 if __name__ == "__main__":
+    # Pay the first import's setup cost once for all children.
+    compile_rules('import "pe" rule warm { condition: pe.is_pe }')
     # The translator is only loaded: one that hangs on a rule must not cost
     # the compile.
-    compile_rules("rule warm { condition: true }")
     translator_build()
     engine_version()  # The first look at the package takes 3 ms.
     if json.loads(sys.argv[1]) == list(_LOADED):
