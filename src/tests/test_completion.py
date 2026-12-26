@@ -1062,7 +1062,7 @@ def test_batches_of_a_stream_grow_with_the_measured_speed(
     assert (job.status, job.files_matched) == (JobStatus.done, 100)
     assert hunt.scanned == hunt.datasets["a"]
     counts = [step.count for step in hunt.steps(job_id) if step.part >= 0]
-    assert counts[:4] == [2 if large else 4] * 4 and max(counts) > 80
+    assert counts == ([2, 2, 96] if large else [4, 4, 92])
 
 
 @pytest.mark.parametrize("sized, files", [(True, 4), (False, 2)])
@@ -1081,7 +1081,19 @@ def test_long_stream_queues_enough_for_every_worker(
             session.commit()
     hunt.run_one()
     parts = [s for s in hunt.steps(job_id) if s.part >= 0]
-    assert [s.count for s in parts] == [files] * 8
+    assert [s.count for s in parts] == [files] * 3
+    # The first to finish need not be part zero. While that one is still
+    # running, the next worker should already be able to take a larger batch.
+    first = hunt.lease()
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    hunt.run_one()
+    waiting = hunt.steps(job_id, "queued")
+    assert [s.part for s in waiting] == ([2, 3] if sized else [2, 3, 4])
+    assert waiting[1].count == (38 if sized else 2)
+    hunt.run(first)
+    hunt.drain()
+    assert sorted(hunt.scanned) == sorted(hunt.datasets["a"])
+    assert hunt.db.get_job(job_id).status == JobStatus.done
 
 
 def test_kept_hashes_are_read_for_the_large_files(hunt, monkeypatch, tmp_path):

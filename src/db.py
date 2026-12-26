@@ -2441,13 +2441,14 @@ class Database:
             )
             limit = SWEEP_BATCH_BYTES
         elif not follow and not app_config.mquery.yara_limit:
-            # Beyond a refill, enough for every worker until the next one.
             workers = self._live_workers(session, binding.agent_id)
+            # Start one batch per worker until the first one tells us the
+            # pace. Always include a part that triggers the next refill.
+            window = max(workers, STREAM_REFILL)
+            if pace[0]:
+                window += STREAM_REFILL
             sizes = stream_batch_files(
-                expected - position,
-                workers,
-                min(batches, STREAM_REFILL + 2 * workers),
-                pace[0],
+                expected - position, workers, min(batches, window), pace[0]
             )
             limit = max(STREAM_BATCH_BYTES, int(pace[1]))
             limit = min(SWEEP_BATCH_BYTES, limit)
@@ -2849,7 +2850,9 @@ class Database:
             # at a time, read when the first of the last ones is done.
             if job.shared_sweep:
                 refill = 1
-            elif step.part % STREAM_REFILL == 0 and not shared:
+            elif not shared and (
+                step.part % STREAM_REFILL == 0 or dataset.covered == 0
+            ):
                 refill = STREAM_REFILL
             else:
                 refill = 0
