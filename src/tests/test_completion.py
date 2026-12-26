@@ -1044,6 +1044,44 @@ def test_at_most_a_window_of_batches_is_queued(hunt, monkeypatch, narrow):
     assert hunt.scanned == hunt.datasets["a"]
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_stream_queues_catalog_slices_across_a_gap(hunt, monkeypatch, unknown):
+    monkeypatch.setattr(hunt.db, "_live_workers", lambda *_: 1)
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_BYTES", 3 * len(b"candidate"))
+    hunt.files("a", 18)
+    paths = list(hunt.datasets["a"])
+    # The first three active files reach the byte limit exactly. Leave
+    # the empty one for the next batch even though it would fit.
+    with open(paths[4], "wb"):
+        pass
+    hunt.sync()
+    assert hunt.db.retire_catalog_files([paths.pop(1)]) == 1
+    ids = catalog_ids(hunt, paths)
+    if unknown:  # Even the last size in the window caps every batch.
+        with hunt.db.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE catalogfile SET size = NULL WHERE id = :id"),
+                dict(id=ids[15]),
+            )
+    job_id = hunt.submit()
+    hunt.run_one()
+    steps = hunt.steps(job_id, "queued")
+    assert [s.count for s in steps] == ([2] * 4 if unknown else [3, 4, 3, 3])
+    # A batch of any size keeps the lane of its search.
+    assert {s.lane for s in steps} == {
+        lanes.PRIORITY[hunt.db.get_job(job_id).lane]
+    }
+    for step in steps:
+        batch = ids[step.start_offset : step.end_offset]
+        assert step.candidate_ids == batch
+        assert step.manifest_sha256 == tasks.manifest_digest(map(str, batch))
+    hunt.drain()
+    assert hunt.scanned == paths
+    assert hunt.db.get_job(job_id).certificate["coverage_ok"]
+
+
 def test_long_stream_refills_after_a_lost_lease(hunt, monkeypatch):
     monkeypatch.setattr(dbmodule, "BATCH_SIZE", 2)
     monkeypatch.setattr(dbmodule, "STREAM_REFILL", 2)
