@@ -693,6 +693,65 @@ def test_finished_hunt_certificate_replays_its_pinned_coverage(
         assert batch.candidate_ids is None
 
 
+@pytest.mark.parametrize(
+    "fault", [None, "duplicate", "overlap", "outside", "foreign"]
+)
+def test_raw_stream_certificate_checks_each_batch_against_the_pin(
+    ursadb_hunt, monkeypatch, fault
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(dbmodule, "BATCH_SIZE", 3)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 3)
+    ids, paths = hunt.add_files([(str(i), b"HIT") for i in range(7)])
+    db.retire_catalog_files([paths[1]])
+    ids.pop(1)  # A real gap within an otherwise ordered batch.
+    job_id = hunt.submit(SCAN_ALL)
+    later, _ = hunt.add_files([("later", b"HIT")])
+    db.register_active_agent("other", {}, [])
+    evidence, checked = huntcertificate.scope_evidence, []
+    detail, lookups = huntcertificate._CHOSEN, []
+
+    def lookup(*args, **kwargs):
+        lookups.append(1)
+        return detail(*args, **kwargs)
+
+    def compare(session, work):
+        first, second = session.exec(
+            select(JobDelivery)
+            .where(JobDelivery.part >= 0)
+            .order_by(JobDelivery.part)
+        ).all()
+        if fault == "duplicate":
+            first.candidate_ids = [ids[0], ids[0], ids[2]]
+        elif fault == "overlap":
+            second.candidate_ids = ids[2:5]
+        elif fault == "outside":
+            second.candidate_ids = [*ids[3:5], *later]
+        elif fault == "foreign":
+            second.agent_id = session.scalar(
+                text("SELECT id FROM agentgroup WHERE name = 'other'")
+            )
+        session.flush()
+        expected = evidence(session, work)
+        with monkeypatch.context() as patch:
+            patch.setattr(huntcertificate, "MANY_IDS", 1)
+            patch.setattr(huntcertificate, "_CHOSEN", lookup)
+            actual = evidence(session, work)
+        checked.append(actual == expected)
+        return actual
+
+    monkeypatch.setattr(huntcertificate, "scope_evidence", compare)
+    hunt.drain()
+    assert checked == [True]
+    cert = db.get_job(job_id).certificate
+    assert cert["coverage_ok"] == (fault is None)
+    if fault is None:
+        assert cert["candidate_digest"] == huntcertificate.candidate_digest(
+            ids
+        )
+        assert not lookups
+
+
 def test_finished_hunt_certificate_digest_survives_rebatching(
     ursadb_hunt, monkeypatch
 ):

@@ -696,6 +696,53 @@ def catalog_ids(hunt, paths):
     return [ids[path] for path in paths]
 
 
+@pytest.mark.parametrize("gap", [False, True])
+def test_a_lease_reads_only_consecutive_ids_as_a_range(hunt, monkeypatch, gap):
+    hunt.files("a", 12)
+    hunt.sync()
+    paths = list(hunt.datasets["a"])
+    ids = catalog_ids(hunt, paths)
+    if gap:
+        with hunt.db.session() as session:
+            session.execute(
+                text("UPDATE catalogfile SET retired_ns = 1 WHERE id = :id"),
+                dict(id=ids.pop(4)),
+            )
+            session.commit()
+        paths.pop(4)
+    job_id = hunt.submit()
+    hunt.run_one()
+    if not gap:
+        monkeypatch.setattr(
+            dbmodule, "BATCH", lambda *a, **kw: pytest.fail("probed every id")
+        )
+    claim = hunt.lease()
+    assert claim.ids == ids and claim.files == paths
+    hunt.run(claim)
+    job = hunt.db.get_job(job_id)
+    assert job.files_matched == len(paths) and job.certificate["coverage_ok"]
+    assert hunt.scanned == paths
+
+
+def test_a_raw_stream_uses_its_packed_stamps(hunt, monkeypatch):
+    hunt.files("a", 12)
+    hunt.sync()
+    paths = hunt.datasets["a"]
+    expected = hunt.db.sources_and_stamps(paths, WORKER)
+    assert len(expected[1]) == len(paths)
+    job_id = hunt.submit()
+    hunt.run_one()
+    monkeypatch.setattr(
+        dbmodule,
+        "sources_and_stamps",
+        lambda *args: pytest.fail("rebuilt catalog rows for small raw files"),
+    )
+    claim = hunt.lease()
+    assert claim.files == paths and claim.known == expected
+    hunt.run(claim)
+    assert hunt.db.get_job(job_id).certificate["coverage_ok"]
+
+
 def test_small_select_spreads_over_the_live_workers(
     hunt, tmp_path, monkeypatch
 ):

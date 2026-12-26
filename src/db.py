@@ -829,17 +829,27 @@ HUNTED = text("SELECT EXISTS (SELECT 1 FROM livehuntversion)")
 # one value: a row a file took longer to read than all else of a lease. Path
 # and source, if any, have a NUL behind them, which no path holds. Catalog
 # rows are never deleted, and a store migration waits for queued batches.
+_BATCH = """
+    SELECT string_agg(path || nul || coalesce(source, '') || nul, ''),
+        string_agg(coalesce(raw_stamp, ''), ' '),
+        CASE WHEN NOT bool_and(source IS NULL AND id <= :tail
+            AND coalesce(raw_stamp, '') <> ''
+            AND size IS NOT NULL AND size <= :small)
+            THEN array_agg(size) END
+    FROM (
+        SELECT * FROM catalogfile WHERE {wanted} ORDER BY id
+    ) AS c, decode('00', 'hex') AS nul
+"""
 BATCH = Prepared(
     "batch",
-    """
-    SELECT string_agg(path || nul || coalesce(source, '') || nul, ''),
-        string_agg(coalesce(raw_stamp, ''), ' '), array_agg(size)
-    FROM (
-        SELECT * FROM catalogfile WHERE id = ANY(CAST((
+    _BATCH.format(
+        wanted="""id = ANY(CAST((
             SELECT candidate_ids FROM jobdelivery WHERE id = :step
-        ) AS bigint[])) ORDER BY id
-    ) AS c, decode('00', 'hex') AS nul
-    """,
+        ) AS bigint[]))"""
+    ),
+)
+BATCH_RANGE = Prepared(
+    "batch_range", _BATCH.format(wanted="id BETWEEN :first AND :last")
 )
 # What save_digests kept of the files of a batch.
 HASHED = Prepared(
@@ -1790,14 +1800,37 @@ class Database:
                 plan = step.engine_build_hash, step.translator_key
                 ledger = job.reuse_key, *plan, job.reuse_seq or 0
             if files is None and step.part != SELECT_PART:
-                packed, stamps, sizes = BATCH(session, step=step.id).one()
+                # A range scan instead of a probe per file. Check every
+                # id: a group, retirement or earlier verdict can leave gaps.
+                ids = step.candidate_ids
+                meta = dict(
+                    small=yarax.SMALL_FILE,
+                    tail=LAST_ID if tail is None else tail,
+                )
+                if ids and ids == list(range(ids[0], ids[0] + len(ids))):
+                    batch = BATCH_RANGE(
+                        session, first=ids[0], last=ids[-1], **meta
+                    )
+                else:
+                    batch = BATCH(session, step=step.id, **meta)
+                packed, raw, sizes = batch.one()
                 names = decode_path(bytes(packed or b"")).split("\0")
-                files, sources = names[:-1:2], names[1::2]
-                stamps, ids = (stamps or "").split(" "), step.candidate_ids
-                # The scan refuses a batch that has lost a file.
-                columns = ids or [], files, sources, stamps, sizes or []
-                rows = zip(*columns, strict=False)
-                known = sources_and_stamps(rows, tail)
+                files = names[:-1:2]
+                stamps: Sequence[str] = (raw or "").split(" ")
+                if packed and sizes is None:  # Stamped small raw files only.
+                    known = {}, dict(zip(files, stamps, strict=True)), []
+                else:
+                    # The scan refuses a batch that has lost a file.
+                    columns = (
+                        ids or [],
+                        files,
+                        names[1::2],
+                        stamps,
+                        sizes or [],
+                    )
+                    known = sources_and_stamps(
+                        zip(*columns, strict=False), tail
+                    )
             claim = Claim(
                 job=job,
                 token=step.token,
@@ -2486,36 +2519,37 @@ class Database:
             .limit(wanted)
             .subquery()
         )
-        # Their ids and sizes, eight bytes each: much less to decode than a
-        # row a file, or arrays.
+        # Keep ids in the form used by both the manifest and the array
+        # insert. Only the cursor needs converting to a number.
         size = files.c.size
-        *packed, unknown = session.execute(
+        listed, packed, unknown = session.execute(
             select(
-                *(
-                    func.string_agg(
-                        func.int8send(value),
-                        aggregate_order_by(literal_column("''"), files.c.id),
-                    )
-                    for value in (files.c.id, func.coalesce(size, 0))
+                func.string_agg(
+                    cast(files.c.id, String),
+                    aggregate_order_by(literal_column("','"), files.c.id),
+                ),
+                func.string_agg(
+                    func.int8send(func.coalesce(size, 0)),
+                    aggregate_order_by(literal_column("''"), files.c.id),
                 ),
                 func.bool_or(size.is_(None)),
             )
         ).one()
-        ids, bytes = map(_unpacked, packed)
+        ids, bytes = listed.split(",") if listed else [], _unpacked(packed)
         if minimum > 1 and unknown:
             sizes = [BATCH_SIZE] * len(sizes)  # They may be large.
         start, over = cursor, not follow and position + len(ids) > expected
         spans = [] if over else _split(bytes, sizes, limit, minimum)
         taken = spans[-1][1] if spans else 0
         if 0 < taken < len(ids):
-            cursor = ids[taken - 1]  # a batch filled up on bytes
+            cursor = int(ids[taken - 1])  # a batch filled up on bytes
         elif ids and (follow or len(ids) == wanted):
-            cursor = ids[-1]
+            cursor = int(ids[-1])
         elif not follow:
             cursor = end
         rows: List[Dict[str, Any]] = []
         for first, last in spans:
-            count, names = last - first, [*map(str, ids[first:last])]
+            count, names = last - first, ids[first:last]
             rows.append(
                 dict(
                     dataset_id=dataset.id,
