@@ -197,8 +197,10 @@ STREAM_BATCH_BYTES = 16 << 20
 # Once some are scanned, a batch of a full scan takes the files and bytes
 # that this many nanoseconds are enough for, if that is more: small files in
 # the page cache are read at 20,000 a second and more, those on a cold disk
-# at 100.
+# at 100. STREAM_MOST_FILES of a known verdict take a worker that long, much
+# of it outside the scan.
 STREAM_BATCH_NS = 100 * 10**6
+STREAM_MOST_FILES = 1 << 13
 # A shared sweep's batch holds up to this many bytes or files, whichever
 # comes first, so a pass has few steps. Towards the end of the pass they
 # get smaller, down to SWEEP_MIN_FILES, so the workers finish together
@@ -251,7 +253,7 @@ def stream_batch_files(
     files to go, of which STREAM_BATCH_NS are enough for `files` (0: not
     known yet). Towards the end they get smaller, so the workers finish
     together."""
-    measured = min(SWEEP_BATCH_FILES, int(files))
+    measured = min(STREAM_MOST_FILES, int(files))
     most = max(STREAM_BATCH_FILES, measured)
     least = max(BATCH_SIZE, measured // 4)
     sizes: List[int] = []
@@ -2390,7 +2392,7 @@ class Database:
         ahead = reuse.raw_reach(session, job, ledger, group)
         if ahead and ahead > (dataset.stream_next or 0):
             # Few files of these are scanned, unless they changed.
-            pace = SWEEP_BATCH_FILES, SWEEP_BATCH_BYTES
+            pace = max(pace[0], SWEEP_BATCH_FILES), SWEEP_BATCH_BYTES
         if not job.candidates_reused:
             ledger = None  # It answers none of these files.
         if job.shared_sweep:
@@ -2466,7 +2468,8 @@ class Database:
                     count=count,
                     timeout=timeout,
                     state=QUEUED,
-                    queued_at=now,
+                    # A search submitted within the second goes first.
+                    queued_at=now if follow else now + 1,
                     attempts=0,
                     start_offset=position,
                     end_offset=position + count,

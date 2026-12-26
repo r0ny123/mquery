@@ -1956,6 +1956,33 @@ def test_a_repeated_full_scan_is_read_to_its_end(
         assert len(parts) == batches
 
 
+def test_batches_of_a_repeat_grow_with_their_speed(
+    ursadb_hunt, fake_ursadb, monkeypatch
+):
+    hunt, db = ursadb_hunt, ursadb_hunt.db
+    monkeypatch.setattr(dbmodule, "SWEEP_BATCH_FILES", 4)
+    monkeypatch.setattr(dbmodule.Database, "_live_workers", lambda *_: 1)
+    ids, _ = hunt.add_files([(f"f{i}", b"no") for i in range(120)])
+    db.publish_generation("default", ids[-1], [hunt.segment("g1", ids)])
+    time.sleep(0.05)
+    hunt.submit(SCAN_ALL)
+    hunt.drain()
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_FILES", 2)
+    monkeypatch.setattr(dbmodule, "STREAM_BATCH_NS", 3600 * 10**9)
+    job = db.get_job(hunt.submit(SCAN_ALL))
+    hunt.drain()
+    with db.session() as session:
+        counts = session.exec(
+            select(JobDelivery.count)
+            .where(JobDelivery.job_id == job.internal_id)
+            .where(JobDelivery.part >= 0)
+            .order_by(col(JobDelivery.part))
+        ).all()
+    assert counts[:6] == [4] * 6 and sum(counts) == 120
+    assert max(counts) > 20
+    assert db.get_job(job.id).certificate["coverage_ok"]
+
+
 def test_a_repeat_that_adds_nothing_leaves_no_range(ursadb_hunt, fake_ursadb):
     """A closed range has every answer of a search sent again, so another
     copy of its matches is not kept. A search leaves a range of its own when
