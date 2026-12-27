@@ -26,6 +26,7 @@ nav = [
       "guides/monitor.md",
       "guides/backup-and-restore.md",
       "guides/upgrade.md",
+      "guides/move-from-1x.md",
       "guides/fast-disk.md",
       "guides/benchmark.md",
     ] },

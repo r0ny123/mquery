@@ -43,7 +43,9 @@ This is a fork of [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery).
 It replaces libyara with YARA-X and the original UrsaDB daemon with `ursadb`, a
 new index from [r0ny123/ursadb](https://github.com/r0ny123/ursadb), and
 uses Postgres as its only service besides mquery itself. An UrsaDB 1.x
-index cannot be reused: register and index the samples again. See
+index cannot be reused: register and index the samples again.
+[Test 2.0 beside an older mquery](docs/guides/move-from-1x.md) shows how to do
+that without touching a running 1.x. See
 [RELEASES.md](RELEASES.md) for older history.
 
 Licensed under the [GNU AGPL v3](LICENSE).
