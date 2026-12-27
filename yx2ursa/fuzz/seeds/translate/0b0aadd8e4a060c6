@@ -1,0 +1,2 @@
+global private rule g { strings: $a = "abcdef" condition: $a }
+rule p { strings: $b = "ghijkl" condition: $b }

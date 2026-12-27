@@ -1,0 +1,1 @@
+rule t_b64_custom { strings: $a = "abcdef" base64("ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210-_") condition: $a }

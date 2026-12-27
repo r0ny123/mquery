@@ -1,3 +1,54 @@
+# Version 2.0.0
+
+### Breaking changes
+
+- YARA-X replaces libyara and yaramod. Rules that YARA-X does not accept are
+  refused with its error message.
+- [ursadb 2](https://github.com/r0ny123/ursadb) replaces the UrsaDB daemon. A 1.x
+  index can't be reused: register and index the samples again with
+  `mquery-indexer add`.
+- Postgres is the only service left besides mquery itself. Redis is gone, and so
+  are the `[redis]`, `mquery.backend` and `[rq]` settings; `rq.job_timeout` is now
+  `queue.job_timeout`.
+- Python 3.12 or newer.
+- `/api/queue`, taints and the S3 plugin are removed. A query that sends `taints`
+  is refused.
+- A search can end as `incomplete`. Scripts that wait for `done` or `cancelled`
+  must handle it.
+- With authentication on, `auth_default_roles` no longer defaults to `admin` and
+  doesn't apply to visitors who aren't signed in. Give your admins the `admin`
+  role before upgrading.
+- Filter plugins no longer run when files are indexed. With one that changes
+  files, such as `GzipPlugin`, every search scans every file.
+- The compose file is now `compose.yaml`. It listens on `127.0.0.1` only and reads
+  the Postgres password from a file.
+
+A 1.6 database is upgraded on first start. Finished searches are kept, unfinished
+ones end as incomplete, and queued files must be added again. Start the web
+service first, which upgrades the database, then all workers together.
+
+### New features
+
+- Indexing is about 25 times faster than in 1.6, and new files are indexed while
+  the index is being merged. The index takes a quarter to two thirds less space.
+- Searches are several times faster: about 15 times for a specific rule on malware
+  samples, and up to 45 times when every file has to be scanned.
+- A repeated search reuses your earlier results for files that haven't changed,
+  and scans only the rest.
+- Rules about hashes, import hashes, certificates, imports, sections and version
+  information no longer have to scan every file each time.
+- One very slow rule no longer holds up the other searches.
+- Each completed search gets a certificate: how many files were in scope and what
+  happened to them. With `CANARY_ENABLED`, mquery also scans a sample of the files
+  the index left out.
+- A search can be kept live: it runs again over new files and can post new matches
+  to a webhook. Livehunt does the same for whole rule sets.
+- Slow patterns are pointed out before a search. A rule can also be checked
+  against a set of known-good files.
+- A `mquery` command and a Python SDK (`pip install ./sdk`).
+
+See the [documentation](docs/index.md).
+
 # Version 1.4
 
 ### Breaking changes

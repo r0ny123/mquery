@@ -5,11 +5,10 @@ about: Create a report to help us improve
 ---
 
 **Environment information**
-* Mquery version (from the /status page):
-* Ursadb version (from the /status page):
+* mquery version (from the /status page) or git commit:
 * Installation method:
-  - [ ] Generic docker compose
-  - [ ] Dev docker compose
+  - [ ] compose.yaml
+  - [ ] compose.yaml + compose.dev.yaml
   - [ ] Native (from source)
   - [ ] Other (please explain)
 

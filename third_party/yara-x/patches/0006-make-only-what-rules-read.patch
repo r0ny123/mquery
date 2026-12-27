@@ -1,0 +1,1082 @@
+From 99ef44d88afb965bd36de35aa7302c2b16345ca0 Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:22:19 +0000
+Subject: [PATCH] perf(modules): make only what the rules read of a module's
+ output
+
+A scan made the whole output of every imported module, and converted all of it to the structure that conditions look fields up in. Most rules read a few fields of it. With Scanner::keep_module_outputs(false) the main functions leave out the parts that take long and that no condition reads (signatures, imports, exports, classes, symbols), the structure has only the fields that are looked up, and the main function of a module that no condition uses isn't run. The compiler notes the fields and functions that conditions use; if it can't tell what a function or a condition reads, everything is made as before.
+
+Such a scan has no module outputs in its results. Looking up a field that was left out is an error, and not undefined.
+---
+ lib/src/compiler/emit.rs         |  14 +-
+ lib/src/compiler/mod.rs          |   8 +-
+ lib/src/compiler/rules.rs        |  19 ++-
+ lib/src/compiler/tests/mod.rs    |   2 +-
+ lib/src/modules/dotnet/mod.rs    |   4 +-
+ lib/src/modules/dotnet/parser.rs |  16 ++-
+ lib/src/modules/elf/mod.rs       |  12 +-
+ lib/src/modules/elf/parser.rs    |   7 +
+ lib/src/modules/mod.rs           | 107 ++++++++++++++-
+ lib/src/modules/pe/mod.rs        |   4 +-
+ lib/src/modules/pe/parser.rs     |  29 +++-
+ lib/src/modules/tests.rs         | 226 +++++++++++++++++++++++++++++++
+ lib/src/scanner/context.rs       |   9 ++
+ lib/src/scanner/mod.rs           |  31 ++++-
+ lib/src/types/structure.rs       |  42 +++++-
+ lib/src/wasm/mod.rs              |   6 +
+ py/src/lib.rs                    |   9 ++
+ py/tests/test_api.py             |  12 ++
+ py/yara_x.pyi                    |  10 ++
+ 19 files changed, 537 insertions(+), 30 deletions(-)
+
+diff --git a/lib/src/compiler/emit.rs b/lib/src/compiler/emit.rs
+index 13c5703..7670fbc 100644
+--- a/lib/src/compiler/emit.rs
++++ b/lib/src/compiler/emit.rs
+@@ -6,7 +6,7 @@ functions in the module which generate WASM code for specific kinds of
+ expressions or language constructs.
+  */
+ 
+-use std::collections::VecDeque;
++use std::collections::{BTreeSet, VecDeque};
+ use std::mem::{self, size_of};
+ use std::ops::RangeInclusive;
+ use std::rc::Rc;
+@@ -27,7 +27,7 @@ use crate::compiler::ir::{
+ };
+ use crate::compiler::{
+     FieldAccess, ForVars, LiteralId, OfExprTuple, OfPatternSet, PatternId,
+-    RegExpId, RuleId, RuleInfo, Var,
++    RegExpId, RuleId, RuleInfo, Used, Var,
+ };
+ use crate::scanner::RuntimeObjectHandle;
+ use crate::string_pool::{BStringPool, StringPool};
+@@ -256,6 +256,9 @@ pub(crate) struct EmitContext<'a> {
+     ///
+     /// See [`emit::emit_lookup_common`] for details.
+     pub(crate) lookup_list: Vec<(i32, bool)>,
++
++    /// See [`crate::Rules::used`].
++    pub(crate) used: &'a mut BTreeSet<Used>,
+ }
+ 
+ impl EmitContext<'_> {
+@@ -792,6 +795,9 @@ fn emit_expr(
+         },
+ 
+         Expr::FuncCall(func_call) => {
++            let name = func_call.plain_name().to_string();
++            ctx.used.insert(Used::Function(name));
++
+             // If this is method call, the target object (self or this in some
+             // programming languages) is the first argument.
+             if let Some(obj) = func_call.object {
+@@ -3200,6 +3206,10 @@ fn emit_lookup_common(ctx: &mut EmitContext, instr: &mut InstrSeqBuilder) {
+     // which case we must push a null reference
+     if root {
+         instr.i64_const(RuntimeObjectHandle::NULL.into());
++        ctx.used.insert(Used::Field(
++            ctx.lookup_list[0].0,
++            ctx.lookup_list.get(1).map(|(index, _)| *index),
++        ));
+     }
+ 
+     for (i, (field_index, _)) in ctx.lookup_list.drain(0..).enumerate() {
+diff --git a/lib/src/compiler/mod.rs b/lib/src/compiler/mod.rs
+index bc87a6f..df2b063 100644
+--- a/lib/src/compiler/mod.rs
++++ b/lib/src/compiler/mod.rs
+@@ -5,7 +5,7 @@ module implements the YARA compiler.
+ */
+ 
+ use std::cell::RefCell;
+-use std::collections::{HashMap, HashSet};
++use std::collections::{BTreeSet, HashMap, HashSet};
+ use std::io::Write;
+ use std::num::NonZeroU32;
+ use std::path::{Path, PathBuf};
+@@ -458,6 +458,9 @@ pub struct Compiler<'a> {
+     /// the structure that describes the module.
+     root_struct: Struct,
+ 
++    /// See [`Rules::used`].
++    used: BTreeSet<Used>,
++
+     /// Warnings generated while compiling the rules.
+     warnings: Warnings,
+ 
+@@ -553,6 +556,7 @@ impl<'a> Compiler<'a> {
+             fast_scan_max_matches: Vec::new(),
+             current_namespace: default_namespace,
+             features: FxHashSet::default(),
++            used: BTreeSet::new(),
+             warnings: Warnings::default(),
+             errors: Vec::new(),
+             rules: Vec::new(),
+@@ -884,6 +888,7 @@ impl<'a> Compiler<'a> {
+                     regex_pool: this.regex_pool,
+                     literal_pool: this.literal_pool,
+                     imported_modules: this.imported_modules,
++                    used: this.used,
+                     rules: this.rules,
+                     sub_patterns: this.sub_patterns,
+                     anchored_sub_patterns: this.anchored_sub_patterns,
+@@ -2076,6 +2081,7 @@ impl Compiler<'_> {
+             exception_handler_stack: Vec::new(),
+             vars_with_undef: Vec::new(),
+             lookup_list: Vec::new(),
++            used: &mut self.used,
+             emit_search_for_pattern_stack: Vec::new(),
+         };
+ 
+diff --git a/lib/src/compiler/rules.rs b/lib/src/compiler/rules.rs
+index 2fd4904..c5986cb 100644
+--- a/lib/src/compiler/rules.rs
++++ b/lib/src/compiler/rules.rs
+@@ -1,4 +1,4 @@
+-use std::collections::hash_map;
++use std::collections::{BTreeSet, hash_map};
+ use std::fmt;
+ use std::io::{BufWriter, Read, Write};
+ use std::num::NonZeroU32;
+@@ -37,7 +37,9 @@ const MAGIC: &[u8] = b"YARA-X\0\0";
+ ///
+ /// This version is incremented every time a change is made to the binary
+ /// format in a way that breaks backwards compatibility.
+-const SERIALIZATION_VERSION: u32 = 14;
++///
++/// This is version 14 with [`Rules::used`], in a number of its own.
++const SERIALIZATION_VERSION: u32 = 1014;
+ 
+ /// Aho-Corasick automaton bundled with an optional Teddy scanner if the
+ /// number of patterns is low enough. If the Teddy scanner is present, and
+@@ -118,6 +120,16 @@ impl AhoCorasick {
+     }
+ }
+ 
++/// Something that a condition reads of a module.
++#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub(crate) enum Used {
++    /// A field, by the index of the module (or global variable) in the root
++    /// structure and its own in the module's, `None` for the whole module.
++    Field(i32, Option<i32>),
++    /// A function, by its qualified name (`pe.imphash`).
++    Function(String),
++}
++
+ /// A set of YARA rules in compiled form.
+ ///
+ /// This is the result from [`crate::Compiler::build`].
+@@ -160,6 +172,9 @@ pub struct Rules {
+     /// the [`IdentId`] corresponding to the module's identifier.
+     pub(in crate::compiler) imported_modules: Vec<IdentId>,
+ 
++    /// Everything that the conditions read of modules.
++    pub(crate) used: BTreeSet<Used>,
++
+     /// Vector containing all the compiled rules. A [`RuleId`] is an index
+     /// in this vector.
+     pub(in crate::compiler) rules: Vec<RuleInfo>,
+diff --git a/lib/src/compiler/tests/mod.rs b/lib/src/compiler/tests/mod.rs
+index 1175adc..69fb4b5 100644
+--- a/lib/src/compiler/tests/mod.rs
++++ b/lib/src/compiler/tests/mod.rs
+@@ -27,7 +27,7 @@ fn serialization() {
+     // `DecodeError`.
+     let mut data = Vec::new();
+     data.extend(b"YARA-X\0\0");
+-    data.extend(14u32.to_le_bytes());
++    data.extend(1014u32.to_le_bytes());
+     data.extend(b"foo");
+ 
+     assert!(matches!(
+diff --git a/lib/src/modules/dotnet/mod.rs b/lib/src/modules/dotnet/mod.rs
+index 6366428..f3ab080 100644
+--- a/lib/src/modules/dotnet/mod.rs
++++ b/lib/src/modules/dotnet/mod.rs
+@@ -7,9 +7,9 @@ use crate::modules::protos::dotnet::*;
+ 
+ pub mod parser;
+ 
+-fn main(_ctx: &mut ModuleContext, data: &[u8]) -> Result<Dotnet, ModuleError> {
++fn main(ctx: &mut ModuleContext, data: &[u8]) -> Result<Dotnet, ModuleError> {
+     match parser::Dotnet::parse(data) {
+-        Ok(dotnet) => Ok(dotnet.into()),
++        Ok(dotnet) => Ok((dotnet, &*ctx).into()),
+         Err(_) => {
+             let mut dotnet = Dotnet::new();
+             dotnet.is_dotnet = Some(false);
+diff --git a/lib/src/modules/dotnet/parser.rs b/lib/src/modules/dotnet/parser.rs
+index d06c0fa..512ea12 100644
+--- a/lib/src/modules/dotnet/parser.rs
++++ b/lib/src/modules/dotnet/parser.rs
+@@ -20,6 +20,7 @@ use uuid::Uuid;
+ 
+ use crate::modules::pe::parser::{DirEntry, PE};
+ use crate::modules::protos;
++use crate::modules::ModuleContext;
+ 
+ use strum_macros::Display;
+ 
+@@ -2895,8 +2896,9 @@ struct NestedClass {
+     enclosing_class: usize, // index in the type_def table
+ }
+ 
+-impl From<Dotnet<'_>> for protos::dotnet::Dotnet {
+-    fn from(dotnet: Dotnet) -> Self {
++/// What takes long to make is left out if the rules don't need it.
++impl From<(Dotnet<'_>, &ModuleContext<'_>)> for protos::dotnet::Dotnet {
++    fn from((dotnet, ctx): (Dotnet, &ModuleContext)) -> Self {
+         let mut result = protos::dotnet::Dotnet::new();
+ 
+         result.set_is_dotnet(true);
+@@ -2944,10 +2946,12 @@ impl From<Dotnet<'_>> for protos::dotnet::Dotnet {
+             dotnet.resources.iter().map(protos::dotnet::Resource::from),
+         );
+ 
+-        result.classes = Vec::with_capacity(dotnet.type_defs.len());
+-        result
+-            .classes
+-            .extend(dotnet.iter_user_types().map(protos::dotnet::Class::from));
++        if ctx.needs(&["dotnet.classes", "dotnet.number_of_classes"]) {
++            result.classes = Vec::with_capacity(dotnet.type_defs.len());
++            result.classes.extend(
++                dotnet.iter_user_types().map(protos::dotnet::Class::from),
++            );
++        }
+ 
+         result
+             .constants
+diff --git a/lib/src/modules/elf/mod.rs b/lib/src/modules/elf/mod.rs
+index 347e0b6..73fc739 100644
+--- a/lib/src/modules/elf/mod.rs
++++ b/lib/src/modules/elf/mod.rs
+@@ -26,11 +26,19 @@ thread_local!(
+     static TLSH_CACHE: RefCell<Option<String>> = const { RefCell::new(None) };
+ );
+ 
+-fn main(_ctx: &mut ModuleContext, data: &[u8]) -> Result<ELF, ModuleError> {
++fn main(ctx: &mut ModuleContext, data: &[u8]) -> Result<ELF, ModuleError> {
+     IMPORT_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
+     TLSH_CACHE.with(|cache| *cache.borrow_mut() = None);
+ 
+-    match parser::ElfParser::new().parse(data) {
++    let mut parser = parser::ElfParser::new();
++    parser.symbols = ctx.needs(&[
++        "elf.dynsym",
++        "elf.dynsym_entries",
++        "elf.symtab",
++        "elf.symtab_entries",
++    ]);
++
++    match parser.parse(data) {
+         Ok(elf) => Ok(elf),
+         Err(_) => Ok(ELF::new()),
+     }
+diff --git a/lib/src/modules/elf/parser.rs b/lib/src/modules/elf/parser.rs
+index 40af9f3..67c140e 100644
+--- a/lib/src/modules/elf/parser.rs
++++ b/lib/src/modules/elf/parser.rs
+@@ -25,6 +25,8 @@ pub struct ElfParser {
+     result: elf::ELF,
+     endianness: Endianness,
+     class: Class,
++    /// Whether to parse the symbol tables.
++    pub symbols: bool,
+ }
+ 
+ impl ElfParser {
+@@ -34,6 +36,7 @@ impl ElfParser {
+             result: elf::ELF::default(),
+             endianness: Endianness::Native,
+             class: Class::Elf32,
++            symbols: true,
+         }
+     }
+ 
+@@ -193,6 +196,10 @@ impl ElfParser {
+             self.result.sections.push(section);
+         }
+ 
++        if !self.symbols {
++            return Ok(mem::take(&mut self.result));
++        }
++
+         // Find the `.symtab` section and parse the symbol table.
+         self.result.symtab.extend(self.parse_sym_table(
+             elf,
+diff --git a/lib/src/modules/mod.rs b/lib/src/modules/mod.rs
+index 6a17d1e..426374e 100644
+--- a/lib/src/modules/mod.rs
++++ b/lib/src/modules/mod.rs
+@@ -1,8 +1,12 @@
+ use protobuf::MessageDyn;
+ use protobuf::reflect::MessageDescriptor;
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
++use std::sync::Arc;
+ use thiserror::Error;
+ 
++use crate::compiler::{Rules, Used};
++use crate::types::{Struct, TypeValue};
++
+ pub mod protos {
+     #[cfg(feature = "generate-proto-code")]
+     include!(concat!(env!("OUT_DIR"), "/protos/mod.rs"));
+@@ -37,9 +41,103 @@ pub enum ModuleError {
+     },
+ }
+ 
++/// What some rules read of the output of modules.
++#[derive(Default)]
++pub(crate) struct UsedOutput {
++    /// The names of the fields that conditions look up (`pe.sections`), of
++    /// the functions they call (`pe.imphash`), and of the fields that these
++    /// read (`pe.import_details`).
++    names: FxHashSet<String>,
++    /// By module, which fields of its structure conditions look up.
++    fields: FxHashMap<String, Vec<bool>>,
++}
++
++impl UsedOutput {
++    /// Returns `None` if the rules may read all of it. `root` is their root
++    /// structure.
++    pub(crate) fn new(rules: &Rules, root: &Struct) -> Option<Self> {
++        let mut used = Self::default();
++        for item in &rules.used {
++            match item {
++                Used::Field(module, field) => {
++                    let (module, value) = root.nth(*module)?;
++                    // Other global variables are no structures.
++                    let TypeValue::Struct(module_struct) = value else {
++                        continue;
++                    };
++                    let field = (*field)?;
++                    let (name, _) = module_struct.nth(field)?;
++                    used.names.insert(format!("{module}.{name}"));
++                    used.fields
++                        .entry(module.to_string())
++                        .or_insert_with(|| vec![false; module_struct.len()])
++                        [field as usize] = true;
++                }
++                Used::Function(name) => {
++                    let fields = Self::fields_read_by(name)?;
++                    used.names.extend(fields.iter().map(|f| f.to_string()));
++                    used.names.insert(name.clone());
++                }
++            }
++        }
++        Some(used)
++    }
++
++    /// Returns the fields that a function reads, of those that a module makes
++    /// only if [`ModuleContext::needs`] says so. `None` if the function is not
++    /// known, it may read all of them.
++    fn fields_read_by(function: &str) -> Option<&'static [&'static str]> {
++        match function {
++            "elf.import_md5" | "elf.telfhash" => {
++                Some(&["elf.dynsym", "elf.symtab"])
++            }
++            "pe.import_rva" | "pe.imphash" | "pe.imports" => {
++                Some(&["pe.import_details"])
++            }
++            "pe.exports" | "pe.exports_index" => Some(&["pe.export_details"]),
++            "pe.calculate_checksum"
++            | "pe.delayed_import_rva"
++            | "pe.is_32bit"
++            | "pe.is_64bit"
++            | "pe.is_dll"
++            | "pe.language"
++            | "pe.locale"
++            | "pe.offset_to_rva"
++            | "pe.rich_signature.toolid"
++            | "pe.rich_signature.version"
++            | "pe.rva_to_offset"
++            | "pe.section_index" => Some(&[]),
++            // Functions of YARA itself, and of modules without an output.
++            _ => match function.split_once('.') {
++                None
++                | Some((
++                    "console" | "hash" | "magic" | "math" | "string" | "time",
++                    _,
++                )) => Some(&[]),
++                _ => None,
++            },
++        }
++    }
++
++    /// Whether the rules read anything of a module, or call its functions.
++    pub(crate) fn has_module(&self, module: &str) -> bool {
++        self.names
++            .iter()
++            .any(|n| n.split_once('.').is_some_and(|(m, _)| m == module))
++    }
++
++    /// Which fields of a module's structure conditions look up, by index. The
++    /// fields after the last one are not.
++    pub(crate) fn fields(&self, module: &str) -> &[bool] {
++        self.fields.get(module).map_or(&[], Vec::as_slice)
++    }
++}
++
+ /// Context passed to the main function of YARA modules.
+ #[derive(Default)]
+ pub struct ModuleContext<'a> {
++    /// What the rules read, `None` if the output must be complete.
++    pub(crate) used: Option<Arc<UsedOutput>>,
+     module_metadata: FxHashMap<&'static str, &'a [u8]>,
+     #[cfg(any(
+         feature = "olecf-module",
+@@ -61,6 +159,13 @@ impl<'a> ModuleContext<'a> {
+         self.module_metadata.insert(module_name, metadata);
+     }
+ 
++    /// Whether the output needs any of these fields, given as `pe.sections`.
++    pub(crate) fn needs(&self, fields: &[&str]) -> bool {
++        self.used.as_ref().is_none_or(|used| {
++            fields.iter().any(|field| used.names.contains(*field))
++        })
++    }
++
+     /// Returns the metadata explicitly provided to the module with the given
+     /// name, if any.
+     pub fn get_module_metadata(&self, module_name: &str) -> Option<&[u8]> {
+diff --git a/lib/src/modules/pe/mod.rs b/lib/src/modules/pe/mod.rs
+index 488074c..330887a 100644
+--- a/lib/src/modules/pe/mod.rs
++++ b/lib/src/modules/pe/mod.rs
+@@ -34,12 +34,12 @@ thread_local!(
+     static CHECKSUM_CACHE: RefCell<Option<i64>> = const { RefCell::new(None) };
+ );
+ 
+-fn main(_ctx: &mut ModuleContext, data: &[u8]) -> Result<PE, ModuleError> {
++fn main(ctx: &mut ModuleContext, data: &[u8]) -> Result<PE, ModuleError> {
+     IMPHASH_CACHE.with(|cache| *cache.borrow_mut() = None);
+     CHECKSUM_CACHE.with(|cache| *cache.borrow_mut() = None);
+ 
+     match parser::PE::parse(data) {
+-        Ok(pe) => Ok(pe.into()),
++        Ok(pe) => Ok((pe, &*ctx).into()),
+         Err(_) => {
+             let mut pe = PE::new();
+             pe.is_pe = Some(false);
+diff --git a/lib/src/modules/pe/parser.rs b/lib/src/modules/pe/parser.rs
+index e956175..48821b7 100644
+--- a/lib/src/modules/pe/parser.rs
++++ b/lib/src/modules/pe/parser.rs
+@@ -26,6 +26,7 @@ use protobuf::{EnumOrUnknown, MessageField};
+ 
+ use crate::modules::pe::rva2off;
+ use crate::modules::protos;
++use crate::modules::ModuleContext;
+ use crate::modules::utils::authenticode::{
+     AuthenticodeHasher, AuthenticodeParser, AuthenticodeSignature,
+ };
+@@ -2355,8 +2356,9 @@ impl<'a> PE<'a> {
+ }
+ 
+ #[rustfmt::skip]
+-impl From<PE<'_>> for protos::pe::PE {
+-    fn from(pe: PE) -> Self {
++/// What takes long to make is left out if the rules don't need it.
++impl From<(PE<'_>, &ModuleContext<'_>)> for protos::pe::PE {
++    fn from((pe, ctx): (PE, &ModuleContext)) -> Self {
+         let mut result = protos::pe::PE::new();
+ 
+         result.set_is_pe(true);
+@@ -2439,9 +2441,11 @@ impl From<PE<'_>> for protos::pe::PE {
+             .resources
+             .extend(pe.get_resources().iter().map(protos::pe::Resource::from));
+ 
+-        result
+-            .signatures
+-            .extend(pe.get_signatures().iter().map(protos::pe::Signature::from));
++        if ctx.needs(&["pe.signatures", "pe.number_of_signatures", "pe.is_signed"]) {
++            result
++                .signatures
++                .extend(pe.get_signatures().iter().map(protos::pe::Signature::from));
++        }
+ 
+         result.set_is_signed(
+             result.signatures.iter().any(|signature| signature.verified.is_some_and(|v| v)));
+@@ -2449,7 +2453,12 @@ impl From<PE<'_>> for protos::pe::PE {
+         let mut num_imported_funcs = 0;
+         let mut num_delayed_imported_funcs = 0;
+ 
+-        if let Some(imports) = pe.get_imports() {
++        if ctx.needs(&[
++            "pe.import_details",
++            "pe.number_of_imports",
++            "pe.number_of_imported_functions",
++        ]) && let Some(imports) = pe.get_imports()
++        {
+             for (dll_name, functions) in imports {
+                 let mut import = protos::pe::Import::new();
+                 import.library_name = Some(dll_name.to_owned());
+@@ -2474,7 +2483,13 @@ impl From<PE<'_>> for protos::pe::PE {
+         result.set_number_of_imported_functions(num_imported_funcs as i64);
+         result.set_number_of_delayed_imported_functions(num_delayed_imported_funcs as i64);
+ 
+-        if let Some(exports) = pe.get_exports() {
++        if ctx.needs(&[
++            "pe.export_details",
++            "pe.export_timestamp",
++            "pe.number_of_exports",
++            "pe.dll_name",
++        ]) && let Some(exports) = pe.get_exports()
++        {
+             result.dll_name = exports.dll_name.map(|name| name.to_owned());
+             result.export_timestamp = Some(exports.timestamp);
+             result.export_details.extend(exports.functions.iter().map(protos::pe::Export::from));
+diff --git a/lib/src/modules/tests.rs b/lib/src/modules/tests.rs
+index 8fdd88a..048a7ed 100644
+--- a/lib/src/modules/tests.rs
++++ b/lib/src/modules/tests.rs
+@@ -2,6 +2,7 @@ use std::fs::File;
+ use std::io::Read;
+ use std::path::Path;
+ 
++use itertools::Itertools;
+ use rayon::prelude::*;
+ 
+ use crate::mods;
+@@ -540,3 +541,228 @@ fn test_reflect() {
+ 
+     assert!(fields.next().is_none());
+ }
++
++/// Returns a condition that logs all values in `expr`, or what all functions in
++/// it return. Empty if there are none.
++fn log(expr: &str, ty: &Type, functions: bool, depth: usize) -> String {
++    let item = format!("v{depth}");
++    let condition = match ty {
++        Type::Struct(s) => s
++            .fields()
++            // The last one is a keyword.
++            .filter(|field| !field.is_const() && field.name() != "filesize")
++            .map(|field| {
++                let expr = format!("{expr}.{}", field.name());
++                log(&expr, &field.ty(), functions, depth)
++            })
++            .filter(|condition| !condition.is_empty())
++            .join(" and "),
++        Type::Array(ty) => match log(&item, ty, functions, depth + 1) {
++            condition if condition.is_empty() => condition,
++            condition => format!("for all {item} in {expr} : ({condition})"),
++        },
++        Type::Map(_, ty) => match log(&item, ty, functions, depth + 1) {
++            condition if condition.is_empty() => condition,
++            condition => format!(
++                "for all k{depth}, {item} in {expr} : \
++                 (console.log(k{depth}) and {condition})"
++            ),
++        },
++        Type::Func(func) if functions => func
++            .signatures
++            .iter()
++            .flat_map(|signature| {
++                signature
++                    .args()
++                    // The first argument of a method is its object.
++                    .skip((depth > 0) as usize)
++                    .map(|(_, ty)| match ty {
++                        Type::Integer => {
++                            vec!["1", "9", "17", "1033", "4096", "30319"]
++                        }
++                        Type::Regexp => vec!["/./", "/^[A-Ma-m_]/"],
++                        _ => vec![
++                            "\"KERNEL32.dll\"",
++                            "\"GetProcAddress\"",
++                            "\"USER32.dll\"",
++                            "\"CreateMenu\"",
++                            "\".text\"",
++                        ],
++                    })
++                    .chain([vec![""]])
++                    .multi_cartesian_product()
++            })
++            .map(|args| {
++                let args = args[..args.len() - 1].join(", ");
++                format!("(console.log({expr}({args})) or filesize >= 0)")
++            })
++            .join(" and "),
++        Type::Func(_) => String::new(),
++        _ if functions => String::new(),
++        _ => format!("console.log({expr})"),
++    };
++    if condition.is_empty() {
++        return condition;
++    }
++    // With `or true` the compiler would drop the condition.
++    format!("({condition} or filesize >= 0)")
++}
++
++/// The lines that a scan logs, sorted because maps have no order, and the
++/// number of rules that match.
++fn scan(
++    rules: &crate::Rules,
++    data: &[u8],
++    keep: bool,
++) -> (Vec<String>, usize) {
++    let (sender, receiver) = std::sync::mpsc::channel();
++    let mut scanner = crate::Scanner::new(rules);
++    scanner
++        .keep_module_outputs(keep)
++        .console_log(move |line| sender.send(line).unwrap());
++    let results = scanner.scan(data).unwrap();
++    assert_eq!(results.module_outputs().len() > 0, keep);
++    let matching = results.matching_rules().len();
++    drop(scanner);
++    (receiver.iter().sorted().collect(), matching)
++}
++
++/// Every field and every function of every module has the same value if the
++/// module makes only what the rule reads.
++#[test]
++fn test_keep_module_outputs() {
++    let files: Vec<_> = globwalk::glob("src/modules/**/*.in.zip")
++        .unwrap()
++        .flatten()
++        .map(|entry| entry.into_path())
++        .map(|path| {
++            let module = path.components().nth(3).unwrap().as_os_str();
++            (module.to_owned(), create_binary_from_zipped_ihex(&path))
++        })
++        .collect();
++
++    let mut conditions = Vec::new();
++    for module in module_names().filter(|m| files.iter().any(|f| f.0 == *m)) {
++        for field in mods::module_definition(module).unwrap().fields() {
++            let expr = format!("{module}.{}", field.name());
++            // The last one is a keyword.
++            if field.is_const() || expr == "dex.strings" {
++                continue;
++            }
++            for functions in [false, true] {
++                let condition = log(&expr, &field.ty(), functions, 0);
++                if !condition.is_empty() {
++                    conditions.push((module, expr.clone(), condition));
++                }
++            }
++        }
++    }
++
++    conditions.into_par_iter().for_each(|(module, expr, condition)| {
++        let rules = crate::compile(
++            format!(
++                r#"import "console"
++                import "{module}"
++                rule test {{ condition: {condition} }}"#
++            )
++            .as_str(),
++        )
++        .unwrap();
++
++        let mut values = std::collections::HashSet::new();
++        for (_, data) in files.iter().filter(|f| f.0 == module) {
++            for data in [&data[..], &data[..data.len() * 2 / 3]] {
++                let complete = scan(&rules, data, true);
++                assert_eq!(complete, scan(&rules, data, false), "{expr}");
++                values.insert(complete);
++            }
++        }
++
++        // The modules that leave something out: the files tell. One field is
++        // never set.
++        if ["dotnet", "elf", "pe"].contains(&module)
++            && expr != "dotnet.number_of_generic_parameters"
++        {
++            assert!(values.len() > 1, "{expr} has always the same value");
++        }
++    });
++}
++
++/// Modules know everything that a set of rules reads, in whatever way.
++#[cfg(feature = "pe-module")]
++#[test]
++fn test_keep_module_outputs_rules() {
++    let pe = create_binary_from_zipped_ihex(
++        "src/modules/pe/tests/testdata/2775d97f8bdb3311ace960a42eee35dbec84b9d71a6abbacb26c14e83f5897e4.in.zip",
++    );
++
++    for rules in [
++        // The whole module, or a part of it, with another name.
++        "rule test { condition: with p = pe : (p.number_of_imports > 0) }",
++        "rule test { condition: with p = pe : (p.imports(\"KERNEL32.dll\") == 17) }",
++        "rule test { condition: with i = pe.import_details : (i.len() > 0) }",
++        "rule test { condition: with i = pe.import_details[0] : (i.number_of_functions > 0) }",
++        "rule test { condition: for any i in pe.import_details : (for any f in i.functions : (f.name == \"CloseHandle\")) }",
++        // What a function reads, in the argument of another one.
++        "rule test { condition: math.max(pe.imports(\"KERNEL32.dll\"), 1) == 17 }",
++        // Rules that other ones depend on.
++        "global private rule first { condition: pe.imports(\"KERNEL32.dll\") == 17 } rule test { condition: pe.is_pe }",
++        "private rule first { condition: pe.number_of_imports > 0 } rule test { condition: first and pe.sections[0].name == \".text\" }",
++        // Nothing of the module.
++        "rule test { condition: filesize > 0 }",
++    ] {
++        let rules = format!("import \"math\" import \"pe\" {rules}");
++        let rules = crate::compile(rules.as_str()).unwrap();
++        assert_eq!(scan(&rules, &pe, true).1, 1);
++        assert_eq!(scan(&rules, &pe, false).1, 1);
++        let rules =
++            crate::Rules::deserialize(rules.serialize().unwrap()).unwrap();
++        assert_eq!(scan(&rules, &pe, false).1, 1);
++    }
++
++    // In several namespaces.
++    let mut compiler = crate::Compiler::new();
++    for (i, condition) in [
++        "pe.imports(\"KERNEL32.dll\") == 17",
++        "pe.number_of_sections > 0",
++        "pe.is_pe and pe.imphash() != \"\"",
++    ]
++    .iter()
++    .enumerate()
++    {
++        compiler
++            .new_namespace(&format!("n{i}"))
++            .add_source(
++                format!(
++                    "import \"pe\" rule test {{ condition: {condition} }}"
++                )
++                .as_str(),
++            )
++            .unwrap();
++    }
++    assert_eq!(scan(&compiler.build(), &pe, false).1, 3);
++}
++
++/// A function that is not known may read everything.
++#[cfg(feature = "pe-module")]
++#[test]
++fn test_keep_module_outputs_unknown_function() {
++    let mut rules =
++        crate::compile(r#"import "pe" rule test { condition: not pe.is_pe }"#)
++            .unwrap();
++    rules.used =
++        [crate::compiler::Used::Function("pe.unknown".to_string())].into();
++    assert_eq!(scan(&rules, b"", false).1, 1);
++}
++
++/// A field that was left out has no value. Reading it is an error.
++#[cfg(feature = "pe-module")]
++#[test]
++#[should_panic(expected = "is looked up, but was left out")]
++fn test_keep_module_outputs_left_out() {
++    let mut rules =
++        crate::compile(r#"import "pe" rule test { condition: not pe.is_pe }"#)
++            .unwrap();
++    rules.used.clear();
++    scan(&rules, b"", false);
++}
+diff --git a/lib/src/scanner/context.rs b/lib/src/scanner/context.rs
+index 9ab0abe..250b25e 100644
+--- a/lib/src/scanner/context.rs
++++ b/lib/src/scanner/context.rs
+@@ -10,6 +10,7 @@ use std::ops::{Deref, Range, RangeInclusive};
+ use std::pin::Pin;
+ use std::ptr::NonNull;
+ use std::rc::Rc;
++use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ use std::{cmp, mem, thread};
+@@ -29,6 +30,7 @@ use crate::compiler::{
+     SubPatternAtom, SubPatternFlags, SubPatternId,
+ };
+ use crate::errors::VariableError;
++use crate::modules::UsedOutput;
+ use crate::re::CodeLoc;
+ use crate::re::fast::FastVM;
+ use crate::re::hir::ChainedPatternGap;
+@@ -228,6 +230,11 @@ pub struct ScanContext<'r, 'd> {
+     /// Currently active structure that overrides the `root_struct` if
+     /// set.
+     pub(crate) current_struct: Option<Rc<Struct>>,
++    /// See [`Scanner::keep_module_outputs`].
++    pub(crate) keep_module_outputs: bool,
++    /// What the rules read of the module's outputs, if these are not kept and
++    /// it is known.
++    pub(crate) used_output: Option<Arc<UsedOutput>>,
+     /// Hash map that contains the protobuf messages returned by YARA modules.
+     /// Keys are the fully qualified protobuf message name, and values are
+     /// the message returned by the main function of the corresponding module.
+@@ -2356,6 +2363,8 @@ impl<'r> PinnedScanContext<'r> {
+             match_context_size: 0,
+             scan_state: ScanState::Idle,
+             root_struct: rules.globals().make_root(),
++            keep_module_outputs: true,
++            used_output: None,
+             matching_rules: Vec::new(),
+             matching_rules_per_ns: IndexMap::new(),
+             num_matching_private_rules: 0,
+diff --git a/lib/src/scanner/mod.rs b/lib/src/scanner/mod.rs
+index 1413581..2819a87 100644
+--- a/lib/src/scanner/mod.rs
++++ b/lib/src/scanner/mod.rs
+@@ -9,8 +9,8 @@ use std::io::Read;
+ use std::ops::Range;
+ use std::path::{Path, PathBuf};
+ use std::slice::Iter;
+-use std::sync::Once;
+ use std::sync::atomic::AtomicU64;
++use std::sync::{Arc, Once};
+ use std::time::Duration;
+ 
+ use bitvec::order::Lsb0;
+@@ -25,7 +25,7 @@ use crate::Variable;
+ use crate::compiler::{RuleId, Rules};
+ use crate::models::Rule;
+ use crate::modules::{
+-    ModuleContext, ModuleError, RegisteredModule, module_by_name,
++    ModuleContext, ModuleError, RegisteredModule, UsedOutput, module_by_name,
+ };
+ use crate::scanner::context::PinnedScanContext;
+ pub(crate) use crate::scanner::context::RuntimeObject;
+@@ -299,6 +299,21 @@ impl<'r> Scanner<'r> {
+         self
+     }
+ 
++    /// Specifies whether [`ScanResults`] have the outputs of modules, as they
++    /// do by default.
++    ///
++    /// Without them scans take less time: modules make only what the rules
++    /// read of their outputs.
++    pub fn keep_module_outputs(&mut self, yes: bool) -> &mut Self {
++        let ctx = self.ctx.get_mut();
++        ctx.keep_module_outputs = yes;
++        ctx.used_output = (!yes)
++            .then(|| UsedOutput::new(ctx.compiled_rules, &ctx.root_struct))
++            .flatten()
++            .map(Arc::new);
++        self
++    }
++
+     /// Specifies whether [`Scanner::scan_file`] and [`Scanner::scan_file_with_options`]
+     /// may use memory-mapped files to read input.
+     ///
+@@ -653,6 +668,8 @@ impl<'r> Scanner<'r> {
+         // Create the context that will be passed to the main function of each
+         // module.
+         let mut mod_ctx = ModuleContext::default();
++        let used = ctx.used_output.clone();
++        mod_ctx.used = used.clone();
+ 
+         // For each item in options.module_metadata, check if the module name
+         // is actually a registered module, and then add the corresponding
+@@ -691,6 +708,9 @@ impl<'r> Scanner<'r> {
+                 ctx.user_provided_module_outputs.remove(root_struct_name)
+             {
+                 module_output = Some(output);
++            } else if used.as_ref().is_some_and(|u| !u.has_module(module_name))
++            {
++                module_output = None;
+             } else if let Some(main_res) = module.main_fn(&mut mod_ctx, data) {
+                 let output =
+                     main_res.map_err(|err| ScanError::ModuleError {
+@@ -739,11 +759,12 @@ impl<'r> Scanner<'r> {
+             let generate_fields_for_enums =
+                 !cfg!(feature = "constant-folding");
+ 
+-            let module_struct = Struct::from_proto_descriptor_and_msg(
++            let module_struct = Struct::with_fields(
+                 &module_root_descriptor,
+                 module_output.as_deref(),
+                 generate_fields_for_enums,
+                 false,
++                used.as_ref().map(|used| used.fields(module_name)),
+             );
+ 
+             if let Some(module_output) = module_output {
+@@ -771,6 +792,10 @@ impl<'r> Scanner<'r> {
+         // `ScanContext::search_for_patterns` if necessary.
+         ctx.eval_conditions()?;
+ 
++        if !ctx.keep_module_outputs {
++            ctx.module_outputs.clear();
++        }
++
+         let data = match ctx.scan_state.take() {
+             ScanState::ScanningData(data) => data,
+             _ => unreachable!(),
+diff --git a/lib/src/types/structure.rs b/lib/src/types/structure.rs
+index 1db14a2..b83b428 100644
+--- a/lib/src/types/structure.rs
++++ b/lib/src/types/structure.rs
+@@ -628,6 +628,18 @@ impl Struct {
+         self.fields.get(index)
+     }
+ 
++    /// Returns the name and the value of the field with the given index.
++    pub fn nth(&self, index: i32) -> Option<(&str, &TypeValue)> {
++        let index = usize::try_from(index).ok()?;
++        let (name, _) = self.field_meta.get_index(index)?;
++        Some((name, &self.fields.get(index)?.type_value))
++    }
++
++    /// Returns the number of fields.
++    pub fn len(&self) -> usize {
++        self.fields.len()
++    }
++
+     /// Get a field by name.
+     #[inline]
+     pub fn field_by_name(&self, name: &str) -> Option<&StructField> {
+@@ -711,6 +723,24 @@ impl Struct {
+         msg: Option<&dyn MessageDyn>,
+         generate_fields_for_enums: bool,
+         generate_compile_time_fields: bool,
++    ) -> Rc<Self> {
++        Self::with_fields(
++            msg_descriptor,
++            msg,
++            generate_fields_for_enums,
++            generate_compile_time_fields,
++            None,
++        )
++    }
++
++    /// Like [`Struct::from_proto_descriptor_and_msg`], but fields that are not
++    /// `used` (by index) are left out, their value is [`TypeValue::Unknown`].
++    pub fn with_fields(
++        msg_descriptor: &MessageDescriptor,
++        msg: Option<&dyn MessageDyn>,
++        generate_fields_for_enums: bool,
++        generate_compile_time_fields: bool,
++        used: Option<&[bool]>,
+     ) -> Rc<Self> {
+         let mut cache = ProtoBuildCache::default();
+         Self::from_proto_descriptor_and_msg_with_cache(
+@@ -719,6 +749,7 @@ impl Struct {
+             generate_fields_for_enums,
+             generate_compile_time_fields,
+             &mut cache,
++            used,
+         )
+     }
+ 
+@@ -728,12 +759,18 @@ impl Struct {
+         generate_fields_for_enums: bool,
+         generate_compile_time_fields: bool,
+         cache: &mut ProtoBuildCache,
++        used: Option<&[bool]>,
+     ) -> Rc<Self> {
+         let schema = ProtoStructSchema::get_or_init(msg_descriptor);
+         let syntax = schema.syntax;
+         let mut fields = Vec::with_capacity(schema.fields.len());
+ 
+-        for field_schema in &schema.fields {
++        for (index, field_schema) in schema.fields.iter().enumerate() {
++            if used.is_some_and(|used| used.get(index) != Some(&true)) {
++                fields.push(StructField { type_value: TypeValue::Unknown });
++                continue;
++            }
++
+             let fd = &field_schema.descriptor;
+             let field_ty = fd.runtime_field_type();
+ 
+@@ -1223,6 +1260,7 @@ impl Struct {
+                         enum_as_fields,
+                         generate_compile_time_fields,
+                         cache,
++                        None,
+                     )
+                 };
+                 TypeValue::Struct(structure)
+@@ -1343,6 +1381,7 @@ impl Struct {
+                             enum_as_fields,
+                             generate_compile_time_fields,
+                             cache,
++                            None,
+                         ),
+                     ])
+                 }
+@@ -1481,6 +1520,7 @@ impl Struct {
+                 enum_as_fields,
+                 generate_compile_time_fields,
+                 cache,
++                None,
+             )
+         } else {
+             unreachable!()
+diff --git a/lib/src/wasm/mod.rs b/lib/src/wasm/mod.rs
+index e967590..c3e2079 100644
+--- a/lib/src/wasm/mod.rs
++++ b/lib/src/wasm/mod.rs
+@@ -1250,6 +1250,12 @@ fn lookup_field(
+                 )
+             });
+ 
++        // Of a module's output only what conditions look up was made.
++        assert!(
++            !matches!(field.type_value(), TypeValue::Unknown),
++            "field {field_index} is looked up, but was left out"
++        );
++
+         final_field = Some(field);
+ 
+         if let TypeValue::Struct(s) = field.type_value() {
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 9976eae..6efee98 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -1124,6 +1124,15 @@ impl Scanner {
+         self.inner.fast_scan_keep_first(yes);
+     }
+ 
++    /// Specifies whether results have the outputs of modules, as they do by
++    /// default.
++    ///
++    /// Without them scans take less time: modules make only what the rules
++    /// read of their outputs.
++    fn keep_module_outputs(&mut self, yes: bool) {
++        self.inner.keep_module_outputs(yes);
++    }
++
+     /// Sets a callback that is invoked every time a YARA rule calls the
+     /// `console` module.
+     ///
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index bdc00ec..94306b3 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -314,6 +314,18 @@ def test_module_outputs():
+   assert module_outputs['test_proto2']['bytes_raw'] == b'\xfcH\x83\xe4\xf0\xeb3]\x8bE\x00H'
+   assert module_outputs['test_proto2']['timestamp'] == datetime.datetime(2025, 5, 30, 7, 50, 40, tzinfo=datetime.timezone.utc)
+ 
++def test_scanner_keep_module_outputs():
++  rules = yara_x.compile('import "pe" rule test { condition: not pe.is_pe }')
++  scanner = yara_x.Scanner(rules)
++  assert scanner.scan(b'').module_outputs == {'pe': {'is_pe': False}}
++  scanner.keep_module_outputs(False)
++  results = scanner.scan(b'')
++  assert len(results.matching_rules) == 1
++  assert results.module_outputs == {}
++  scanner.keep_module_outputs(True)
++  assert scanner.scan(b'').module_outputs == {'pe': {'is_pe': False}}
++
++
+ def test_scanner_set_module_output():
+   # Raw bytes for a `pe.PE` protobuf message with `is_pe = true` and
+   # `entry_point = 1`.
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index 0824381..2dc2265 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -408,6 +408,16 @@ class Scanner:
+         """
+         ...
+ 
++    def keep_module_outputs(self, yes: bool) -> None:
++        r"""
++        Specifies whether results have the outputs of modules, as they do by
++        default.
++
++        Without them scans take less time: modules make only what the rules
++        read of their outputs.
++        """
++        ...
++
+     def console_log(self, callback: collections.abc.Callable[[str], Any]) -> None:
+         r"""
+         Sets a callback that is invoked every time a YARA rule calls the

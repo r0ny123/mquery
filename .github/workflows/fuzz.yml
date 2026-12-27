@@ -1,0 +1,76 @@
+name: Fuzz
+
+# libFuzzer with ASan, debug assertions and overflow checks on the translator:
+# any rule text has to give an answer, never a panic. Pull requests that touch
+# yx2ursa get a short run; the nightly run goes longer. The corpus is cached
+# between runs so each one starts where the last left off.
+
+on:
+  push:
+    branches: [dev]
+    paths: [yx2ursa/**, .github/workflows/fuzz.yml]
+  pull_request:
+    branches: [master, dev]
+    paths: [yx2ursa/**, .github/workflows/fuzz.yml]
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    name: fuzz (translate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: yx2ursa/fuzz
+    env:
+      SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && 900 || 60 }}
+      # Dated, so a broken nightly can't turn checks red. Bump by hand.
+      NIGHTLY: nightly-2026-12-01
+      # The prebuilt cargo-fuzz is a musl binary and defaults to its own target.
+      TRIPLE: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: yx2ursa/fuzz/corpus/translate
+          key: fuzz-translate-${{ github.run_id }}
+          restore-keys: fuzz-translate-
+      - name: Build
+        run: cargo "+$NIGHTLY" fuzz build --target "$TRIPLE" -O -a translate
+      - name: Run
+        run: |
+          mkdir -p corpus/translate
+          cargo "+$NIGHTLY" fuzz run --target "$TRIPLE" -O -a translate corpus/translate seeds/translate -- \
+            -max_total_time="$SECONDS_PER_TARGET" -max_len=65536 -timeout=10 -rss_limit_mb=4096
+      # Pull requests only read the corpus; other runs shrink it and save it.
+      - name: Minimize corpus
+        if: github.event_name != 'pull_request'
+        run: cargo "+$NIGHTLY" fuzz cmin --target "$TRIPLE" -O -a translate corpus/translate
+      - if: github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: yx2ursa/fuzz/corpus/translate
+          key: fuzz-translate-${{ github.run_id }}
+      - name: Upload crash
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-translate
+          path: yx2ursa/fuzz/artifacts/translate
+          if-no-files-found: ignore

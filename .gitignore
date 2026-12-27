@@ -8,8 +8,15 @@ index/
 .env
 mquery.ini
 mquery.egg-info/
-package-lock.json
 build/
 postgres/
 node_modules/
 dist/
+.venv/
+.lighthouseci/
+.ci-yara-x/
+secrets/
+s2/
+/library/
+site/
+bench-results/

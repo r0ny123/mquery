@@ -1,0 +1,70 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /src/mqueryfront
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      frontend:
+        patterns: ["*"]
+  - package-ecosystem: uv
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    ignore:
+      # Moves only with yx2ursa, whose queries are proven against one
+      # YARA-X release (a mismatch makes every search a full scan).
+      - dependency-name: yara-x
+  - package-ecosystem: cargo
+    directories: [/yx2ursa, /yx2ursa/fuzz]
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # The parser moves with mquery's yara-x pin, by hand.
+      - dependency-name: yara-x-parser
+      - dependency-name: regex-syntax
+  - package-ecosystem: docker
+    directories: [/deploy/docker, /src/tests, /src/e2etests]
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        patterns: ["*"]
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      compose:
+        patterns: ["*"]

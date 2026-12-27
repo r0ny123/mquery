@@ -4,6 +4,7 @@ import shutil
 import tempfile
 
 from ..db import Database
+from ..lib.paths import fs_path
 from ..metadata import MetadataPlugin, MetadataPluginConfig
 
 
@@ -23,14 +24,14 @@ class GzipPlugin(MetadataPlugin):
         if matched_fname.endswith(".gz"):
             tmp = tempfile.NamedTemporaryFile()
             self.tmpfiles.append(tmp)
-            with gzip.open(file_path, "rb") as f_in:
+            with gzip.open(fs_path(file_path), "rb") as f_in:
                 with open(tmp.name, "wb") as f_out:
                     shutil.copyfileobj(f_in, f_out)
             return tmp.name
 
         return file_path
 
-    def clean(self):
+    def cleanup(self) -> None:
         for tmp in self.tmpfiles:
             tmp.close()
         self.tmpfiles = []

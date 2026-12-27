@@ -1,0 +1,1 @@
+rule t_base64 { strings: $a = "abcdef" base64 condition: $a }

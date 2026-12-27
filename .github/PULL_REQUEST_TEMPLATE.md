@@ -2,7 +2,7 @@
 <!-- Please fill this template before submitting your PR (fill the boxes using "x") -->
 
 **Your checklist for this pull request**
-- [ ] I've read the [contributing guideline](https://github.com/CERT-Polska/mquery/blob/master/CONTRIBUTING.md).
+- [ ] I've read the [contributing guideline](https://github.com/r0ny123/mquery/blob/dev/CONTRIBUTING.md).
 - [ ] I've tested my changes by building and running mquery, and testing changed functionality (if applicable)
 - [ ] I've added automated tests for my change (if applicable, optional)
 - [ ] I've updated documentation to reflect my change (if applicable)

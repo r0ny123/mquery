@@ -1,0 +1,2 @@
+private rule pr { strings: $a = "abcdef" condition: $a }
+rule p { condition: pr }

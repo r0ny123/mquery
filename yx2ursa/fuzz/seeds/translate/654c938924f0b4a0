@@ -1,0 +1,1 @@
+rule t_re_i { strings: $a = /hello/i condition: $a }

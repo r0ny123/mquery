@@ -1,0 +1,1 @@
+rule t { strings: $a = /abc{ 0 }def/ condition: $a }

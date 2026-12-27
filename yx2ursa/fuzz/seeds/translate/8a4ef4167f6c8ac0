@@ -1,0 +1,1 @@
+rule r { strings: $a = "ab\"cd\\ef\x00\n" condition: $a }

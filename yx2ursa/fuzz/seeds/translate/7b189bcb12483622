@@ -1,0 +1,1 @@
+rule r { strings: $ = "abcdef" $n = "zzzzzz" condition: any of ($*) }

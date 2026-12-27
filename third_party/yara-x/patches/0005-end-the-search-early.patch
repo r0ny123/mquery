@@ -1,0 +1,440 @@
+From 1b98feddd37a3db326814bdd329b422a42851efe Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:19:02 +0000
+Subject: [PATCH 5/5] perf(scanner): end the search when no pattern is left to
+ find
+
+In fast scan mode a pattern is given up after the matches that the condition of its rule needs, but the search still read the rest of the data. fast_scan_keep_first gives up only patterns whose matches are found in the order of their offsets, so the first match of every pattern is the same as without fast scan mode.
+---
+ lib/src/compiler/rules.rs  |  39 ++++++++++++
+ lib/src/scanner/context.rs |  54 +++++++++++++---
+ lib/src/scanner/mod.rs     |  20 +++++-
+ lib/src/scanner/tests.rs   | 127 +++++++++++++++++++++++++++++++++++++
+ py/src/lib.rs              |   9 +++
+ py/tests/test_api.py       |  15 +++++
+ py/yara_x.pyi              |  10 +++
+ 7 files changed, 264 insertions(+), 10 deletions(-)
+
+diff --git a/lib/src/compiler/rules.rs b/lib/src/compiler/rules.rs
+index d34afd1..2fd4904 100644
+--- a/lib/src/compiler/rules.rs
++++ b/lib/src/compiler/rules.rs
+@@ -9,6 +9,7 @@ use std::sync::OnceLock;
+ use std::time::Instant;
+ 
+ use anyhow::anyhow;
++use bitvec::vec::BitVec;
+ use daachorse::DoubleArrayAhoCorasick;
+ #[cfg(feature = "logging")]
+ use log::*;
+@@ -775,6 +776,44 @@ impl Rules {
+         self.header_constraints.iter()
+     }
+ 
++    /// Returns the patterns that have atoms.
++    pub(crate) fn patterns_with_atoms(&self) -> BitVec {
++        let mut patterns = BitVec::repeat(false, self.num_patterns());
++        for atom in self.atoms() {
++            let (pattern_id, _) = self.get_sub_pattern(atom.sub_pattern_id());
++            patterns.set(usize::from(*pattern_id), true);
++        }
++        patterns
++    }
++
++    /// Returns the patterns whose matches may be found in another order than
++    /// that of their offsets.
++    ///
++    /// Atoms are found in order, so the matches of a single literal are too
++    /// if all its atoms are equally long and equally far from its start.
++    pub(crate) fn patterns_matching_out_of_order(&self) -> BitVec {
++        let mut patterns = BitVec::repeat(false, self.num_patterns());
++        let mut first_atoms = vec![None; self.num_patterns()];
++        for atom in self.atoms() {
++            let sub_pattern_id = atom.sub_pattern_id();
++            let (pattern_id, sub_pattern) =
++                self.get_sub_pattern(sub_pattern_id);
++            let idx = usize::from(*pattern_id);
++            let place = (sub_pattern_id, atom.len(), atom.backtrack());
++            if *first_atoms[idx].get_or_insert(place) != place
++                || !matches!(
++                    sub_pattern,
++                    SubPattern::Literal { .. }
++                        | SubPattern::LiteralWithMask { .. }
++                        | SubPattern::Xor { .. }
++                )
++            {
++                patterns.set(idx, true);
++            }
++        }
++        patterns
++    }
++
+     #[inline]
+     pub(crate) fn fast_scan_max_matches(
+         &self,
+diff --git a/lib/src/scanner/context.rs b/lib/src/scanner/context.rs
+index b7a73fa..9ab0abe 100644
+--- a/lib/src/scanner/context.rs
++++ b/lib/src/scanner/context.rs
+@@ -86,6 +86,12 @@ pub(crate) struct MatchTracker<'r> {
+     /// during this scan because they belong to some rule that we know that
+     /// can't match.
+     pub disabled_patterns: BitVec,
++    /// Patterns that have atoms, the ones that the Aho-Corasick search can
++    /// find.
++    pub patterns_with_atoms: BitVec,
++    /// Number of patterns with atoms that are not disabled. The search ends
++    /// when there are none left.
++    pub patterns_left: usize,
+     /// When scanning in multi-block mode, records the absolute ranges of
+     /// matches newly inserted or extended during the current block so
+     /// [`crate::scanner::blocks::Scanner`] can extract snippets in
+@@ -99,6 +105,8 @@ pub(crate) struct MatchTracker<'r> {
+     /// total number of matches). The drawback is that the user can't retrieve
+     /// all the matches for a give pattern.
+     pub fast_scan: bool,
++    /// Patterns that are scanned as if fast mode was not enabled.
++    pub no_fast_scan: BitVec,
+ }
+ 
+ /// Structure that holds information about WASM memories and variables used
+@@ -803,9 +811,21 @@ impl ScanContext<'_, '_> {
+         base: usize,
+         data: &[u8],
+     ) -> Result<(), ScanError> {
+-        // Without atoms (e.g. all patterns are anchored) nothing can be
+-        // found, but the automaton would still read all the data.
+-        if self.compiled_rules.atoms().is_empty() {
++        // Without patterns to look for (e.g. all of them are anchored)
++        // nothing can be found, but the automaton would still read all the
++        // data.
++        self.tracker.patterns_left = self
++            .tracker
++            .patterns_with_atoms
++            .as_raw_slice()
++            .iter()
++            .zip(self.tracker.disabled_patterns.as_raw_slice())
++            .map(|(with_atoms, disabled)| {
++                (with_atoms & !disabled).count_ones() as usize
++            })
++            .sum();
++
++        if self.tracker.patterns_left == 0 {
+             return Ok(());
+         }
+ 
+@@ -821,11 +841,13 @@ impl ScanContext<'_, '_> {
+                 match teddy.find_overlapping(
+                     data,
+                     0,
+-                    |m| -> ControlFlow<ScanError> {
++                    |m| -> ControlFlow<Option<ScanError>> {
+                         if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
+                             >= self.deadline
+                         {
+-                            return ControlFlow::Break(ScanError::Timeout);
++                            return ControlFlow::Break(Some(
++                                ScanError::Timeout,
++                            ));
+                         }
+                         #[cfg(feature = "logging")]
+                         {
+@@ -841,11 +863,15 @@ impl ScanContext<'_, '_> {
+                             data,
+                         );
+ 
++                        if self.tracker.patterns_left == 0 {
++                            return ControlFlow::Break(None);
++                        }
++
+                         ControlFlow::Continue(())
+                     },
+                 ) {
+-                    ControlFlow::Continue(_) => {}
+-                    ControlFlow::Break(err) => {
++                    ControlFlow::Continue(_) | ControlFlow::Break(None) => {}
++                    ControlFlow::Break(Some(err)) => {
+                         return Err(err);
+                     }
+                 }
+@@ -868,6 +894,9 @@ impl ScanContext<'_, '_> {
+                         base,
+                         data,
+                     );
++                    if self.tracker.patterns_left == 0 {
++                        break;
++                    }
+                 }
+             }
+         }
+@@ -2068,6 +2097,7 @@ fn track_match(
+             // for the pattern already equals or exceeds maximum matches, then
+             // the pattern can be disabled.
+             if tracker.fast_scan
++                && !tracker.no_fast_scan[usize::from(pattern_id)]
+                 && let Some(max_matches) =
+                     tracker.compiled_rules.fast_scan_max_matches(pattern_id)
+                 && current_matches >= max_matches.get() as usize
+@@ -2086,8 +2116,11 @@ fn track_match(
+         }
+     }
+ 
+-    if disable_pattern {
+-        tracker.disabled_patterns.set(usize::from(pattern_id), true);
++    if disable_pattern
++        && !tracker.disabled_patterns.replace(usize::from(pattern_id), true)
++    {
++        // Anchored patterns are not among the ones left.
++        tracker.patterns_left = tracker.patterns_left.saturating_sub(1);
+     }
+ }
+ 
+@@ -2345,9 +2378,12 @@ impl<'r> PinnedScanContext<'r> {
+                     false,
+                     num_patterns as usize,
+                 ),
++                patterns_with_atoms: rules.patterns_with_atoms(),
++                patterns_left: 0,
+                 block_matches: None,
+                 compiled_rules: rules,
+                 fast_scan: false,
++                no_fast_scan: BitVec::repeat(false, num_patterns as usize),
+             },
+             deadline: 0,
+             vm: VM::new(rules.re_code()),
+diff --git a/lib/src/scanner/mod.rs b/lib/src/scanner/mod.rs
+index 4b68807..1413581 100644
+--- a/lib/src/scanner/mod.rs
++++ b/lib/src/scanner/mod.rs
+@@ -277,7 +277,25 @@ impl<'r> Scanner<'r> {
+     /// assert!(matches.next().is_none()); // No other matches are returned
+     /// ```
+     pub fn fast_scan(&mut self, yes: bool) -> &mut Self {
+-        self.ctx.get_mut().tracker.fast_scan = yes;
++        let tracker = &mut self.ctx.get_mut().tracker;
++        tracker.fast_scan = yes;
++        tracker.no_fast_scan.fill(false);
++        self
++    }
++
++    /// Like [`Scanner::fast_scan`], but the first match of every pattern is
++    /// the same as without fast scan mode.
++    ///
++    /// Fast scan mode keeps the first matches found, which are not always the
++    /// ones with the lowest offsets. Patterns where that could be the case,
++    /// like regular expressions, are not scanned faster in this mode.
++    pub fn fast_scan_keep_first(&mut self, yes: bool) -> &mut Self {
++        self.fast_scan(yes);
++        if yes {
++            let tracker = &mut self.ctx.get_mut().tracker;
++            tracker.no_fast_scan =
++                tracker.compiled_rules.patterns_matching_out_of_order();
++        }
+         self
+     }
+ 
+diff --git a/lib/src/scanner/tests.rs b/lib/src/scanner/tests.rs
+index 3b41984..997c61f 100644
+--- a/lib/src/scanner/tests.rs
++++ b/lib/src/scanner/tests.rs
+@@ -1367,6 +1367,133 @@ fn fast_scan_mode() {
+     );
+ }
+ 
++#[test]
++fn fast_scan_keep_first() {
++    // Patterns, and whether their matches are found in order.
++    let patterns = [
++        (r#""abab""#, true),
++        (r#""a""#, true),
++        (r#""aBAb" nocase"#, true),
++        (r#""ab" wide"#, true),
++        (r#""aba" fullword"#, true),
++        (r#""abab" xor(1-2)"#, true),
++        ("{ 61 62 ?? 62 61 }", true),
++        (r#""ab" ascii wide"#, false),
++        (r#""abab" base64"#, false),
++        ("/a(b|c)+/", false),
++        ("/[bc]{1,9}ab/", false),
++        ("/(c|bab|a.{0,40}cc)/", false),
++        ("{ 61 62 [2-400] 63 63 }", false),
++    ];
++    // Conditions, and how many matches they need.
++    let conditions = [
++        ("$a", 1),
++        ("#a > 2", 3),
++        ("for any of them : (# == 1)", 2),
++        ("@a[2] < 100", usize::MAX),
++        ("$a in (3..filesize)", usize::MAX),
++    ];
++    let pieces =
++        "a|b|c|ab|AB|cc|a\0b\0|\0| |`c`c|c`c`|YWJhY|FiYW|hYmFi|............"
++            .split('|')
++            .collect::<Vec<_>>();
++
++    let mut rules = vec![];
++    for (pattern, in_order) in patterns {
++        for (condition, needed) in conditions {
++            rules.push((
++                format!(
++                    "rule r{} {{ strings: $a = {pattern} condition: {condition} }}",
++                    rules.len(),
++                ),
++                if in_order { needed } else { usize::MAX },
++            ));
++        }
++    }
++    // Few atoms are searched with Teddy, many with Aho-Corasick.
++    let mut sources = rules.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
++    sources.push(sources.join("\n"));
++
++    let mut seed = 1_u32;
++    let mut random = |n: usize| {
++        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++        (seed >> 16) as usize % n
++    };
++
++    for source in sources {
++        let compiled = crate::compile(source.as_str()).unwrap();
++        let mut normal = Scanner::new(&compiled);
++        let mut fast = Scanner::new(&compiled);
++        fast.fast_scan_keep_first(true);
++
++        for _ in 0..150 {
++            let mut data = vec![];
++            for _ in 0..random(120) {
++                data.extend_from_slice(
++                    pieces[random(pieces.len())].as_bytes(),
++                );
++            }
++
++            let expected = normal.scan(&data).unwrap();
++            let found = fast.scan(&data).unwrap();
++
++            let matching = |results: &crate::ScanResults| {
++                results
++                    .matching_rules()
++                    .map(|r| {
++                        let ranges = r
++                            .patterns()
++                            .flat_map(|p| p.matches())
++                            .map(|m| (m.range(), m.xor_key()))
++                            .collect::<Vec<_>>();
++                        (r.identifier().to_string(), ranges)
++                    })
++                    .collect::<Vec<_>>()
++            };
++
++            let mut expected = matching(&expected);
++            for (rule, matches) in &mut expected {
++                let idx = rule[1..].parse::<usize>().unwrap();
++                matches.truncate(rules[idx].1);
++            }
++            assert_eq!(matching(&found), expected, "{source} {data:?}");
++        }
++    }
++}
++
++#[test]
++fn fast_scan_ends_early() {
++    let rules = crate::compile(
++        r#"
++        rule test {
++            strings:
++                $a = "foo"
++                $b = "bar"
++                $c = /ba+z/
++            condition:
++                $a or $b or $c
++        }"#,
++    )
++    .unwrap();
++
++    let mut scanner = Scanner::new(&rules);
++    let mut left = |yes: Option<bool>, data: &[u8]| {
++        match yes {
++            Some(keep_first) => scanner.fast_scan_keep_first(keep_first),
++            None => scanner.fast_scan(true),
++        };
++        scanner.scan(data).unwrap();
++        scanner.ctx.get_mut().tracker.patterns_left
++    };
++
++    assert_eq!(left(Some(false), b"foo bar baz foo"), 3);
++    assert_eq!(left(Some(true), b"foo bar baz foo"), 1);
++    assert_eq!(left(Some(true), b"foo foo"), 2);
++    assert_eq!(left(None, b"foo bar baz foo"), 0);
++    // Every scan looks for all the patterns again.
++    assert_eq!(left(None, b"foo foo"), 2);
++}
++
+ #[test]
+ fn test_pikevm_literal_run_optimization() {
+     let rules = crate::compile(
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 57c32f8..9976eae 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -1115,6 +1115,15 @@ impl Scanner {
+         self.inner.fast_scan(yes);
+     }
+ 
++    /// Like `fast_scan`, but the first match of every pattern is the same as
++    /// without fast scan mode.
++    ///
++    /// Patterns whose first match found may not be the one with the lowest
++    /// offset, like regular expressions, are not scanned faster in this mode.
++    fn fast_scan_keep_first(&mut self, yes: bool) {
++        self.inner.fast_scan_keep_first(yes);
++    }
++
+     /// Sets a callback that is invoked every time a YARA rule calls the
+     /// `console` module.
+     ///
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index ad5f786..bdc00ec 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -276,6 +276,21 @@ def test_scanner_fast_scan():
+   assert len(matching_rules[0].patterns[0].matches) == 1
+ 
+ 
++def test_scanner_fast_scan_keep_first():
++  rules = yara_x.compile('rule test {strings: $a = "foo" $b = /foo.{4}bar|oo/ condition: any of them}')
++  scanner = yara_x.Scanner(rules)
++
++  def offsets():
++    patterns = scanner.scan(b'foo....bar foo').matching_rules[0].patterns
++    return [[m.offset for m in p.matches] for p in patterns]
++
++  assert offsets() == [[0, 11], [0, 1, 12]]
++  scanner.fast_scan_keep_first(True)
++  assert offsets() == [[0], [0, 1, 12]]
++  scanner.fast_scan_keep_first(False)
++  assert offsets() == [[0, 11], [0, 1, 12]]
++
++
+ def test_scan_options():
+   if 'test_proto2' not in yara_x.module_names():
+     return
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index 206f029..0824381 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -398,6 +398,16 @@ class Scanner:
+         """
+         ...
+ 
++    def fast_scan_keep_first(self, yes: bool) -> None:
++        r"""
++        Like `fast_scan`, but the first match of every pattern is the same as
++        without fast scan mode.
++
++        Patterns whose first match found may not be the one with the lowest
++        offset, like regular expressions, are not scanned faster in this mode.
++        """
++        ...
++
+     def console_log(self, callback: collections.abc.Callable[[str], Any]) -> None:
+         r"""
+         Sets a callback that is invoked every time a YARA rule calls the

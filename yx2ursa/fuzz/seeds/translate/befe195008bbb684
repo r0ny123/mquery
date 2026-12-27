@@ -1,0 +1,1 @@
+rule r { strings: $a = "abcdef" $b = "ghijkl" condition: any of them in (0..100) }

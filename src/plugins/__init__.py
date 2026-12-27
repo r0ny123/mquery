@@ -1,7 +1,8 @@
-from typing import List, Type, Optional
+from typing import Any, Iterable, List, Type, Optional
 from importlib import import_module
 import logging
 
+from ..config import app_config
 from ..metadata import MetadataPlugin
 from ..db import Database
 
@@ -38,6 +39,24 @@ def load_plugins(specs: List[str]) -> List[Type[MetadataPlugin]]:
     return result
 
 
+def changes_bytes(plugins: Iterable[Any]) -> bool:
+    """Do any of these filters (classes or instances) scan other bytes
+    than the index read?"""
+    return any(
+        p.is_filter and not getattr(p, "keeps_bytes", False) for p in plugins
+    )
+
+
+def keep_bytes(names: Optional[Iterable[str]]) -> bool:
+    """Do all plugins of these names, as a worker group reports the ones it
+    runs, scan the very bytes the index read? One that isn't configured
+    here can't be asked, so it counts as one that doesn't."""
+    here = load_plugins(parse_plugin_list(app_config.mquery.plugins))
+    return set(names or ()) <= {
+        plugin.get_name() for plugin in here if not changes_bytes([plugin])
+    }
+
+
 class PluginManager:
     def __init__(self, spec: str, db: Database) -> None:
         self.plugin_classes = load_plugins(parse_plugin_list(spec))
@@ -63,12 +82,28 @@ class PluginManager:
                 continue
 
             new_path = plugin.filter(orig_name, current_path)
-            if not new_path:
+            if new_path is None:
                 return None
+            if not isinstance(new_path, str) or not new_path.strip():
+                raise RuntimeError(
+                    f"Plugin {plugin.get_name()} returned an invalid file path"
+                )
 
             current_path = new_path
 
         return current_path
+
+    @property
+    def changes_bytes(self) -> bool:
+        """Does a filter scan other bytes than the index read? Asked of the
+        configured filters: one that failed to start here may run on
+        another worker."""
+        return changes_bytes(self.plugin_classes)
+
+    def pin(self, pinned_ns: Optional[int]) -> None:
+        """Tell the plugins when the search they work for was pinned."""
+        for plugin in self.active_plugins:
+            plugin.pinned_ns = pinned_ns
 
     def cleanup(self) -> None:
         """Clean up all plugin state. Worth stressing that plugins are *not* thread

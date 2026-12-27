@@ -1,0 +1,1 @@
+rule r { strings: $s1 = "abcdef" $s2 = /a.b.c/ condition: any of ($s*) }

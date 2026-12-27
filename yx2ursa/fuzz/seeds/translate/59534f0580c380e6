@@ -1,0 +1,7 @@
+
+rule gt_neg {
+    strings:
+        $a = "hello"
+    condition:
+        #a > -1
+}

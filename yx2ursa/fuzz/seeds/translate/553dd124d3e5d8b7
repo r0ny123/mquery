@@ -1,0 +1,1 @@
+rule r { strings: $a = /abcd{1,}/ condition: $a }

@@ -1,0 +1,1 @@
+rule r { strings: $a = /hello\sworld/ wide condition: $a }

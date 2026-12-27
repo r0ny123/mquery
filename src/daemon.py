@@ -2,23 +2,29 @@
 import argparse
 from multiprocessing import Process
 import logging
-from redis import Redis
-from rq import Connection, Worker  # type: ignore
+import uuid
+from threading import Event, Thread
+from time import sleep
 
 from .util import setup_logging
-from . import tasks
+from . import huntcanary, lanes, library, scanworker, tasks, webhooks
 from .config import app_config
+from .db import Database, lease_seconds
 
 
 def start_worker(args: argparse.Namespace, process_index: int) -> None:
     setup_logging()
-    logging.info(
-        "Agent [%s] running (process %s)...", args.group_id, process_index
+    reserved = process_index < lanes.reserved_workers(args.scale)
+    last_lane = (
+        lanes.PRIORITY[lanes.INTERACTIVE] if reserved else lanes.LAST_LANE
     )
-
-    with Connection(Redis(app_config.redis.host, app_config.redis.port)):
-        w = Worker([args.group_id])
-        w.work()
+    logging.info(
+        "Agent [%s] running (process %s%s)...",
+        args.group_id,
+        process_index,
+        ", interactive only" if reserved else "",
+    )
+    tasks.serve(args.group_id, last_lane=last_lane)
 
 
 def main() -> None:
@@ -41,10 +47,11 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    scanworker.check_config()
 
     # Initial registration of the worker group.
     # The goal is to make the web UI aware of this worker and its configuration.
-    tasks.make_agent(args.group_id).register()
+    tasks.Agent(args.group_id).register()
 
     children = [
         Process(target=start_worker, args=(args, i)) for i in range(args.scale)
@@ -52,8 +59,43 @@ def main() -> None:
 
     for child in children:
         child.start()
-    for child in children:
-        child.join()
+    presence_id = uuid.uuid4().hex
+    stop = Event()
+    try:
+        db = Database()
+        if app_config.canary.enabled:
+            Thread(
+                target=huntcanary.serve,
+                args=(db, args.group_id, stop),
+                daemon=True,
+            ).start()
+        Thread(target=webhooks.serve, args=(db, stop), daemon=True).start()
+        Thread(target=library.serve, args=(db, stop), daemon=True).start()
+        # The reaper: leases of dead workers go back to the queue.
+        interval = min(5.0, lease_seconds() / 3)
+        timing = None
+        while all(child.is_alive() for child in children):
+            try:
+                db.watch_searches(db.now())
+            except Exception:
+                logging.exception("Search watchdog failed")
+            # Timing rules may take longer than a worker report lasts.
+            if lanes.sweep_samples() and not (timing and timing.is_alive()):
+                timing = Thread(target=db.measure_sweeps, daemon=True)
+                timing.start()
+            try:
+                db.report_workers(presence_id, args.group_id, len(children))
+            except Exception:
+                logging.exception("Could not report live workers")
+            sleep(interval)
+        # Let the service supervisor restart the daemon and workers together.
+        raise SystemExit("An mquery worker exited")
+    finally:
+        stop.set()
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+            child.join()
 
 
 if __name__ == "__main__":

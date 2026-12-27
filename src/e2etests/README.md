@@ -1,12 +1,17 @@
-# E2E tests
+# End-to-end tests
 
-Slow test suite, used as a sanity test for mquery matching capabilities.
-Hopefully it won't allow us to merge a completely broken version.
+A slow suite that runs searches against a real compose stack and checks the
+matches. CI runs it on every pull request (the `e2e` job in
+`.github/workflows/ci.yml`). To run it locally, use a separate clone named
+`mquery` (the network name below comes from the folder name), not a real
+install:
 
-They are automatically built and ran on every commit in the CI pipeline,
-so you don't have to. But if you want to test locally, run (from the main directory of mquery):
-
-```bash
-$ rm -r  e2e-state
-$ docker compose -f docker-compose.e2etests-local.yml up --build --exit-code-from e2etests-local
+```sh
+mkdir -p secrets && echo password > secrets/postgres_password
+docker compose up -d --wait
+docker build -t mquery_e2e -f src/e2etests/Dockerfile .
+docker run --rm --net mquery_default -v "$(readlink -f ./samples):/mnt/samples" mquery_e2e
+docker compose down
 ```
+
+The tests connect to Postgres with the password `password`.

@@ -1,0 +1,90 @@
+name: Translator
+
+on:
+  push:
+    branches: [master, dev]
+  pull_request:
+    branches: [master, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: yx2ursa
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # yx2ursa/rust-toolchain.toml pins the compiler; rustup fetches it.
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # The binding's own test starts an interpreter to prove a Rust panic
+      # comes out as a Python exception.
+      - name: Python headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-dev
+      - name: Tests
+        run: cargo test --workspace --locked
+      # The planted bugs behind YX2URSA_MUTATE must work when asked for,
+      # and the default build above must ignore the switch.
+      - name: Mutation switches
+        run: cargo test --locked -p yx2ursa --features mutate --test mutation
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3
+      # Advisories, licenses, yanked crates and unknown sources.
+      - name: Dependencies
+        run: cargo deny --locked check
+
+  wheel:
+    name: wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: yx2ursa/py
+          maturin-version: v1.16.0
+          rust-toolchain: "1.97.0"
+          target: x86_64
+          manylinux: "2_28"
+          sccache: false
+          args: --release --locked --out dist
+      - name: No test switches in the wheel
+        run: |
+          ls yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl
+          if unzip -p yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl '*.so' | grep -a -q YX2URSA_MUTATE; then
+            echo "::error::the wheel contains the mutation test hook"
+            exit 1
+          fi
+      # Translates a few rules with the wheel and checks them against a real
+      # scan with the yara-x version mquery pins, which must equal the
+      # parser version the translator is built on.
+      - name: Install and test the abi3 wheel
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wheel-test"
+          py="$RUNNER_TEMP/wheel-test/bin/python"
+          "$py" -m pip install yx2ursa/py/dist/*-cp39-abi3-manylinux*x86_64.whl "$(grep -o 'yara-x==[0-9.]*' pyproject.toml)"
+          "$py" yx2ursa/py/tests/smoke.py
+      - name: Coverage oracle
+        run: |
+          py="$RUNNER_TEMP/wheel-test/bin/python"
+          "$py" -m pip install numpy pytest
+          "$py" -m pytest -q tools/coverage

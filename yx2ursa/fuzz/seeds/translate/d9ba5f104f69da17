@@ -1,0 +1,1 @@
+rule r { strings: $s1 = "abcdef" $s2 = /[0-9]{4}/ condition: any of ($s*) }

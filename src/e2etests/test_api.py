@@ -1,16 +1,12 @@
 """End-to-end tests for the whole infrastructure."""
 
-import json
 import logging
 import string
 import time
-import zmq  # type: ignore
-import pytest  # type: ignore
+import pytest
 import requests
 import random
 import os
-
-from ..lib.ursadb import UrsaDb  # noqa
 
 
 @pytest.mark.timeout(30)
@@ -50,9 +46,7 @@ def test_query_zero_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -80,9 +74,7 @@ def test_query_one_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -111,9 +103,7 @@ def test_query_two_results(add_files_to_index):
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
+    """.format(i)
         yara_tests.append(test_yara)
 
     for i in yara_tests:
@@ -129,53 +119,50 @@ def test_query_two_results(add_files_to_index):
 
 
 @pytest.mark.timeout(30)
-def test_query_with_taints(add_files_to_index):
+def test_translator_query_is_the_one_sent(add_files_to_index):
+    """The search runs on the query the YARA-X based translator made, and
+    finds what it should."""
     log = logging.getLogger()
-
-    # a bit hacky, but this calls for a whole test framework otherwise
-    db = UrsaDb("tcp://ursadb:9281")
-
-    random_taint = os.urandom(8).hex()
-    for dataset_id in db.datasets().keys():
-        out = db.execute_command(
-            f'dataset "{dataset_id}" taint "{random_taint}";'
-        )
-        log.info("taint result: %s", out)
-
-    files_to_detect = add_files_to_index["files_to_detect"]
-    clue_words = add_files_to_index["clue_words"]
-
-    yara_tests = []
-    without_single_clue_words = set(files_to_detect) - set(clue_words)
-
-    for i in without_single_clue_words:
-        test_yara = """
+    word = add_files_to_index["clue_words"][0]
+    test_yara = """
     rule nymaim {{
         strings:
             $check = "{0}"
         condition:
             any of them
     }}
-    """.format(
-            i
-        )
-        yara_tests.append(test_yara)
+    """.format(word)
 
-    for i in yara_tests:
-        res = request_query(log, i)
-        m = res.json()["matches"]
-        assert len(m) == 1
-        with open(m[0]["file"], "r") as file:
-            text = file.read()
-        assert text in files_to_detect
+    res = request_query(log, test_yara)
+    assert res.json()["job"]["status"] == "done"
+    assert len(res.json()["matches"]) == 2
 
-        res = request_query(log, i, ["anothertaint"])
-        m = res.json()["matches"]
-        assert len(m) == 0
+    job_id = res.json()["job"]["id"]
+    res = requests.get(f"http://web:5000/api/job/{job_id}/translation")
+    res.raise_for_status()
+    translation = res.json()
+    log.info("Translation: %s", translation)
+    assert translation["query"] == "{" + word.encode().hex() + "}", (
+        translation["note"]
+    )
+    assert translation["rules"][0]["rule"] == "nymaim"
 
-        res = request_query(log, i, [random_taint])
-        m = res.json()["matches"]
-        assert len(m) == 1
+
+@pytest.mark.timeout(30)
+def test_client_hunt(add_files_to_index):
+    word = add_files_to_index["clue_words"][0]
+    rule = f'rule sdk_hunt {{ strings: $a = "{word}" condition: $a }}'
+    url = "http://web:5000"
+
+    from mquery_client import Client
+
+    with Client(url) as client:
+        job = client.wait(client.submit(rule))
+        matches = list(client.matches(job["id"], page_size=1))
+
+    assert job["status"] == "done", job
+    assert len({match["id"] for match in matches}) == len(matches) == 2
+    assert all("sdk_hunt" in match["matches"] for match in matches)
 
 
 @pytest.mark.timeout(30)
@@ -219,14 +206,16 @@ def add_files_to_index(check_operational):
         with open("/mnt/samples/file{0}.txt".format(num), "w") as f:
             f.write(i)
 
-    context = zmq.Context()
-    socket = context.socket(zmq.REQ)
-    socket.connect("tcp://ursadb:9281")
-
-    socket.send_string(
-        'index "/mnt/samples" with [gram3, text4, hash4, wide8];'
+    # Into the catalog of the daemon's group. Without a generation built
+    # yet, a search scans every catalog file (the tail of the index).
+    os.environ.setdefault(
+        "DATABASE_URL", "postgresql://postgres:password@postgres:5432/mquery"
     )
-    assert json.loads(socket.recv_string()).get("result").get("status") == "ok"
+    from ..db import Database
+    from ..indexer import add_files
+
+    paths = [f"/mnt/samples/file{n}.txt" for n in range(1, num + 1)]
+    assert len(add_files(Database(), "default", paths)) == num
 
     return {"files_to_detect": files_to_detect, "clue_words": clue_words}
 
@@ -252,13 +241,12 @@ def check_operational():
         time.sleep(1)
 
 
-def request_query(log, i, taints=[]):
+def request_query(log, i):
     res = requests.post(
         "http://web:5000/api/query",
         json={
             "method": "query",
             "raw_yara": i,
-            "taints": taints,
         },
     )
     log.info("API response: %s", res.json())
@@ -271,7 +259,10 @@ def request_query(log, i, taints=[]):
             f"http://web:5000/api/matches/{query_hash}?offset=0&limit=50"
         )
         log.info("API response: %s", res.json())
-        if res.json()["job"]["status"] == "done":
+        job = res.json()["job"]
+        if job["status"] in ("done", "cancelled") or (
+            job["status"] == "incomplete" and job["retry_at"] is None
+        ):
             break
         time.sleep(1)
 

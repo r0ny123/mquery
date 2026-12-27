@@ -1,0 +1,1 @@
+rule p { condition: filesize < 100 }

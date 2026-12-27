@@ -1,0 +1,2 @@
+rule a1 { strings: $a = "abcdef" condition: $a }
+rule c { strings: $x = "zzzzzz" condition: $x or a1 }

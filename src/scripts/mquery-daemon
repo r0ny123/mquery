@@ -3,4 +3,6 @@
 import mquery.daemon
 
 
-mquery.daemon.main()
+# The scan engine is a spawned process, which runs this script again.
+if __name__ == "__main__":
+    mquery.daemon.main()

@@ -1,0 +1,291 @@
+From d34a141fbbe432603f322f2b9bd876c81bff40f6 Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:45:40 +0000
+Subject: [PATCH] feat(py): scan files that match no rule in a row
+
+For small files that match nothing, most of the time of a scan was spent between two of them, in Python. Scanner.scan_files opens, checks, reads and scans one after the other, and comes back with the first one that is not plainly without a match.
+---
+ Cargo.lock           |   1 +
+ py/Cargo.toml        |   1 +
+ py/src/lib.rs        | 111 +++++++++++++++++++++++++++++++++++++++++--
+ py/tests/test_api.py |  54 +++++++++++++++++++++
+ py/yara_x.pyi        |  30 ++++++++++++
+ 5 files changed, 194 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ddfbf5f..6a6c252 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4695,6 +4695,7 @@ name = "yara-x-py"
+ version = "1.25.0"
+ dependencies = [
+  "base64",
++ "memmap2",
+  "protobuf",
+  "pyo3",
+  "pyo3-build-config",
+diff --git a/py/Cargo.toml b/py/Cargo.toml
+index 800a544..f18f450 100644
+--- a/py/Cargo.toml
++++ b/py/Cargo.toml
+@@ -56,6 +56,7 @@ default = [
+ 
+ [dependencies]
+ base64 = { workspace = true }
++memmap2 = { workspace = true }
+ protobuf = { workspace = true }
+ pyo3 = { version = "0.30.1", features = [
+     "abi3",
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 04e2fcc..2e541fa 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -15,20 +15,22 @@ matches = rules.scan(b'some dummy data')
+ 
+ #![deny(missing_docs)]
+ use std::borrow::Cow;
++use std::cell::Cell;
+ use std::collections::HashMap;
+-use std::fs::{self, Metadata};
++use std::fs::{self, Metadata, OpenOptions};
+ use std::io::{Read, Write};
+ use std::marker::PhantomPinned;
+ use std::ops::Deref;
+-use std::os::unix::fs::MetadataExt;
++use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+ use std::path::PathBuf;
+ use std::pin::Pin;
+ use std::str::FromStr;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ use std::{io, mem};
+ 
+ use base64::Engine;
+ use base64::prelude::BASE64_STANDARD;
++use memmap2::Mmap;
+ use protobuf::MessageDyn;
+ use pyo3::buffer::PyBuffer;
+ use pyo3::exceptions::{
+@@ -1225,6 +1227,106 @@ impl Scanner {
+         })
+     }
+ 
++    /// Scans files from `files[first]` on, for as long as each one has the
++    /// stamp at its place in `stamps` and no rule matches it.
++    ///
++    /// Returns the position it ends at: that of a file with a match, with its
++    /// data (`None` for a large one) and results, or of one for the caller to
++    /// look at, as it has not that stamp, can't be read, has more than
++    /// `largest` bytes or took too long. It also ends between two files,
++    /// after `stretch` seconds, and with the list. An error of a scan is
++    /// raised.
++    ///
++    /// Other processes see in `slot` what it is doing: the position, until
++    /// when that file may take (`limit` seconds, the first one from `now`
++    /// on; 0 between two files), 1 while it is read or 2 while it is scanned.
++    /// The bytes of the files without a match are added to the next number.
++    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
++    fn scan_files(
++        &mut self,
++        py: Python<'_>,
++        files: &Bound<'_, PyList>,
++        stamps: &Bound<'_, PyList>,
++        first: usize,
++        largest: usize,
++        stretch: f64,
++        now: f64,
++        limit: f64,
++        slot: PyBuffer<f64>,
++    ) -> PyResult<(usize, Option<Py<PyBytes>>, Option<Py<ScanResults>>)> {
++        let shared = slot
++            .as_slice_ptr()
++            .filter(|shared| !slot.readonly() && shared.len() > 3)
++            .ok_or_else(|| PyValueError::new_err("slot"))?;
++        // SAFETY: `slot` keeps the numbers in place until the end.
++        let shared = unsafe { &*(shared.as_ptr() as *const [Cell<f64>]) };
++        let clock = Instant::now();
++        let (mut position, mut passed) = (first, 0.0);
++        let mut buffer = Vec::new();
++        loop {
++            shared[0].set(position as f64);
++            let more = position < files.len();
++            if !more || position > first && passed >= stretch {
++                break;
++            }
++            let until = passed + limit;
++            shared[2].set(1.0);
++            shared[1].set(now + until);
++            let Some((path, stamp)) = with_stamp(files, stamps, position)?
++            else {
++                break;
++            };
++            let size = stamp.split(':').nth(2).and_then(|n| n.parse().ok());
++            let Some(size) = size.filter(|size| *size <= largest) else {
++                break;
++            };
++            // O_NONBLOCK, as a pipe in its place would hang the loop.
++            let mut options = OpenOptions::new();
++            options.read(true).custom_flags(0o4000);
++            let Ok(file) = options.open(&*path) else { break };
++            let has_stamp = || {
++                let now =
++                    file.metadata().ok().and_then(|file| stamp_of(&file));
++                now.as_deref() == Some(&*stamp)
++            };
++            let mapping;
++            let data = if size <= SMALL_FILE {
++                // One byte more, to see a file that is longer than it says.
++                buffer.resize(buffer.len().max(size + 1), 0);
++                if file.read_at(&mut buffer[..=size], 0).ok() != Some(size) {
++                    break;
++                }
++                &buffer[..size]
++            } else {
++                // SAFETY: a file cut short while it is scanned ends the
++                // process, any other change of it shows in its stamp.
++                let Ok(map) = (unsafe { Mmap::map(&file) }) else { break };
++                mapping = map;
++                &mapping[..]
++            };
++            if !has_stamp() {
++                break;
++            }
++            shared[2].set(2.0);
++            self.inner.max_matches_per_pattern(size + 2);
++            let results = self.inner.scan(data).map_err(map_scan_err)?;
++            passed = clock.elapsed().as_secs_f64();
++            if passed > until || size > SMALL_FILE && !has_stamp() {
++                break;
++            }
++            if results.matching_rules().len() > 0 {
++                let data = (size <= SMALL_FILE)
++                    .then(|| PyBytes::new(py, data).unbind());
++                let results = scan_results_to_py(py, results)?;
++                return Ok((position, data, Some(results)));
++            }
++            shared[3].set(shared[3].get() + size as f64);
++            shared[1].set(0.0);
++            position += 1;
++        }
++        Ok((position, None, None))
++    }
++
+     /// Scans a file.
+     fn scan_file(
+         &mut self,
+@@ -1249,6 +1351,9 @@ impl Scanner {
+     }
+ }
+ 
++/// Up to this size a read costs less than a mapping.
++const SMALL_FILE: usize = 1 << 16;
++
+ /// Which file it is, and which version of it: device, inode, size, mtime and
+ /// ctime, the last two in ns. `None` if it is not a regular file.
+ fn stamp_of(file: &Metadata) -> Option<String> {
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index f0c2e8f..397582c 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -907,3 +907,57 @@ def test_changed_files(tmp_path):
+   assert yara_x.changed_files(files[:1], stamps[:1], newest) == [0]
+   # A name that is not UTF-8, as Python has it.
+   assert yara_x.changed_files(['\udcff'], stamps[:1], 1 << 62) == [0]
++
++
++def test_scan_files_in_a_row(tmp_path):
++  import os
++  import sys
++
++  def stamp_of(path):
++    i = os.stat(path)
++    return (f"{i.st_dev}:{i.st_ino}:{i.st_size}"
++            f":{i.st_mtime_ns}:{i.st_ctime_ns}")
++
++  files = []
++  for name, data in dict(
++      a=b"", b=b"x", c=b"x" * 100_000, small=b"needle", d=b"x",
++      large=b"x" * 100_000 + b"needle", e=b"x", changed=b"x", f=b"x",
++      gone=b"x", g=b"x", folder=None, h=b"x", unknown=b"x", i=b"x").items():
++    path = tmp_path / name
++    path.mkdir() if data is None else path.write_bytes(data)
++    files.append(str(path))
++  files.insert(12, "/proc/version")  # It is longer than it says.
++  stamps = [stamp_of(path) for path in files]
++  (tmp_path / "changed").write_bytes(b"needle")
++  (tmp_path / "gone").unlink()
++  stamps[-2] = None
++
++  scanner = yara_x.Scanner(
++      yara_x.compile('rule r {strings: $a = "needle" condition: $a}'))
++  slot = memoryview(bytearray(4 * 8)).cast("d")
++
++  def ends(first=0, largest=sys.maxsize, stretch=60.0):
++    found = []
++    while first < len(files):
++      at, data, results = scanner.scan_files(
++          files, stamps, first, largest, stretch, 1000.0, 5.0, slot)
++      assert slot[0] == at
++      if slot[1]:
++        # A later one has its time from when it began.
++        assert (slot[1] > 1005) == (at > first) and slot[1] < 1065
++        found.append((at, slot[2], data, results and len(results.matching_rules)))
++        slot[1], first = 0.0, at + 1
++      else:
++        found.append(at)
++        first = at
++    return found
++
++  assert ends() == [
++      (3, 2, b"needle", 1), (5, 2, None, 1), (7, 1, None, None),
++      (9, 1, None, None), (11, 1, None, None), (12, 1, None, None),
++      (14, 1, None, None), 16]
++  assert slot[3] == 100_007
++  assert ends(largest=99_999)[0] == (2, 1, None, None)
++  assert ends(stretch=0.0)[:3] == [1, 2, 3]
++  with pytest.raises(ValueError):
++    scanner.scan_files(files, stamps, 0, 9, 60.0, 1000.0, 5.0, slot[:3])
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index f721f1e..2cc533b 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -295,6 +295,36 @@ class Scanner:
+         """
+         ...
+ 
++    def scan_files(
++        self,
++        files: List[str],
++        stamps: List[Optional[str]],
++        first: int,
++        largest: int,
++        stretch: float,
++        now: float,
++        limit: float,
++        slot: _Buffer,
++    ) -> Tuple[int, Optional[bytes], Optional[ScanResults]]:
++        r"""
++        Scans files from `files[first]` on, for as long as each one has the
++        stamp at its place in `stamps` (see `changed_files`) and no rule
++        matches it.
++
++        Returns the position it ends at: that of a file with a match, with its
++        data (`None` for a large one) and results, or of one for the caller to
++        look at, as it has not that stamp, can't be read, has more than
++        `largest` bytes or took too long. It also ends between two files,
++        after `stretch` seconds, and with the list.
++
++        Other processes see in `slot`, a buffer of doubles, what it is doing:
++        the position, until when that file may take (`limit` seconds, the
++        first one from `now` on; 0 between two files), 1 while it is read or 2
++        while it is scanned. The bytes of the files without a match are added
++        to the next number.
++        """
++        ...
++
+     def scan_with_options(self, data: _Buffer, options: ScanOptions) -> ScanResults:
+         r"""
+         Like `scan`, but with options.
+-- 
+2.43.0
+

@@ -1,0 +1,1 @@
+rule t1 { strings: $a = { ~?A 12 34 5? ~?B } condition: $a }

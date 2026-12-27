@@ -1,0 +1,1 @@
+rule t { strings: $a = /foo(?:bar|baz)qux/ condition: $a }

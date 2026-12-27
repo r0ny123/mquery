@@ -10,3 +10,11 @@ e2e-state
 mquery.ini
 src/mqueryfront/dist
 src/mqueryfront/node_modules
+yx2ursa/target
+.venv
+third_party/yara-x/dist
+.ci-yara-x
+.env
+secrets/
+s2/
+postgres/

@@ -1,0 +1,79 @@
+name: Bench
+
+# Runs tools/bench/run.sh through compose on a tiny slice of the pinned
+# corpus, so the one-command benchmark is exercised end to end.
+
+on:
+  push:
+    branches: [master, dev]
+    paths:
+      - tools/bench/**
+      - compose*.yaml
+      - deploy/docker/**
+      - .github/workflows/bench.yml
+  pull_request:
+    branches: [master, dev]
+    paths:
+      - tools/bench/**
+      - compose*.yaml
+      - deploy/docker/**
+      - .github/workflows/bench.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  yara-x:
+    uses: $/.github/workflows/yara-x.yml
+
+  bench:
+    name: bench (compose)
+    needs: yara-x
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yara-x
+          path: .ci-yara-x/wheels
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Unit tests
+        run: |
+          mkdir -p third_party/yara-x/dist  # uv expects it
+          uv run --no-project --with pytest --with ./sdk pytest -q tools/bench
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Compose images
+        env:
+          MQUERY_TAG: bench-ci
+        run: >-
+          docker buildx bake -f compose.yaml --load
+          --set 'web.contexts.yara_x=.ci-yara-x' web
+      - name: Run
+        env:
+          MQUERY_TAG: bench-ci
+          OUT: ${{ runner.temp }}/bench
+        run: tools/bench/run.sh --out "$OUT" --count 50 --reps 2
+      - name: Check the summary
+        env:
+          OUT: ${{ runner.temp }}/bench
+        run: >-
+          "$OUT/venv/bin/python" tools/bench/bench.py check
+          "$OUT/summary.json" --count 50
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench
+          path: |
+            ${{ runner.temp }}/bench/summary.*
+            ${{ runner.temp }}/bench/*.svg
+          if-no-files-found: ignore

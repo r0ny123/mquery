@@ -12,6 +12,7 @@ class RegexBlacklistPlugin(MetadataPlugin):
     """
 
     is_filter = True
+    keeps_bytes = True
     config_fields = {
         "blacklist_pattern": "Regular expression for files that should be ignored.",
     }

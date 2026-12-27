@@ -1,0 +1,321 @@
+From d5f61fb3a001e85b630405d7a382373b8509a55d Mon Sep 17 00:00:00 2001
+From: r0ny123 <49360849+r0ny123@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:28:44 +0000
+Subject: [PATCH] feat(py): accept packed catalog rows and retain mapped hits
+
+Check the paths and stamps straight from a catalog chunk without the interpreter lock. Let a supervised scan retain a read-only view of a matching file, with the descriptor and a check of the stamp on both the descriptor and the name.
+---
+ py/src/lib.rs        | 118 ++++++++++++++++++++++++++++++++++++++-----
+ py/tests/test_api.py |  23 +++++++++
+ py/yara_x.pyi        |  23 +++++++--
+ 3 files changed, 148 insertions(+), 16 deletions(-)
+
+diff --git a/py/src/lib.rs b/py/src/lib.rs
+index 2e541fa..c9f145a 100644
+--- a/py/src/lib.rs
++++ b/py/src/lib.rs
+@@ -17,10 +17,12 @@ matches = rules.scan(b'some dummy data')
+ use std::borrow::Cow;
+ use std::cell::Cell;
+ use std::collections::HashMap;
++use std::ffi::OsStr;
+ use std::fs::{self, Metadata, OpenOptions};
+ use std::io::{Read, Write};
+ use std::marker::PhantomPinned;
+ use std::ops::Deref;
++use std::os::unix::ffi::OsStrExt;
+ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+ use std::path::PathBuf;
+ use std::pin::Pin;
+@@ -44,7 +46,7 @@ use pyo3::types::{
+     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString,
+     PyStringMethods, PyTuple, PyTzInfo,
+ };
+-use pyo3::{IntoPyObjectExt, create_exception};
++use pyo3::{IntoPyObjectExt, create_exception, ffi};
+ use strum_macros::{Display, EnumString};
+ 
+ use ::yara_x as yrx;
+@@ -1231,8 +1233,8 @@ impl Scanner {
+     /// stamp at its place in `stamps` and no rule matches it.
+     ///
+     /// Returns the position it ends at: that of a file with a match, with its
+-    /// data (`None` for a large one) and results, or of one for the caller to
+-    /// look at, as it has not that stamp, can't be read, has more than
++    /// data and results, or of one for the caller to look at, as it has
++    /// not that stamp, can't be read, has more than
+     /// `largest` bytes or took too long. It also ends between two files,
+     /// after `stretch` seconds, and with the list. An error of a scan is
+     /// raised.
+@@ -1241,7 +1243,11 @@ impl Scanner {
+     /// when that file may take (`limit` seconds, the first one from `now`
+     /// on; 0 between two files), 1 while it is read or 2 while it is scanned.
+     /// The bytes of the files without a match are added to the next number.
++    ///
++    /// For a large hit the data is None, or a read-only `MappedMatch` if
++    /// `mapped` was requested by a supervised scan process.
+     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
++    #[pyo3(signature = (files, stamps, first, largest, stretch, now, limit, slot, *, mapped=false))]
+     fn scan_files(
+         &mut self,
+         py: Python<'_>,
+@@ -1253,7 +1259,8 @@ impl Scanner {
+         now: f64,
+         limit: f64,
+         slot: PyBuffer<f64>,
+-    ) -> PyResult<(usize, Option<Py<PyBytes>>, Option<Py<ScanResults>>)> {
++        mapped: bool,
++    ) -> PyResult<(usize, Option<Py<PyAny>>, Option<Py<ScanResults>>)> {
+         let shared = slot
+             .as_slice_ptr()
+             .filter(|shared| !slot.readonly() && shared.len() > 3)
+@@ -1289,7 +1296,7 @@ impl Scanner {
+                     file.metadata().ok().and_then(|file| stamp_of(&file));
+                 now.as_deref() == Some(&*stamp)
+             };
+-            let mapping;
++            let mut mapping = None;
+             let data = if size <= SMALL_FILE {
+                 // One byte more, to see a file that is longer than it says.
+                 buffer.resize(buffer.len().max(size + 1), 0);
+@@ -1301,8 +1308,7 @@ impl Scanner {
+                 // SAFETY: a file cut short while it is scanned ends the
+                 // process, any other change of it shows in its stamp.
+                 let Ok(map) = (unsafe { Mmap::map(&file) }) else { break };
+-                mapping = map;
+-                &mapping[..]
++                &mapping.insert(map)[..]
+             };
+             if !has_stamp() {
+                 break;
+@@ -1315,9 +1321,16 @@ impl Scanner {
+                 break;
+             }
+             if results.matching_rules().len() > 0 {
+-                let data = (size <= SMALL_FILE)
+-                    .then(|| PyBytes::new(py, data).unbind());
+                 let results = scan_results_to_py(py, results)?;
++                let data = match mapping {
++                    Some(map) if mapped => Some(
++                        Py::new(py, MappedMatch { map, file })?.into_any(),
++                    ),
++                    Some(_) => None,
++                    None => Some(
++                        PyBytes::new(py, &buffer[..size]).unbind().into_any(),
++                    ),
++                };
+                 return Ok((position, data, Some(results)));
+             }
+             shared[3].set(shared[3].get() + size as f64);
+@@ -1351,6 +1364,49 @@ impl Scanner {
+     }
+ }
+ 
++/// A read-only buffer of a large file that matched in scan_files.
++/// Like any file mapping it must only be read in the supervised process:
++/// a truncate during a read may raise SIGBUS.
++#[pyclass(frozen, module = "yara_x")]
++struct MappedMatch {
++    map: Mmap,
++    file: fs::File,
++}
++
++#[pymethods]
++impl MappedMatch {
++    /// Do the file and its name still have the stamp from the scan?
++    fn current(&self, path: &str, stamp: &str) -> bool {
++        [self.file.metadata(), fs::metadata(path)].into_iter().all(|m| {
++            m.ok().and_then(|m| stamp_of(&m)).as_deref() == Some(stamp)
++        })
++    }
++
++    unsafe fn __getbuffer__(
++        slf: Bound<'_, Self>,
++        view: *mut ffi::Py_buffer,
++        flags: std::ffi::c_int,
++    ) -> PyResult<()> {
++        let map = &slf.get().map;
++        // SAFETY: FillInfo refuses writable requests and retains the frozen
++        // owner for the lifetime of the view. The mapping cannot be resized.
++        let status = unsafe {
++            ffi::PyBuffer_FillInfo(
++                view,
++                slf.as_ptr(),
++                map.as_ptr().cast_mut().cast(),
++                map.len() as isize,
++                1,
++                flags,
++            )
++        };
++        if status < 0 {
++            return Err(PyErr::fetch(slf.py()));
++        }
++        Ok(())
++    }
++}
++
+ /// Up to this size a read costs less than a mapping.
+ const SMALL_FILE: usize = 1 << 16;
+ 
+@@ -1378,6 +1434,43 @@ fn with_stamp(
+     Ok(path.zip(stamps.get_item(position)?.extract().ok()))
+ }
+ 
++fn unchanged(path: &OsStr, stamp: &str, before: i64) -> bool {
++    fs::metadata(path).is_ok_and(|now| {
++        ns(now.ctime(), now.ctime_nsec()) < before.into()
++            && stamp_of(&now).as_deref() == Some(stamp)
++    })
++}
++
++/// As changed_files, for a chunk of catalog paths separated by NUL and
++/// stamps separated by spaces. No Python objects per file or lock needed
++/// while other chunks are read. An empty stamp means there is none.
++#[pyfunction]
++fn changed_rows(
++    py: Python<'_>,
++    paths: &[u8],
++    stamps: &str,
++    count: usize,
++    before: i64,
++) -> PyResult<Vec<usize>> {
++    py.detach(|| {
++        let mut paths = paths.split(|&byte| byte == 0);
++        let mut stamps = stamps.split(' ');
++        let invalid = || PyValueError::new_err("catalog column length");
++        let mut changed = Vec::new();
++        for i in 0..count {
++            let path = OsStr::from_bytes(paths.next().ok_or_else(invalid)?);
++            let stamp = stamps.next().ok_or_else(invalid)?;
++            if !unchanged(path, stamp, before) {
++                changed.push(i);
++            }
++        }
++        if paths.next().is_some() || stamps.next().is_some() {
++            return Err(invalid());
++        }
++        Ok(changed)
++    })
++}
++
+ /// The positions of the files that may have changed: those that don't have
+ /// the stamp at their place in `stamps`, and those with a ctime of `before`
+ /// (in ns) or later.
+@@ -1397,10 +1490,7 @@ fn changed_files(
+         py.detach(|| {
+             changed.extend((first..).zip(&some).filter_map(|(i, file)| {
+                 let same = file.as_ref().is_some_and(|(path, stamp)| {
+-                    fs::metadata(&**path).is_ok_and(|now| {
+-                        ns(now.ctime(), now.ctime_nsec()) < before.into()
+-                            && stamp_of(&now).as_deref() == Some(&**stamp)
+-                    })
++                    unchanged(OsStr::new(&**path), stamp, before)
+                 });
+                 (!same).then_some(i)
+             }))
+@@ -2013,8 +2103,10 @@ fn yara_x(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_function(wrap_pyfunction!(compile, m)?)?;
+     m.add_function(wrap_pyfunction!(module_names, m)?)?;
+     m.add_function(wrap_pyfunction!(changed_files, m)?)?;
++    m.add_function(wrap_pyfunction!(changed_rows, m)?)?;
+     m.add_class::<Rules>()?;
+     m.add_class::<Scanner>()?;
++    m.add_class::<MappedMatch>()?;
+     m.add_class::<ScanOptions>()?;
+     m.add_class::<ScanResults>()?;
+     m.add_class::<Compiler>()?;
+diff --git a/py/tests/test_api.py b/py/tests/test_api.py
+index 397582c..0fa2418 100644
+--- a/py/tests/test_api.py
++++ b/py/tests/test_api.py
+@@ -901,6 +901,13 @@ def test_changed_files(tmp_path):
+   assert yara_x.changed_files(files, stamps, 1 << 62) == [1, 2, 3, 4]
+   assert yara_x.changed_files(files * 200, stamps * 200, 1 << 62) == [
+       i for i in range(1200) if i % 6 in (1, 2, 3, 4)]
++  paths = b"\0".join(map(os.fsencode, files))
++  packed = " ".join(s or "" for s in stamps)
++  assert yara_x.changed_rows(paths, packed, 6, 1 << 62) == [1, 2, 3, 4]
++  assert yara_x.changed_rows(b"\xff\0x", " ", 2, 1 << 62) == [0, 1]
++  for count in (5, 7):
++    with pytest.raises(ValueError, match="column length"):
++      yara_x.changed_rows(paths, packed, count, 1 << 62)
+   # A ctime of `before` or later may be that of a change.
+   newest = stats[0].st_ctime_ns
+   assert yara_x.changed_files(files[:1], stamps[:1], newest + 1) == []
+@@ -961,3 +968,19 @@ def test_scan_files_in_a_row(tmp_path):
+   assert ends(stretch=0.0)[:3] == [1, 2, 3]
+   with pytest.raises(ValueError):
+     scanner.scan_files(files, stamps, 0, 9, 60.0, 1000.0, 5.0, slot[:3])
++
++  # A view keeps the mapping alive across other scans and a rename.
++  import gc
++  at, data, _ = scanner.scan_files(
++      files, stamps, 5, sys.maxsize, 60.0, 1000.0, 5.0, slot, mapped=True)
++  view = memoryview(data)
++  assert view.readonly and len(view) == 100_006
++  assert view[-6:] == b"needle" and data.current(files[at], stamps[at])
++  with pytest.raises(TypeError):
++    view[0] = 0
++  scanner.scan(b"x")
++  (tmp_path / "large").rename(tmp_path / "old")
++  assert not data.current(files[at], stamps[at])
++  del data
++  gc.collect()
++  assert view[-6:] == b"needle"
+diff --git a/py/yara_x.pyi b/py/yara_x.pyi
+index 2cc533b..d4bae57 100644
+--- a/py/yara_x.pyi
++++ b/py/yara_x.pyi
+@@ -267,6 +267,12 @@ class ScanOptions:
+         ...
+ 
+ 
++@final
++class MappedMatch:
++    """A read-only file mapping. Read only in the supervised scan process."""
++    def current(self, path: str, stamp: str) -> bool: ...
++    def __buffer__(self, flags: int, /) -> memoryview: ...
++
+ @final
+ class Scanner:
+     r"""
+@@ -305,18 +311,23 @@ class Scanner:
+         now: float,
+         limit: float,
+         slot: _Buffer,
+-    ) -> Tuple[int, Optional[bytes], Optional[ScanResults]]:
++        *,
++        mapped: bool = False,
++    ) -> Tuple[int, Optional[Union[bytes, MappedMatch]], Optional[ScanResults]]:
+         r"""
+         Scans files from `files[first]` on, for as long as each one has the
+         stamp at its place in `stamps` (see `changed_files`) and no rule
+         matches it.
+ 
+         Returns the position it ends at: that of a file with a match, with its
+-        data (`None` for a large one) and results, or of one for the caller to
+-        look at, as it has not that stamp, can't be read, has more than
++        data and results, or of one for the caller to look at, as it has
++        not that stamp, can't be read, has more than
+         `largest` bytes or took too long. It also ends between two files,
+         after `stretch` seconds, and with the list.
+ 
++        For a large hit the data is None, or a read-only `MappedMatch` if
++        `mapped` was requested by a supervised scan process.
++
+         Other processes see in `slot`, a buffer of doubles, what it is doing:
+         the position, until when that file may take (`limit` seconds, the
+         first one from `now` on; 0 between two files), 1 while it is read or 2
+@@ -656,6 +667,12 @@ def compile(src: str) -> Rules:
+     """
+     ...
+ 
++def changed_rows(
++    paths: bytes, stamps: str, count: int, before: int,
++) -> List[int]:
++    """As changed_files, for NUL-separated paths and space-separated stamps."""
++    ...
++
+ def changed_files(
+     files: List[str], stamps: List[Optional[str]], before: int
+ ) -> List[int]:

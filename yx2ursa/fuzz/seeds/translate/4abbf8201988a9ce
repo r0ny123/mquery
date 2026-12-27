@@ -1,0 +1,1 @@
+rule r { strings: $s1 = "abcdef" $s2 = /a.b.c/ $s3 = "ghijkl" condition: 2 of ($s*) }

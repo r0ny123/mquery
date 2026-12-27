@@ -7,7 +7,6 @@ class ExampleTagPlugin(MetadataPlugin):
     It will tag every processed file with configured tag and URL.
     """
 
-    cacheable = True
     is_extractor = True
     config_fields = {
         "tag": "Everything will be tagged using that tag",

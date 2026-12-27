@@ -1,45 +1,134 @@
-import base64
-from typing import List, Optional, cast, Dict
+import os
+from collections import Counter
+from typing import Any, Callable, Dict, List, Optional
+from time import monotonic_ns
 import logging
-from rq import get_current_job, Queue  # type: ignore
-from redis import Redis
+import gc
 from contextlib import contextmanager
-import yara  # type: ignore
+from sqlalchemy.exc import DBAPIError, NoResultFound
 
-from .db import Database, JobId
-from .util import make_sha256_tag
+from .db import (
+    STREAM_LONG_FILES,
+    FILTERED,
+    Claim,
+    Database,
+    JobId,
+    Known,
+    PermanentSearchError,
+    lease_seconds,
+    manifest_digest,
+)
+from .jobqueue import StepTimeout
 from .config import app_config
 from .plugins import PluginManager
-from .models.job import Job, JobStatus
-from .models.match import Match
-from .lib.yaraparse import parse_yara, combine_rules
-from .lib.ursadb import Json, UrsaDb
-from .metadata import Metadata
+from .models.job import Job
+from .models.jobdataset import SELECT_PART
+from .models.match import NewMatch, match_row
+from .lib import filerecord, indexbackend, learned, samples, yarax
+from .lib.paths import fs_path
+from .metadata import CandidateChanged, Metadata, changed_since
+from . import jobqueue, lanes, livehunt, reuse, scanworker, sweep
+
+
+def job_pin(job: Job) -> int:
+    """When the job's datasets were pinned, in nanoseconds. 0 for
+    livehunt, which scans catalog files as they are."""
+    if job.pinned_ns is not None:
+        return job.pinned_ns
+    return job.submitted * 10**9
+
+
+def check_not_changed(info: os.stat_result, pin: int, orig_name: str) -> None:
+    """The index describes a file as it was when it was indexed, before
+    the search was pinned. One written, replaced or moved into place
+    after that is not the candidate the index meant, whatever a scan of it
+    says.
+
+    ctime is what tells: every write moves it, and so does setting the
+    mtime, and it cannot be set back. The mtime is whatever the file's
+    owner says. An archive can unpack a file with a date in the future,
+    and that is no change. So mtime only counts where it could be a real
+    time of writing, which is never after ctime."""
+    if changed_since(info.st_ctime_ns, pin) or (
+        info.st_mtime_ns <= info.st_ctime_ns
+        and changed_since(info.st_mtime_ns, pin)
+    ):
+        raise CandidateChanged(
+            f"{orig_name!r} was changed after the search was submitted"
+        )
+
+
+def file_state(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def check_stamp(
+    info: os.stat_result,
+    pin: int,
+    orig_name: str,
+    raw_stamp: Optional[str] = None,
+) -> None:
+    """Verify that a candidate still matches the bytes the search was
+    pinned to: a raw file's registered stamp when known, else the pin
+    time."""
+    if raw_stamp is not None and filerecord.stamp(info) == raw_stamp:
+        return
+    if pin:
+        check_not_changed(info, pin, orig_name)
+
+
+@contextmanager
+def opened_once(path: str, stored: bool = False):
+    """Open a file once, so that the checks, the scan and the hash all
+    look at the same bytes even if the path is pointed at something else
+    meanwhile. A stored sample opens as samples.open_stored has it. A FIFO
+    is opened without waiting for a writer: the scan refuses it."""
+    fd = (
+        samples.open_stored(path)
+        if stored
+        else os.open(fs_path(path), os.O_RDONLY | os.O_NONBLOCK)
+    )
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_candidate(
+    pin: int,
+    name: str,
+    path: str,
+    raw_stamp: Optional[str] = None,
+    stored: bool = False,
+):
+    """Open a candidate the filters resolved to `path`. Gives (path, fd,
+    fstat of fd). Raises CandidateChanged when the file is not what the
+    search was pinned to (at `pin`, see job_pin), or changes while the
+    caller reads it."""
+    raw_name = fs_path(name)
+    if path != name and os.path.exists(raw_name):
+        # A plugin made the file to scan out of this one.
+        check_stamp(os.stat(raw_name), pin, name, raw_stamp)
+    with opened_once(path, stored) as fd:
+        before = os.fstat(fd)
+        if path == name:
+            check_stamp(before, pin, name, raw_stamp)
+        yield path, fd, before
+        if file_state(os.fstat(fd)) != file_state(before):
+            raise CandidateChanged(f"{name!r} changed while it was scanned")
 
 
 class Agent:
-    def __init__(self, group_id: str) -> None:
+    def __init__(self, group_id: str, db: Optional[Database] = None) -> None:
         """Creates a new agent instance. Every agents belongs to some group
         (identified by the group_id). There may be multiple agent workers in a
-        single group, but they must all work on the same ursadb instance.
-        Reads connection parameters and plugins from the global config.
+        single group, but they must all work on the same ursadb index.
+        Reads plugins from the global config.
         """
         self.group_id = group_id
-        self.ursa_url = app_config.mquery.backend
-        self.__db_object = None  # set before starting first task
-        self.db = Database(app_config.redis.host, app_config.redis.port)
-        self.ursa = UrsaDb(self.ursa_url)
+        self.db = db if db is not None else Database()
         self.plugins = PluginManager(app_config.mquery.plugins, self.db)
-        self.queue = Queue(
-            group_id,
-            connection=Redis(app_config.redis.host, app_config.redis.port),
-        )
-
-    @property
-    def db_id(self):
-        if self.__db_object is None:
-            self.__db_object = self.db.get_active_agents()[self.group_id]
-        return cast(int, self.__db_object.id)
 
     def register(self) -> None:
         """Register the agent in the database. Should happen when starting
@@ -51,7 +140,6 @@ class Agent:
         }
         self.db.register_active_agent(
             self.group_id,
-            self.ursa_url,
             plugins_spec,
             [
                 active_plugin.get_name()
@@ -59,277 +147,329 @@ class Agent:
             ],
         )
 
-    def get_datasets(self) -> List[str]:
-        """Returns a list of dataset IDs, or throws an exception on error."""
-        return list(self.ursa.datasets().keys())
-
-    def update_metadata(
+    def make_match(
         self,
         job: JobId,
         orig_name: str,
         path: str,
         matches: List[str],
         context: Dict[str, Dict[str, Dict[str, str]]],
-    ) -> None:
-        """Saves matches to the database, and runs appropriate metadata
-        plugins.
-        """
-
-        # Initialise default values in the metadata.
-        metadata: Metadata = {
-            "job": job,
-            "path": path,
-            "sha256": make_sha256_tag(path),
-        }
-        # Run all the plugins in configured order.
-        for plugin in self.plugins.active_plugins:
-            if not plugin.is_extractor:
-                continue
-
-            extracted_meta = plugin.run(orig_name, metadata)
-            metadata.update(extracted_meta)
-
-        # Remove unnecessary keys from the metadata.
-        del metadata["job"]
-        del metadata["path"]
-
-        # Update the database.
-        match = Match(
-            file=orig_name, meta=metadata, matches=matches, context=context
+        sha256: str,
+        catalog_file_id: Optional[int] = None,
+        file_type: str = "",
+    ) -> NewMatch:
+        """Collect the match and its metadata for the batch acknowledgement."""
+        meta = match_metadata(
+            self.plugins, job, orig_name, path, sha256, file_type
         )
-        self.db.add_match(job, match)
+        row = match_row(orig_name, meta, matches, context)
+        return NewMatch(row, catalog_file_id)
 
-    def execute_yara(self, job: Job, files: List[str]) -> None:
-        rule = yara.compile(source=job.raw_yara)
-        num_matches = 0
-        num_errors = 0
-        num_files = len(files)
-        self.db.job_start_work(job.id, num_files)
+    def records(
+        self, job: Job, files: List[str]
+    ) -> Dict[str, scanworker.Found]:
+        """The file records the job's rules can be answered from, by
+        name. Empty unless file records are on and every rule needs
+        nothing else."""
+        if not (
+            app_config.yarax.file_records
+            and filerecord.usable()
+            and filerecord.eligible(job.raw_yara)
+        ):
+            return {}
+        try:
+            rows = self.db.file_records(files, filerecord.build())
+        except StepTimeout:
+            raise
+        except Exception:
+            logging.exception("Could not load the YARA-X file records")
+            return {}
+        return {name: scanworker.Found(*row) for name, row in rows.items()}
 
-        for orig_name in files:
-            try:
-                path = self.plugins.filter(orig_name)
-                if not path:
-                    continue
-
-                matches = rule.match(path)
-                if matches:
-                    with open(path, "rb") as file:
-                        data = file.read()
-
-                    self.update_metadata(
-                        job.id,
-                        orig_name,
-                        path,
-                        [r.rule for r in matches],
-                        get_match_contexts(data, matches),
-                    )
-                    num_matches += 1
-            except yara.Error:
-                logging.error("Yara failed to check file %s", orig_name)
-                num_errors += 1
-            except FileNotFoundError:
-                logging.error("Failed to open file %s", orig_name)
-                num_errors += 1
-            except Exception:
-                logging.exception("Unknown error (plugin?): %s", orig_name)
-                num_errors += 1
-
-        self.plugins.cleanup()
-        new_processed = self.db.job_update_work(
-            job.id, num_files, num_matches, num_errors
+    def execute_yara(
+        self,
+        job: Job,
+        files: List[str],
+        next_file: Callable[[], None],
+        tail_watermark: Optional[int] = None,
+        ids: Optional[List[int]] = None,
+        known: Optional[Known] = None,
+    ) -> scanworker.ScanResults:
+        """Scan a batch of a search with YARA-X: an outcome for each file,
+        or for the first ones of a slow batch whose `ids` can go to other
+        workers (see scanworker.run)."""
+        stored, stamps, large = known or self.db.sources_and_stamps(
+            files, self.group_id, tail_watermark, ids
         )
-        yara_limit = app_config.mquery.yara_limit
-        if yara_limit != 0 and new_processed > yara_limit:
-            scan_percent = new_processed / job.total_files
-            scanned_datasets = job.total_datasets - job.datasets_left
-            dataset_percent = scanned_datasets / job.total_datasets
-            self.db.fail_job(
+        # Kept of large files only (see scanworker.match_digest).
+        large = [*{*files}.intersection(large)]
+        digests = self.db.digests(large) if large else {}
+        wanted = () if self.plugins.changes_bytes else job.learns or ()
+        return scanworker.run(
+            scanworker.ScanJob(
                 job.id,
-                f"Configured limit of {yara_limit} YARA matches exceeded. "
-                f"Scanned {new_processed}/{job.total_files} ({scan_percent:.0%}) of candidates "
-                f"in {scanned_datasets}/{job.total_datasets} ({dataset_percent:.0%}) of datasets.",
-            )
+                job.raw_yara,
+                job_pin(job),
+                stored,
+                stamps,
+                digests,
+                SHARE_AFTER if ids else float("inf"),
+                learned.told_as(wanted),
+            ),
+            files,
+            self.records(job, files),
+            next_file,
+        )
 
-    def init_search(self, job: Job, tasks: int) -> None:
-        self.db.init_jobagent(job, self.db_id, tasks)
 
-    def add_tasks_in_progress(self, job: Job, tasks: int) -> None:
-        """See documentation of db.agent_add_tasks_in_progress."""
-        self.db.agent_add_tasks_in_progress(job, self.db_id, tasks)
+def match_metadata(
+    plugins: PluginManager,
+    job: JobId,
+    orig_name: str,
+    path: str,
+    sha256: str,
+    file_type: str = "",
+) -> Metadata:
+    """The metadata of a match, from the extractor plugins. `sha256` is
+    the hash of the bytes that were scanned, `file_type` their type."""
+    # Initialise default values in the metadata.
+    metadata: Metadata = {
+        "job": job,
+        "path": path,
+        "sha256": {"display_text": sha256, "hidden": True},
+    }
+    if file_type:
+        metadata["file_type"] = {"display_text": file_type, "hidden": True}
+    # Run all the plugins in configured order.
+    for plugin in plugins.active_plugins:
+        if not plugin.is_extractor:
+            continue
+
+        extracted_meta = plugin.run(orig_name, metadata)
+        metadata.update(extracted_meta)
+
+    # Remove unnecessary keys from the metadata.
+    del metadata["job"]
+    del metadata["path"]
+    return metadata
+
+
+def _removed(db: Database, job_id: str) -> bool:
+    try:
+        db.get_job(job_id)
+    except NoResultFound:
+        return True
+    return False
 
 
 @contextmanager
-def job_context(job_id: JobId):
-    """Small error-handling context manager. Fails the job on exception."""
-    agent = make_agent()
+def search_step(db: Database, group: str, claim: Claim):
+    """Run a leased step: check that this worker may run it, and turn
+    any failure into the end of the attempt (for the lease's holder
+    only, see Database.fail_attempt)."""
+    job_id, token = claim.job.id, claim.token
     try:
+        agent = Agent(group, db)
+        active = {plugin.get_name() for plugin in agent.plugins.active_plugins}
+        configured = {
+            plugin.get_name() for plugin in agent.plugins.plugin_classes
+        }
+        missing = (set(claim.job.required_plugins) | configured) - active
+        if missing:
+            raise RuntimeError(
+                f"Worker plugins unavailable: {', '.join(sorted(missing))}"
+            )
+        agent.plugins.pin(job_pin(claim.job) or None)
         yield agent
-    except Exception as e:
-        logging.exception("Failed to execute %s.", job_id)
-        agent.db.fail_job(job_id, str(e))
+    except scanworker.LeaseLost:
+        logging.info("Search %s step %s: no longer wanted", job_id, token)
+    except Exception as exc:
+        if isinstance(exc, DBAPIError):
+            # The step may be on record or not. Either way the attempt goes
+            # on: if it is not, its lease runs out and the step goes back
+            # to the queue for another try.
+            logging.exception(
+                "Search %s step %s: database error", job_id, token
+            )
+            raise
+        if _removed(db, job_id):  # By a rule check, for one.
+            logging.info(
+                "Search %s step %s: it is gone (%s)", job_id, token, exc
+            )
+            return
+        logging.exception("Search %s step %s failed", job_id, token)
+        try:
+            db.fail_attempt(
+                job_id,
+                token,
+                str(exc),
+                retryable=not isinstance(
+                    exc,
+                    (PermanentSearchError, CandidateChanged),
+                ),
+                scan_error=isinstance(
+                    exc,
+                    (
+                        scanworker.ScanError,
+                        CandidateChanged,
+                        StepTimeout,
+                    ),
+                ),
+            )
+        except Exception:
+            # The lease stays until it runs out, and then the reaper
+            # queues the step again.
+            logging.exception("Could not record the failure of %s", token)
         raise
 
 
-def make_agent(group_override: Optional[str] = None):
-    """Creates a new agent using the default settings from config."""
-    if group_override is not None:
-        group_id = group_override
-    else:
-        group_id = get_current_job().origin  # type: ignore
-    return Agent(group_id)
+# Seconds between looks at whether a search is still wanted, at most.
+BEAT = 3.0
+# A batch that takes longer shares the files it has not reached, and one
+# on a file that takes longer makes way for other searches.
+SHARE_AFTER = 5.0
+
+# Candidates a select queues at a time: enough that the first ones tell a
+# long select from others.
+POP_SIZE = STREAM_LONG_FILES
 
 
-def ursadb_command(command: str) -> Json:
-    """Executes a raw ursadb command using this backend."""
-    agent = make_agent()
-    json = agent.ursa.execute_command(command)
-    return json
+def scan_batch(agent: Agent, claim: Claim, renew: Callable[..., None]) -> None:
+    """Scan and acknowledge one queued batch."""
+    if claim.livehunt_version is not None:
+        livehunt.scan_batch(agent, claim, renew)
+        return
+    files = claim.files
+    if claim.part == SELECT_PART or files is None:
+        raise RuntimeError("Scan step has no queued candidates")
+    listed = files if claim.known is None else map(str, claim.ids or [])
+    if len(files) != claim.count or (
+        manifest_digest(listed) != claim.manifest_sha256
+    ):
+        raise RuntimeError("Batch names differ from the queued ones")
+    if claim.job.shared_sweep:
+        sweep.scan_batch(agent, claim, renew)
+        return
+    job = claim.job
+    # Each file gets the time it can take, as in the sweep. The lease came
+    # with the time of two.
+    budget = app_config.yarax.hard_timeout + claim.timeout
+    keep = agent.db.deadline_keeper(claim.token, 2 * budget, renew)
+
+    started = monotonic_ns()
+    todo, rows = reuse.earlier(agent, claim, files)
+    results = scanworker.ScanResults()
+    results.exact = True
+    if todo:
+        results = agent.execute_yara(
+            job,
+            [files[at] for at in todo],
+            lambda: keep(budget),
+            claim.tail_watermark,
+            claim.ids or None,
+            claim.known,
+        )
+    scan_ns = monotonic_ns() - started
+    rest = todo[results.done :]
+    if results.crowded and len(rest) == len(files):
+        agent.db.give_back(job.id, claim.token)
+        return
+    ids: List[Any] = claim.ids or [None] * len(files)
+    exceptions: List[List[Any]] = []
+    outcomes = Counter({yarax.MATCH: len(rows)})
+    filtered = errored = timeouts = 0
+    scanned_bytes, read_bytes = results.size, results.disk
+    for place, outcome, row in results:
+        at = todo[place]
+        outcomes[outcome.kind if outcome else FILTERED] += 1
+        read_bytes += outcome.disk if outcome else 0
+        if outcome is None:
+            filtered += 1
+            exceptions.append([files[at], FILTERED, ids[at]])
+        elif not outcome.is_verdict:
+            errored += 1
+            timeouts += outcome.kind == yarax.TIMEOUT
+            reason = f"{outcome.kind}:{outcome.reason}"[:200]
+            exceptions.append([files[at], reason, ids[at]])
+        else:
+            scanned_bytes += max(0, outcome.size)
+            assert row is not None
+            rows[at] = row
+    done = len(files) - len(rest)
+    outcomes[yarax.NO_MATCH] += done - outcomes.total()
+    agent.db.acknowledge_batch(
+        job.id,
+        claim.token,
+        [NewMatch(rows[at], ids[at]) for at in sorted(rows)],
+        filtered,
+        exceptions,
+        scanned_bytes,
+        errored=errored,
+        timeouts=timeouts,
+        scan_cpu_ns=results.cpu_ns,
+        scan_ns=scan_ns,
+        read_bytes=read_bytes,
+        outcome_counts={str(job.internal_id): dict(+outcomes)},
+        exact=results.exact,
+        rest=[ids[at] for at in rest],  # Refused when they have none.
+        vouched=lambda session: (
+            not job.reuse_key or reuse.vouches(session, job)
+        ),
+    )
+    agent.db.save_digests(results.hashed)
+    agent.db.save_told(claim, results.told)
 
 
-def start_search(job_id: JobId) -> None:
-    """Initialises a search task - checks available datasets and schedules smaller
-    units of work.
-    """
-    with job_context(job_id) as agent:
-        job = agent.db.get_job(job_id)
-        if job.status == JobStatus.cancelled:
-            logging.info("Job was cancelled, returning...")
-            return
+def run_claim(
+    db: Database, group: str, claim: Claim, last_lane: int = lanes.LAST_LANE
+) -> None:
+    """Run a step this worker has leased, keeping the lease alive while
+    it runs and stopping it at its timeout."""
+    interval = max(0.5, min(BEAT, lease_seconds() / 3))
+    beat = jobqueue.Heartbeat(lambda: db.heartbeat(claim.token), interval)
 
-        datasets = agent.get_datasets()
-        agent.db.init_job_datasets(job_id, len(datasets))
+    def crowded() -> bool:
+        job = claim.job
+        if not claim.ids or job.shared_sweep or job.livehunt:
+            return False
+        try:
+            return db.crowded(job.id, claim.token, last_lane)
+        except DBAPIError:
+            logging.exception("Could not look for searches that wait")
+            return False
 
-        # Sets the number of datasets in progress.
-        # Caveat: if no datasets, this call is still important, because it
-        # will let the db know that this agent has nothing more to do.
-        agent.init_search(job, len(datasets))
-
-        rules = parse_yara(job.raw_yara)
-        parsed = combine_rules(rules)
-        logging.info("Will use the following query: %s", parsed.query)
-
-        prev_job = None
-        for dataset in datasets:
-            # We add dependencies between all the jobs, to enforce sequential
-            # execution. The goal is to avoid overwhelming ursadb with too
-            # many queries.
-            prev_job = agent.queue.enqueue(
-                query_ursadb,
-                job_id,
-                dataset,
-                parsed.query,
-                depends_on=prev_job,
-                job_timeout=app_config.rq.job_timeout,
-            )
+    slow = claim.lane == lanes.LAST_LANE  # Known from an earlier batch.
+    patience = min(1.0, SHARE_AFTER) if slow else SHARE_AFTER
+    scanworker.watch(beat.lost, crowded, patience)
+    with beat:
+        with jobqueue.time_limit(claim.timeout) as renew:
+            with search_step(db, group, claim) as agent:
+                if claim.part == SELECT_PART:
+                    indexbackend.select_dataset(agent, claim, renew, POP_SIZE)
+                else:
+                    scan_batch(agent, claim, renew)
 
 
-def __get_batch_sizes(file_count: int) -> List[int]:
-    """Returns a list of integers that sums to file_count. The idea is to split
-    the work between all workers into units that are not too small and not
-    too big. Currently just creates equally sized batches.
-    """
-    result = []
-    BATCH_SIZE = 50
-    while file_count > BATCH_SIZE:
-        result.append(BATCH_SIZE)
-        file_count -= BATCH_SIZE
-    if file_count > 0:
-        result.append(file_count)
-    return result
+def work_once(
+    db: Database, group: str, last_lane: int = lanes.LAST_LANE
+) -> bool:
+    """Lease and run one step. False when there was nothing to do.
+    `last_lane`: the last lane to take steps from."""
+    claim = db.lease(group, last_lane)
+    if claim is None:
+        return False
+    try:
+        run_claim(db, group, claim, last_lane)
+    except Exception:
+        logging.exception("Search step %s failed", claim.token)
+    return True
 
 
-def query_ursadb(job_id: JobId, dataset_id: str, ursadb_query: str) -> None:
-    """Queries ursadb and creates yara scans tasks with file batches."""
-    with job_context(job_id) as agent:
-        job = agent.db.get_job(job_id)
-        if job.status == JobStatus.cancelled:
-            logging.info("Job was cancelled, returning...")
-            return
-
-        result = agent.ursa.query(ursadb_query, job.taints, dataset_id)
-        if "error" in result:
-            raise RuntimeError(result["error"])
-
-        file_count = result["file_count"]
-        iterator = result["iterator"]
-        logging.info(f"Iterator {iterator} contains {file_count} files")
-
-        total_files = agent.db.update_job_files(job_id, file_count)
-        if job.files_limit and total_files > job.files_limit:
-            raise RuntimeError(
-                f"Too many candidates after prefiltering (limit: {job.files_limit}). "
-                "Try a more precise query."
-            )
-
-        batches = __get_batch_sizes(file_count)
-        # add len(batches) new tasks, -1 to account for this task
-        agent.add_tasks_in_progress(job, len(batches) - 1)
-
-        for batch in batches:
-            agent.queue.enqueue(
-                run_yara_batch,
-                job_id,
-                iterator,
-                batch,
-                job_timeout=app_config.rq.job_timeout,
-            )
-
-        agent.db.dataset_query_done(job_id)
-
-
-def run_yara_batch(job_id: JobId, iterator: str, batch_size: int) -> None:
-    """Actually scans files, and updates a database with the results."""
-    with job_context(job_id) as agent:
-        job = agent.db.get_job(job_id)
-        if job.status == JobStatus.cancelled:
-            logging.info("Job was cancelled, returning...")
-            return
-
-        pop_result = agent.ursa.pop(iterator, batch_size)
-        logging.info("job %s: Pop successful: %s", job_id, pop_result)
-        if pop_result.was_locked:
-            # Iterator is currently locked, re-enqueue self
-            agent.queue.enqueue(
-                run_yara_batch,
-                job_id,
-                iterator,
-                batch_size,
-                job_timeout=app_config.rq.job_timeout,
-            )
-            return
-
-        agent.execute_yara(job, pop_result.files)
-        agent.add_tasks_in_progress(job, -1)
-
-
-def get_match_contexts(
-    data: bytes, matches: List[yara.Match]
-) -> Dict[str, Dict[str, Dict[str, str]]]:
-    context = {}
-    for yara_match in matches:
-        match_context = {}
-        for string_match in yara_match.strings:
-            first = string_match.instances[0]
-
-            (before, matching, after) = read_bytes_with_context(
-                data, first.offset, first.matched_length
-            )
-            match_context[string_match.identifier] = {
-                "before": base64.b64encode(before).decode("utf-8"),
-                "matching": base64.b64encode(matching).decode("utf-8"),
-                "after": base64.b64encode(after).decode("utf-8"),
-            }
-
-            context[yara_match.rule] = match_context
-    return context
-
-
-def read_bytes_with_context(
-    data: bytes, offset: int, length: int, context: int = 32
-) -> tuple[bytes, bytes, bytes]:
-    """Return `matched_length` bytes from `offset`, along with `byte_range` bytes before and after the match."""
-    before = data[max(0, offset - context) : offset]
-    matching = data[offset : offset + length]
-    after = data[offset + length : offset + length + context]
-    return before, matching, after
+def serve(group: str, last_lane: int = lanes.LAST_LANE) -> None:
+    """Body of a worker process: take steps of the group's searches from
+    the queue, one at a time. A worker with `last_lane` takes only steps
+    of that lane and the ones before."""
+    db = Database()
+    scanworker.start()
+    gc.freeze()  # What is loaded by now stays: 50 ms to look through.
+    jobqueue.serve(db.engine, lambda: work_once(db, group, last_lane))

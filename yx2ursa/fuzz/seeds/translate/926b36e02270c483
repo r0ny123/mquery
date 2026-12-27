@@ -1,0 +1,1 @@
+rule r { strings: $a = "abcdef" $b = "ghijkl" condition: none of them }

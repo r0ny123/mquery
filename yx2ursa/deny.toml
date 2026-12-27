@@ -1,0 +1,27 @@
+# cargo deny check: known vulnerabilities, yanked crates, licenses and
+# where crates come from.
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Our own crates are not published, so they need no license field.
+private = { ignore = true }
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Workspace crates refer to each other by path.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

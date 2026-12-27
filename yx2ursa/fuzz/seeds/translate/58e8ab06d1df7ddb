@@ -1,0 +1,1 @@
+rule t_nc_mu { strings: $a = "a\xb5c" nocase condition: $a }
