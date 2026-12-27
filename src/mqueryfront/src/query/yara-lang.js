@@ -1,5 +1,46 @@
 /* eslint-disable */
 
+// The words of the language, for colouring and completion.
+export const KEYWORDS = [
+    "and",
+    "or",
+    "not",
+    "all",
+    "any",
+    "none",
+    "of",
+    "them",
+    "at",
+    "in",
+    "for",
+    "with",
+    "defined",
+    "filesize",
+    "true",
+    "false",
+    "contains",
+    "icontains",
+    "startswith",
+    "istartswith",
+    "endswith",
+    "iendswith",
+    "iequals",
+    "matches",
+];
+export const FUNCTIONS = ["8", "16", "32", "64"].flatMap((bits) =>
+    ["int", "uint"].flatMap((t) => [t + bits, t + bits + "be"]),
+);
+export const MODIFIERS = [
+    "ascii",
+    "wide",
+    "nocase",
+    "fullword",
+    "private",
+    "xor",
+    "base64",
+    "base64wide",
+];
+
 const YARA = {
     TOKEN_PROVIDER: {
         defaultToken: "invalid",
@@ -12,43 +53,12 @@ const YARA = {
             "strings",
             "condition",
             "global",
-            "private",
-            "ascii",
-            "nocase",
-            "wide",
-            "xor",
-            "fullword",
-            "all",
-            "any",
-            "at",
-            "contains",
             "entrypoint",
-            "false",
-            "filesize",
-            "for",
-            "in",
-            "matches",
-            "of",
-            "them",
-            "true",
-            "and",
-            "or",
-            "not",
+            ...KEYWORDS,
+            ...MODIFIERS,
         ],
 
-        typeKeywords: [
-            "int8",
-            "int16",
-            "int32",
-            "int8be",
-            "int16be",
-            "int32be",
-            "uint16",
-            "uint32",
-            "uint8be",
-            "uint16be",
-            "uint32be",
-        ],
+        typeKeywords: FUNCTIONS,
 
         operators: [
             "=",
@@ -113,6 +123,9 @@ const YARA = {
                 // whitespace
                 { include: "@whitespace" },
 
+                // regular expressions: YARA divides with "\", not "/"
+                [/\/(\\.|[^/\\])+\/[is]*/, "regexp"],
+
                 // delimiters and operators
                 [/[{}()[\]]/, "@brackets"],
                 [/[<>](?!@symbols)/, "@brackets"],
@@ -127,8 +140,7 @@ const YARA = {
                     },
                 ],
 
-                [/#!?[[^]*\]/, "annotation"],
-                [/#!?.*$/, "annotation.invalid"],
+                [/[#@!](?!=)\w*/, "identifier"],
 
                 // numbers
                 [/\d*\.\d+([eE][-+]?\d+)?[fFdD]?/, "number.float"],
