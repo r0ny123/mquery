@@ -5,7 +5,7 @@ Short definitions of the words used across the concepts and internals pages. Eac
 - [Candidate](how-a-search-runs.md):
   A file the index query said could match a rule. It is a file to check, not a match.
 - [Gram, n-gram](../internals/rule-translator.md):
-  A short byte sequence taken from a file and stored in the index. A literal of 4 bytes or more gives an exact 4-byte gram; shorter and UTF-16LE strings give other gram forms.
+  A short byte sequence taken from a file and stored in the index. The index stores every four neighbouring bytes, which also answer literals of three bytes and UTF-16LE strings.
 - [Segment](../internals/index-client.md):
   An immutable index file holding the grams of a set of files. The indexer writes segments; workers and the web service read them.
 - [Generation](../guides/add-samples.md):
@@ -25,7 +25,7 @@ Short definitions of the words used across the concepts and internals pages. Eac
 - [Pack](../internals/sample-store.md):
   A file of the sample store that holds many compressed samples back to back, up to 1 GiB.
 - [Fast copy](../guides/fast-disk.md):
-  A copy of the small, often read parts of each index segment on a fast disk. The posting lists stay on the large disks.
+  A copy of the small, often read parts of each index segment on a fast disk. The bulk of the index, its rows and tiles, stays on the large disks.
 - [YARA-X](../internals/scan-workers.md):
   The matching engine. It compiles rules and makes the final decision on the bytes of each candidate file.
 - [Query IR](../internals/rule-translator.md):

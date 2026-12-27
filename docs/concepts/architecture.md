@@ -45,7 +45,7 @@ The index only decides which files to skip. It checks conditions every match mus
 
 ## Index generations
 
-The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. The newest three generations are kept, and an older one can be made current again, as described in [Roll back the index](../guides/add-samples.md#roll-back-the-index).
+The indexer never changes a segment in place. A build or merge writes new segment files, then publishes a list of them as a generation in one transaction. This is what lets a search pin the generation that was current when it started, so the index cannot change under a running hunt. The newest three generations are kept for a day after they are replaced, and one of them can be made current again, as described in [Roll back the index](../guides/add-samples.md#roll-back-the-index).
 
 ## Worker groups
 

@@ -78,6 +78,8 @@ with Client("http://localhost", token=None) as client:
 
 Both clients have `submit`, `check`, `job`, `wait`, `match_page`, `matches`, `explain`, `cancel`, `keep_live`, `diff`, `download`, `live_add`, `live_list`, `live_remove`, `quick` and `health`. `Client` also has `facets`, `tag`, `export`, `library` and the `library_*` methods. `wait` polls until a final status or a timeout, and raises `WaitTimeout` with the last status.
 
+`matches` reads pages of 100 matches first and 1,000 after that; give `page_size` for a fixed size.
+
 `mquery_client` ships with the repository as the package `mquery-client`. Its full method names and arguments are in the installed package.
 
 ## Related

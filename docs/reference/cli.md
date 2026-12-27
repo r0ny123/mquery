@@ -102,7 +102,7 @@ mquery-indexer place --sample-root disk1 /srv/disk1 --sample-root disk2 /srv/dis
 
 ### run
 
-Indexes new catalog files into `ursadb` segments. Each step either merges segments or builds one batch of new files, publishes the result as the group's next generation, then deletes old generations. Without `--once` it keeps polling for new files. Every step is safe to kill and restart.
+Indexes new catalog files into `ursadb` segments. Each step builds one batch of new files or merges segments, publishes the result as the group's next generation, then deletes old generations. New files are still indexed and published while a merge runs. Without `--once` it keeps polling for new files. Every step is safe to kill and restart.
 
 ```text
 usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
@@ -121,11 +121,11 @@ usage: mquery-indexer run [-h] [--data-dir DATA_DIR]
 | --- | --- | --- |
 | `group_id` | `default` | Agent group to index. |
 | `--data-dir DATA_DIR` | `/var/lib/mquery/s2` | Directory of the index. Each group gets a subdirectory. It must be on a local filesystem, since the group lock is an `flock`. |
-| `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. |
+| `--keep-generations N` | `3` | Newest generations to keep. Older ones are deleted unless a running search still uses them. While the index is healthy, the running indexer also deletes one of the newest a day after it was replaced: after a merge it holds a second copy of the index. |
 | `--ursadb-bin URSADB_BIN` | `$MQUERY_URSADB_BIN`, else `ursadb` on `PATH` | Path of the `ursadb` program. |
 | `--batch-size N` | `100000` | Most files in one batch. |
 | `--batch-mib N` | half of `--memory-mib` | End a batch once its files hold this many MiB. At least 1. The default is what a build has room for in one piece. |
-| `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. |
+| `--min-merge N` | `32` | Merge this many neighbouring segments of one kind and size class (sizes within a factor of two) at once. Smaller segments are merged early, 4 at a time, while they total under 1 GiB. When no new files wait, 4 segments of any class are merged if they total under 64 GiB and under a quarter of the free disk (not with `--once`). New files stop being indexed during a merge once 3 times this many segments of that size class or smaller wait, so a search never has to open too many. |
 | `--memory-mib N` | `3072` (3 GiB) | Memory a build may work in, passed to `ursadb build --memory-mib`. A batch that needs more is built in pieces that are then merged: the same answers, but slower. The default fits the indexer's 4 GiB container. On a machine with memory to spare, raise this together with [`INDEXER_MEMORY`](compose.md). Where memory also has room for the files of two batches twice over, the next batch is read from disk while one is built; the default container has that room for small batches only. |
 | `--workers N` | not passed | Passed to `ursadb build --workers`. Unset, `ursadb` uses one per usable CPU, at most 8. |
 | `--chunk-bytes N` | off | Build chunked segments with chunks of about `N` bytes, at least 1020. Chunked segments merge only with chunked segments of the same chunk size, and whole-file segments only with whole-file ones. See [Index chunks](../guides/add-samples.md#index-chunks-for-closer-matches). |
@@ -177,7 +177,7 @@ mquery-indexer gc default --keep-generations 2
 
 ### scrub
 
-Verifies segments in full: every section checksum and the segment's SHA-256. A new segment gets only a quick check when it is published, and `run` scrubs each segment once every `--scrub-days` in a separate process that holds no lock. This command does the same on demand.
+Verifies segments in full: every page checksum, the digest, and that the contents fit together. A segment built from files gets only a quick check when it is published, a merged one is read in full first, and `run` scrubs each segment once every `--scrub-days` in a separate process that holds no lock. This command does the same on demand.
 
 ```text
 usage: mquery-indexer scrub [-h] [--data-dir DATA_DIR]

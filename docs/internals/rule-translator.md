@@ -27,9 +27,10 @@ The translator runs during admission, in the same child process as the YARA-X co
 
 1. The lowering walks the rule's condition and builds a "must" query: anything that satisfies the rule also satisfies the query. `and` and `or` map to themselves; counts, `of` and `for ... of` become minimum-count nodes; anything it cannot constrain becomes "every file".
 2. Each string contributes the byte sequences it can match. Hex jumps, masks and not-bytes become gaps between fixed bytes. `xor` lists each key as its own sequence, `base64` gives one encoding per alignment, and `nocase` and `wide` add variants. In regexes, repeats that can match nothing, non-ASCII classes and lookarounds become gaps.
+   Conditions on named values add sequences too, when YARA-X reads the value from bytes in the file: parts of a certificate, imported and exported functions, DLL and section names, debug paths and version information. Text that YARA-X makes up itself, such as the name of a function imported by number, is left out.
 3. Size comparisons that are operands of a top-level `and` become size bounds; `==` gives both bounds. A comparison anywhere else adds none.
 4. The query tree is written as text and checked against `yarax.translator_max_query`. A longer query, a version mismatch between the translator's parser and the YARA-X engine, or a query that selects every file means no plan.
-5. The index picks grams from each byte sequence: 4-byte grams for sequences of 4 bytes or more, wide grams for UTF-16LE text, a 3-byte gram only for a sequence of exactly 3 bytes. A shorter sequence constrains nothing.
+5. The index looks up every four neighbouring bytes of each sequence, wide text included, or all three bytes of a sequence of exactly 3. A shorter sequence constrains nothing.
 
 ```mermaid
 flowchart LR

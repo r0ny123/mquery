@@ -36,7 +36,7 @@ A segment that a merge wrote is read through before it is published, since its i
 
 ## Why it is faster and safer
 
-A search no longer goes through a socket to a shared daemon that copied its state per request and kept an iterator for it. The select step calls ursadb in its own process with the GIL released, and gets packed ids back: at 300,000 candidates that cut mquery's candidate rows from 105.49 MB to 30.33 MB, measured in a cloud container (estimate); see [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/#python-binding). In a whole hunt the index lookup is now about 1 to 5% of the time a user waits; the queue and polling took 51% and admission 27% in the same runs (see [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/#warm-queries)). Pinning a generation makes a search safer too: it reads one fixed set of checked segments, and a missing segment fails only the steps that need it.
+A search no longer goes through a socket to a shared daemon that copied its state per request and kept an iterator for it. The select step calls ursadb in its own process with the GIL released, and gets packed ids back: at 300,000 candidates that cut mquery's candidate rows from 105.49 MB to 30.33 MB, measured in a cloud container (estimate); see [ursadb Performance](https://r0ny123.github.io/ursadb/concepts/performance/#python-binding). A specific rule's first search over 2,000 malware files spends about 8 of its 36 ms in the index lookup (see [Performance](../concepts/performance.md#hunt-and-queue)). Pinning a generation makes a search safer too: it reads one fixed set of checked segments, and a missing segment fails only the steps that need it.
 
 ## Configuration
 

@@ -1,16 +1,16 @@
 # Put the index on a fast disk
 
-This page shows how to keep the small, often-read parts of the index on a fast disk. A large index is cheapest on hard disks, but a search on a cold cache spends most of its time waiting for the disk to seek. Most of those seeks land in the small parts of each segment (headers, gram tables, file list), not in the posting lists that hold the bulk of the data. mquery can keep a copy of those small parts on a fast disk (an NVMe) and read only the posting lists from the hard disk.
+This page shows how to keep the small, often-read parts of the index on a fast disk. A large index is cheapest on hard disks, but a search on a cold cache spends most of its time waiting for the disk to seek. Most of those seeks land in the small parts of each segment (header, directory and file tables), not in the rows and tiles that hold the bulk of the data. mquery can keep a copy of those small parts on a fast disk (an NVMe) and read only the rows and tiles from the hard disk.
 
-The copy takes about 0.15 GB per GB of indexed files, so a 1 TB NVMe covers an index of several TB of samples. On a simulated hard disk, 73 to 79% of a cold lookup's disk requests moved to the copy and cold lookups got 2.6 to 3.6 times faster. Those are estimates from a model, not numbers from real hardware. See the [ursadb performance page](https://r0ny123.github.io/ursadb/concepts/performance/).
+The copy takes about 20 MB per large segment and a little more for its files: 30 MB for a segment of 2.3 GB of malware, 22 MB for one of 40,000 files with 0.58 GB. With the copy in memory, which stands for a much faster disk, a cold rule took 1.4 ms instead of 2.5 ms (p50, measured in a cloud container, estimate). A hard disk has to seek for each part, so it should gain more; that was not measured. See the [ursadb performance page](https://r0ny123.github.io/ursadb/concepts/performance/#fast-copy).
 
 ```mermaid
 flowchart TB
-    search[Search] --> fast[("Fast copy on NVMe<br>headers, gram tables, file list")]
-    search --> hdd[("Segment on hard disk<br>posting lists")]
+    search[Search] --> fast[("Fast copy on NVMe<br>header, directory, file tables")]
+    search --> hdd[("Segment on hard disk<br>rows and tiles")]
 ```
 
-*Notice that once a segment is open with a valid fast copy, section lookups use the copy and only posting lists come from the hard disk.*
+*Notice that once a segment is open with a valid fast copy, section lookups use the copy and only rows and tiles come from the hard disk.*
 
 ## Turn it on
 
@@ -53,6 +53,7 @@ Segments built before you set the directory get no copy until they are compacted
 
 ```sh
 docker compose exec indexer sh -c '
+  mkdir -p /var/lib/mquery/fast/default
   for s in /var/lib/mquery/s2/default/segments/*.s2seg; do
     ursadb fast-copy "$s" /var/lib/mquery/fast/default
   done'

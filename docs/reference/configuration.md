@@ -36,7 +36,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 
 | Key | Environment variable | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `url` | `DATABASE_URL` | string | `postgresql://localhost:5432/mquery` | SQLAlchemy URL of the Postgres database. |
+| `url` | `DATABASE_URL` | string | `postgresql://localhost:5432/mquery` | SQLAlchemy URL of the Postgres database. Each mquery process keeps up to 15 connections open. If the server supports LZ4, mquery stores long values with it: such a data directory cannot move to a Postgres built without LZ4, but a dump can be restored there. |
 | `password_file` | `DATABASE_PASSWORD_FILE` | path | empty | File holding the database password, for a `url` without one (a Docker secret, for example). A trailing line break is ignored. |
 
 ## queue
@@ -57,7 +57,7 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_limit` | `MQUERY_MATCH_LIMIT` | integer | `1000000` | Most matches one search may store. A search that finds more keeps the ones it has and ends incomplete. `0` means no limit. |
 | `about` | `MQUERY_ABOUT` | string | empty | HTML shown on the About page. |
 | `scrub_days` | `MQUERY_SCRUB_DAYS` | integer | `30` | Days between full verifications of each index segment. The indexer scrubs by this period (`--scrub-days` overrides it there), and `/api/health` warns about segments overdue by twice this. |
-| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its posting lists, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one. See [Put the index on a fast disk](../guides/fast-disk.md). |
+| `ursadb_fast_dir` | `MQUERY_URSADB_FAST_DIR` | path | empty | Directory on a fast disk (NVMe) for a copy of each index segment without its rows and tiles, made with `ursadb fast-copy` when the indexer builds or compacts a segment. Searches then read most index pages from there. Set it for the indexer, the workers and the web service. Each group gets a subdirectory. A copy that is missing or does not match its segment is not used. Segments built before it was set get no copy until compacted; `ursadb fast-copy SEGMENT DIR/GROUP` makes one in a directory that exists. See [Put the index on a fast disk](../guides/fast-disk.md). |
 
 ## yarax
 
@@ -71,8 +71,8 @@ Boolean settings take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` 
 | `match_cap_limit` | `YARAX_MATCH_CAP_LIMIT` | integer | `0` | Upper bound for the per-pattern match cap. A file whose size plus 2 is above it can't be certified and is left incomplete. `0` means no bound. |
 | `rules_cache` | `YARAX_RULES_CACHE` | integer | `8` | Compiled rulesets each scan process keeps loaded. |
 | `compile_timeout` | `YARAX_COMPILE_TIMEOUT` | integer, seconds | `30` | Time the child process that compiles a rule may take. A rule that needs more is rejected. |
-| `compile_memory` | `YARAX_COMPILE_MEMORY` | integer, bytes | `2147483648` (2 GiB) | Memory the compiling child process may use. A rule that needs more is rejected. |
-| `compile_concurrency` | `YARAX_COMPILE_CONCURRENCY` | integer | `2` | Compiles that may run at once in one web process. When all are busy, a new submission is told to try again. |
+| `compile_memory` | `YARAX_COMPILE_MEMORY` | integer, bytes | `2147483648` (2 GiB) | Memory the compiling child process may use. A compile that needs more is answered with 503. |
+| `compile_concurrency` | `YARAX_COMPILE_CONCURRENCY` | integer | `2` | Compiles that may run at once in one web process. When all are busy, a new submission waits up to 2 seconds, then is told to try again. |
 | `compile_retry_after` | `YARAX_COMPILE_RETRY_AFTER` | integer, seconds | `600` | How long to remember that the translator gave no answer for a rule, so the same rule doesn't keep taking compile slots. |
 | `worker_memory` | `YARAX_WORKER_MEMORY` | integer, bytes | `0` | Address space limit of each worker's scan process. `0` means no limit. |
 | `translator_max_query` | `YARAX_TRANSLATOR_MAX_QUERY` | integer, bytes | `1048576` (1 MiB) | Longest index query the translator may produce. A rule whose query is longer gets no index plan, so it counts as a slow rule (see `query_allow_slow`). |

@@ -6,7 +6,7 @@ This page covers the controls above the rule editor: quick search, the cost prev
 
 Paste a YARA rule into the editor and click **Query**. Click **Parse** to see how the translator reads the rule without running a search. The editor checks the rule as you type and underlines errors and warnings.
 
-The **Quick search** row makes a rule for you. Choose `text`, `hex` or `md5 / sha1 / sha256`, enter a value and click **Make rule**. The rule appears in the editor for review before you run it. Text values accept the `ascii`, `wide` and `nocase` modifiers. Hex values are pairs of digits. A hash rule uses the `hash` module and scans every file, so it needs the slow-query approval described below.
+The **Quick search** row makes a rule for you. Choose `text`, `hex` or `md5 / sha1 / sha256`, enter a value and click **Make rule**. The rule appears in the editor for review before you run it. Text values accept the `ascii`, `wide` and `nocase` modifiers. Hex values are pairs of digits. A hash rule uses the `hash` module, which the index cannot answer, so it needs the slow-query approval described below. The first search for a kind of hash scans every file and keeps each file's value; later ones scan only the files that can match, and need no approval once most values are known. The same holds for `pe.imphash() == "..."`.
 
 ![The quick search row with a hex value and the Make rule button, above the rule it generated](../img/quick-search.png)
 
@@ -31,7 +31,7 @@ Two things are warnings instead, and never stop a save or a search:
 
 A rule with no fixed bytes cannot be narrowed by the index. mquery refuses it with a message listing the slow rules unless the server has `query_allow_slow` set to `true` and you ask to force it. With permission, the **Query** button changes to **Force query (may be very slow!)**. The command line equivalent is `--force-slow-queries` on `mquery hunt` or `mquery quick`.
 
-A new hunt takes over the verdicts of an earlier hunt with the same rule plan instead of scanning the files again, unless a canary audit found a miss for that plan on the group. Add `--full-run` to `mquery hunt` or `mquery quick` to scan every candidate again. Reuse covers only stored samples and rules whose modules depend on the file alone, and is off with a file limit, a server YARA limit or plugins; [Livehunt](../internals/livehunt.md#design-decisions-and-trade-offs) explains why.
+A new hunt takes over the verdicts of an earlier hunt with the same rule plan instead of scanning the files again, unless a canary audit found a miss for that plan on the group. Add `--full-run` to `mquery hunt` or `mquery quick` to scan every candidate again. Reuse covers stored samples, raw files that have not changed since they were registered, and rules whose modules depend on the file alone, and is off with a file limit, a server YARA limit or plugins; [Livehunt](../internals/livehunt.md#design-decisions-and-trade-offs) explains why.
 
 While a hunt is running, the cancel button next to the timer stops it. You can also cancel from **Recent jobs** or with `DELETE /api/job/{JOB}`. The job ends as `cancelled`; matches already found stay.
 

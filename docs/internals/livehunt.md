@@ -5,7 +5,7 @@ This page explains the two standing searches: livehunt rule sets, which scan eac
 !!! info "In short"
     - All enabled livehunt rule sets compile into one versioned rule set, with a namespace per set. Each group has one standing job that follows the catalog by id.
     - An edit patches the changed rules onto the last full build, so it blocks a worker for about 0.13 s instead of several seconds.
-    - A hunt kept live scans only catalog ids past its last pass; a separate hunt can reuse an earlier hunt's verdicts for stored samples.
+    - A hunt kept live scans only catalog ids past its last pass; a separate hunt can reuse an earlier hunt's verdicts for files that have not changed.
 
 ## What it does and where it sits
 
@@ -65,7 +65,7 @@ All measured in a cloud container (estimate); see [Performance](../concepts/perf
 
 - **Follow catalog ids, not the index.** A rebuild or rollback of the index does not move a livehunt. The cost is that a new rule set does not search files already there; submit a normal hunt for those.
 - **One rule set for all sets.** One scanner and one pass per file serve every set. An edit therefore changes a shared object, and all groups move to the new version together.
-- **Two mechanisms, kept apart.** A kept hunt moves forward through catalog ids, as above. A separate hunt can reuse the verdicts of an earlier one, but only for stored samples, which are written once, with the same plan, YARA-X build and verdict settings, and rules whose modules depend on the file alone. A file limit, a server YARA limit or a plugin turns that reuse off. A raw path can be written over, so a separate hunt always scans it again.
+- **Two mechanisms, kept apart.** A kept hunt moves forward through catalog ids, as above. A separate hunt can reuse the verdicts of an earlier one, for stored samples, which are written once, and for raw files that still have the size and times they were registered with, given the same plan, YARA-X build and verdict settings, and rules whose modules depend on the file alone. A file limit, a server YARA limit or a plugin turns that reuse off. A raw file whose change time moved is scanned again. A search that reads every file, sent again while the first one is still being certified, waits for that certificate for up to 30 seconds, or half of [`queue.job_timeout`](../reference/configuration.md) if that is less, and then reuses it.
 
 ## Edge cases and failure modes
 
