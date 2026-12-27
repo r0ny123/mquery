@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { faLightbulb } from "@fortawesome/free-solid-svg-icons";
 import Draggable from "react-draggable";
-import { contextLines } from "./matchContext";
+import { contextLines, offsetText } from "./matchContext";
 
 const useClickOutsideModal = (ref, callback) => {
     const handleClick = (event) => {
@@ -89,6 +89,9 @@ const ActionShowMatchContext = (props) => {
                             <span className="badge rounded-pill bg-info ms-1 mt-1">
                                 {identifier}
                             </span>
+                            <div className="small text-muted text-nowrap">
+                                {offsetText(foundSample)}
+                            </div>
                         </td>
                         <td className="text-monospace">
                             <ContextCell

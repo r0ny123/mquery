@@ -2,8 +2,10 @@ import React from "react";
 import { Link } from "react-router";
 import Logo from "./logo.svg?react";
 import { isAuthEnabled } from "./utils";
+import { setTheme, useTheme } from "./theme";
 
 function Navigation(props) {
+    const dark = useTheme() === "dark";
     const authEnabled = isAuthEnabled(props.config);
     const aboutHtml = props.config ? props.config.about : null;
     let loginElm = null;
@@ -113,6 +115,17 @@ function Navigation(props) {
                         ) : null}
                     </ul>
                     <ul className="navbar-nav navbar-right">
+                        <li className="nav-item nav-right">
+                            <button
+                                type="button"
+                                className="nav-link btn btn-link"
+                                onClick={() =>
+                                    setTheme(dark ? "light" : "dark")
+                                }
+                            >
+                                {dark ? "Light mode" : "Dark mode"}
+                            </button>
+                        </li>
                         <li className="nav-item nav-right">
                             <a className="nav-link" href="/docs">
                                 API Docs

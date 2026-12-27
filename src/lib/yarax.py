@@ -1470,6 +1470,24 @@ def _is_binding_panic(exc: BaseException) -> bool:
     return type(exc).__name__ == "PanicException"
 
 
+def format_rule(source: str) -> Optional[str]:
+    """The rule in YARA-X's layout, or None if the formatter can't lay it
+    out without changing more than white space."""
+    out = io.BytesIO()
+    try:
+        # Binary streams, though the stubs say text ones.
+        yara_x.Formatter().format(
+            io.BytesIO(source.encode()),  # type: ignore
+            out,  # type: ignore
+        )
+    except BaseException as exc:  # A panic is no Exception.
+        if not (isinstance(exc, Exception) or _is_binding_panic(exc)):
+            raise
+        return None
+    tidy = out.getvalue().decode()
+    return tidy if "".join(tidy.split()) == "".join(source.split()) else None
+
+
 def rule_name(rule: Any, namespaced: bool = False) -> str:
     """A rule's name, with its namespace for a ruleset that puts the
     rules of several sources side by side."""
@@ -1501,6 +1519,7 @@ def match_context(
                 key: base64.b64encode(value).decode("utf-8")
                 for key, value in parts.items()
             }
+            patterns[pattern.identifier]["offset"] = str(start)
         context[rule_name(rule, namespaced)] = patterns
     return context
 

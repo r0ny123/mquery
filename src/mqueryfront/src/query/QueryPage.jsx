@@ -2,9 +2,10 @@ import React, { Component } from "react";
 import api, { errorText } from "../api";
 import { isStatusFinished } from "../utils";
 import { latestOnly } from "./latest";
+import { loadDraft, saveDraft } from "./draft";
 import QueryLayoutManager from "./QueryLayoutManager";
 import ErrorBoundary from "../components/ErrorBoundary";
-import { useParams, useLocation, useNavigate } from "react-router";
+import { useParams, useNavigate } from "react-router";
 
 const CERTIFICATE_WAIT = 5000;
 
@@ -29,7 +30,10 @@ class QueryPageInner extends Component {
         this.latestMatches = latestOnly();
         this.latestFacets = latestOnly();
 
-        this.state = INITIAL_STATE;
+        // A new search starts from the draft; a job shows its own rule.
+        this.state = props.params.hash
+            ? INITIAL_STATE
+            : { ...INITIAL_STATE, rawYara: loadDraft() };
         this.editorRef = React.createRef();
         this.trackJobTimeout = null;
         this.trackRun = 0;
@@ -64,16 +68,12 @@ class QueryPageInner extends Component {
                 this.cancelJobReload();
                 this.fetchJob();
             }
-        } else if (this.props.location.key !== prevProps.location.key) {
-            const editMode =
-                this.props.location.state &&
-                this.props.location.state.editQuery;
-            // Refresh view into query mode
+        } else if (prevQueryHash) {
+            // Left a job for a new search: stop following it and go back
+            // to the draft.
             this.cancelJobReload();
-            this.setState({
-                ...INITIAL_STATE,
-                rawYara: editMode ? this.state.rawYara : "",
-            });
+            this.trackRun = (this.trackRun ?? 0) + 1;
+            this.setState({ ...INITIAL_STATE, rawYara: loadDraft() });
         }
     }
 
@@ -87,10 +87,13 @@ class QueryPageInner extends Component {
 
     handleEditQuery() {
         // Goes to the query mode keeping the original query
-        this.props.navigate("/", { editQuery: this.queryHash });
+        saveDraft(this.state.rawYara);
+        this.props.navigate("/");
     }
 
     handleYaraUpdate(value) {
+        // Only edits come here, never a job's rule as it is shown.
+        saveDraft(value);
         this.setState({
             forceSlowQueries: false,
         });
@@ -326,13 +329,7 @@ class QueryPageInner extends Component {
 }
 
 function QueryPage() {
-    return (
-        <QueryPageInner
-            params={useParams()}
-            location={useLocation}
-            navigate={useNavigate()}
-        />
-    );
+    return <QueryPageInner params={useParams()} navigate={useNavigate()} />;
 }
 
 export default QueryPage;

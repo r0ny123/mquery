@@ -1,47 +1,8 @@
 // Completion for the rule editor, worked out from the text alone. It
 // knows nothing of Monaco, so it can be timed and tested on its own.
 
-import YARA from "./yara-lang.js";
+import YARA, { FUNCTIONS, KEYWORDS, MODIFIERS } from "./yara-lang.js";
 
-const KEYWORDS = [
-    "and",
-    "or",
-    "not",
-    "all",
-    "any",
-    "none",
-    "of",
-    "them",
-    "at",
-    "in",
-    "for",
-    "with",
-    "defined",
-    "filesize",
-    "true",
-    "false",
-    "contains",
-    "icontains",
-    "startswith",
-    "istartswith",
-    "endswith",
-    "iendswith",
-    "iequals",
-    "matches",
-];
-const FUNCTIONS = ["8", "16", "32", "64"].flatMap((bits) =>
-    ["int", "uint"].flatMap((t) => [t + bits, t + bits + "be"]),
-);
-const MODIFIERS = [
-    "ascii",
-    "wide",
-    "nocase",
-    "fullword",
-    "private",
-    "xor",
-    "base64",
-    "base64wide",
-];
 const SECTIONS = ["meta", "strings", "condition"].map((label) => ({
     label,
     kind: "keyword",

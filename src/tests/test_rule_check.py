@@ -607,3 +607,47 @@ def test_a_set_that_cannot_be_searched_leaves_the_check_incomplete(
         "text": "False positives: no group gone.",
         "complete": False,
     }
+
+
+def reformat(source):
+    return app.yara_format(RuleCheckSchema(raw_yara=source))["raw_yara"]
+
+
+def test_format_tidies_the_layout_and_leaves_the_words():
+    messy = (
+        'rule a{strings: $a="a  b" $h={4D ??}/* c */ condition:any of them}'
+    )
+    tidy = reformat(messy)
+    assert tidy.startswith("rule a {\n  strings:\n")
+    assert '$a = "a  b"' in tidy
+    assert "".join(tidy.split()) == "".join(messy.split())
+    assert reformat(tidy) == tidy
+
+
+def test_format_refuses_a_rule_that_would_hold_the_server():
+    with pytest.raises(HTTPException) as error:
+        reformat(GOOD + " " * app.MAX_FORMAT_BYTES)
+    assert error.value.status_code == 422
+
+
+def test_format_refuses_to_change_a_rule(monkeypatch):
+    class Lossy:
+        def format(self, source, out):
+            out.write(source.read()[:-1])
+
+    monkeypatch.setattr(yarax.yara_x, "Formatter", Lossy)
+    with pytest.raises(HTTPException) as error:
+        reformat(GOOD)
+    assert error.value.status_code == 422
+
+
+def test_format_survives_a_formatter_panic(monkeypatch):
+    class PanicException(BaseException):
+        pass
+
+    class Panicking:
+        def format(self, source, out):
+            raise PanicException("boom")
+
+    monkeypatch.setattr(yarax.yara_x, "Formatter", Panicking)
+    assert yarax.format_rule(GOOD) is None

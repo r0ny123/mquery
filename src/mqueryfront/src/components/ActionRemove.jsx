@@ -8,7 +8,7 @@ const ActionRemove = (props) => (
             <FontAwesomeIcon
                 icon={faTrashAlt}
                 size={props.size}
-                color="black"
+                color="currentColor"
             />
         </span>
     </button>

@@ -483,7 +483,9 @@ def test_match_and_no_match():
         "before",
         "matching",
         "after",
+        "offset",
     }
+    assert hit.context["has_marker"]["$a"]["offset"] == "2"
     miss = scanner.scan(b"nothing here")
     assert (miss.kind, miss.rules, miss.size) == (NO_MATCH, (), 12)
     assert scanner.scanners_built == 1

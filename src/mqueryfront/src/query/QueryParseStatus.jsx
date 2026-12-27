@@ -13,7 +13,7 @@ const QueryParseStatus = (props) => {
             <span className="badge bg-info">private</span>
         ) : null;
         const global_badge = is_global ? (
-            <span className="badge bg-info">private</span>
+            <span className="badge bg-info">global</span>
         ) : null;
         const degenerate_badge = is_degenerate ? (
             <span className="badge bg-danger">degenerate</span>
