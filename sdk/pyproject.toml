@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mquery-client"
-version = "0.1.0"
+version = "2.0.0"
 description = "Python client and command-line interface for mquery"
 readme = "README.md"
 license = "AGPL-3.0-only"
