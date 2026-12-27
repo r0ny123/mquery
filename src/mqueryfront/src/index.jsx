@@ -8,9 +8,12 @@ import { BrowserRouter } from "react-router";
 import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
 import "./index.css";
 import App from "./App";
+import { initTheme } from "./theme";
 
 // The rule editor's background work runs in a worker that Vite bundles.
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() };
+
+initTheme();
 
 createRoot(document.getElementById("root")).render(
     <BrowserRouter>

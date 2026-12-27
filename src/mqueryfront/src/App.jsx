@@ -10,6 +10,7 @@ import ConfigPage from "./config/ConfigPage";
 import AboutPage from "./about/AboutPage";
 import AuthPage from "./auth/AuthPage";
 import api, { parseJWT } from "./api";
+import { clearDraft } from "./query/draft";
 import "./App.css";
 
 function getCurrentTokenOrNull() {
@@ -37,6 +38,7 @@ function App() {
 
     const logout = () => {
         localStorage.removeItem("rawToken");
+        clearDraft();
         if (config !== null) {
             const logout_url = new URL(config["openid_url"] + "/logout");
             logout_url.searchParams.append(

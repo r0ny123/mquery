@@ -30,3 +30,10 @@ export function contextLines(foundSample, lineLength, transformFunc) {
     }
     return lines;
 }
+
+// Where the match starts in the file, as a hex editor counts. Results
+// stored before offsets were kept have none.
+export function offsetText({ offset }) {
+    if (offset === undefined) return "";
+    return `at 0x${Number(offset).toString(16).toUpperCase()} (${offset})`;
+}

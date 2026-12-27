@@ -1,4 +1,6 @@
 import React, { useState } from "react";
+import QueryHelp from "./QueryHelp";
+import { useTheme } from "../theme";
 import QueryQuality from "./QueryQuality";
 import QueryNavigation from "./QueryNavigation";
 import QueryMonaco from "./QueryMonaco";
@@ -6,6 +8,8 @@ import QuickSearch from "./QuickSearch";
 
 const QueryField = (props) => {
     const [cost, setCost] = useState(null);
+    const [formatError, setFormatError] = useState(null);
+    const theme = useTheme();
     return (
         <div>
             <QueryNavigation
@@ -15,7 +19,28 @@ const QueryField = (props) => {
                 onParseQuery={props.onParseQuery}
                 forceSlowQueries={props.forceSlowQueries}
             />
-            {!props.readOnly && <QuickSearch onRule={props.onYaraUpdate} />}
+            {!props.readOnly && (
+                <>
+                    <button
+                        type="button"
+                        className="btn btn-outline-secondary btn-sm ms-2"
+                        title="Ctrl+S or Cmd+S"
+                        onClick={() => props.editorRef.current?.format()}
+                    >
+                        Format
+                    </button>
+                    <QueryHelp
+                        isEmpty={!props.rawYara}
+                        onExample={props.onYaraUpdate}
+                    />
+                    <QuickSearch onRule={props.onYaraUpdate} />
+                </>
+            )}
+            {formatError && !props.readOnly && (
+                <div className="small text-danger mt-1" role="alert">
+                    {formatError}
+                </div>
+            )}
             <div className="mt-2 monaco-container">
                 <QueryMonaco
                     ref={props.editorRef}
@@ -24,6 +49,8 @@ const QueryField = (props) => {
                     onValueChanged={props.onYaraUpdate}
                     onSubmitQuery={props.onSubmitQuery}
                     onCost={setCost}
+                    onFormatError={setFormatError}
+                    theme={theme}
                 />
             </div>
             {cost && !props.readOnly && (

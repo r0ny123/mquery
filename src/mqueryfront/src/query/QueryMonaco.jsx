@@ -3,6 +3,7 @@ import * as monaco from "monaco-editor/esm/vs/editor/edcore.main";
 import Editor, { loader } from "@monaco-editor/react";
 import YARA from "./yara-lang";
 import { suggest } from "./yaraComplete";
+import { missingImports } from "./quickFix";
 import api, { errorText } from "../api";
 
 loader.config({ monaco });
@@ -14,6 +15,11 @@ const CHECK_DELAY = 300;
 // Longer than the server's own compile limit, so it gives up first.
 const CHECK_TIMEOUT = 40000;
 const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+function editorTheme(theme, readOnly) {
+    if (theme === "dark") return readOnly ? "readOnlyDarkTheme" : "vs-dark";
+    return readOnly ? "readOnlyTheme" : "light";
+}
 
 // Modules a rule can import and the fields of each, asked for once.
 let modules = null;
@@ -126,6 +132,7 @@ class QueryMonaco extends Component {
         clearTimeout(this.checkTimer);
         this.request?.abort();
         this.setMarkers([]);
+        this.props.onFormatError?.(null);
         this.checkTimer = setTimeout(() => this.check(), CHECK_DELAY);
     }
 
@@ -134,6 +141,12 @@ class QueryMonaco extends Component {
         this.contentListener = editor.onDidChangeModelContent(() =>
             this.scheduleCheck(),
         );
+        this.formatAction = monaco.editor.addEditorAction({
+            id: "format",
+            label: "Format rule",
+            keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+            run: () => this.format(),
+        });
         monaco.editor.addEditorAction({
             id: "submit",
             label: "Submit",
@@ -144,10 +157,36 @@ class QueryMonaco extends Component {
         });
     }
 
+    // Tidy the layout of the rule, as one edit that undo takes back. An
+    // answer about text that has changed since is dropped.
+    async format() {
+        const editor = this.monacoEditor;
+        const model = this.getModel();
+        if (!model || this.props.readOnly) return;
+        const version = model.getVersionId();
+        try {
+            const { data } = await api.post("/yara/format", {
+                raw_yara: model.getValue(),
+            });
+            if (model.getVersionId() !== version) return;
+            this.props.onFormatError?.(null);
+            if (data.raw_yara === model.getValue()) return;
+            editor.pushUndoStop();
+            editor.executeEdits("format", [
+                { range: model.getFullModelRange(), text: data.raw_yara },
+            ]);
+            editor.pushUndoStop();
+        } catch (error) {
+            if (model.getVersionId() !== version) return;
+            this.props.onFormatError?.(errorText(error));
+        }
+    }
+
     componentWillUnmount() {
         clearTimeout(this.checkTimer);
         this.request?.abort();
         this.contentListener?.dispose();
+        this.formatAction?.dispose();
         this.monacoEditor = null;
     }
 
@@ -169,7 +208,7 @@ class QueryMonaco extends Component {
                 name="rawYara"
                 height="70vh"
                 language="yara"
-                theme={this.props.readOnly ? "readOnlyTheme" : "light"}
+                theme={editorTheme(this.props.theme, this.props.readOnly)}
                 value={this.props.rawYara}
                 onMount={this.handleEditorDidMount}
                 onChange={this.props.onValueChanged}
@@ -245,6 +284,33 @@ loader.init().then((monaco) => {
         },
     });
 
+    // "Add import" for a module the rule uses without importing it.
+    monaco.languages.registerCodeActionProvider("yara", {
+        provideCodeActions: async (model, range, context) => {
+            const names = missingImports(context.markers, await loadModules());
+            const top = new monaco.Range(1, 1, 1, 1);
+            const actions = names.map((name) => ({
+                title: `Add import "${name}"`,
+                kind: "quickfix",
+                isPreferred: true,
+                diagnostics: context.markers,
+                edit: {
+                    edits: [
+                        {
+                            resource: model.uri,
+                            versionId: model.getVersionId(),
+                            textEdit: {
+                                range: top,
+                                text: `import "${name}"\n`,
+                            },
+                        },
+                    ],
+                },
+            }));
+            return { actions, dispose() {} };
+        },
+    });
+
     // We want to have a way to indicate the user that the
     // Editor object is currently in read-only mode
     monaco.editor.defineTheme("readOnlyTheme", {
@@ -261,6 +327,12 @@ loader.init().then((monaco) => {
             "editor.background": "#ededed",
             "editor.foreground": "#121212",
         },
+    });
+    monaco.editor.defineTheme("readOnlyDarkTheme", {
+        base: "vs-dark",
+        inherit: true,
+        rules: [],
+        colors: { "editor.background": "#2b3035" },
     });
 });
 

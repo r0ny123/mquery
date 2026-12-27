@@ -74,6 +74,7 @@ function editor() {
             },
             "./yara-lang": {},
             "./yaraComplete": {},
+            "./quickFix": {},
         },
         {
             setTimeout: (callback, delay) => {
@@ -217,6 +218,7 @@ test("a submission's answer is shown only beside the text it was for", async () 
         },
         "../utils": {},
         "./latest": latest,
+        "./draft": { loadDraft: () => "", saveDraft() {} },
         "./QueryLayoutManager": "layout",
         "../components/ErrorBoundary": "boundary",
         "react-router": {
@@ -246,6 +248,43 @@ test("a submission's answer is shown only beside the text it was for", async () 
     answer[1](new Error("stale"));
     await submit;
     assert.equal(page.state.queryError, "refused");
+});
+
+test("leaving a job for a new search brings the draft back", () => {
+    let draft = "mine";
+    const QueryPage = load("QueryPage", {
+        "../api": {},
+        "../utils": {},
+        "./latest": latest,
+        "./draft": {
+            loadDraft: () => draft,
+            saveDraft: (text) => (draft = text),
+        },
+        "./QueryLayoutManager": "layout",
+        "../components/ErrorBoundary": "boundary",
+        "react-router": {
+            useParams: () => ({}),
+            useNavigate: () => () => {},
+        },
+    });
+    const { type: Page, props } = QueryPage();
+    const page = new Page(props);
+    page.setState = (state) => (page.state = { ...page.state, ...state });
+    const fromJob = () =>
+        page.componentDidUpdate({ params: { hash: "J" }, navigate() {} });
+
+    // "Query" in the menu: the job's rule gives way to the draft.
+    page.state.rawYara = "rule of the job";
+    fromJob();
+    assert.equal(page.state.rawYara, "mine");
+    assert.equal(page.state.job, null);
+
+    // "Edit": the job's rule is now the one being written.
+    page.state.rawYara = "rule of the job";
+    page.handleEditQuery();
+    fromJob();
+    assert.equal(page.state.rawYara, "rule of the job");
+    assert.equal(draft, "rule of the job");
 });
 
 test("completion ignores commented imports after strings with slashes", () => {
@@ -300,6 +339,7 @@ test("matches shown are those of the latest filter", async () => {
         },
         "../utils": {},
         "./latest": latest,
+        "./draft": { loadDraft: () => "", saveDraft() {} },
         "./QueryLayoutManager": "layout",
         "../components/ErrorBoundary": "boundary",
         "react-router": {
@@ -349,6 +389,7 @@ function pollingPage() {
             },
             "../utils": { isStatusFinished: (status) => status === "done" },
             "./latest": latest,
+            "./draft": { loadDraft: () => "", saveDraft() {} },
             "./QueryLayoutManager": "layout",
             "../components/ErrorBoundary": "boundary",
             "react-router": {

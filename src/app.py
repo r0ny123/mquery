@@ -819,6 +819,26 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
     return answer
 
 
+# The formatter runs in this process and holds the interpreter lock while
+# it does: about half a second at this size.
+MAX_FORMAT_BYTES = 128 * 1024
+
+
+@app.post(
+    "/api/yara/format",
+    tags=["yara"],
+    dependencies=[Depends(can_manage_queries)],
+)
+def yara_format(data: RuleCheckSchema = Body(...)) -> Dict[str, str]:
+    """The rule in YARA-X's layout. Only its white space changes."""
+    if len(data.raw_yara.encode()) > MAX_FORMAT_BYTES:
+        raise HTTPException(422, "The rule is too large to format")
+    tidy = yarax.format_rule(data.raw_yara)
+    if tidy is None:
+        raise HTTPException(422, "YARA-X could not format this rule")
+    return {"raw_yara": tidy}
+
+
 @app.post(
     "/api/quick",
     response_model=QuickResponseSchema,
