@@ -16,6 +16,8 @@ mquery check rule.yar --family my_family --fail-on-hits
 
 `POST /api/yara/quality` takes `raw_yara` and an optional `family_group`, which must be one of the configured family groups. `Client.check(rule, family_group=...)` does the same. A check waits for its searches up to `quality.timeout` seconds, 20 by default, then cancels any still running and reports what they found by then. At most four checks run at once in a web process.
 
+If the index can't narrow the rule, the server refuses the check unless `query_allow_slow` is on. The error says why and what to change, and the CLI exits with `1`. With the setting on, the check runs, the CLI prints the same text first, and the API answer has it in `index.text`. The exit code then depends only on the check. See [Fix a rule the index can't narrow](search.md#fix-a-rule-the-index-cant-narrow).
+
 ## Configure the sets
 
 The goodware and family sets are worker groups of indexed files:

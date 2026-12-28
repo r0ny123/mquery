@@ -41,10 +41,10 @@ manage but is not an admin may only change their own hunts.
 
 | Method and path | Role | Returns |
 | --- | --- | --- |
-| `POST /api/yara/check` | manage | Errors, plain-language speed warnings and a cost preview for a rule. |
+| `POST /api/yara/check` | manage | Errors, plain-language speed warnings and a cost preview for a rule. `weak` says why the index can't narrow it, when it can't. |
 | `POST /api/quick` | manage | The rule generated for a hex string, text or hash. |
 | `GET /api/yara/modules` | manage | Modules and fields available for editor completion. |
-| `POST /api/yara/quality` | manage + view | Goodware hits and family misses for a rule; see [Check a rule](../guides/check-a-rule.md). |
+| `POST /api/yara/quality` | manage + view | Goodware hits and family misses for a rule, and in `index` why the index can't narrow it, when it can't and the server allows slow searches; see [Check a rule](../guides/check-a-rule.md). |
 
 ## Livehunt
 
