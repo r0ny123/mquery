@@ -778,8 +778,12 @@ def _refuse_slow(
                 "every indexed file. "
                 f"{help_message} "
                 f"Slow rules: {', '.join(slow_rules)}. "
-                "Require a fixed byte sequence (such as a literal string) "
-                "in each matching condition to help the index narrow the search."
+                + (
+                    plan.advice()
+                    or "Require a fixed byte sequence (such as a literal "
+                    "string) in each matching condition to help the index "
+                    "narrow the search."
+                )
             ),
         )
 
@@ -796,7 +800,8 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
     one keeps the same files matching. It may refresh the stored
     explanation of an existing verdict; the verdict itself never changes.
     A rule that compiles gets `cost`: what a search of it would scan and
-    take now, and its lane (see costestimate.preview)."""
+    take now, and its lane (see costestimate.preview). It gets `weak`, a
+    sentence on why and what to change, when the index can't narrow it."""
     try:
         answer, translation = admission.check(db, data.raw_yara)
     except yarax.CompileTimeout as exc:
@@ -816,6 +821,10 @@ def yara_check(data: RuleCheckSchema = Body(...)) -> Dict[str, Any]:
             cost = None
         if cost is not None:
             answer["cost"] = cost
+        rules = (translation.result or {}).get("rules") or []
+        columns = {"translation": translation.result}
+        if weak := translator.Plan(query, rules, columns).advice():
+            answer["weak"] = weak
     return answer
 
 
@@ -880,7 +889,8 @@ def yara_quality(
     (quality.family_group, or those of its groups named) for the rule,
     the way a search does, and say how many files of each it matches,
     with the first few goodware hits and family misses. Waits up to
-    quality.timeout; a search not done by then gives what it found."""
+    quality.timeout; a search not done by then gives what it found.
+    `index` says why the index can't narrow the rule, if it can't."""
     admitted = _admitted(data.raw_yara)
     plan = translator.plan(admitted)
     _rule_names(plan, data.raw_yara)
@@ -892,7 +902,7 @@ def yara_quality(
         explained = True
     except HTTPException:
         explained = False
-    return quality.run(
+    answer = quality.run(
         db,
         user.name,
         data.raw_yara,
@@ -901,6 +911,9 @@ def yara_quality(
         data.family_group,
         keep=explained,
     )
+    if weak := plan.advice():
+        answer["index"] = {"text": weak}
+    return answer
 
 
 @app.get(

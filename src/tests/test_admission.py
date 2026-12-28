@@ -378,6 +378,7 @@ def test_rule_without_a_plan_needs_a_slow_query(env, monkeypatch):
     error = refused(env, monkeypatch, every)
     assert error.status_code == 400
     assert "Slow rules: every." in error.detail
+    assert "Rule every: it has no text, hex or regex" in error.detail
     assert "not allowed by this server" in error.detail
     env.db.set_config_key("Mquery", "query_allow_slow", "true")
     error = refused(env, monkeypatch, every)

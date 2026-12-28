@@ -18,6 +18,7 @@ WHY = {"stage": "index", "reason": "lacks a gram"}
 
 DIFF = {"new_matches": 0, "new": [], "gone": [], "webhooks": []}
 QUALITY = {
+    "index": {"text": "Weak"},
     "goodware": {
         "text": "False positives: 1",
         "complete": True,
@@ -539,7 +540,7 @@ def test_cli_check_prints_its_lines(tmp_path, monkeypatch, capsys):
     # An incomplete check exits 2, as an unfinished hunt does.
     assert cli.main(["check", str(rule_path), "--family", "fam"]) == 2
     assert capsys.readouterr().out == (
-        "False positives: 1\nRecall: at least 1\n"
+        "Weak\nFalse positives: 1\nRecall: at least 1\n"
         "Why a file was missed: mquery why j FILE\n"
     )
     assert cli.main(["check", str(rule_path), "--family=fam", "--json"]) == 2

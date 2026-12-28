@@ -21,7 +21,7 @@ from sqlmodel import select
 
 from .config import app_config
 from .db import Database
-from .lib import yarax
+from .lib import learned, yarax
 from .models.job import Job
 from .models.yarax import YaraxJob
 
@@ -90,6 +90,43 @@ def _note(translation: Optional[yarax.Translation]) -> Optional[str]:
     return None
 
 
+# Parts of a condition the index can't use, by the translator's name for
+# them (see yx2ursa's cond.rs). Any other name is a rule it gave up on.
+_UNUSABLE = {
+    "comparison": "a comparison",
+    "not": "`not`",
+    "no string requirement": "a test it has no data for",
+    "of: quantifier without lower bound": "the count of an `of`",
+    "for..of: quantifier without lower bound": "a loop",
+    "for..in: quantifier without lower bound": "a loop",
+    "identifier": "a rule or variable it refers to",
+}
+# Rules, and patterns of a rule, named in one piece of advice.
+NAMED = 3
+
+
+def _weakness(rule: Dict[str, Any]) -> Optional[str]:
+    """What the index can't use of a rule it can't look up. None when it
+    can, or when the translation doesn't tell."""
+    patterns = rule.get("patterns")
+    if patterns is None or yarax.has_literal(rule.get("query")):
+        return None
+    if not patterns:
+        return "it has no text, hex or regex pattern of its own"
+    weak = [p["id"] for p in patterns if not yarax.has_literal(p["query"])]
+    weak = list(dict.fromkeys(weak))
+    parts = [_UNUSABLE[name] for name in rule["fallbacks"]]
+    if weak:
+        more = len(weak) - NAMED
+        named = ", ".join(weak[:NAMED]) + (f" and {more} more" * (more > 0))
+        parts.insert(
+            0, f"{named} (under 3 fixed bytes in a row, or too many variants)"
+        )
+    if not parts:
+        return "its condition may be true without any of its patterns"
+    return f"the index can't use {', '.join(dict.fromkeys(parts))}"
+
+
 class Plan(NamedTuple):
     """How a new search narrows down its candidates."""
 
@@ -115,6 +152,35 @@ class Plan(NamedTuple):
             ]
         slow = [rule["rule"] for rule in public if rule.get("all")]
         return slow or [rule["rule"] for rule in public] or ["all of them"]
+
+    def advice(self) -> Optional[str]:
+        """Why the index can't narrow the search, rule by rule, and what
+        to change. None when it can, when nothing tells why (as when the
+        translator gave up on a rule), and for a rule about values that
+        the first search for them stores."""
+        reasons = {f for r in self.rules for f in r.get("fallbacks") or []}
+        if (
+            learned.names(self.columns["translation"])
+            or not reasons <= _UNUSABLE.keys()
+        ):
+            return None
+        slow = set(self.slow_rules())
+        whys = [
+            f"Rule {rule['rule']}: {why}."
+            for rule in self.rules
+            if rule["rule"] in slow
+            and not rule.get("private")
+            and (why := _weakness(rule))
+        ]
+        if not whys:
+            return None
+        if len(whys) > NAMED:
+            whys[NAMED:] = [f"Rules not shown: {len(whys) - NAMED}."]
+        return (
+            f"The index can't narrow this search by content. {' '.join(whys)} "
+            "Make every way the condition can be true need a fixed text or "
+            "byte sequence, the longer the better."
+        )
 
 
 def plan(admission: Any) -> Plan:

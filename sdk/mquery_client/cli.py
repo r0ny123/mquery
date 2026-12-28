@@ -131,7 +131,7 @@ def _matches(client: Client, args: argparse.Namespace) -> int:
 def _check(client: Client, args: argparse.Namespace) -> int:
     rule = args.rule.read_text(encoding="utf-8")
     found = client.check(rule, family_group=args.family)
-    parts = [found, found.get("goodware"), found.get("family")]
+    parts = [found, *map(found.get, ("index", "goodware", "family"))]
     parts = [part for part in parts if part]
     if args.json:
         print(json.dumps(found))

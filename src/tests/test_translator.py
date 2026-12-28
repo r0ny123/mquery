@@ -288,6 +288,83 @@ def test_omitted_rule_details_do_not_change_slow_query_admission():
     plan = translator.plan(admitted)
     assert plan.query == f"(filesize > 0 | {MARKER})"
     assert plan.slow_rules() == ["sized"]
+    assert plan.advice() is None  # Nothing left to tell why from.
+
+
+@pytest.mark.parametrize(
+    "strings, condition, why",
+    [
+        ("", "uint16(0) == 0x5a4d", "no text, hex or regex pattern"),
+        (
+            "$b = /[a-z]{5}[0-9]+/",
+            "any of them",
+            "can't use $b (under 3 fixed",
+        ),
+        ("$b = /abcdef|xy/", "$b", "can't use $b (under 3 fixed"),
+        ("", "#a + #a > 3", "can't use a comparison."),
+        ("", "filesize < 9 and not $a", "can't use a comparison, `not`."),
+        ("", "not $a", "can't use `not`."),
+        ("", "none of them", "can't use the count of an `of`."),
+        ("$b = { 41 ?? 42 }", "$a or $b", "can't use $b (under 3 fixed"),
+        ("$b = { 41 ?? 42 }", "$b or not $a", "too many variants), `not`."),
+        ("$b = { 41 ?? 42 }", "$a and $b", None),
+        ("", 'hash.md5(0, filesize) == "' + "0" * 32 + '"', None),
+    ],
+)
+def test_advice_says_why_the_index_is_no_help(strings, condition, why):
+    text = (
+        '$a = "MARKER_ABC"'
+        if any(use in condition for use in ("$a", "#a", "them"))
+        else ""
+    )
+    declared = f"strings: {text} {strings}" if text or strings else ""
+    source = f'import "hash" rule r {{ {declared} condition: {condition} }}'
+    result = yarax.translate_rules(source, yarax.TranslateRequest())
+    plan = translator.plan(
+        SimpleNamespace(
+            translation=yarax.Translation(result=result), translator_key=None
+        )
+    )
+    advice = plan.advice()
+    if why is None:
+        assert advice is None
+    else:
+        assert why.lower() in advice.lower()
+
+
+def test_advice_names_a_few_rules_and_counts_the_rest():
+    source = RULE + "".join(
+        f"\nrule every{i} {{ condition: true }}" for i in range(5)
+    )
+    result = yarax.translate_rules(source, yarax.TranslateRequest())
+    admitted = SimpleNamespace(
+        translation=yarax.Translation(result=result), translator_key=None
+    )
+    advice = translator.plan(admitted).advice()
+    assert "Rule every0:" in advice and "Rule every2:" in advice
+    assert "every3" not in advice and "Rules not shown: 2." in advice
+
+
+def test_a_query_over_the_limit_is_not_called_weak():
+    wanted = yarax.TranslateRequest(max_query=10)
+    result = yarax.translate_rules(RULE, wanted)
+    admitted = SimpleNamespace(
+        translation=yarax.Translation(result=result), translator_key=None
+    )
+    plan = translator.plan(admitted)
+    assert plan.query == "{}" and plan.advice() is None
+
+
+def test_a_rule_the_translator_gave_up_on_is_not_called_weak():
+    many = " ".join(f'$s{i} = "{i:05} a program" xor' for i in range(40))
+    source = f"private rule p {{ strings: {many} condition: any of them }}"
+    source += "rule r { condition: p }"
+    result = yarax.translate_rules(source, yarax.TranslateRequest())
+    assert result["rules"][0]["fallbacks"] == ["rule size budget exceeded"]
+    admitted = SimpleNamespace(
+        translation=yarax.Translation(result=result), translator_key=None
+    )
+    assert translator.plan(admitted).advice() is None
 
 
 # The child process

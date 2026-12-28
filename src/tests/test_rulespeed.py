@@ -44,6 +44,13 @@ def refusal(source):
     return caught.value
 
 
+def stored_answer(source):
+    """The editor's check, without its advice on the index."""
+    answer = app.yara_check(RuleCheckSchema(raw_yara=source))
+    answer.pop("weak", None)
+    return answer
+
+
 def test_refusal_of_a_slow_regex_says_why_and_how_to_fix_it():
     refused = refusal(BASE64)
     (error,) = refused.errors
@@ -404,8 +411,8 @@ def test_check_whose_refresh_times_out_serves_the_stored_verdict_once(
         raise yarax.CompileTimeout("simulated")
 
     monkeypatch.setattr(yarax, "compile_isolated", times_out)
-    assert app.yara_check(RuleCheckSchema(raw_yara=LOOP)) == {"errors": []}
-    assert app.yara_check(RuleCheckSchema(raw_yara=LOOP)) == {"errors": []}
+    assert stored_answer(LOOP) == {"errors": []}
+    assert stored_answer(LOOP) == {"errors": []}
     assert calls == [1]
     assert _marker(db) is None
 
@@ -430,7 +437,7 @@ def test_a_newer_marker_is_fresh_and_is_not_compiled_again(db, monkeypatch):
         session.add(row)
         session.commit()
     monkeypatch.setattr(yarax, "compile_isolated", None)
-    assert app.yara_check(RuleCheckSchema(raw_yara=LOOP)) == {"errors": []}
+    assert stored_answer(LOOP) == {"errors": []}
     assert not admission.admit(db, LOOP).slow
     assert _marker(db) == rulespeed.VERSION + 1
 

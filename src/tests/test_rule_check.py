@@ -70,6 +70,19 @@ def test_rule_that_compiles_has_no_errors(db):
     assert check(GOOD) == {"errors": []}
 
 
+def test_the_check_says_why_the_index_is_no_help(db):
+    weak = check("rule r { condition: uint16(0) == 0x5a4d }")["weak"]
+    assert "Rule r: it has no text, hex or regex pattern" in weak
+
+
+def test_a_rule_that_was_not_translated_gets_no_advice(db, monkeypatch):
+    failed = yarax.Translation(error="it failed")
+    monkeypatch.setattr(
+        admission, "check", lambda *args: ({"errors": []}, failed)
+    )
+    assert check(GOOD) == {"errors": []}
+
+
 def test_check_leaves_the_compiled_rules_in_the_child():
     assert yarax.compile_isolated(GOOD, keep_blob=False).blob == b""
     assert yarax.compile_isolated(GOOD).blob
@@ -182,7 +195,7 @@ def test_check_compiles_with_the_configured_externals(db, monkeypatch):
     monkeypatch.setenv("YARAX_EXTERNALS", "filename")
     app_config.yarax.clear_cache()
     try:
-        assert check(rule) == {"errors": []}
+        assert check(rule)["errors"] == []
     finally:
         monkeypatch.delenv("YARAX_EXTERNALS")
         app_config.yarax.clear_cache()
@@ -394,6 +407,7 @@ def jobs_left(db):
 
 def test_the_check_counts_goodware_hits_and_family_misses(sets, tmp_path):
     found = quality_check()
+    assert "index" not in found
     good, fam = found["goodware"], found["family"]
     assert (good["files"], good["matched"], good["complete"]) == (4, 2, True)
     assert [(hit["path"], hit["rules"]) for hit in good["hits"]] == [
@@ -427,7 +441,9 @@ def test_the_check_counts_goodware_hits_and_family_misses(sets, tmp_path):
 def test_a_check_takes_configured_families_only(sets, monkeypatch):
     monkeypatch.setenv("QUALITY_FAMILY_GROUP", "fam, good")
     app_config.quality.clear_cache()
-    found = quality_check(raw_yara=EVERY, family_group="good")["family"]
+    answer = quality_check(raw_yara=EVERY, family_group="good")
+    assert "Rule e: it has no text" in answer["index"]["text"]
+    found = answer["family"]
     assert (found["groups"], found["files"], found["matched"]) == (
         ["good"],
         4,
