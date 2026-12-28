@@ -1,0 +1,1680 @@
+Subject: [PATCH] fix(re): take the fixes of missed regexp matches
+
+Three commits of VirusTotal/yara-x on its main branch and two pull requests
+still open there, in this order. To be dropped with the release that has them.
+
+#970 fix(re): keep threads that differ only in the repetition count
+220d4675 fix(re): don't match the optional copies of a bounded repetition twice (#957)
+a1d39ac4 fix(scanner): avoid quadratic chain verification and enforce timeout
+4d30e6e6 fix(scanner): emit all forward match ends for non-final chained regexps
+#971 fix(scanner): store starts and ends of chained matches separately
+
+220d4675 alone loses matches that #970 keeps, and 4d30e6e6 alone can use all
+memory on a small repetitive file, which #971 prevents. The ends in #971 are
+kept here in ranges, because one by one they take 32 KB for every hit of an
+atom followed by something like [^x]+, and the search for the next piece times
+out.
+---
+diff --git a/lib/src/compiler/rules.rs b/lib/src/compiler/rules.rs
+index c5986cb1..0ecbbd41 100644
+--- a/lib/src/compiler/rules.rs
++++ b/lib/src/compiler/rules.rs
+@@ -26,6 +26,7 @@ use crate::compiler::{
+     RegExpId, RegExpSetId, RuleId, SubPattern, SubPatternId,
+ };
+ use crate::models::PatternKind;
++use crate::re::hir::ChainedPatternGap;
+ use crate::re::{BckCodeLoc, FwdCodeLoc, RegexpAtom};
+ use crate::string_pool::{BStringPool, StringPool};
+ use crate::{Rule, re, teddy, types, wasm};
+@@ -38,8 +39,8 @@ const MAGIC: &[u8] = b"YARA-X\0\0";
+ /// This version is incremented every time a change is made to the binary
+ /// format in a way that breaks backwards compatibility.
+ ///
+-/// This is version 14 with [`Rules::used`], in a number of its own.
+-const SERIALIZATION_VERSION: u32 = 1014;
++/// This is version 15 with [`Rules::used`], in a number of its own.
++const SERIALIZATION_VERSION: u32 = 1015;
+ 
+ /// Aho-Corasick automaton bundled with an optional Teddy scanner if the
+ /// number of patterns is low enough. If the Teddy scanner is present, and
+@@ -629,6 +630,30 @@ impl Rules {
+         unsafe { self.sub_patterns.get_unchecked(sub_pattern_id.0 as usize) }
+     }
+ 
++    /// Returns the gap between a chained sub-pattern that is not the last one
++    /// in its chain and the next one.
++    ///
++    /// The next one is right after it, or one position later when the pattern
++    /// has both a wide and a non-wide chain, which are interleaved.
++    pub(crate) fn gap_after(
++        &self,
++        sub_pattern_id: SubPatternId,
++    ) -> &ChainedPatternGap {
++        self.sub_patterns[sub_pattern_id.0 as usize + 1..]
++            .iter()
++            .take(2)
++            .find_map(|(_, sub_pattern)| match sub_pattern {
++                SubPattern::LiteralChainTail { chained_to, gap, .. }
++                | SubPattern::RegexpChainTail { chained_to, gap, .. }
++                    if *chained_to == sub_pattern_id =>
++                {
++                    Some(gap)
++                }
++                _ => None,
++            })
++            .unwrap()
++    }
++
+     /// Given a [`SubPatternId`], returns the [`RuleId`] corresponding to the
+     /// rule that contains the sub-pattern, and the [`IdentId`] for the pattern's
+     /// identifier.
+diff --git a/lib/src/compiler/tests/mod.rs b/lib/src/compiler/tests/mod.rs
+index 69fb4b59..3e59e329 100644
+--- a/lib/src/compiler/tests/mod.rs
++++ b/lib/src/compiler/tests/mod.rs
+@@ -27,7 +27,7 @@ fn serialization() {
+     // `DecodeError`.
+     let mut data = Vec::new();
+     data.extend(b"YARA-X\0\0");
+-    data.extend(1014u32.to_le_bytes());
++    data.extend(1015u32.to_le_bytes());
+     data.extend(b"foo");
+ 
+     assert!(matches!(
+diff --git a/lib/src/re/hir.rs b/lib/src/re/hir.rs
+index 0e4fea0b..6173d0fa 100644
+--- a/lib/src/re/hir.rs
++++ b/lib/src/re/hir.rs
+@@ -42,18 +42,14 @@ pub(crate) enum ChainedPatternGap {
+ }
+ 
+ impl ChainedPatternGap {
+-    /// Returns true if a byte distance `gap` between the end of the previous
+-    /// sub-pattern match and the start of the next sub-pattern match satisfies
+-    /// this gap constraint.
+-    #[inline]
+-    pub fn contains(&self, gap: usize) -> bool {
++    /// Returns the maximum distance between two ends of a piece that leaves
++    /// no holes between the offsets where the next piece can start.
++    pub fn max_distance(&self) -> usize {
+         match self {
+-            ChainedPatternGap::Bounded(range) => (*range.start() as usize
+-                ..=*range.end() as usize)
+-                .contains(&gap),
+-            ChainedPatternGap::Unbounded(range) => {
+-                (range.start as usize..).contains(&gap)
++            ChainedPatternGap::Bounded(range) => {
++                range.end().saturating_sub(*range.start()) as usize + 1
+             }
++            ChainedPatternGap::Unbounded(_) => usize::MAX,
+         }
+     }
+ 
+diff --git a/lib/src/re/thompson/compiler.rs b/lib/src/re/thompson/compiler.rs
+index 34f64b16..ff0ae3f8 100644
+--- a/lib/src/re/thompson/compiler.rs
++++ b/lib/src/re/thompson/compiler.rs
+@@ -830,7 +830,10 @@ impl Compiler {
+             return Ok(());
+         }
+ 
+-        let nested_rep = self.repeats.last().cloned().unwrap_or(false);
++        // There's a single repetition count per thread, so the REPEAT
++        // instructions can't be used inside another one, even if there are
++        // other repetitions in between, like in `((a{0,20})?b){0,20}`.
++        let nested_rep = self.repeats.contains(&true);
+         // `REPEAT_GREEDY` and `REPEAT_NON_GREEDY` jump back to the same
+         // instruction offsets (and `SplitId`s) across iterations, so they can
+         // only be used when `rep.sub` is guaranteed to consume at least one
+@@ -1158,13 +1161,21 @@ impl Compiler {
+                     self.emit_clone(start, end)?;
+                 }
+ 
+-                if min > 1 {
+-                    let adjustment =
+-                        (min - 1) as usize * (end.bck - start.bck);
++                // Atoms were extracted from the first copy of `e`, which is
++                // the leftmost one in the forward direction. When matching
++                // backward from such an atom no other copy of `e` can be
++                // matched, so the atom's backward code location must point
++                // to the last copy, past every clone and split emitted above.
++                // Otherwise the optional copies are matched both forward and
++                // backward, and `a{1,2}` matches "aaa".
++                let new_end = self.location();
++                let adjustment = new_end.bck - end.bck;
++
++                if adjustment > 0 {
+                     self.adjust_atoms_bck_loc(start, adjustment);
+                 }
+ 
+-                let end = self.location();
++                let end = new_end;
+ 
+                 for _ in 0..max - min {
+                     let split = self.bookmarks.pop().unwrap();
+diff --git a/lib/src/re/thompson/pikevm.rs b/lib/src/re/thompson/pikevm.rs
+index 271cb188..8689d00d 100644
+--- a/lib/src/re/thompson/pikevm.rs
++++ b/lib/src/re/thompson/pikevm.rs
+@@ -2,6 +2,8 @@ use bitvec::array::BitArray;
+ use std::mem;
+ use std::ops::ControlFlow;
+ 
++use rustc_hash::FxHashSet;
++
+ use super::instr::{Instr, InstrParser, Offset};
+ use crate::re::thompson::instr::SplitId;
+ use crate::re::{CodeLoc, DEFAULT_SCAN_LIMIT, InputByte, WideIter};
+@@ -16,7 +18,7 @@ pub(crate) struct PikeVM<'r> {
+     /// The set of currently active threads. Each item in this set is a
+     /// position within the VM code, pointing to some VM instruction. Each item
+     /// in the set is unique, the VM guarantees that there aren't two active
+-    /// threads at the same VM instruction.
++    /// threads at the same VM instruction with the same repetition count.
+     threads: Vec<Thread>,
+     /// The set of threads that will become the active threads when the next
+     /// byte is read from the input.
+@@ -330,6 +332,17 @@ pub struct EpsilonClosureState {
+     /// Indicates whether the `executed_splits` bit array needs to be
+     /// cleared during the next call to [`EpsilonClosureState::executed`].
+     dirty: bool,
++    /// Repetition count of the threads that executed the splits in
++    /// `executed_splits`.
++    rep_count: u32,
++    /// For each repeat instruction executed while computing the current
++    /// closure, the lowest repetition count among the threads that went back
++    /// to the start of the repetition having already reached the minimum
++    /// number of repetitions. See [`EpsilonClosureState::is_redundant`].
++    repeats: Vec<Thread>,
++    /// Threads in the closure. Used for finding duplicates only when the
++    /// closure has [`EpsilonClosureState::MAX_LINEAR_SEARCH`] threads or more.
++    seen: FxHashSet<Thread>,
+ }
+ 
+ impl EpsilonClosureState {
+@@ -338,14 +351,77 @@ impl EpsilonClosureState {
+             threads: Vec::new(),
+             executed_splits: Default::default(),
+             dirty: false,
++            rep_count: 0,
++            repeats: Vec::new(),
++            seen: FxHashSet::default(),
++        }
++    }
++
++    /// With fewer threads than this, looking for duplicates one by one is
++    /// faster than using a hash set.
++    const MAX_LINEAR_SEARCH: usize = 32;
++
++    /// Adds a thread to the closure if it is not already there.
++    ///
++    /// Two threads at the same instruction are not the same if they have
++    /// different repetition counts, one of them can run out of repetitions
++    /// before the other.
++    #[inline(always)]
++    fn add_thread(&mut self, closure: &mut Vec<Thread>, thread: Thread) {
++        if closure.len() < Self::MAX_LINEAR_SEARCH && self.seen.is_empty() {
++            if !closure.contains(&thread) {
++                closure.push(thread);
++            }
++        } else {
++            self.add_thread_slow(closure, thread);
++        }
++    }
++
++    #[inline(never)]
++    fn add_thread_slow(&mut self, closure: &mut Vec<Thread>, thread: Thread) {
++        if self.seen.is_empty() {
++            self.seen.extend(closure.iter().copied());
++        }
++        if self.seen.insert(thread) {
++            closure.push(thread);
+         }
+     }
+ 
++    /// Returns true if a thread that has already done `rep_count` iterations
++    /// of the repetition controlled by the repeat instruction at `ip` doesn't
++    /// need to do another one.
++    ///
++    /// Once the minimum number of repetitions is reached, a thread can do
++    /// everything that a thread with a higher count can do. So, if some other
++    /// thread with a higher priority and a lower (or equal) count is already
++    /// doing another iteration, the current one is redundant. This is what
++    /// keeps the number of threads low in regexps like
++    /// `/a+[a-z]{0,1000}b/`, where every `a` starts the second repetition
++    /// again.
++    fn is_redundant(&mut self, ip: u32, rep_count: u32, min: u32) -> bool {
++        if rep_count < min {
++            return false;
++        }
++        match self.repeats.iter_mut().find(|(i, _)| *i == ip) {
++            Some((_, lowest)) if *lowest <= rep_count => return true,
++            Some((_, lowest)) => *lowest = rep_count,
++            None => self.repeats.push((ip, rep_count)),
++        }
++        false
++    }
++
++    /// Returns true if the split was already executed by a thread with the
++    /// same repetition count.
++    ///
++    /// The splits in the body of a repetition can be executed twice while
++    /// computing a closure, the second time after going back to the start of
++    /// the body with a higher count.
+     #[inline(always)]
+-    pub fn executed(&mut self, split_id: SplitId) -> bool {
+-        if self.dirty {
++    pub fn executed(&mut self, split_id: SplitId, rep_count: u32) -> bool {
++        if self.dirty || rep_count != self.rep_count {
+             self.executed_splits.fill(false);
+             self.dirty = false;
++            self.rep_count = rep_count;
+         }
+         unsafe {
+             let executed = *self
+@@ -394,6 +470,14 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+     state: &mut EpsilonClosureState,
+     closure: &mut Vec<Thread>,
+ ) {
++    // The first thread in a new closure.
++    if closure.is_empty() {
++        state.repeats.clear();
++        if !state.seen.is_empty() {
++            state.seen.clear();
++        }
++    }
++
+     state.threads.push((start.location().try_into().unwrap(), rep_count));
+     state.dirty = true;
+ 
+@@ -426,6 +510,11 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+         (ip as isize).saturating_add(offset.into()).try_into().unwrap()
+     };
+ 
++    // The body of a repetition consumes at least one byte, so a repeat
++    // instruction is always reached with the same count here. If there is more
++    // than one path to it, like in `/(ab?c?){11,15}/`, only the first matters.
++    let mut repeat_executed = false;
++
+     while let Some((ip, mut rep_count)) = state.threads.pop() {
+         let (instr, instr_size) = InstrParser::decode_instr(
+             unsafe { code.get_unchecked(ip as usize..) },
+@@ -440,12 +529,10 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+             | Instr::ClassBitmap(_)
+             | Instr::ClassRanges(_)
+             | Instr::Match => {
+-                if !closure.iter().any(|(i, _)| *i == ip) {
+-                    closure.push((ip, rep_count));
+-                }
++                state.add_thread(closure, (ip, rep_count));
+             }
+             Instr::SplitA(id, offset) => {
+-                if !state.executed(id) {
++                if !state.executed(id, rep_count) {
+                     state.threads.push((apply_offset(ip, offset), rep_count));
+                     state.threads.push((
+                         apply_offset(ip, instr_size.into()),
+@@ -454,7 +541,7 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+                 }
+             }
+             Instr::SplitB(id, offset) => {
+-                if !state.executed(id) {
++                if !state.executed(id, rep_count) {
+                     state.threads.push((
+                         apply_offset(ip, instr_size.into()),
+                         rep_count,
+@@ -463,7 +550,7 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+                 }
+             }
+             Instr::SplitN(split) => {
+-                if !state.executed(split.id()) {
++                if !state.executed(split.id(), rep_count) {
+                     for offset in split.offsets().rev() {
+                         state
+                             .threads
+@@ -471,6 +558,8 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+                     }
+                 }
+             }
++            Instr::RepeatGreedy { .. } | Instr::RepeatNonGreedy { .. }
++                if mem::replace(&mut repeat_executed, true) => {}
+             Instr::RepeatGreedy { offset, min, max } => {
+                 rep_count += 1;
+                 if rep_count >= min {
+@@ -478,14 +567,29 @@ pub(crate) fn epsilon_closure<C: CodeLoc>(
+                         .threads
+                         .push((apply_offset(ip, instr_size.into()), 0));
+                 }
+-                if rep_count < max {
++                if rep_count < max && !state.is_redundant(ip, rep_count, min) {
+                     state.threads.push((apply_offset(ip, offset), rep_count));
+                 }
+             }
+             Instr::RepeatNonGreedy { offset, min, max } => {
+                 rep_count += 1;
+-                if rep_count < max {
+-                    state.threads.push((apply_offset(ip, offset), rep_count));
++                if rep_count < max && !state.is_redundant(ip, rep_count, min) {
++                    let start = apply_offset(ip, offset);
++                    // The current thread can do the same as a thread with a
++                    // higher count, and in the same order. If that thread is
++                    // the last one it can be replaced, as there are no other
++                    // threads with a priority between the two. The threads
++                    // that leave the repetition here are not an exception,
++                    // they were already added when the other thread left it.
++                    if rep_count >= min
++                        && let Some(last) = closure.last().copied()
++                        && last.0 == start
++                        && last.1 > rep_count
++                    {
++                        closure.pop();
++                        state.seen.remove(&last);
++                    }
++                    state.threads.push((start, rep_count));
+                 }
+                 if rep_count >= min {
+                     state
+diff --git a/lib/src/scanner/context.rs b/lib/src/scanner/context.rs
+index 250b25e3..44f74d48 100644
+--- a/lib/src/scanner/context.rs
++++ b/lib/src/scanner/context.rs
+@@ -1,4 +1,3 @@
+-use std::collections::VecDeque;
+ #[cfg(feature = "rules-profiling")]
+ use std::iter;
+ use std::marker::PhantomData;
+@@ -38,7 +37,7 @@ use crate::re::thompson::PikeVM;
+ #[cfg(feature = "rules-profiling")]
+ use crate::scanner::ProfilingData;
+ use crate::scanner::matches::{
+-    AddResult, Match, PatternMatches, UnconfirmedMatch, UnconfirmedMatches,
++    AddResult, Ends, Match, PatternMatches, UnconfirmedMatches,
+ };
+ use crate::scanner::{DataSnippets, ScanError, ScannedData};
+ use crate::scanner::{HEARTBEAT_COUNTER, INIT_HEARTBEAT};
+@@ -109,6 +108,17 @@ pub(crate) struct MatchTracker<'r> {
+     pub fast_scan: bool,
+     /// Patterns that are scanned as if fast mode was not enabled.
+     pub no_fast_scan: BitVec,
++    /// When [`HEARTBEAT_COUNTER`] is greater than or equal to this value, the
++    /// scan is aborted due to a timeout.
++    pub deadline: u64,
++}
++
++impl MatchTracker<'_> {
++    /// Returns true if the deadline for the current scan has been reached.
++    #[inline]
++    pub(crate) fn deadline_reached(&self) -> bool {
++        HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= self.deadline
++    }
+ }
+ 
+ /// Structure that holds information about WASM memories and variables used
+@@ -247,9 +257,6 @@ pub struct ScanContext<'r, 'd> {
+         FxHashMap<String, Box<dyn MessageDyn>>,
+     /// Match tracker structure that holds unconfirmed and confirmed matches.
+     pub(crate) tracker: MatchTracker<'r>,
+-    /// When [`HEARTBEAT_COUNTER`] is larger than this value, the scan is
+-    /// aborted due to a timeout.
+-    pub(crate) deadline: u64,
+     /// Engines for custom base64 alphabets used by base64 string modifiers.
+     ///
+     /// These engines are derived from rule literals and reused across scans.
+@@ -522,6 +529,12 @@ impl ScanContext<'_, '_> {
+         self
+     }
+ 
++    /// Returns true if the deadline for the current scan has been reached.
++    #[inline]
++    pub(crate) fn deadline_reached(&self) -> bool {
++        self.tracker.deadline_reached()
++    }
++
+     /// Invokes the main function, which evaluates the rules' conditions. It
+     /// calls ScanContext::search_for_patterns (which does the Aho-Corasick
+     /// scanning) only if necessary.
+@@ -683,7 +696,7 @@ impl ScanContext<'_, '_> {
+                 )
+             });
+ 
+-        self.deadline =
++        self.tracker.deadline =
+             HEARTBEAT_COUNTER.load(Ordering::Relaxed) + timeout_secs;
+ 
+         let wasm_store = self.wasm_store_mut();
+@@ -849,9 +862,7 @@ impl ScanContext<'_, '_> {
+                     data,
+                     0,
+                     |m| -> ControlFlow<Option<ScanError>> {
+-                        if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
+-                            >= self.deadline
+-                        {
++                        if self.deadline_reached() {
+                             return ControlFlow::Break(Some(
+                                 ScanError::Timeout,
+                             ));
+@@ -886,9 +897,7 @@ impl ScanContext<'_, '_> {
+             // Otherwise use the Aho-Corasick algorithm.
+             _ => {
+                 for ac_match in ac.daachorse.find_overlapping_iter(data) {
+-                    if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
+-                        >= self.deadline
+-                    {
++                    if self.deadline_reached() {
+                         return Err(ScanError::Timeout);
+                     }
+                     #[cfg(feature = "logging")]
+@@ -911,6 +920,13 @@ impl ScanContext<'_, '_> {
+         #[cfg(feature = "logging")]
+         log::info!("Atom matches: {}", atom_matches);
+ 
++        // The deadline may have been reached while verifying the last atom
++        // match (for instance inside `verify_chain_of_matches` or
++        // `verify_regexp`), leaving matches only partially updated.
++        if self.deadline_reached() {
++            return Err(ScanError::Timeout);
++        }
++
+         Ok(())
+     }
+ 
+@@ -1090,14 +1106,29 @@ impl ScanContext<'_, '_> {
+                     _ => {}
+                 };
+             }
+-            SubPattern::Regexp { flags, .. }
+-            | SubPattern::RegexpChainHead { flags, .. } => verify_regexp(
++            SubPattern::RegexpChainHead { flags } => {
++                verify_chained_regexp(
++                    &mut self.vm,
++                    &mut self.tracker,
++                    sub_pattern_id,
++                    scanned_data,
++                    base,
++                    atom_pos,
++                    atom,
++                    *flags,
++                    |_, _| true,
++                );
++            }
++            SubPattern::Regexp { flags, .. } => verify_regexp(
+                 &mut self.vm,
+                 scanned_data,
+                 atom_pos,
+                 atom,
+                 *flags,
+                 |match_range| {
++                    if self.tracker.deadline_reached() {
++                        return ControlFlow::Break(());
++                    }
+                     handle_sub_pattern_match(
+                         &mut self.tracker,
+                         &mut self.wasm,
+@@ -1106,6 +1137,11 @@ impl ScanContext<'_, '_> {
+                         *pattern_id,
+                         Match::with_base(base, match_range),
+                     );
++                    if self.tracker.deadline_reached() {
++                        ControlFlow::Break(())
++                    } else {
++                        ControlFlow::Continue(())
++                    }
+                 },
+             ),
+             SubPattern::RegexpChainTail { chained_to, gap, flags } => {
+@@ -1126,12 +1162,33 @@ impl ScanContext<'_, '_> {
+                     max_start
+                 };
+ 
+-                if within_valid_distance_range(
++                if !within_valid_distance_range(
+                     &self.tracker,
+                     *chained_to,
+                     min_start..=max_start,
+                     gap,
+                 ) {
++                    // There's nothing this match can be chained to.
++                } else if !flags.contains(SubPatternFlags::LastInChain) {
++                    verify_chained_regexp(
++                        &mut self.vm,
++                        &mut self.tracker,
++                        sub_pattern_id,
++                        scanned_data,
++                        base,
++                        atom_pos,
++                        atom,
++                        *flags,
++                        |tracker, start| {
++                            within_valid_distance(
++                                tracker,
++                                *chained_to,
++                                start,
++                                gap,
++                            )
++                        },
++                    );
++                } else {
+                     verify_regexp(
+                         &mut self.vm,
+                         scanned_data,
+@@ -1139,6 +1196,9 @@ impl ScanContext<'_, '_> {
+                         atom,
+                         *flags,
+                         |match_range| {
++                            if self.tracker.deadline_reached() {
++                                return ControlFlow::Break(());
++                            }
+                             handle_sub_pattern_match(
+                                 &mut self.tracker,
+                                 &mut self.wasm,
+@@ -1147,6 +1207,11 @@ impl ScanContext<'_, '_> {
+                                 *pattern_id,
+                                 Match::with_base(base, match_range),
+                             );
++                            if self.tracker.deadline_reached() {
++                                ControlFlow::Break(())
++                            } else {
++                                ControlFlow::Continue(())
++                            }
+                         },
+                     );
+                 }
+@@ -1581,6 +1646,81 @@ fn verify_full_word(
+     true
+ }
+ 
++/// Verifies a chained pattern when its final piece (`tail_sub_pattern_id`)
++/// matches at `tail_match`, and records every complete match found.
++///
++/// Patterns with large gaps (e.g. `{ 01 02 [-] 03 04 [-] 05 06 }` or
++/// `/foo.*bar/s`) are compiled into a linear chain of sub-patterns:
++///
++/// ```text
++///   S_0 --(gap_1)--> S_1 --(gap_2)--> ... --(gap_{k-1})--> S_{k-1}
++///   head             middle pieces                         tail (LastInChain)
++/// ```
++///
++/// Matches of `S_0 .. S_{k-2}` are accumulated in `tracker.unconfirmed_matches`
++/// as scanning proceeds left-to-right. When `S_{k-1}` matches, this function
++/// walks the chain backwards one level at a time to find every unconfirmed
++/// match in `S_0` that has at least one valid path to `tail_match`, and records
++/// each complete match `head.start..tail_match.end` via [`track_match`].
++///
++/// # Level-by-level traversal and complexity
++///
++/// Checking every match of one piece against every match of the next piece
++/// would take `O(N * M)` time (quadratic on chains of 3+ pieces). Instead,
++/// notice that when stepping backwards from one piece to the previous one, we
++/// don't care *which* match at the next piece we connect to—only whether *at
++/// least one* valid match exists—because the final reported match is always
++/// `head.start..tail_match.end`.
++///
++/// Consider a 3-piece pattern `A <gap> B <gap> C` where `C` just matched and
++/// we already know three matches of `B`—starting at offsets **100, 150, and
++/// 200** (`current_starts = [100, 150, 200]`)—can reach `C`. Now we want to
++/// check a match of `A` ending at offset **135**:
++///
++/// * **Unbounded gap** (e.g. `A [10-] B`, so `B` must start at `>= 135 + 10
++///   = 145`):
++///   We only need to check the **largest** start offset in `current_starts`
++///   (**200**). If `200 >= 145`, `A` connects; if even the rightmost offset
++///   were `< 145`, no smaller offset could work either. Computing the maximum
++///   once and checking each `A` with one comparison takes `O(N + M)` total.
++///
++/// * **Bounded gap** (e.g. `A [10-20] B`, so `B` must start in
++///   `(135 + 10)..=(135 + 20)`, i.e. `145..=155`):
++///   After sorting `current_starts` once (`[100, 150, 200]`), binary search
++///   (`partition_point`) jumps straight to the **first** offset `>= 145`,
++///   which is **150**:
++///   - Anything before `150` (`100`) is too close (`< 145`).
++///   - Anything after `150` (`200`) is even further away (`>= 150`).
++///
++///   So `150` is the only element we have to test against the upper bound
++///   `155`. Since `150 <= 155`, `A` connects (whereas if the first offset
++///   `>= 145` had been `200`, no offset could fall in `145..=155`). Sorting
++///   once and binary-searching once per `A` takes `O((N + M) log M)` total.
++///   When `current_starts` has a single element (all 2-piece chains and the
++///   first step from `tail_match`), we skip sorting and test it directly in
++///   `O(1)`.
++///
++/// # `chain_length` tracking and greedy vs. non-greedy chains
++///
++/// Every unconfirmed match starts with `chain_length == 0`. When a match in
++/// `S_{k-1-d}` (at distance `d` from the tail, with `current_chain_length == d`)
++/// connects to `S_{k-d}`, its `chain_length` is raised to `d + 1`.
++///
++/// * Non-greedy chains leave `chain_length` intact after verification. On a
++///   subsequent tail match, any previously used match already has
++///   `chain_length == d + 1 > d` and is skipped, keeping the shortest
++///   (earliest-ending) match for each head offset.
++/// * Greedy chains must allow later tail matches to re-traverse the chain
++///   and extend existing matches. Once the head is reached, `chain_length` is
++///   reset to `0` across all sub-patterns in the chain in a single pass at the
++///   end (rather than once per confirmed head).
++///
++/// # Timeouts
++///
++/// The scan deadline is checked at each level and periodically inside the
++/// per-match loops. If the deadline expires mid-verification, this function
++/// returns early; [`ScanContext::ac_search_loop`] checks the deadline again
++/// after the search loop so a partial update is never returned as `Ok`.
+ fn verify_chain_of_matches(
+     tracker: &mut MatchTracker,
+     wasm_state: &mut WasmState,
+@@ -1588,93 +1728,221 @@ fn verify_chain_of_matches(
+     tail_sub_pattern_id: SubPatternId,
+     tail_match: Match,
+ ) {
+-    let mut queue = VecDeque::new();
+-
+-    queue.push_back((
+-        tail_sub_pattern_id,
+-        UnconfirmedMatch { range: tail_match.range.clone(), chain_length: 1 },
+-    ));
+-
++    // Sub-pattern currently being stepped back from (starts at `S_{k-1}`).
++    let mut current_id = tail_sub_pattern_id;
++
++    // Start offsets of matches at `current_id` known to reach `tail_match`.
++    // Stack-allocated (`SmallVec`) so common chains with <= 8 matches per
++    // level avoid heap allocation altogether.
++    let mut current_starts: SmallVec<[usize; 8]> =
++        SmallVec::from_slice(&[tail_match.range.start]);
++
++    // Scratch buffer collecting the start offsets of matches at the previous
++    // level (`chained_to`) that connect to `current_starts`; swapped into
++    // `current_starts` at the end of each iteration.
++    let mut next_starts: SmallVec<[usize; 8]> = SmallVec::new();
++
++    // Distance in hops from `tail_sub_pattern_id` to `current_id`, starting at
++    // 1 for `S_{k-1}` itself. Matches at `chained_to` are eligible iff their
++    // `chain_length <= current_chain_length`, and are promoted to
++    // `current_chain_length + 1` once linked.
++    let mut current_chain_length = 1u32;
++
++    // Copy the deadline out of `tracker` so it can be checked while holding a
++    // mutable borrow on `tracker.unconfirmed_matches`.
++    let deadline = tracker.deadline;
++
++    // Set to `Some(S_{k-2})` when the tail is greedy, identifying the start of
++    // the chain whose `chain_length` values must be reset if a head is reached.
+     let mut tail_chained_to: Option<SubPatternId> = None;
+ 
+-    while let Some((id, current_match)) = queue.pop_front() {
+-        match &tracker.compiled_rules.get_sub_pattern(id).1 {
+-            SubPattern::LiteralChainHead { flags, .. }
+-            | SubPattern::RegexpChainHead { flags, .. } => {
+-                track_match(
+-                    tracker,
+-                    wasm_state,
+-                    pattern_id,
+-                    Match::new(
+-                        current_match.range.start..tail_match.range.end,
+-                    ),
+-                    flags.contains(SubPatternFlags::GreedyRegexp),
+-                );
++    // Becomes `true` if at least one match in `S_0` completes the chain.
++    let mut head_reached = false;
+ 
+-                let mut next_pattern_id = tail_chained_to;
++    loop {
++        if HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= deadline {
++            return;
++        }
+ 
+-                while let Some(id) = next_pattern_id {
+-                    if let Some(unconfirmed_matches) =
+-                        tracker.unconfirmed_matches.get_mut(&id)
+-                    {
+-                        unconfirmed_matches
+-                            .iter_mut()
+-                            .for_each(|m| m.chain_length = 0);
+-                    }
+-                    let (_, sub_pattern) =
+-                        tracker.compiled_rules.get_sub_pattern(id);
+-                    next_pattern_id = sub_pattern.chained_to();
+-                }
+-            }
++        // Look up the predecessor sub-pattern (`chained_to`) and allowed gap
++        // between `chained_to` and `current_id`.
++        let (chained_to, gap) = match &tracker
++            .compiled_rules
++            .get_sub_pattern(current_id)
++            .1
++        {
+             SubPattern::LiteralChainTail {
+                 chained_to, gap, flags, ..
+             }
+             | SubPattern::RegexpChainTail { chained_to, gap, flags, .. } => {
+-                let unconfirmed_matches =
+-                    match tracker.unconfirmed_matches.get_mut(chained_to) {
+-                        Some(m) => m,
+-                        None => continue,
+-                    };
+-
+-                for m in unconfirmed_matches {
+-                    // Compute the byte distance between the end of the previous
+-                    // sub-pattern match (`m`) and the start of `current_match`.
+-                    // Using `checked_sub` both ignores overlapping/later matches
+-                    // (`current_match.range.start < m.range.end`) and avoids
+-                    // `m.range.end + gap` overflowing `usize` on large jumps.
+-                    if let Some(actual_gap) =
+-                        current_match.range.start.checked_sub(m.range.end)
+-                        && gap.contains(actual_gap)
+-                        && m.chain_length <= current_match.chain_length
+-                    {
+-                        m.chain_length = current_match.chain_length + 1;
+-                        queue.push_back((*chained_to, m.clone()))
+-                    }
+-                }
+-
+                 if flags.contains(SubPatternFlags::LastInChain)
+                     && flags.contains(SubPatternFlags::GreedyRegexp)
+                 {
+                     tail_chained_to = Some(*chained_to);
+                 }
++                (*chained_to, gap)
+             }
+             _ => unreachable!(),
+         };
++
++        // Check whether `chained_to` is the head of the chain (`S_0`). If so,
++        // `head_replace_if_longer` holds `Some(greedy)` for `track_match`;
++        // otherwise `None` indicates an intermediate piece (`S_1 .. S_{k-2}`).
++        let (_, prev_sub_pattern) =
++            tracker.compiled_rules.get_sub_pattern(chained_to);
++
++        let head_replace_if_longer = match prev_sub_pattern {
++            SubPattern::LiteralChainHead { flags, .. }
++            | SubPattern::RegexpChainHead { flags, .. } => {
++                Some(flags.contains(SubPatternFlags::GreedyRegexp))
++            }
++            SubPattern::LiteralChainTail { .. }
++            | SubPattern::RegexpChainTail { .. } => None,
++            _ => unreachable!(),
++        };
++
++        let Some(UnconfirmedMatches { matches, starts, ends, .. }) =
++            tracker.unconfirmed_matches.get_mut(&chained_to)
++        else {
++            break;
++        };
++
++        // Prepare `current_starts` for fast per-match gap queries across this
++        // level:
++        // - Unbounded gaps only need the largest start offset in
++        //   `current_starts` (if `max_start` cannot satisfy `>= gap_min`, no
++        //   smaller start offset can either).
++        // - Bounded gaps with multiple candidate starts sort and deduplicate
++        //   `current_starts` once so each match can binary-search it.
++        let max_start = match gap {
++            ChainedPatternGap::Unbounded(_) => {
++                debug_assert!(!current_starts.is_empty());
++                current_starts.iter().copied().max().unwrap()
++            }
++            ChainedPatternGap::Bounded(_) => {
++                if current_starts.len() > 1 {
++                    current_starts.sort_unstable();
++                    current_starts.dedup();
++                }
++                0
++            }
++        };
++
++        next_starts.clear();
++
++        for (idx, m) in matches.iter_mut().enumerate() {
++            // Poll the deadline every 1,024 entries so a huge unconfirmed
++            // match list cannot run past the timeout.
++            if (idx & 0x3ff) == 0
++                && HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= deadline
++            {
++                return;
++            }
++
++            // Skip matches already linked to a chain of at least this depth
++            // (from an earlier tail in a non-greedy chain).
++            if m.chain_length > current_chain_length {
++                continue;
++            }
++
++            // Test whether `m` can connect to at least one start offset `s` in
++            // `current_starts` within `gap`.
++            let matches_gap = ends[m.ends()].iter().any(|end| match gap {
++                ChainedPatternGap::Unbounded(range) => max_start
++                    .checked_sub(end.first)
++                    .is_some_and(|d| d >= range.start as usize),
++                ChainedPatternGap::Bounded(range) => {
++                    let gap_min = *range.start() as usize;
++                    let gap_max = *range.end() as usize;
++                    let min = end.first.saturating_add(gap_min);
++                    let max = end.last.saturating_add(gap_max);
++                    // Only the starts in `[min, max]` can be within the gap.
++                    // All of them are if there are no holes between the ends,
++                    // and then the first one is enough.
++                    let pos = current_starts.partition_point(|&s| s < min);
++                    current_starts[pos..]
++                        .iter()
++                        .take_while(|&&s| s <= max)
++                        .any(|&s| end.is_within_gap(s..=s, gap_min, gap_max))
++                }
++            });
++
++            if matches_gap {
++                m.chain_length = current_chain_length + 1;
++                next_starts.extend_from_slice(&starts[m.starts()]);
++            }
++        }
++
++        // If `chained_to` was the head (`S_0`), record a confirmed match for
++        // each matched head offset (collected in `next_starts` above so we
++        // don't borrow `tracker.unconfirmed_matches` while calling
++        // `track_match`) and stop walking.
++        if let Some(replace_if_longer) = head_replace_if_longer {
++            for (idx, start) in next_starts.iter().copied().enumerate() {
++                if (idx & 0x3ff) == 0 && tracker.deadline_reached() {
++                    return;
++                }
++                track_match(
++                    tracker,
++                    wasm_state,
++                    pattern_id,
++                    Match::new(start..tail_match.range.end),
++                    replace_if_longer,
++                );
++                head_reached = true;
++            }
++            break;
++        }
++
++        // No match at `chained_to` connected to `current_starts`, so no path
++        // can reach `S_0`.
++        if next_starts.is_empty() {
++            break;
++        }
++
++        // Advance one level closer to `S_0`, reusing the two buffers.
++        mem::swap(&mut current_starts, &mut next_starts);
++        current_id = chained_to;
++        current_chain_length += 1;
++    }
++
++    if !head_reached {
++        return;
++    }
++
++    // At least one match reached `S_0`. For greedy chains (`tail_chained_to` is
++    // `Some`), reset `chain_length` to 0 across every sub-pattern from
++    // `S_{k-2}` down to `S_0` so a later tail match can re-verify the chain
++    // and extend the recorded matches. Doing this once after the walk finishes
++    // is equivalent to resetting on every confirmed head—because `S_0` is only
++    // processed after all intermediate levels—but avoids O(N^2) resets.
++    let mut next_pattern_id = tail_chained_to;
++    while let Some(id) = next_pattern_id {
++        if let Some(unconfirmed_matches) =
++            tracker.unconfirmed_matches.get_mut(&id)
++        {
++            unconfirmed_matches
++                .matches
++                .iter_mut()
++                .for_each(|m| m.chain_length = 0);
++        }
++        let (_, sub_pattern) = tracker.compiled_rules.get_sub_pattern(id);
++        next_pattern_id = sub_pattern.chained_to();
+     }
+ }
+ 
+ /// When some `atom` belonging to a regexp is found at `match_start`, verify
+ /// that the regexp actually matches.
+ ///
+-/// This function can produce multiple matches, `f` is called for every
+-/// match found.
++/// This function can produce multiple matches; `f` is called for every
++/// match found until it returns [`ControlFlow::Break`].
+ fn verify_regexp(
+     vm: &mut VM,
+     scanned_data: &[u8],
+     match_start: usize,
+     atom: &SubPatternAtom,
+     flags: SubPatternFlags,
+-    mut f: impl FnMut(Range<usize>),
++    mut f: impl FnMut(Range<usize>) -> ControlFlow<()>,
+ ) {
+     let mut fwd_match_len = None;
+     let (bck_data, fwd_data) = scanned_data.split_at(match_start);
+@@ -1705,18 +1973,91 @@ fn verify_regexp(
+             let range =
+                 match_start - bck_match_len..match_start + fwd_match_len;
+             if verify_full_word(scanned_data, &range, flags, None) {
+-                f(range);
++                f(range)
++            } else {
++                ControlFlow::Continue(())
+             }
+-            ControlFlow::Continue(())
+         });
+     } else {
+         let range = match_start..match_start + fwd_match_len;
+         if verify_full_word(scanned_data, &range, flags, None) {
+-            f(range);
++            let _ = f(range);
+         }
+     }
+ }
+ 
++/// Like [`verify_regexp`], but for the pieces of a chained regexp that are
++/// not the last one.
++///
++/// In these pieces the end of the match is not necessarily the one with the
++/// highest priority. Any of the possible ends is good if the next piece is
++/// found within the gap that follows it, so all of them are tracked. For the
++/// same reason `is_valid_start`, which receives the offset where a match
++/// starts, decides whether the match can be chained to the previous piece.
++#[allow(clippy::too_many_arguments)]
++fn verify_chained_regexp(
++    vm: &mut VM,
++    tracker: &mut MatchTracker,
++    sub_pattern_id: SubPatternId,
++    scanned_data: &[u8],
++    base: usize,
++    match_start: usize,
++    atom: &SubPatternAtom,
++    flags: SubPatternFlags,
++    is_valid_start: impl Fn(&MatchTracker, usize) -> bool,
++) {
++    let mut starts: SmallVec<[usize; 8]> = SmallVec::new();
++    let mut ends: SmallVec<[Ends; 4]> = SmallVec::new();
++
++    let max_distance =
++        tracker.compiled_rules.gap_after(sub_pattern_id).max_distance();
++
++    let atom_offset = base + match_start;
++    let (bck_data, fwd_data) = scanned_data.split_at(match_start);
++
++    if let Some(fwd_code) = atom.fwd_code() {
++        vm.try_match(fwd_code, fwd_data, bck_data, flags, |match_len| {
++            Ends::add(&mut ends, atom_offset + match_len, max_distance);
++            ControlFlow::Continue(())
++        });
++    } else {
++        ends.push(Ends::single(atom_offset + atom.len()));
++    }
++
++    if ends.is_empty() {
++        return;
++    }
++
++    let mut push_start = |match_len| {
++        // The end of the range is irrelevant, only the last piece in the
++        // chain can have the `FullwordRight` flag.
++        let range = match_start - match_len..match_start;
++        let start = atom_offset - match_len;
++        if verify_full_word(scanned_data, &range, flags, None)
++            && is_valid_start(tracker, start)
++        {
++            starts.push(start);
++        }
++    };
++
++    if let Some(bck_code) = atom.bck_code() {
++        vm.try_match(bck_code, fwd_data, bck_data, flags, |match_len| {
++            push_start(match_len);
++            if tracker.deadline_reached() {
++                ControlFlow::Break(())
++            } else {
++                ControlFlow::Continue(())
++            }
++        });
++    } else {
++        push_start(0);
++    }
++
++    if !starts.is_empty() {
++        track_unconfirmed_match(tracker, sub_pattern_id, &starts, &ends);
++    }
++}
++
+ /// Verifies that `pattern` actually matches in XORed form at `match_start`
+ /// within `scanned_data`.
+ ///
+@@ -1990,7 +2331,8 @@ fn handle_sub_pattern_match(
+             track_unconfirmed_match(
+                 tracker,
+                 sub_pattern_id,
+-                UnconfirmedMatch { range: match_.range, chain_length: 0 },
++                &[match_.range.start],
++                &[Ends::single(match_.range.end)],
+             );
+         }
+         SubPattern::LiteralChainTail { chained_to, gap, flags, .. }
+@@ -2013,10 +2355,8 @@ fn handle_sub_pattern_match(
+                     track_unconfirmed_match(
+                         tracker,
+                         sub_pattern_id,
+-                        UnconfirmedMatch {
+-                            range: match_.range,
+-                            chain_length: 0,
+-                        },
++                        &[match_.range.start],
++                        &[Ends::single(match_.range.end)],
+                     );
+                 }
+             }
+@@ -2028,12 +2368,13 @@ fn handle_sub_pattern_match(
+ fn track_unconfirmed_match(
+     tracker: &mut MatchTracker,
+     sub_pattern_id: SubPatternId,
+-    unconfirmed_match: UnconfirmedMatch,
++    starts: &[usize],
++    ends: &[Ends],
+ ) {
+     let unconfirmed_matches =
+         tracker.unconfirmed_matches.entry(sub_pattern_id).or_default();
+ 
+-    unconfirmed_matches.push(unconfirmed_match);
++    unconfirmed_matches.push(starts, ends);
+ 
+     #[cfg(feature = "logging")]
+     if unconfirmed_matches.len() % 100_000 == 0 {
+@@ -2393,8 +2734,8 @@ impl<'r> PinnedScanContext<'r> {
+                 compiled_rules: rules,
+                 fast_scan: false,
+                 no_fast_scan: BitVec::repeat(false, num_patterns as usize),
++                deadline: 0,
+             },
+-            deadline: 0,
+             vm: VM::new(rules.re_code()),
+             custom_base64_engine_cache: Vec::new(),
+             #[cfg(feature = "rules-profiling")]
+diff --git a/lib/src/scanner/matches.rs b/lib/src/scanner/matches.rs
+index 574a1a47..32860ce2 100644
+--- a/lib/src/scanner/matches.rs
++++ b/lib/src/scanner/matches.rs
+@@ -1,8 +1,9 @@
+ use std::collections::hash_map::Entry;
+ use std::ops::{Range, RangeInclusive};
+ 
+-use core::slice::{Iter, IterMut};
++use core::slice::Iter;
+ use rustc_hash::FxHashMap;
++use smallvec::SmallVec;
+ 
+ use crate::compiler::PatternId;
+ use crate::re::hir::ChainedPatternGap;
+@@ -252,17 +253,116 @@ impl<'a> IntoIterator for &'a MatchList {
+     }
+ }
+ 
+-#[derive(Clone)]
+-pub struct UnconfirmedMatch {
+-    pub range: Range<usize>,
+-    pub chain_length: usize,
++/// Offsets where a match can end: `first`, `first + step`, and so on up to
++/// `last`.
++///
++/// There can be thousands of ends for something like `/ab[^x]+/`, too many for
++/// storing them one by one. With `step == 1` not all the offsets are
++/// necessarily an end, but the next piece of the chain can be found after the
++/// offsets if and only if it can be found after one of the ends. See
++/// [`Ends::add`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Ends {
++    pub first: usize,
++    pub last: usize,
++    step: u32,
++}
++
++impl Ends {
++    #[inline]
++    pub fn single(end: usize) -> Self {
++        Self { first: end, last: end, step: 1 }
++    }
++
++    /// Adds `end` to the last item in `list`, or to a new one.
++    ///
++    /// The next piece can start from `end + gap_min` to `end + gap_max`. For
++    /// two ends that are up to `gap_max - gap_min + 1` bytes apart there are
++    /// no holes between the offsets where it can start, so the ones that are
++    /// in the middle can be taken as ends too. That's the `max_distance`
++    /// returned by [`ChainedPatternGap::max_distance`]. Ends that are farther
++    /// apart must have a constant distance between them, like in the wide
++    /// version of `/ab[^x]+.{300}cd/`.
++    #[inline]
++    pub fn add(
++        list: &mut SmallVec<[Ends; 4]>,
++        end: usize,
++        max_distance: usize,
++    ) {
++        if let Some(e) = list.last_mut() {
++            if end == e.last {
++                return;
++            }
++            if end > e.last {
++                let distance = end - e.last;
++                let step =
++                    if distance <= max_distance { 1 } else { distance as u32 };
++                if e.first == e.last || e.step == step {
++                    e.last = end;
++                    e.step = step;
++                    return;
++                }
++            }
++        }
++        list.push(Ends::single(end));
++    }
++
++    /// Returns true if some of the ends is between `gap_min` and `gap_max`
++    /// bytes before some offset in `starts`.
++    #[inline]
++    pub fn is_within_gap(
++        &self,
++        starts: RangeInclusive<usize>,
++        gap_min: usize,
++        gap_max: usize,
++    ) -> bool {
++        let Some(max) = starts.end().checked_sub(gap_min) else {
++            return false;
++        };
++        let min = starts.start().saturating_sub(gap_max);
++        let step = self.step as usize;
++        // The first of the ends that is not lower than `min`.
++        let n = min.saturating_sub(self.first).div_ceil(step);
++        self.first + n * step <= self.last.min(max)
++    }
++}
++
++/// All the matches of a chained sub-pattern that were found with the same
++/// atom.
++///
++/// What precedes the atom and what follows it are matched independently, so
++/// any of the starts can be combined with any of the ends. Both lists are kept
++/// instead of one match per combination, because the number of combinations
++/// is quadratic for something like `/(abc)+/`.
++pub(crate) struct UnconfirmedMatch {
++    first_start: usize,
++    first_end: usize,
++    num_starts: u32,
++    num_ends: u32,
++    pub chain_length: u32,
++}
++
++impl UnconfirmedMatch {
++    /// Where the starts of this match are in [`UnconfirmedMatches::starts`].
++    #[inline]
++    pub fn starts(&self) -> Range<usize> {
++        self.first_start..self.first_start + self.num_starts as usize
++    }
++
++    /// Where the ends of this match are in [`UnconfirmedMatches::ends`].
++    #[inline]
++    pub fn ends(&self) -> Range<usize> {
++        self.first_end..self.first_end + self.num_ends as usize
++    }
+ }
+ 
+ /// Collection of unconfirmed matches for a chained sub-pattern, along with
+-/// the minimum and maximum `range.end` offsets across all stored matches for
++/// the minimum and maximum end offsets across all stored matches for
+ /// O(1) distance pre-filtering.
+ pub(crate) struct UnconfirmedMatches {
+-    matches: Vec<UnconfirmedMatch>,
++    pub matches: Vec<UnconfirmedMatch>,
++    pub starts: Vec<usize>,
++    pub ends: Vec<Ends>,
+     min_end: usize,
+     max_end: usize,
+ }
+@@ -270,16 +370,32 @@ pub(crate) struct UnconfirmedMatches {
+ impl Default for UnconfirmedMatches {
+     #[inline]
+     fn default() -> Self {
+-        Self { matches: Vec::new(), min_end: usize::MAX, max_end: 0 }
++        Self {
++            matches: Vec::new(),
++            starts: Vec::new(),
++            ends: Vec::new(),
++            min_end: usize::MAX,
++            max_end: 0,
++        }
+     }
+ }
+ 
+ impl UnconfirmedMatches {
+     #[inline]
+-    pub fn push(&mut self, m: UnconfirmedMatch) {
+-        self.min_end = self.min_end.min(m.range.end);
+-        self.max_end = self.max_end.max(m.range.end);
+-        self.matches.push(m);
++    pub fn push(&mut self, starts: &[usize], ends: &[Ends]) {
++        for end in ends {
++            self.min_end = self.min_end.min(end.first);
++            self.max_end = self.max_end.max(end.last);
++        }
++        self.matches.push(UnconfirmedMatch {
++            first_start: self.starts.len(),
++            first_end: self.ends.len(),
++            num_starts: starts.len() as u32,
++            num_ends: ends.len() as u32,
++            chain_length: 0,
++        });
++        self.starts.extend_from_slice(starts);
++        self.ends.extend_from_slice(ends);
+     }
+ 
+     #[cfg(feature = "logging")]
+@@ -288,16 +404,11 @@ impl UnconfirmedMatches {
+         self.matches.len()
+     }
+ 
+-    #[inline]
+-    pub fn iter_mut(&mut self) -> IterMut<'_, UnconfirmedMatch> {
+-        self.matches.iter_mut()
+-    }
+-
+     /// Returns true if any stored match ends within `gap` bytes before some
+     /// offset in `start_range`.
+     ///
+     /// Let `start_range` be `min_start..=max_start`. For a stored match `m`
+-    /// ending at `end = m.range.end`, the valid start offsets for the next
++    /// ending at `end`, the valid start offsets for the next
+     /// sub-pattern in the chain form the interval `[end + gap_min, +inf)`
+     /// ([`ChainedPatternGap::Unbounded`]) or `[end + gap_min, end + gap_max]`
+     /// ([`ChainedPatternGap::Bounded`]). `start_range` contains a valid offset
+@@ -327,7 +438,7 @@ impl UnconfirmedMatches {
+     ///   (including the common single-match case). Only when multiple matches
+     ///   have distinct `end` offsets and `start_range` falls inside their
+     ///   combined envelope—where it might still land in an uncovered "hole"
+-    ///   between two widely separated matches—does this scan `self.matches`
++    ///   between two widely separated matches—does this scan `self.ends`
+     ///   (in reverse order, since recent matches are closest during a
+     ///   left-to-right scan).
+     #[inline]
+@@ -347,9 +458,9 @@ impl UnconfirmedMatches {
+         match gap {
+             ChainedPatternGap::Unbounded(range) => {
+                 let gap_min = range.start as usize;
+-                // Because `self.min_end` is the exact `range.end` of at least
++                // Because `self.min_end` is the exact end of at least
+                 // one stored match, a start offset in `min_start..=max_start`
+-                // can satisfy `start >= m.range.end + gap_min` if and only if
++                // can satisfy `start >= end + gap_min` if and only if
+                 // `max_start` satisfies it for `self.min_end`.
+                 max_start
+                     .checked_sub(self.min_end)
+@@ -386,31 +497,15 @@ impl UnconfirmedMatches {
+                 }
+ 
+                 // Check recent matches first, as nearby head matches during a
+-                // left-to-right scan sit at the end of `self.matches`.
+-                self.matches.iter().rev().any(|m| {
+-                    max_start.checked_sub(m.range.end).is_some_and(
+-                        |max_actual_gap| {
+-                            max_actual_gap >= gap_min
+-                                && min_start.saturating_sub(m.range.end)
+-                                    <= gap_max
+-                        },
+-                    )
++                // left-to-right scan sit at the end of `self.ends`.
++                self.ends.iter().rev().any(|end| {
++                    end.is_within_gap(min_start..=max_start, gap_min, gap_max)
+                 })
+             }
+         }
+     }
+ }
+ 
+-impl<'a> IntoIterator for &'a mut UnconfirmedMatches {
+-    type Item = &'a mut UnconfirmedMatch;
+-    type IntoIter = IterMut<'a, UnconfirmedMatch>;
+-
+-    #[inline]
+-    fn into_iter(self) -> Self::IntoIter {
+-        self.matches.iter_mut()
+-    }
+-}
+-
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum AddResult {
+     /// A new match was inserted into the list, growing it to the given length.
+@@ -631,9 +726,17 @@ mod test {
+     #[test]
+     fn unconfirmed_matches_gap_lookup() {
+         use crate::re::hir::ChainedPatternGap;
+-        use crate::scanner::matches::{UnconfirmedMatch, UnconfirmedMatches};
++        use crate::scanner::matches::{Ends, UnconfirmedMatches};
+ 
+         let bounded = ChainedPatternGap::Bounded(5..=10);
++        let ends = |ends: &[usize]| {
++            let mut ranges = smallvec::SmallVec::new();
++            for end in ends {
++                Ends::add(&mut ranges, *end, bounded.max_distance());
++            }
++            ranges
++        };
++
+         let unbounded = ChainedPatternGap::Unbounded(5..);
+ 
+         // Empty set never matches, even at usize::MAX.
+@@ -642,7 +745,7 @@ mod test {
+         assert!(!um.has_match_within_gap(usize::MAX..=usize::MAX, &unbounded));
+ 
+         // Single match ending at 20 (`min_end == max_end` fast path).
+-        um.push(UnconfirmedMatch { range: 10..20, chain_length: 0 });
++        um.push(&[10], &ends(&[20]));
+         assert!(!um.has_match_within_gap(15..=24, &bounded));
+         assert!(um.has_match_within_gap(15..=25, &bounded));
+         assert!(um.has_match_within_gap(30..=30, &bounded));
+@@ -655,13 +758,45 @@ mod test {
+         // Non-monotonic `range.end`: push a long match `22..100` followed by a
+         // shorter match `25..30`. A tail at `105` must still match `22..100`
+         // (`105 - 100 == 5` in `5..=10`), while a gap hole `40..=90` must fail.
+-        um.push(UnconfirmedMatch { range: 22..100, chain_length: 0 });
+-        um.push(UnconfirmedMatch { range: 25..30, chain_length: 0 });
++        um.push(&[22], &ends(&[100]));
++        um.push(&[25], &ends(&[30]));
+         assert!(!um.has_match_within_gap(41..=94, &bounded));
+         assert!(um.has_match_within_gap(105..=105, &bounded));
+         assert!(um.has_match_within_gap(90..=105, &bounded));
+         assert!(!um.has_match_within_gap(111..=120, &bounded));
+ 
++        // A match with multiple ends, any of them can satisfy the gap.
++        um.push(&[200, 201], &ends(&[210, 300]));
++        assert!(um.has_match_within_gap(215..=215, &bounded));
++        assert!(!um.has_match_within_gap(221..=304, &bounded));
++        assert!(um.has_match_within_gap(310..=310, &bounded));
++
++        assert_eq!(um.starts[um.matches[3].starts()], [200, 201]);
++        assert_eq!(um.ends[um.matches[3].ends()], ends(&[210, 300])[..]);
++
++        // Close ends, or with the same distance between them, are together.
++        let range = |first, last, step| Ends { first, last, step };
++        assert_eq!(ends(&[7, 7, 8, 14])[..], [range(7, 14, 1)]);
++        assert_eq!(ends(&[7, 14, 21])[..], [range(7, 21, 7)]);
++        assert_eq!(
++            ends(&[7, 14, 15, 23, 2])[..],
++            [range(7, 14, 7), range(15, 23, 8), range(2, 2, 1)]
++        );
++        assert_eq!(unbounded.max_distance(), usize::MAX);
++
++        // They give the same answer as the ends one by one.
++        for list in [&[10, 16, 23, 24][..], &[10, 17, 24], &[30, 20, 14], &[9]]
++        {
++            let mut um = UnconfirmedMatches::default();
++            um.push(&[0], &ends(list));
++            for start in 0..60 {
++                assert_eq!(
++                    um.has_match_within_gap(start..=start, &bounded),
++                    list.iter().any(|e| (e + 5..=e + 10).contains(&start)),
++                );
++            }
++        }
++
+         // Large u32::MAX gap bounds do not overflow `usize`.
+         let max_gap = ChainedPatternGap::Bounded(u32::MAX..=u32::MAX);
+         assert!(!um.has_match_within_gap(100..=1000, &max_gap));
+diff --git a/lib/src/scanner/tests.rs b/lib/src/scanner/tests.rs
+index 997c61f5..e8b65049 100644
+--- a/lib/src/scanner/tests.rs
++++ b/lib/src/scanner/tests.rs
+@@ -1579,6 +1579,41 @@ fn test_teddy_scan_timeout() {
+     assert_eq!(err.to_string(), "timeout");
+ }
+ 
++#[test]
++fn test_chained_pattern_scan_timeout() {
++    use std::time::{Duration, Instant};
++
++    // The greedy regexp splits into `abcd` chained to `\w+ijkl`. The single
++    // `ijkl` atom at the end of the buffer produces 4,000 backward tail
++    // matches (one per preceding `z`), each invoking `verify_chain_of_matches`
++    // over 400,000 unconfirmed heads inside one atom-match callback. The scan
++    // timeout must still be honored promptly.
++    let rules = crate::compile(
++        r#"
++        rule test {
++            strings:
++                $a = /abcd.*\w+ijkl/s
++            condition:
++                $a
++        }
++        "#,
++    )
++    .unwrap();
++
++    let mut scanner = Scanner::new(&rules);
++    scanner.set_timeout(Duration::from_secs(1));
++
++    let mut data = b"abcd".repeat(400_000);
++    data.extend(vec![b'z'; 4_000]);
++    data.extend(b"ijkl");
++
++    let start = Instant::now();
++    let err = scanner.scan(&data).unwrap_err();
++
++    assert_eq!(err.to_string(), "timeout");
++    assert!(start.elapsed() < Duration::from_secs(10));
++}
++
+ #[cfg(feature = "test_proto2-module")]
+ #[test]
+ fn runtime_string_from_large_slice() {
+diff --git a/lib/src/tests/mod.rs b/lib/src/tests/mod.rs
+index 935a2d55..89e8c17a 100644
+--- a/lib/src/tests/mod.rs
++++ b/lib/src/tests/mod.rs
+@@ -2092,6 +2092,74 @@ fn regexp_patterns_2() {
+     pattern_match!(r#"/a.(bc.){2}/"#, b"aabcabca", b"aabcabca");
+     pattern_match!(r#"/(ab{1,2}c){1,3}/"#, b"abbcabc", b"abbcabc");
+     pattern_match!(r#"/ab(c|cc){1,3}d/"#, b"abccccccd", b"abccccccd");
++    // The atom is taken from inside the repetition. The optional copies
++    // must not be matched both forward and backward from the atom.
++    pattern_match!(r#"/a{1,2}/"#, b"aaa", b"aa");
++    pattern_match!(r#"/.{1,4}/"#, b"abcdefg", b"abcd");
++    pattern_match!(r#"/a{1,2}b/"#, b"aaab", b"aab");
++    pattern_match!(r#"/(ab){1,2}c/"#, b"abababc", b"ababc");
++    pattern_match!(r#"/(a.){2,3}x/"#, b"a1a2a3a4x", b"a2a3a4x");
++    rule_true!(
++        r#"rule test {
++            strings: $a = /a{1,3}b/
++            condition: #a == 3 and @a[1] == 3 and !a[1] == 4
++        }"#,
++        b"aaaaaab"
++    );
++    // The second repetition can start at different offsets, so there are
++    // threads at the same instruction with different repetition counts
++    // (issue #968).
++    pattern_match!(
++        r#"/<(xyzc,){2,4}?.{0,20}?tail/s"#,
++        b"<xyzc,xyzc,xyzc,qqqqqqqqqqqqqqqqqqqqtail",
++        b"<xyzc,xyzc,xyzc,qqqqqqqqqqqqqqqqqqqqtail"
++    );
++    pattern_match!(
++        r#"/baa{3,}(a.){3,20}cd/"#,
++        b"baaaaaaaaaaxaxcd",
++        b"baaaaaaaaaaxaxcd"
++    );
++    pattern_match!(
++        r#"/foo[a-c]{5,7}[a-z]{11,12}bar/"#,
++        b"fooaaaaaaaaaaaaaaaaabar",
++        b"fooaaaaaaaaaaaaaaaaabar"
++    );
++    // The match with the highest priority must be the one that is reported.
++    pattern_match!(
++        r#"/foo[a-z]+?[a-z]{1,30}?[a-z]{12}?bar/"#,
++        b"fooaaaaaaaaaaaaaaaaaaaabaraaaaaaaaaaaaabar",
++        b"fooaaaaaaaaaaaaaaaaaaaabar"
++    );
++    // More threads than the ones that are searched linearly.
++    let data = format!("foo{}!!", "a".repeat(150));
++    let data = data.as_bytes();
++    pattern_match!("/foo[a-z]+[a-z]{100,200}!!/", data, data);
++    pattern_match!("/foo[a-z]+?[a-z]{100,200}?!!/", data, data);
++    pattern_match!("/foo[a-z]+?([a-z][a-z]){50,200}?!!/", data, data);
++    pattern_false!("/foo[a-z]+[a-z]{150,200}!!/", data);
++    pattern_false!("/foo[a-z]+?([a-z][a-z]){75,200}?!!/", data);
++    // The body of the repetition ends with another repetition, or contains a
++    // nested one.
++    pattern_match!(
++        r#"/x((a|bc)+){11,15}y/"#,
++        b"xaaaaaaaaaaaabcy",
++        b"xaaaaaaaaaaaabcy"
++    );
++    pattern_match!(
++        r#"/xq((a?b)+){10,15}/"#,
++        b"xqabababababababababababyaby",
++        b"xqababababababababababab"
++    );
++    pattern_match!(
++        r#"/x(((ab){11,12})?c){11,12}y/"#,
++        b"xcccccabababababababababababccccccy",
++        b"xcccccabababababababababababccccccy"
++    );
++    pattern_match!(
++        r#"/foo[a-c]{5,7}[a-z]{11,12}bar/ wide"#,
++        b"f\0o\0o\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0b\0a\0r\0",
++        b"f\0o\0o\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0a\0b\0a\0r\0"
++    );
+     pattern_match!(r#"/abcd.{9}e/s"#, b"abcdxxxxxxxxxe", b"abcdxxxxxxxxxe");
+     pattern_match!(r#"/abc.{0,3}def/s"#, b"abcdef", b"abcdef");
+     pattern_match!(r#"/ab.{0,3}cdef/s"#, b"abcdef", b"abcdef");
+@@ -2632,6 +2700,54 @@ fn regexp_patterns_6() {
+     pattern_match!(r"{ (31 78 79 | 31 7?) }", b"1xy", b"1xy");
+     pattern_match!(r"{ (31 78 79 | 31 7?) }", b"1xz", b"1x");
+     pattern_match!(r"{ (31 7? | 31 78 79) }", b"1xy", b"1x");
++
++    // Chained patterns where a non-final piece has multiple forward match ends
++    // (issue #963).
++    pattern_match!(r"/AAAA.{0,11}XYZ.*XYZ/s", b"AAAAXYZXYZ", b"AAAAXYZXYZ");
++    pattern_match!(
++        r"/AAAA.{0,11}XYZ.{0,201}XYZ/s",
++        b"AAAAXYZXYZ",
++        b"AAAAXYZXYZ"
++    );
++    pattern_match!(r"/AAAA.{0,3}XYZ.*XYZ/s", b"AAAAXYZXYZ", b"AAAAXYZXYZ");
++    pattern_match!(
++        r"/AAAA[A-Z]{0,11}XYZ.*XYZ/s",
++        b"AAAAXYZXYZ",
++        b"AAAAXYZXYZ"
++    );
++    pattern_match!(r"/AAAA(Q|XYZ)?XYZ.*XYZ/s", b"AAAAXYZXYZ", b"AAAAXYZXYZ");
++    pattern_match!(r"/AAAA.{0,11}XYZ.*XYZ/s", b"AAAAXYZ-XYZ", b"AAAAXYZ-XYZ");
++    pattern_match!(
++        r"/HEAD.*BBBB.{0,11}XYZ.*XYZ/s",
++        b"HEADBBBBXYZXYZ",
++        b"HEADBBBBXYZXYZ"
++    );
++    pattern_match!(
++        r"/AAAA.{0,11}XYZ.*XYZ/s wide",
++        b"A\0A\0A\0A\0X\0Y\0Z\0X\0Y\0Z\0",
++        b"A\0A\0A\0A\0X\0Y\0Z\0X\0Y\0Z\0"
++    );
++
++    let data = format!("AAAAXYZXYZ{}END", "-".repeat(200));
++    pattern_match!(
++        r"/AAAA.{0,11}?XYZ.{0,201}?END/s",
++        data.as_bytes(),
++        data.as_bytes()
++    );
++
++    // Each piece has lots of possible starts and ends, the combinations of
++    // both don't fit in memory (issue #969).
++    let data = format!("{0}-{0}END", "abc".repeat(2000));
++    let data = data.as_bytes();
++    pattern_match!(r"/(abc)+.{0,300}END/s", data, &data[6001..]);
++    pattern_match!(r"/(abc)+?.{0,300}?END/s", data, &data[6001..]);
++    pattern_true!(r"/(abc)+.{0,300}-(abc)+.*END/s", data);
++    let wide: Vec<u8> = data.iter().flat_map(|b| [*b, 0]).collect();
++    pattern_match!(
++        r"/(abc)+.{0,300}END/s wide fullword",
++        &wide,
++        &wide[12002..]
++    );
+ }
+ 
+ #[test]
+@@ -3217,6 +3333,84 @@ fn hex_large_jumps() {
+     );
+ }
+ 
++#[test]
++fn chained_patterns_many_matches() {
++    // 2-piece chained patterns (lazy and greedy) with many head matches and
++    // two tails: greedy regexps must extend every match to the last tail
++    // without quadratic work.
++    let mut data2 = b"abcd".repeat(20_000);
++    data2.extend(b"ijkl");
++    data2.extend(b"ijkl");
++
++    rule_true!(
++        r#"rule test {
++            strings:
++                $a = /abcd.*?ijkl/s
++            condition:
++                #a == 20000 and
++                @a[1] == 0 and !a[1] == 80004 and
++                @a[20000] == 79996 and !a[20000] == 8
++        }"#,
++        data2.as_slice()
++    );
++
++    rule_true!(
++        r#"rule test {
++            strings:
++                $a = /abcd.*ijkl/s
++            condition:
++                #a == 20000 and
++                @a[1] == 0 and !a[1] == 80008 and
++                @a[20000] == 79996 and !a[20000] == 12
++        }"#,
++        data2.as_slice()
++    );
++
++    // 3-piece chained patterns (unbounded, greedy, and bounded) with 20,000
++    // matches at each of the first two pieces: level-by-level verification
++    // keeps all three linear / O(N log N) instead of quadratic.
++    let mut data3 = b"abcd".repeat(20_000);
++    data3.extend(b"efgh".repeat(20_000));
++    data3.extend(b"ijkl");
++    data3.extend(b"ijkl");
++
++    rule_true!(
++        r#"rule test {
++            strings:
++                $a = { 61 62 63 64 [-] 65 66 67 68 [-] 69 6A 6B 6C }
++            condition:
++                #a == 20000 and
++                @a[1] == 0 and !a[1] == 160004 and
++                @a[20000] == 79996 and !a[20000] == 80008
++        }"#,
++        data3.as_slice()
++    );
++
++    rule_true!(
++        r#"rule test {
++            strings:
++                $a = /abcd.*efgh.*ijkl/s
++            condition:
++                #a == 20000 and
++                @a[1] == 0 and !a[1] == 160008 and
++                @a[20000] == 79996 and !a[20000] == 80012
++        }"#,
++        data3.as_slice()
++    );
++
++    rule_true!(
++        r#"rule test {
++            strings:
++                $a = { 61 62 63 64 [1000-40000] 65 66 67 68 [1000-40000] 69 6A 6B 6C }
++            condition:
++                #a == 2 and
++                @a[1] == 79992 and !a[1] == 80012 and
++                @a[2] == 79996 and !a[2] == 80008
++        }"#,
++        data3.as_slice()
++    );
++}
++
+ #[test]
+ fn match_at() {
+     rule_true!(
