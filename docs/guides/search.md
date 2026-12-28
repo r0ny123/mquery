@@ -1,6 +1,6 @@
 # Search with rules
 
-This page covers the controls above the rule editor: quick search, the cost preview, speed warnings and the buttons that run or stop a hunt. It assumes you have an indexed catalog; start with [Run your first search](../get-started/first-search.md).
+This page covers the controls above the rule editor: quick search, the cost preview, speed warnings, slow rules and the buttons that run or stop a hunt. It assumes you have an indexed catalog; start with [Run your first search](../get-started/first-search.md).
 
 ## Write or generate a rule
 
@@ -27,9 +27,31 @@ Two things are warnings instead, and never stop a save or a search:
 
 ![A rule with a wide xor range and a loop over every byte, both underlined as warnings, with the xor warning open in the editor](../img/cost-speed-warning.png)
 
+## Fix a rule the index can't narrow
+
+The index finds files by the fixed bytes a rule needs. When a rule can match without any, mquery would have to scan every file, or every file of the right size if the rule limits it. Under the cost line, **Slow search** then says which rule is the problem and what in it the index can't use. Take this rule:
+
+```yara
+rule loader {
+    strings:
+        $a = "LoadPayloadFromMemory"
+        $b = "MZ"
+    condition:
+        $a or $b
+}
+```
+
+`$a` alone would be fast to look up, but a file can also match through `$b`, which is too short:
+
+> Rule loader: the index can't use $b (under 3 fixed bytes in a row, or too many variants).
+
+The fix is to make every way the rule can match need a text or byte sequence of at least 3 fixed bytes, the longer the better. Here that means `$a and $b`, or a longer `$b`. The same goes for `$a or filesize < 10KB`, where the size test needs no text at all. Such a change can also change which files match, so mquery leaves it to you.
+
+The line doesn't appear for hash and `pe.imphash()` rules like the ones above, because the first search stores what later ones need. It also stays away when mquery can't tell what the problem is, for example with a rule too large to translate, so its absence doesn't promise a fast search. The cost line is the better guide to that.
+
 ## Run or cancel a hunt
 
-A rule with no fixed bytes cannot be narrowed by the index. mquery refuses it with a message listing the slow rules unless the server has `query_allow_slow` set to `true` and you ask to force it. With permission, the **Query** button changes to **Force query (may be very slow!)**. The command line equivalent is `--force-slow-queries` on `mquery hunt` or `mquery quick`.
+A rule with no fixed bytes cannot be narrowed by the index. mquery refuses it with a message that lists the slow rules and, where it can, [what to change](#fix-a-rule-the-index-cant-narrow), unless the server has `query_allow_slow` set to `true` and you ask to force it. With permission, the **Query** button changes to **Force query (may be very slow!)**. The command line equivalent is `--force-slow-queries` on `mquery hunt` or `mquery quick`.
 
 A new hunt takes over the verdicts of an earlier hunt with the same rule plan instead of scanning the files again, unless a canary audit found a miss for that plan on the group. Add `--full-run` to `mquery hunt` or `mquery quick` to scan every candidate again. Reuse covers stored samples, raw files that have not changed since they were registered, and rules whose modules depend on the file alone, and is off with a file limit, a server YARA limit or plugins; [Livehunt](../internals/livehunt.md#design-decisions-and-trade-offs) explains why.
 
