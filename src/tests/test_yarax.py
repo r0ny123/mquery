@@ -504,6 +504,39 @@ def test_a_context_shows_the_first_match_in_the_file(pattern):
     assert outcome.context == yarax.match_context(data, every_match)
 
 
+@pytest.mark.parametrize(
+    "pattern, data",
+    [
+        # A repetition that can start at different offsets, before another.
+        ("/baa{3,}(a.){3,20}cd/", b"baaaaaaaaaaxaxcd"),
+        # The first piece can also match what comes after the gap.
+        (r'/cmd[^"]+.*\.exe/s', b"cmd /c start foo.exe x"),
+        ("/foo[a-z]+.{0,300}bar/s", b"foozzbarzz"),
+        ("{ 61 ( 62 63 | 62 ) [0-300] 63 64 }", b"abcd"),
+    ],
+)
+def test_no_match_is_missed(pattern, data):
+    scanner = scanner_for(
+        "rule r { strings: $a = %s condition: $a }" % pattern
+    )
+    assert scanner.scan(data).kind == MATCH
+
+
+def test_matches_start_where_the_repetition_can():
+    scanner = scanner_for(
+        "rule r { strings: $a = /(abc.){2,3}x/ condition: #a == 2 and @a[1] == 4 }"
+    )
+    assert scanner.scan(b"abc1abc2abc3abc4x").kind == MATCH
+
+
+def test_pieces_with_many_possible_ends_do_not_time_out():
+    scanner = scanner_for(
+        r'rule r { strings: $a = /cmd[^"]+.{0,300}\.exe/s condition: #a == 3000 }',
+        timeout=10,
+    )
+    assert scanner.scan(b"cmd /c start foo.exe " * 3000).kind == MATCH
+
+
 def test_engine_timeout_is_a_timeout():
     scanner, made = fake_scanner(fail=yara_x.TimeoutError("timeout"))
     outcome = scanner.scan(b"abc")
