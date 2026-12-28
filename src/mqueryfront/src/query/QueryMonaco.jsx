@@ -106,8 +106,9 @@ class QueryMonaco extends Component {
             );
             if (current()) {
                 this.setMarkers(data.errors, data.error_count, data.warnings);
-                // One line on what a search of the rule would cost now.
-                this.props.onCost?.(data.cost?.text ?? null);
+                // What a search of the rule would cost now, and why the
+                // index is little help.
+                this.props.onCheck?.(data);
             }
         } catch (error) {
             if (!current()) return;

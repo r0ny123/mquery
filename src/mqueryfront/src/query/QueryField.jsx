@@ -7,7 +7,7 @@ import QueryMonaco from "./QueryMonaco";
 import QuickSearch from "./QuickSearch";
 
 const QueryField = (props) => {
-    const [cost, setCost] = useState(null);
+    const [check, setCheck] = useState(null);
     const [formatError, setFormatError] = useState(null);
     const theme = useTheme();
     return (
@@ -48,14 +48,19 @@ const QueryField = (props) => {
                     rawYara={props.rawYara}
                     onValueChanged={props.onYaraUpdate}
                     onSubmitQuery={props.onSubmitQuery}
-                    onCost={setCost}
+                    onCheck={setCheck}
                     onFormatError={setFormatError}
                     theme={theme}
                 />
             </div>
-            {cost && !props.readOnly && (
+            {check?.cost && !props.readOnly && (
                 <div className="small text-muted mt-1">
-                    Search cost now: {cost}
+                    Search cost now: {check.cost.text}
+                </div>
+            )}
+            {check?.weak && !props.readOnly && (
+                <div className="small mt-1" role="status">
+                    <strong>Slow search:</strong> {check.weak}
                 </div>
             )}
             {!props.readOnly && <QueryQuality rawYara={props.rawYara} />}
