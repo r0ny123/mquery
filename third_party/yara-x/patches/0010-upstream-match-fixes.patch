@@ -3,9 +3,7 @@ Subject: [PATCH] fix: take upstream's fixes of results made after 1.25.0
 Commits of VirusTotal/yara-x on its main branch, in this order, without
 their binary test files. To be dropped with the release that has them.
 
-Left out: 220d4675 (#957), which loses matches of a non-greedy repetition
-followed by a non-greedy gap, and 4d30e6e6 (#963), which needs the chain
-search of a1d39ac4 and can use all memory on a small repetitive file.
+Left out: 220d4675 (#957), a1d39ac4 and 4d30e6e6 (#963), see 0012.
 
 8801f042 fix(pe): do not discard ordinal imports with reserved thunk bits set
 99f9e338 fix(macho): resolve lc_str offsets in dylib, rpath, and dylinker commands
